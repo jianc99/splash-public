@@ -1091,11 +1091,13 @@ class FrontendServer(HTTPServer):
     # Queued connections take no thread or descriptor.
     request_queue_size = 2048
     # Connections held beyond the --queue-size requests (request_capacity)
-    # admission lets in at once, so that while those keep theirs, GETs such
-    # as /status and the model list, which take no admission, and requests
-    # refused as frontend_overloaded still get a connection. They are slots
-    # of the one pool (ConnectionSlots), whose worker threads, one per slot,
-    # all start with the server.
+    # the requests gate lets in at once: for GETs such as /status and the
+    # model list, which take no admission, for prompt-only requests (token
+    # counts, /tokenize, /apply-template), which their own gate
+    # (token_counts) admits, and for requests beyond admission, refused in
+    # their API's shape rather than with the fixed 503 of a connection no
+    # slot takes. They are slots of the one pool (ConnectionSlots), whose
+    # worker threads, one per slot, all start with the server.
     control_connection_capacity = 64
     # Answered connections, refused or served, that wait at once, on one
     # thread, for their clients to close. A burst refuses all that arrive
