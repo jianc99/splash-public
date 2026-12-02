@@ -27,7 +27,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
-from dev.benchmarks.serving.clients import busy  # noqa: E402
+from dev.benchmarks.serving import clients as serving  # noqa: E402
 from dev.tests import smoke_real  # noqa: E402
 from dev.tools import build_identity  # noqa: E402
 from install import clients, launcher  # noqa: E402
@@ -323,7 +323,16 @@ def idle_status():
     # window, which clears once macOS has registered the memory it shed.
     for _ in range(240):
         value = status(tolerate_critical=True)
-        if value.get("ready") and not busy(value):
+        # No request's work, as the serving benchmark judges it
+        # (clients.busy), and nothing a request held.
+        if (
+            value.get("ready")
+            and not serving.busy(value)
+            and value["state"]["active_lanes"] == 0
+            and value["state"]["pinned"] == 0
+            and value["state"]["in_use"] == 0
+            and value["kv"]["pages_active"] == 0
+        ):
             return value
         time.sleep(0.25)
     raise AgentFailure("server did not return to idle")

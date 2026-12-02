@@ -625,13 +625,11 @@ def ttft_body(model: str, messages: list[dict], max_tokens: int) -> str:
 
 
 def busy(status: dict) -> bool:
-    """Whether the server still has work or holds what work takes: a
-    request, a queued, prefilling, decoding or waiting lane, an admission
-    wait, (schema 7) memory owed to a transfer, a lane, a pinned or in-use
-    state, or a KV page a request holds. Restore points waiting for a copy
-    (disk.write_behind.waiting) are not work: nothing needs them yet. The
-    agent gate (dev/tests/agent_real.py) reads each phase's counters from a
-    server idle by this rule too."""
+    """Whether the server still has work: a request, a queued, prefilling,
+    decoding or waiting lane, an admission wait, or (schema 7) memory owed to
+    a transfer. Restore points waiting for a copy (disk.write_behind.waiting)
+    are not work: nothing needs them yet. The agent gate
+    (dev/tests/agent_real.py) judges a request's work by this too."""
     scheduler, requests = status.get("scheduler") or {}, status.get("requests") or {}
     return bool(
         status.get("active_requests")
@@ -643,10 +641,6 @@ def busy(status: dict) -> bool:
         or scheduler.get("waiting_mask")
         or dig(status, "admission.waiting")
         or dig(status, "memory_governor.owed.transfers")
-        or dig(status, "state.active_lanes")
-        or dig(status, "state.pinned")
-        or dig(status, "state.in_use")
-        or dig(status, "kv.pages_active")
         or requests.get("submitted", 0)
         != requests.get("completed", 0)
         + requests.get("cancelled", 0)

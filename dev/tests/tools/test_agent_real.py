@@ -415,15 +415,21 @@ class AgentRunnerTests(unittest.TestCase):
                 self.assertEqual(runner.session, "pi-session")
 
     def test_a_phase_waits_for_a_server_idle_by_the_serving_benchmark_s_rule(self):
-        # The gate reads a phase's counters from a server idle as the serving
-        # benchmark judges one (clients.busy): a request still waiting for
-        # its prefix, which holds no lane, is work.
+        # The gate reads a phase's counters once no request works, as the
+        # serving benchmark judges it (clients.busy), and none holds
+        # anything: a request still waiting for its prefix holds no lane but
+        # is work.
+        held = {
+            "state": {"active_lanes": 0, "pinned": 0, "in_use": 0},
+            "kv": {"pages_active": 0},
+        }
         waiting = {
             **idle(submitted=1),
+            **held,
             "ready": True,
             "scheduler": {"waiting_prefix": 1},
         }
-        settled = {**idle(submitted=1, completed=1), "ready": True}
+        settled = {**idle(submitted=1, completed=1), **held, "ready": True}
         with (
             mock.patch.object(agent, "status", side_effect=[waiting, settled]),
             mock.patch.object(agent.time, "sleep") as sleep,
