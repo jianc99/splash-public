@@ -209,7 +209,8 @@ OUTSIDE_NOTE = re.compile(
     r"(?:\d{1,2}-\d{2}[ ])?\d{1,2}:\d{2}\b"
 )
 # A path in prose (comments, docstrings, docs) whose first directory is the
-# repository's, at its root or an include root: it names a file that exists.
+# repository's, at its root, an include root or runtime/metal/: it names a
+# file that exists.
 PROSE_PATH = re.compile(
     r"(?<![\w./~:@$-])((?:\.\.?/)*(?:[A-Za-z_][\w.-]*/)+[\w.-]*\w\."
     r"(?:md|py|hpp|h|cpp|cc|c|mm|m|metal|swift|json|jsonl|txt|sh|mk|yml|toml"
@@ -570,8 +571,9 @@ def note_references(
         for match in OUTSIDE_NOTE.finditer(text)
     ]
     _, prose = split_prose(name, text)
-    # The checkout's root and the include roots (-Iruntime, -Idev).
-    bases = ("", "runtime/", "dev/")
+    # The checkout's root, the include roots (-Iruntime, -Idev) and
+    # runtime/metal/, from which docs and comments name kernel and ABI files.
+    bases = ("", "runtime/", "dev/", "runtime/metal/")
     here = posixpath.dirname(name)
     for match in PROSE_PATH.finditer(prose):
         path = match[1]

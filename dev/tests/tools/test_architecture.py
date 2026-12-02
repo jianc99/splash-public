@@ -855,9 +855,13 @@ class ArchitectureTests(unittest.TestCase):
             root = Path(temporary)
             subprocess.run(["git", "init", "-q", str(root)], check=True)
             (root / "docs").mkdir()
-            (root / "docs/validate.md").write_text("See [the API](api.md).\n")
+            (root / "docs/validate.md").write_text(
+                "See [the API](api.md) and `kernels/common/tile.h`.\n"
+            )
             (root / "docs/api.md").write_text("Fields: `runtime/engine/Gone.hpp`.\n")
             (root / "runtime/engine").mkdir(parents=True)
+            (root / "runtime/metal/kernels/common").mkdir(parents=True)
+            (root / "runtime/metal/kernels/common/tile.h").write_text("")
             (root / "runtime/engine/Engine.hpp").write_text(
                 "// The rule of docs/validate.md and engine/Engine.hpp.\n"
                 'auto path = "docs/gone.md";\n'
@@ -904,6 +908,7 @@ class ArchitectureTests(unittest.TestCase):
                     ("// the ledger (design/M.md B5)\n", "design/M.md"),
                     ("// see runtime/engine/Gone.cpp:40\n", "runtime/engine/Gone.cpp"),
                     ("/* engine/Gone.hpp */\n", "engine/Gone.hpp"),
+                    ("/* kernels/common/gone.h */\n", "kernels/common/gone.h"),
                 ):
                     with self.subTest(text=text):
                         (root / "runtime/engine/Cache.cpp").write_text(text)
