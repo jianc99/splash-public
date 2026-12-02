@@ -10,9 +10,9 @@
 // selects, with int8 activations on and off (warmupCovers), that a decode
 // step of any rows selects its class's plans (decodeClassesHold), that a
 // MoE step reads its rows in place up to the device's narrow rows
-// (narrowMoeSteps), and that a rotated PQ2_0 unit's decode plans run int8
-// activations from 16 rows within the decode arena's bound
-// (rotatedDecodePlansHold).
+// (narrowMoeSteps), and that every format's decode plans fit the decode
+// arena's bound, with int8 activations on and off, a rotated PQ2_0 unit's
+// running int8 activations from 16 rows (decodePlansHold).
 // With --library, every pipeline those plans name on each device, with int8
 // activations on and off, must be a function of the metallib (Pipelines).
 //
@@ -1404,58 +1404,72 @@ void decodeClassesHold(const std::string &name, const ExecutionPlans &plans, std
   });
 }
 
-// ---- Rotated PQ2_0 decode ---------------------------------------------------
+// ---- Decode plans ----------------------------------------------------------
 
-// A rotated PQ2_0 unit's decode plans, Ternary-Bonsai's (the 27B's shapes, its
-// head among them): with int8 activations on, every plan of 16 to 128 rows a
-// decode step runs, each epilogue, takes the int8 decode tiles on Apple10 and
-// Apple11 (`int8Tiles`) and none on Apple9; and the decode arena's bound of
-// the unit's shape over a step of each lane count's rows
-// (Linear::scratchSize on the decode plans) holds the scratch of every plan
-// of up to those rows, the counters of its int8 row groups among them. Adds
-// each that does not to `misses`.
-void rotatedDecodePlansHold(const std::string &name, const ExecutionPlans &plans, bool int8Tiles,
-                            std::vector<std::string> &misses) {
-  const FormatSet pq20{formatName(GGUF_FMT_PQ20), {GGUF_FMT_PQ20}};
+// The decode plans of the 27B's projections, its head among them, in every
+// format set (formatSets), a gate/up pair's gate in the set's next format, and
+// as a rotated PQ2_0 unit's, Ternary-Bonsai's, where the case stands for one
+// (rotatedUnit): the decode arena's bound of the projection's shape over a
+// step of each lane count's rows (Linear::scratchSize on the decode plans)
+// holds the scratch of every plan of up to those rows, each epilogue, the
+// counters of its int8 row groups among them. The bound takes the
+// configurations decodeConfigurations lists from the shape's flags alone,
+// whose splits rest on the laws' monotonicity in the bits per weight, the
+// floor and the rows; this checks them against the plans each format's own
+// bits, class and pair select. Every rotated PQ2_0 plan of 16 to 128 rows a
+// decode step runs takes the int8 decode tiles where `int8Tiles` says (Apple10
+// and Apple11, int8 activations on) and none elsewhere. Adds each that does
+// not to `misses`.
+void decodePlansHold(const std::string &name, const ExecutionPlans &plans, bool int8Tiles,
+                     std::vector<std::string> &misses) {
+  const std::vector<FormatSet> sets = formatSets();
   for (const ProjectionCase &c : projectionCases()) {
-    if (!c.name.starts_with("27b-") || !rotatedUnit(c, pq20)) continue;
-    const Projection p = projection(c, pq20), gate = projection(c, pq20, 1);
-    ProjectionShape shape = p.shape();
-    shape.rotated = true;
-    // The scratch of each rows' plans, every epilogue a decode step runs.
-    std::vector<LinearScratchSize> needs(kMaximumStagedRows + 1);
-    for (uint32_t rows = 1; rows <= kMaximumStagedRows; ++rows) {
-      const LinearEpilogue pairs = rows <= kMaximumDecodeTileRows ? LinearEpilogue::GateUp : LinearEpilogue::UpWithGate;
-      for (const auto epilogue : {LinearEpilogue::None, LinearEpilogue::Residual, pairs}) {
-        const LinearWorkload w{{c.n, c.k}, rows, epilogue};
-        const bool pair = epilogue == LinearEpilogue::GateUp;
-        const std::array<const Projection *, 2> units{&p, pair ? &gate : nullptr};
-        const std::array<UnitFormats, 2> tensors{int8Formats(std::span(&units[0], 1)),
-                                                 int8Formats(std::span(&units[1], 1))};
-        const LinearConfig config =
-            selectProjection(plans.calibration(), Int8Activations::On, StepKind::Decode, w, int8Formats(units),
-                             pair ? std::span<const UnitFormats>(tensors) : std::span<const UnitFormats>{});
-        if (rows >= 16 && config.decodeInt8 != int8Tiles)
-          misses.push_back(name + " " + c.name + " rows " + std::to_string(rows) + " e" +
-                           std::to_string(unsigned(epilogue)) + ": a decode plan " +
-                           (int8Tiles ? "keeps bf16 activations" : "runs int8 activations"));
-        needs[rows].include(Linear::plan(w, config, FloatOutput::BFloat16).scratchSize());
-      }
-    }
-    for (uint32_t lanes = 1; lanes <= SPLASH_MAXIMUM_BATCH_WIDTH; ++lanes) {
-      const uint32_t stepRows = lanes * SPLASH_TARGET_VERIFY_ROWS;
-      const LinearScratchSize bound = plans.decodeLinear().scratchSize(shape, stepRows);
-      for (uint32_t rows = 1; rows <= stepRows; ++rows) {
-        const LinearScratchSize &need = needs[rows];
-        if (need.input > bound.input || need.sums > bound.sums || need.partials > bound.partials ||
-            need.counters > bound.counters) {
-          misses.push_back(name + " " + c.name + ": a decode plan of " + std::to_string(rows) +
-                           " rows takes scratch " + describe(need) + " past the bound of " + std::to_string(lanes) +
-                           " lanes, " + describe(bound));
-          break;
+    if (!c.name.starts_with("27b-")) continue;
+    for (const FormatSet &set : sets)
+      for (const bool rotated : {false, true}) {
+        if (rotated && !rotatedUnit(c, set)) continue;
+        const Projection p = projection(c, set), gate = projection(c, set, 1);
+        const auto formats = [&](std::span<const Projection *const> units) {
+          return rotated ? int8Formats(units) : unitFormats(units);
+        };
+        ProjectionShape shape = p.shape();
+        shape.rotated = rotated;
+        const std::string at = name + " " + c.name + " " + set.name + (rotated ? " rotated" : "");
+        // The scratch of each rows' plans, every epilogue a decode step runs.
+        std::vector<LinearScratchSize> needs(kMaximumStagedRows + 1);
+        for (uint32_t rows = 1; rows <= kMaximumStagedRows; ++rows) {
+          const LinearEpilogue pairs =
+              rows <= kMaximumDecodeTileRows ? LinearEpilogue::GateUp : LinearEpilogue::UpWithGate;
+          for (const auto epilogue : {LinearEpilogue::None, LinearEpilogue::Residual, pairs}) {
+            const LinearWorkload w{{c.n, c.k}, rows, epilogue};
+            const bool pair = epilogue == LinearEpilogue::GateUp;
+            const std::array<const Projection *, 2> units{&p, pair ? &gate : nullptr};
+            const std::array<UnitFormats, 2> tensors{formats(std::span(&units[0], 1)),
+                                                     formats(std::span(&units[1], 1))};
+            const LinearConfig config = selectProjection(
+                plans.calibration(), plans.decodeLinear().int8Activations(), StepKind::Decode, w, formats(units),
+                pair ? std::span<const UnitFormats>(tensors) : std::span<const UnitFormats>{});
+            if (rotated && rows >= 16 && config.decodeInt8 != int8Tiles)
+              misses.push_back(at + " rows " + std::to_string(rows) + " e" + std::to_string(unsigned(epilogue)) +
+                               ": a decode plan " + (int8Tiles ? "keeps bf16 activations" : "runs int8 activations"));
+            needs[rows].include(Linear::plan(w, config, FloatOutput::BFloat16).scratchSize());
+          }
+        }
+        for (uint32_t lanes = 1; lanes <= SPLASH_MAXIMUM_BATCH_WIDTH; ++lanes) {
+          const uint32_t stepRows = lanes * SPLASH_TARGET_VERIFY_ROWS;
+          const LinearScratchSize bound = plans.decodeLinear().scratchSize(shape, stepRows);
+          for (uint32_t rows = 1; rows <= stepRows; ++rows) {
+            const LinearScratchSize &need = needs[rows];
+            if (need.input > bound.input || need.sums > bound.sums || need.partials > bound.partials ||
+                need.counters > bound.counters) {
+              misses.push_back(at + ": a decode plan of " + std::to_string(rows) + " rows takes scratch " +
+                               describe(need) + " past decodeConfigurations' bound of " + std::to_string(lanes) +
+                               " lanes, " + describe(bound));
+              break;
+            }
+          }
         }
       }
-    }
   }
 }
 
@@ -1602,15 +1616,19 @@ int main(int argc, char **argv) {
     std::cout << "PASS kernel selection: every decode step selects its class's last step's plans on "
               << std::size(kDevices) << " devices, int8 activations on and off\n";
     for (const auto [family, cores] : kDevices)
-      rotatedDecodePlansHold(std::to_string(family) + "," + std::to_string(cores),
-                             ExecutionPlans(device(family, cores), Int8Activations::On), family >= 10, misses);
+      for (const Int8Activations int8 : {Int8Activations::On, Int8Activations::Off})
+        decodePlansHold(std::to_string(family) + "," + std::to_string(cores) +
+                            (int8 == Int8Activations::On ? " int8" : " bf16"),
+                        ExecutionPlans(device(family, cores), int8), family >= 10 && int8 == Int8Activations::On,
+                        misses);
     if (!misses.empty()) {
       for (size_t i = 0; i < misses.size() && i < 40; ++i) std::cerr << misses[i] << '\n';
-      throw std::runtime_error(std::to_string(misses.size()) + " rotated PQ2_0 decode plans break the int8 rule or "
-                                                                 "the decode arena's bound");
+      throw std::runtime_error(std::to_string(misses.size()) + " decode plans take scratch past the decode arena's "
+                                                                 "bound or break the rotated PQ2_0 int8 rule");
     }
-    std::cout << "PASS kernel selection: a rotated PQ2_0 unit's decode plans of 16 to 128 rows run int8 activations "
-                 "on Apple10 and Apple11 alone, within the decode arena's bound, on "
+    std::cout << "PASS kernel selection: every format's decode plans fit the decode arena's bound, int8 activations "
+                 "on and off; a rotated PQ2_0 unit's of 16 to 128 rows run int8 activations on Apple10 and Apple11 "
+                 "alone, on "
               << std::size(kDevices) << " devices\n";
     return 0;
   } catch (const std::exception &error) {
