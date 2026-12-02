@@ -1786,6 +1786,11 @@ class ConversationScenarioTests(unittest.TestCase):
         self.assertEqual(
             [t["requests"] for t in self.events("e", "turn")], [1] * len(kinds)
         )
+        # The conversation gate judges every build request but each
+        # conversation's first (turns 2 to 7), and none of a branch or a
+        # return.
+        judged = check.growing_turns(check.Run(Path(self.directory), "e"))
+        self.assertEqual(sorted(judged), list(range(2, 8)))
         self.assertTrue(all("tools" not in body for body in fake.bodies))
         for conversation in (0, 1):
             requests = fake.of(conversation, marker="Chat")
@@ -1920,6 +1925,15 @@ class ConversationScenarioTests(unittest.TestCase):
             json.dumps({"scenario": "agent", "build_id": "b1"})
         )
         ran = check.Run(directory, "a")
+        # The conversation gate judges turns 1 and 2, each of both
+        # conversations' requests.
+        self.assertEqual(
+            {
+                turn: sorted(request["conv"] for request in judged["requests"])
+                for turn, judged in check.growing_turns(ran).items()
+            },
+            {1: [0, 1], 2: [0, 1]},
+        )
         result = check.check_run(ran)
         self.assertEqual((result["invalid"], result["failures"]), ([], []))
         notes = result["notes"]
