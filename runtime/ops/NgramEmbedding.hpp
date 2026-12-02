@@ -77,7 +77,7 @@ struct NgramEmbedding final {
                         metal::MetalBuffer paths, NgramShape shape, metal::MetalBuffer layout,
                         const LayoutRows &rows);
   // The table rows of each lane's rows of a verify step (`step`) by the hash
-  // `params` describes, whose lane count it sets.
+  // `params` describes, whose lane and row counts it sets.
   static void addHash(metal::CommandGraph &graph, NgramHashBuffers buffers, NgramHashParams params,
                       const StepRows &step, uint32_t heads);
 };
