@@ -53,6 +53,8 @@
 #define SPLASH_ATTENTION_TILE_ROWS 8u
 #define SPLASH_ATTENTION_MAXIMUM_SPLITS 128u
 #define SPLASH_TARGET_SAMPLING_SHARDS 16u
+// Threads of each group over one shard of a row (decode_sample_*_sharded).
+#define SPLASH_TARGET_SHARD_THREADS 256u
 // Threads of each group that selects a sampled row over the whole
 // vocabulary (decode_sample_vocabulary*); a bracket of at most this many
 // tokens is ordered in threadgroup memory, one token per thread.
@@ -69,6 +71,9 @@
 // sixteen in 32 / shards lanes, so a row's shards are a power of two from 2
 // to this.
 #define SPLASH_DRAFT_SAMPLING_MOST_SHARDS 32u
+// Threads of each group over one shard of a proposal row's top-16
+// (draft_select_top16_sharded).
+#define SPLASH_DRAFT_TOP16_THREADS 256u
 // Candidates the draft selector keeps per proposal position; acceptance and
 // the sampled draw read them.
 #define SPLASH_DRAFT_CANDIDATES 16u

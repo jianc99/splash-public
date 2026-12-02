@@ -203,7 +203,7 @@ int main(int argc, char **argv) {
         for (uint32_t lane = 0; lane < lanes; ++lane) params.anchor[lane] = trees[lane].anchor;
         for (const DraftSelectorBuffers &buffers : selections) {
           top.add("draft_select_top16_sharded", {buffers.logits, buffers.partialIds, buffers.partialValues}, params,
-                  {uint64_t{lanes} * kPositions * shards, 1, 1});
+                  {uint64_t{lanes} * kPositions * shards, 1, 1}, {SPLASH_DRAFT_TOP16_THREADS, 1, 1});
           selector.add(whole, buffers, codebooks, {}, stride, trees, shards);
         }
         graphs.push_back(std::move(top));
