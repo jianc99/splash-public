@@ -250,6 +250,12 @@ TEST_CACHE_DIRECTORY := $(ENGINE_TEST_BUILD)/cache-directory
 TEST_DISK_SPACE := $(ENGINE_TEST_BUILD)/disk-space
 TEST_PERSISTENT_CACHE := $(ENGINE_TEST_BUILD)/persistent-cache
 
+# Each test in TEST_CPU_TARGETS, TEST_METAL_TARGETS or
+# SANITIZER_CONFIG_TARGETS runs on a line of test-engine-cpu,
+# test-engine-metal or a test-sanitizers part that has it among its
+# prerequisites, and ci.yml's sanitizer matrix names each part: a test no
+# line runs still builds, so dev/tests/tools/test_native_registration.py
+# checks this.
 TEST_CPU_TARGETS := $(TEST_SLOT_FILE) $(TEST_SPARSE_ROW_STORE) $(TEST_SSD_READERS) $(TEST_SLOT_RECYCLER) \
 	$(TEST_EXPERT_CHUNK_LAYOUT) $(TEST_VERIFY_BUDGET) $(TEST_LOOKUP_PROPOSALS) \
 	$(TEST_CACHE_DIRECTORY) $(TEST_DISK_SPACE) $(TEST_LEGACY_WEIGHT_CACHE) $(TEST_VISION_PREPARATION) $(TEST_SAFETENSORS_CHECKPOINT) $(TEST_WEIGHT_SOURCE) $(TEST_OPERATOR_WORKSPACE) \
@@ -715,6 +721,13 @@ verify-build-identity: $(TARGET) $(BUILD_ID_HEADER) $(BUILD_ID_STAMP)
 # past host-sized scratch fails here instead of corrupting memory under the
 # real model. (The API debug layer is not enabled: it misestimates the 32-row
 # prefill kernels' threadgroup memory, which Metal itself reports as 32768.)
+# The Neural Engine's runs (ane-ffn's split, faults and program, and
+# ane-program-faults) go without METAL_TEST_ENV: the Neural Engine's service
+# shares the event an evaluation waits on and signals by the event's Mach
+# port, which an event wrapped for shader validation lacks, so
+# ane::Program::enqueue refuses it (runtime/ane/Program.mm). So do the
+# bitwise reruns: validation compiles the kernels apart, which can move a
+# value by its last bit, and the bitwise modes refuse to run under it.
 METAL_TEST_ENV := MTL_SHADER_VALIDATION=1
 test-engine: test-engine-cpu test-engine-metal
 
