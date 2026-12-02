@@ -510,11 +510,12 @@ end
 """
 
 
-def make(args, folder, identity, team, carried, run):
+def make(args, folder, identity, team, carried, release_key, run):
     """Make release args.version in folder: build, sign, notarize and check
     the app and its disk image, then add the command line's files and
     formula, carried, unless that is None, the checksums, the notes, the
-    appcast and, unless it is a release candidate, the cask."""
+    appcast, unless there is no release_key to sign it with, and, unless it
+    is a release candidate, the cask."""
     app = package_app.build_app(
         ROOT / "dist", args.version, args.macos_min, "-" if run.dry_run else identity
     )
@@ -552,7 +553,7 @@ def make(args, folder, identity, team, carried, run):
         )
     )
     shutil.copyfile(args.notes, folder / "notes.md")
-    if package_app.SPARKLE_PUBLIC_KEY:
+    if package_app.SPARKLE_PUBLIC_KEY and release_key:
         feed = appcast.generate(image, args.notes, args.version, args.sparkle_key_file)
         appcast.check(
             feed,
@@ -563,6 +564,8 @@ def make(args, folder, identity, team, carried, run):
             previous_release(args.version),
         )
         (folder / "appcast.xml").write_bytes(feed)
+    elif package_app.SPARKLE_PUBLIC_KEY:
+        print("Skipped appcast.xml: there is no release key.")
     else:
         print(
             "Skipped appcast.xml: SPARKLE_PUBLIC_KEY in dev/tools/package_app.py "
@@ -637,10 +640,19 @@ def main(argv=None):
             "there are no notary credentials: NOTARY_PROFILE, or NOTARY_KEY, "
             "NOTARY_KEY_ID and NOTARY_ISSUER"
         )
+    # The release key's private half, which signs the appcast once both
+    # notarizations are done: SPARKLE_KEY_FILE's, or the keychain item
+    # generate_appcast reads.
+    release_key = bool(args.sparkle_key_file) or appcast.keychain_holds_key()
     if not package_app.SPARKLE_PUBLIC_KEY:
         problems.append(
             "SPARKLE_PUBLIC_KEY in dev/tools/package_app.py is empty, and apps "
             "built without it check for no update"
+        )
+    elif not release_key:
+        problems.append(
+            f"there is no release key: no keychain holds one for {appcast.ACCOUNT}, "
+            "and SPARKLE_KEY_FILE is not set"
         )
     if release.exists():
         problems.append(f"{release} exists")
@@ -665,7 +677,7 @@ def main(argv=None):
     staged = Path(tempfile.mkdtemp(prefix=f".{folder.name}-", dir=folder.parent))
     run.shown[str(staged)] = str(release)
     try:
-        make(args, staged, args.sign or UNSET_IDENTITY, team, carried, run)
+        make(args, staged, args.sign or UNSET_IDENTITY, team, carried, release_key, run)
     except BaseException:
         print(f"Stopped; what it made is in {staged}.", file=sys.stderr)
         raise

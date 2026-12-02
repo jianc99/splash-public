@@ -739,12 +739,19 @@ end
         self.assertFalse(any("brew" in line for line in candidate))
 
     def release(
-        self, version, *arguments, problems=(), keychain=IDENTITY, checked=None
+        self,
+        version,
+        *arguments,
+        problems=(),
+        keychain=IDENTITY,
+        release_key=True,
+        checked=None,
     ):
         """Run main for version, everything but its own steps mocked, in a
         checkout at self.root whose keychains hold keychain, or nothing for
-        None, the appcast's check raising checked; return the release folder,
-        what was printed and the steps taken, in order."""
+        None, and the release key unless release_key is false, the appcast's
+        check raising checked; return the release folder, what was printed
+        and the steps taken, in order."""
         steps = []
         (self.root / "dist").mkdir(exist_ok=True)
 
@@ -807,6 +814,7 @@ end
             mock.patch.object(release_app, "verify", side_effect=verify),
             mock.patch.object(appcast, "generate", side_effect=generate),
             mock.patch.object(appcast, "check", side_effect=check),
+            mock.patch.object(appcast, "keychain_holds_key", return_value=release_key),
             mock.patch.object(package_app, "build_number", return_value="1700"),
             mock.patch.object(
                 release_app, "previous_release", side_effect=previous_release
@@ -917,6 +925,37 @@ end
             self.assertIn(line, lines)
         self.assertFalse(any(".1.5.0-dry-run-" in line for line in lines))
 
+    def test_a_dry_run_without_the_release_key_leaves_the_appcast_out(self):
+        # And lists it at its start and its end, as a release would stop
+        # there; a key file stands in for the keychain's.
+        self.command_line()
+        stop = (
+            "A release would stop here: there is no release key: no keychain "
+            "holds one for ai.inco.splash, and SPARKLE_KEY_FILE is not set."
+        )
+        key_file = self.root / "release-key"
+        key_file.write_text("throwaway\n")
+        with mock.patch.object(package_app, "SPARKLE_PUBLIC_KEY", KEY):
+            release, printed, steps = self.release(
+                "1.5.0", "--dry-run", release_key=False
+            )
+            folder = release.with_name("1.5.0-dry-run")
+            self.assertNotIn("appcast.xml", self.files(folder))
+            self.assertEqual(
+                [step for step in steps if step[0] in ("appcast", "check")], []
+            )
+            lines = printed.splitlines()
+            self.assertEqual(lines.count(stop), 2)
+            self.assertIn("Skipped appcast.xml: there is no release key.", lines)
+            _, printed, steps = self.release(
+                "1.5.0",
+                *("--dry-run", "--sparkle-key-file", str(key_file)),
+                release_key=False,
+            )
+        self.assertIn(("appcast", b"disk image", key_file), steps)
+        self.assertNotIn(stop, printed)
+        self.assertIn("appcast.xml", self.files(folder))
+
     def test_a_release_staples_the_app_before_its_disk_image_is_built(self):
         # And the appcast signs the disk image as stapled, which is what the
         # checksums and the cask describe too. A release carries the command
@@ -1021,6 +1060,23 @@ end
                 "splash-1.5.0.*.bottle.tar.gz: make package and make package-bottle",
             ],
         )
+        self.assertFalse((self.root / "dist/release").exists())
+        # Nor one without the release key, which signs the appcast only once
+        # both notarizations are done.
+        self.command_line()
+        with (
+            mock.patch.object(package_app, "SPARKLE_PUBLIC_KEY", KEY),
+            self.assertRaisesRegex(
+                SystemExit,
+                "^error: there is no release key: no keychain holds one for "
+                "ai.inco.splash, and SPARKLE_KEY_FILE is not set$",
+            ),
+        ):
+            self.release(
+                "1.5.0",
+                *("--sign", IDENTITY, "--notary-profile", "splash"),
+                release_key=False,
+            )
         self.assertFalse((self.root / "dist/release").exists())
         # One already made is not made again.
         (self.root / "dist/release/1.5.0").mkdir(parents=True)
