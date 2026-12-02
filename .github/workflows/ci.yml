@@ -190,3 +190,34 @@ jobs:
           name: runtime-release-${{ runner.name }}-${{ strategy.job-index }}-${{ github.sha }}
           path: build/release/**/*.json
           if-no-files-found: ignore
+
+  # The weight images do not depend on the GPU, so each model's weights.json
+  # must be identical on every Mac (docs/validate.md, Release check). A runner
+  # compares its images with its baseline's alone, and under
+  # expect_image_change only reports a difference: this compares the runners'
+  # records with one another, and like each model's step it runs after a
+  # failure too.
+  release-weights:
+    name: Release gate (weight images on every Mac)
+    needs: release-hardware
+    if: ${{ !cancelled() && needs.release-hardware.result != 'skipped' }}
+    runs-on: blacksmith-6vcpu-macos-27
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: runtime-release-*
+          path: release
+      - name: Compare each model's weights.json across the runners
+        run: |
+          shopt -s nullglob
+          status=0
+          for model in $(printf '%s\n' release/*/*/weights.json | cut -d/ -f3 | sort -u); do
+            set -- release/*/"$model"/weights.json
+            first=$1
+            shift
+            for file; do
+              diff -u "$first" "$file" || status=1
+            done
+          done
+          exit "$status"
