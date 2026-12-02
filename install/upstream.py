@@ -820,12 +820,15 @@ def remove(selection):
             )
         for link in links:
             # A record that cannot be read names no pins: its snapshots then
-            # keep their files, as another models root's do.
+            # keep their files, as another models root's do. Its pins are
+            # named while the link is there: its name on disk names their
+            # owner (hub.pin_owner).
             record = assembly.recorded(link)
+            pins = assembly.pins(record) if record else ()
+            refs = [hub.pinned(path, link) for path, _ in pins]
             link.unlink()
-            for path, _ in assembly.pins(record) if record else ():
+            for ref in refs:
                 with models.freeing():
-                    ref = hub.pinned(path, link)
                     ref.unlink(missing_ok=True)
                     with suppress(OSError):
                         ref.parent.rmdir()
