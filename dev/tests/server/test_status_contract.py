@@ -10,7 +10,7 @@ from pathlib import Path
 from unittest import mock
 
 from dev.tests import native_peer
-from dev.tests.server_fixtures import FakeRuntime, HarnessTestCase
+from dev.tests.server_fixtures import FakeRuntime, HarnessTestCase, TemplateTokenizer
 from server import backend as backend_api
 from server import protocol as wire
 from server import serve_options, supervision
@@ -22,6 +22,10 @@ from server.metrics import PROMETHEUS_SERIES, prometheus_metrics
 GOLDEN = Path(__file__).parents[1] / "engine/status_golden.json"
 # The server's sections of a stopped server's /status, which the app decodes.
 TRANSPORT_GOLDEN = Path(__file__).with_name("status_transport_golden.json")
+# The fields of a served model in /v1/models that the app decodes.
+MODELS_GOLDEN = Path(__file__).with_name("models_golden.json")
+# Qwen3.8's chat template, whose efforts are levels with a default.
+QWEN38_TEMPLATE = Path(__file__).parents[1] / "fixtures/chat_templates/qwen38.jinja"
 # The sections the server adds to the engine's document before it renders it.
 SERVER_SECTIONS = {"capabilities", "transport", "frontend", "response_store"}
 # Leaves of the engine's document that /metrics must export, each by a series
@@ -220,6 +224,23 @@ class StatusRouteTests(HarnessTestCase):
         self.assertEqual(
             {key: snapshot[key] for key in ("capabilities", "transport")},
             json.loads(TRANSPORT_GOLDEN.read_text()),
+        )
+
+    def test_a_models_entry_is_the_golden_the_app_reads(self):
+        """What /v1/models says of a vision model whose effort a request picks
+        among its levels, as the app decodes it (models_golden.json)."""
+        harness = self.harness(
+            FakeRuntime(),
+            tokenizer=TemplateTokenizer(QWEN38_TEMPLATE.read_text()),
+            vision=True,
+            chat_format=QWEN,
+            max_context=131072,
+        )
+        model = json.loads(harness.request("GET", "/v1/models")[2])["data"][0]
+        read = ("context_length", "input_modalities", "limits", "reasoning")
+        self.assertEqual(
+            {"data": [{key: model[key] for key in read}]},
+            json.loads(MODELS_GOLDEN.read_text()),
         )
 
     def test_metrics_route_renders_the_engine_status(self):

@@ -602,7 +602,7 @@ final class Server {
         let disk: Disk?
     }
 
-    private struct ServedModel: Decodable {
+    struct ServedModel: Decodable {
         /// Text, and images and PDFs with vision.
         let input_modalities: [String]?
         let limits: Limits?
@@ -610,12 +610,15 @@ final class Server {
         let context_length: Int?
     }
 
-    private func servedModel() async -> ServedModel? {
+    /// The model `/v1/models`' body lists first, if the body is a list of models.
+    nonisolated static func served(_ data: Data) -> ServedModel? {
         struct Models: Decodable { let data: [ServedModel] }
-        guard let (data, _) = try? await URLSession.shared.data(for: settings.request("v1/models")),
-              let models = try? JSONDecoder().decode(Models.self, from: data)
-        else { return nil }
-        return models.data.first
+        return (try? JSONDecoder().decode(Models.self, from: data))?.data.first
+    }
+
+    private func servedModel() async -> ServedModel? {
+        guard let (data, _) = try? await URLSession.shared.data(for: settings.request("v1/models")) else { return nil }
+        return Self.served(data)
     }
 
     private func status() async -> Report? {

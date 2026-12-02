@@ -1,0 +1,17 @@
+{
+  "data": [
+    {
+      "context_length": 131072,
+      "input_modalities": ["text", "image", "pdf"],
+      "limits": {
+        "request_bytes": 134217728,
+        "images": 64,
+        "image_bytes": 33554432,
+        "image_aspect": 200,
+        "pdf_bytes": 67108864,
+        "pdf_pages": 64
+      },
+      "reasoning": {"thinks": true, "efforts": ["low", "medium", "xhigh"], "default": "xhigh"}
+    }
+  ]
+}
