@@ -17,6 +17,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 from contextlib import contextmanager
 from pathlib import Path
@@ -270,9 +271,13 @@ def command_line(version, macos_min):
     """The command line's files of release version, as make package and make
     package-bottle leave them in dist/: the runtime archive, its checksum file
     and the bottles, which the release carries, and the formula, which goes to
-    the tap; and why they are not ready, or None."""
+    the tap; and why they are not ready, or None. The archive must be built
+    from a clean checkout of HEAD, the commit the release makes the app of, as
+    its release.json records (package.main), and the formula must name it and
+    the bottles, which Homebrew builds from it."""
     dist = ROOT / "dist"
-    archive = dist / f"{package.archive_name(version, macos_min)}.tar.gz"
+    name = package.archive_name(version, macos_min)
+    archive = dist / f"{name}.tar.gz"
     bottles = sorted(dist.glob(f"splash-{version}.*.bottle.tar.gz"))
     files = [archive, archive.with_name(f"{archive.name}.sha256"), *bottles]
     formula = dist / "splash.rb"
@@ -282,6 +287,17 @@ def command_line(version, macos_min):
     if missing:
         problem = (
             f"dist/ has no {', '.join(missing)}: make package and make package-bottle"
+        )
+        return files, formula, problem
+    with tarfile.open(archive) as opened:
+        built = json.load(opened.extractfile(f"{name}/release.json"))
+    head = subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=ROOT, capture_output=True, text=True
+    ).stdout.strip()
+    if (built.get("commit"), built.get("clean")) != (head, True):
+        problem = (
+            f"{archive.name} is not built from a clean checkout of HEAD: remove "
+            f"dist/'s files of {version}, then make package and make package-bottle"
         )
         return files, formula, problem
     text = formula.read_text() if formula.is_file() else ""
