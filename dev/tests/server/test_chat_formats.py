@@ -56,7 +56,6 @@ from server.chat_templates import (
 )
 from server.dialects import scoring
 from server.errors import APIError
-from server.thinking import ThinkingCodec
 from server.tokenization import PromptTokenizer
 
 TEMPLATE = (
@@ -1872,12 +1871,10 @@ class InklingServingTests(fixtures.HarnessTestCase):
         # Hidden, reasoning that returns after text is a block of its own
         # whose signature holds that block's reasoning alone, streamed or
         # not, so that history sent back restores each block's once.
-        codec = ThinkingCodec()
         harness = self.harness(
             fixtures.Plan(self.REASONED_TWICE),
             fixtures.Plan(self.REASONED_TWICE),
             fixtures.Plan(self.REASONED),
-            thinking_codec=codec,
         )
         thinking = {"type": "adaptive", "display": "omitted"}
         signed = {}
@@ -1907,7 +1904,9 @@ class InklingServingTests(fixtures.HarnessTestCase):
                     for block in content
                     if block["type"] == "thinking"
                 ]
-            signed[stream] = [codec.decode(signature) for signature in signatures]
+            signed[stream] = [
+                harness.app.thinking_codec.decode(signature) for signature in signatures
+            ]
         self.assertEqual(
             signed, {False: ["Check.", "Again."], True: ["Check.", "Again."]}
         )
