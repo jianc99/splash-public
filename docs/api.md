@@ -1040,7 +1040,7 @@ its path, `/v1/systemone`'s included: OpenAI's `server_error` with code
 | 400 | `request_quarantined` | The engine had started this request at each of two engine failures in a row, a failure while it ran only re-runs not counted; Splash refuses it for an hour after the second failure, or until the server restarts, and retrying within that hour fails the same way ([engine restarts](server.md#engine-restarts-and-sleep)). |
 | 401 | `authentication_error` | The API key is missing or wrong. |
 | 403 | `forbidden` | A Host or Origin the server does not serve; the message names the flag that admits it. |
-| 404 | `not_found` | No route serves the path under the request's method, or the path is the chat page and the server runs with `--no-webui`. |
+| 404 | `not_found` | No route serves the path under the request's method, or the server runs with `--no-webui` and the path is one of the chat page's (`/`, `/index.html`, its assets, `/favicon.ico`). |
 | 404 | `model_not_found` | `model` is neither the served ID nor an alias. |
 | 404 | `previous_response_not_found` | The store no longer holds a Responses `previous_response_id`. |
 | 408 | `request_timeout` | The upload stalled or ran past its time. |
