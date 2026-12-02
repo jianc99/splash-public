@@ -1949,14 +1949,14 @@ kernel void draft_verify_rows(device const uint *tree_tokens [[buffer(0)]],
 
 // One shard of a greedy row: its admitted token with the largest selectable
 // logit, the lowest id among ties, per thread in token order and then over
-// the group. A row with no selectable logit keeps the sentinel id.
+// the group. A row with no selectable logit keeps SPLASH_NO_TOKEN.
 inline void argmax_shard(TargetRow row, uint shard, device float &partial_value,
                          device uint &partial_index,
                          threadgroup float *group_values,
                          threadgroup uint *group_indices, uint thread_index) {
   constexpr uint Shards = SPLASH_TARGET_SAMPLING_SHARDS;
   float best = -INFINITY;
-  uint best_index = 0xffffffffu;
+  uint best_index = SPLASH_NO_TOKEN;
   for (uint token = shard * kShardThreads + thread_index;
        token < row.vocabulary; token += Shards * kShardThreads) {
     if (!row.admits(token))
@@ -1972,7 +1972,7 @@ inline void argmax_shard(TargetRow row, uint shard, device float &partial_value,
   uint lane = thread_index & 31;
   uint simd_group = thread_index >> 5;
   float simd_best = simd_max(best);
-  uint simd_index = simd_min(best == simd_best ? best_index : 0xffffffffu);
+  uint simd_index = simd_min(best == simd_best ? best_index : SPLASH_NO_TOKEN);
   if (lane == 0) {
     group_values[simd_group] = simd_best;
     group_indices[simd_group] = simd_index;
@@ -1983,7 +1983,7 @@ inline void argmax_shard(TargetRow row, uint shard, device float &partial_value,
     float group_best = simd_max(value);
     uint index = lane < kShardSimdgroups && value == group_best
                      ? group_indices[lane]
-                     : 0xffffffffu;
+                     : SPLASH_NO_TOKEN;
     index = simd_min(index);
     if (lane == 0) {
       partial_value = group_best;
@@ -2026,7 +2026,7 @@ inline uint argmax_reduce(device const float *partial_values,
   float best = simd_max(value);
   uint index = lane < Shards && value == best
                    ? partial_indices[row * Shards + lane]
-                   : 0xffffffffu;
+                   : SPLASH_NO_TOKEN;
   return simd_min(index);
 }
 
