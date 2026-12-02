@@ -4,6 +4,7 @@ prompted reasoning are, Inkling 2's blocks, which its model opens itself in
 special tokens, and the Qwen format unchanged beside them."""
 
 import json
+import random
 import unittest
 from dataclasses import replace
 from itertools import product
@@ -1160,6 +1161,69 @@ class InklingReadingTests(unittest.TestCase):
                 self.assertEqual(
                     streamer.count_reasoning_tokens(INKLING2, False, False), expected
                 )
+
+    def test_reasoning_tokens_count_what_the_splitter_reads(self):
+        """count_reasoning_tokens counts as many tokens as ReasoningSplitter
+        reads characters of reasoning from the same output, its text tokens a
+        character each, over random outputs of whole thinking, text and call
+        blocks, whole or cut at any token, with and without tools: the
+        counter's own loop for reasoning that returns after text agrees with
+        the splitter on output as the model writes it. Special tokens out of
+        that order, such as a block opened inside a call's object, are outside
+        it; there the two may disagree, and only usage's reasoning_tokens
+        reads the count."""
+        model, text, thinking, end = 200001, 200004, 200008, 200010
+        name, invoke, arguments = 4, 200049, 5
+        texts = {
+            1: "a",
+            2: "<",
+            3: "\n",
+            name: "weather",
+            invoke: "<|content_invoke_tool_json|>",
+            arguments: '{"name":"weather","args":{}}',
+            model: MODEL,
+            text: TEXT,
+            thinking: THINKING,
+            end: END,
+        }
+        randomizer = random.Random(1175)
+
+        def body():
+            return randomizer.choices((1, 2, 3), k=randomizer.randint(0, 4))
+
+        blocks = (
+            lambda: [model, thinking, *body(), end],
+            lambda: [model, text, *body(), end],
+            lambda: [model, name, invoke, arguments, end],
+        )
+        for _ in range(400):
+            token_ids = [
+                token
+                for _ in range(randomizer.randint(0, 5))
+                for token in randomizer.choice(blocks)()
+            ]
+            if randomizer.random() < 0.5:
+                token_ids = token_ids[: randomizer.randint(0, len(token_ids))]
+            # Its model opens its reasoning itself, so no generation starts
+            # inside it (thinking is False).
+            for tool_calls in (False, True):
+                streamer = backend_api.CallbackStreamer(
+                    SimpleNamespace(backend_tokenizer=None), lambda *_: None
+                )
+                streamer.token_ids = token_ids
+                splitter = model_output.ReasoningSplitter(False, tool_calls, INKLING2)
+                parts = [
+                    part for token in token_ids for part in splitter.put(texts[token])
+                ] + splitter.finish()
+                with self.subTest(token_ids=token_ids, tool_calls=tool_calls):
+                    self.assertEqual(
+                        streamer.count_reasoning_tokens(INKLING2, False, tool_calls),
+                        sum(
+                            len(value)
+                            for kind, value in parts
+                            if kind == "reasoning_content"
+                        ),
+                    )
 
     def test_its_tags_decode_as_text_and_its_stop_token_does_not(self):
         tokenizer = inkling2_tokenizer()
