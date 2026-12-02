@@ -270,7 +270,8 @@ make release-app RELEASE_VERSION=$VERSION \
 release from being whole, and stops on any of it: a change in the checkout,
 untracked files included, which is why the notes are committed first; a HEAD
 that is not the tag's commit, as the app shows the tag's `x.y.z`; an identity no
-keychain holds; no notary credentials; an empty `SPARKLE_PUBLIC_KEY`; a
+keychain holds; no notary credentials; an empty `SPARKLE_PUBLIC_KEY`; no
+release key, in the login keychain or `SPARKLE_KEY_FILE`; a
 `dist/release/<version>` already made; and, unless it is a release candidate,
 `x.y.z-rc.N`, which carries the app alone, a `dist/` without the version's
 runtime archive, built from a clean checkout of HEAD as its `release.json`
@@ -313,7 +314,8 @@ and its end, replaces `dist/Splash.app` with an ad hoc build, runs the notary
 service's checks on it, prints the commands it leaves out, the signature of the
 app's 70-odd files as one, and writes `dist/release/<version>-dry-run`,
 replacing an earlier one, which a release never reads. That folder has no
-notary logs, and no `appcast.xml` while `SPARKLE_PUBLIC_KEY` is empty.
+notary logs, and no `appcast.xml` without the release key or while
+`SPARKLE_PUBLIC_KEY` is empty.
 
 The setup, once, on a personal Apple Developer account:
 
