@@ -337,17 +337,39 @@ std::vector<uint8_t> supervisionBudgets() {
   return bytes;
 }
 
+// The limits the server and the engine both enforce, as the golden's
+// "limits" line holds them: little-endian u32s. The first four are
+// ProtocolLimits' defaults, which the bootstrap keeps.
+std::vector<uint8_t> wireLimits() {
+  const uint64_t limits[] = {kLimits.maxFramePayloadBytes,
+                             kLimits.maxStatusJsonBytes,
+                             kLimits.maxErrorStringBytes,
+                             kLimits.maxImageSpans,
+                             splash::ops::kMaximumImagePatches,
+                             kMaximumThinkingEndTokens,
+                             ExecutionLimits::maximumScoreOptions};
+  std::vector<uint8_t> bytes;
+  for (uint64_t limit : limits) {
+    const auto value = static_cast<uint32_t>(limit);
+    for (uint32_t shift = 0; shift < 32; shift += 8)
+      bytes.push_back(static_cast<uint8_t>(value >> shift));
+  }
+  return bytes;
+}
+
 // Each client frame the server writes decodes to its message, each event
 // serializes to exactly the bytes the server decodes, and the server times
-// the engine by the engine's own budgets.
+// the engine by the engine's own budgets and holds the wire to its limits.
 void testGoldenVectors(const char *path) {
   constexpr std::string_view test = "golden vectors";
   const auto golden = readGolden(path);
   CHECK(test, golden.size() ==
-                  clientMessages().size() + engineEvents().size() + 1);
+                  clientMessages().size() + engineEvents().size() + 2);
   const auto supervision = golden.find("supervision");
   CHECK(test, supervision != golden.end() &&
                   supervision->second == supervisionBudgets());
+  const auto limits = golden.find("limits");
+  CHECK(test, limits != golden.end() && limits->second == wireLimits());
   for (const auto &[name, expected] : clientMessages()) {
     const auto found = golden.find(name);
     const auto decoded = found == golden.end()
