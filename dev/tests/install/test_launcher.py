@@ -23,7 +23,7 @@ from dev.tests.server_fixtures import (
     server_arguments,
 )
 from install import launcher
-from server import serve_options, serve_record
+from server import images, serve_options, serve_record
 from server import server as api
 
 MODEL_ID = "community/custom-splash"
@@ -48,6 +48,16 @@ def with_stop_held(command, number):
 
 def selection(models_root, **options):
     return launcher.model_artifacts.Selection.of(models_root, MODEL_ID, **options)
+
+
+def serve_flags():
+    """The flags splash serve --help lists."""
+    with (
+        mock.patch("sys.stdout", io.StringIO()) as output,
+        contextlib.suppress(SystemExit),
+    ):
+        launcher.parse_args(["serve", "--help"])
+    return set(re.findall(r"(?m)^  (--[a-z0-9-]+)", output.getvalue()))
 
 
 MODEL_IDS = (
@@ -659,12 +669,7 @@ class LauncherTests(unittest.TestCase):
         # it leaves to the command line, from one table (LaunchOption.all,
         # docs/package.md): a flag it keeps that serve no longer takes would
         # fail every start, and a new option would never show.
-        with (
-            mock.patch("sys.stdout", io.StringIO()) as output,
-            self.assertRaises(SystemExit),
-        ):
-            launcher.parse_args(["serve", "--help"])
-        flags = set(re.findall(r"(?m)^  (--[a-z0-9-]+)", output.getvalue())) - {
+        flags = serve_flags() - {
             "--help",
             "--model",
             "--model-dir",
@@ -682,6 +687,84 @@ class LauncherTests(unittest.TestCase):
         )
         options = set(re.findall(r'flag: "(--[a-z0-9-]+)"', table.read_text()))
         self.assertEqual(options, flags)
+
+    def test_the_apps_launch_options_name_the_serve_defaults(self):
+        # The app passes nothing for an option left on its default and names
+        # that choice by the value serve then takes (LaunchOption.Kind.choice's
+        # standard), so the number that name begins with is serve's default,
+        # and the bounds its menus, help and checks restate are serve's. Idle
+        # release and decode share take the engine's defaults, which serve
+        # states only in its help.
+        sources = launcher.ROOT / "app/Sources/Splash"
+        entries = dict(
+            re.findall(
+                r'flag: "(--[a-z0-9-]+)"((?:(?!flag: ")[\s\S])*)',
+                (sources / "Preferences.swift").read_text(),
+            )
+        )
+
+        def number(text):
+            return float(text.replace(",", ""))
+
+        defaults = {
+            option.flag: option.default() for option in serve_options.SERVE_OPTIONS
+        }
+        expected = {
+            "--max-concurrent-requests": defaults["--max-concurrent-requests"],
+            "--queue-size": defaults["--queue-size"],
+            "--max-request-size": defaults["--max-request-size"] / 2**20,
+            "--shutdown-timeout": defaults["--shutdown-timeout"],
+            "--max-image-pixels": defaults["--max-image-pixels"],
+            # A storage format's bits: 8-bit for int8, 32-bit for fp32.
+            **{
+                flag: number(re.search(r"\d+", defaults[flag])[0])
+                for flag in ("--kv-format", "--state-format", "--cached-states")
+            },
+        }
+        standard = {
+            flag: number(re.search(r'standard: "([\d,.]+)', entries[flag])[1])
+            for flag in expected
+        }
+        self.assertEqual(standard, expected)
+        # Each range an entry states: 0 to 15 in words, 0...15 in Swift.
+        ranges = {
+            flag: {
+                tuple(map(number, bounds))
+                for bounds in re.findall(
+                    r"([\d,]+)(?: to |\.\.\.)([\d,]+)", entries[flag]
+                )
+            }
+            for flag in ("--shutdown-timeout", "--max-image-pixels")
+        }
+        self.assertEqual(
+            ranges,
+            {
+                "--shutdown-timeout": {(0, serve_options.MAX_SHUTDOWN_TIMEOUT)},
+                "--max-image-pixels": {(images.MIN_PIXELS, images.MAX_PIXELS)},
+            },
+        )
+        choices = re.search(
+            r"choices: \[([\d, ]+)\]", entries["--max-concurrent-requests"]
+        )[1]
+        self.assertEqual(
+            max(map(int, choices.split(","))), serve_options.MAX_CONCURRENT_REQUESTS
+        )
+        # LanesCostNote sets the context more requests at once leave beside
+        # the default's.
+        note = re.search(
+            r"; (\S+) would leave ", (sources / "LaunchOptions.swift").read_text()
+        )
+        self.assertEqual(note[1], str(defaults["--max-concurrent-requests"]))
+
+    def test_the_server_docs_list_the_serve_options(self):
+        # docs/server.md's option table is where serve's options are looked
+        # up: a row for each option serve takes, and none for one it no longer
+        # does.
+        rows = re.findall(
+            r"(?m)^\| `(--[a-z0-9-]+)` \|",
+            (launcher.ROOT / "docs/server.md").read_text(),
+        )
+        self.assertEqual(set(rows), serve_flags())
 
     def test_distinct_ports_have_independent_locks_and_same_port_is_rejected(self):
         with tempfile.TemporaryDirectory() as temporary, socket.socket() as listener:
