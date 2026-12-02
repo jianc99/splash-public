@@ -1040,9 +1040,11 @@ its path, `/v1/systemone`'s included: OpenAI's `server_error` with code
 | 400 | `request_quarantined` | The engine had started this request at each of two engine failures in a row, a failure while it ran only re-runs not counted; Splash refuses it for an hour after the second failure, or until the server restarts, and retrying within that hour fails the same way ([engine restarts](server.md#engine-restarts-and-sleep)). |
 | 401 | `authentication_error` | The API key is missing or wrong. |
 | 403 | `forbidden` | A Host or Origin the server does not serve; the message names the flag that admits it. |
+| 404 | `not_found` | No route serves the path under the request's method, or the path is the chat page and the server runs with `--no-webui`. |
 | 404 | `model_not_found` | `model` is neither the served ID nor an alias. |
 | 404 | `previous_response_not_found` | The store no longer holds a Responses `previous_response_id`. |
 | 408 | `request_timeout` | The upload stalled or ran past its time. |
+| 409 | `engine_busy` | `POST /v1/memory/release` while the engine serves a request or restores its weights: it releases them only while idle. |
 | 413 | `request_too_large` | The body exceeds `--max-request-size`. |
 | 415 | `invalid_request_error` | The body is not `application/json`, or is compressed. |
 | 500 | `engine_failed` | The engine failed in a way a restart would meet again, or failed 6 times in a row, and Splash stopped restarting it; the server exits with status 69 ([engine restarts](server.md#engine-restarts-and-sleep)). |
@@ -1051,6 +1053,7 @@ its path, `/v1/systemone`'s included: OpenAI's `server_error` with code
 | 501 | `not_implemented` | The request's method is not one the server has. |
 | 503 | `engine_recovering`, `runtime_unavailable` | The engine is restarting; retry. A request with no output yet (and no image) is re-run once instead ([engine restarts](server.md#engine-restarts-and-sleep)). |
 | 503 | `server_shutdown` | The server is stopping: requests that arrive or are still running get it. |
+| 503 | `engine_busy` | `POST /v1/memory/release` got no answer from the engine within 5 s, as while it runs a long command; retry shortly. |
 | 503 | `frontend_overloaded` | The server holds `--queue-size` requests, every connection slot holds a request ([request limits](#request-limits-and-timeouts)), or a shared input budget or request preparation is full; retry. |
 | 503 | `resource_timeout` | The request waited for memory, or for the SSD cache's room for its KV, and got none in time; retry, or free memory. |
 | 503 | `mask_timeout` | The server left the request's token mask unanswered for 5 s; retry. |
