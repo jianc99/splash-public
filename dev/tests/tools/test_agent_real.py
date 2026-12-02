@@ -414,6 +414,23 @@ class AgentRunnerTests(unittest.TestCase):
                             runner.phase("test", "task")
                 self.assertEqual(runner.session, "pi-session")
 
+    def test_a_phase_waits_for_a_server_idle_by_the_serving_benchmark_s_rule(self):
+        # The gate reads a phase's counters from a server idle as the serving
+        # benchmark judges one (clients.busy): a request still waiting for
+        # its prefix, which holds no lane, is work.
+        waiting = {
+            **idle(submitted=1),
+            "ready": True,
+            "scheduler": {"waiting_prefix": 1},
+        }
+        settled = {**idle(submitted=1, completed=1), "ready": True}
+        with (
+            mock.patch.object(agent, "status", side_effect=[waiting, settled]),
+            mock.patch.object(agent.time, "sleep") as sleep,
+        ):
+            self.assertIs(agent.idle_status(), settled)
+        sleep.assert_called_once()
+
     def test_phase_requires_prefix_reuse_across_requests(self):
         # Requests after a phase's first resend the conversation: with no
         # prompt token reused, its replay points stopped working. Evicting a

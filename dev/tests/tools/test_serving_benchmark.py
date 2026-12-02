@@ -97,6 +97,18 @@ class ClientRequestTests(unittest.TestCase):
             )
         )
 
+    def test_a_lane_a_state_or_a_page_a_request_holds_is_not_idle(self):
+        idle = {"requests": {"submitted": 2, "completed": 2}}
+        self.assertFalse(clients.busy(idle))
+        for section, key in (
+            ("state", "active_lanes"),
+            ("state", "pinned"),
+            ("state", "in_use"),
+            ("kv", "pages_active"),
+        ):
+            with self.subTest(key=f"{section}.{key}"):
+                self.assertTrue(clients.busy({**idle, section: {key: 1}}))
+
     def test_serve1_samples_its_idle_status_and_fails_on_an_error(self):
         # serve1 records the /status each request waited idle for and one
         # after the last, so that G8 sees a restart or a Metal failure; a
