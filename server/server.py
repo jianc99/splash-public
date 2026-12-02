@@ -1090,8 +1090,12 @@ class FrontendServer(HTTPServer):
     # for as many as uvicorn does; the kernel caps it (128 on macOS).
     # Queued connections take no thread or descriptor.
     request_queue_size = 2048
-    # Keep control/catalog capacity separate from generation capacity.
-    # Neither gate allocates workers in advance.
+    # Connections held beyond the --queue-size requests (request_capacity)
+    # admission lets in at once, so that while those keep theirs, GETs such
+    # as /status and the model list, which take no admission, and requests
+    # refused as frontend_overloaded still get a connection. They are slots
+    # of the one pool (ConnectionSlots), whose worker threads, one per slot,
+    # all start with the server.
     control_connection_capacity = 64
     # Answered connections, refused or served, that wait at once, on one
     # thread, for their clients to close. A burst refuses all that arrive
