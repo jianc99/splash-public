@@ -1107,6 +1107,19 @@ end
         self.assertTrue(kept.name.startswith(".1.5.0-"))
         self.assertIn("notary/Splash-1.5.0.dmg.json", self.files(kept))
         self.assertEqual(stderr.getvalue(), f"Stopped; what it made is in {kept}.\n")
+        # A dry run that stops keeps the earlier one, which only a whole one
+        # replaces.
+        earlier = self.root / "dist/release/1.5.0-dry-run"
+        earlier.mkdir()
+        (earlier / "notes.md").write_text("Earlier notes\n")
+        with (
+            mock.patch.object(package_app, "SPARKLE_PUBLIC_KEY", KEY),
+            redirect_stderr(io.StringIO()),
+            self.assertRaisesRegex(RuntimeError, "not signed"),
+        ):
+            self.release("1.5.0", "--dry-run", checked=RuntimeError("not signed"))
+        self.assertEqual(self.files(earlier), ["notes.md"])
+        self.assertEqual((earlier / "notes.md").read_text(), "Earlier notes\n")
 
     def test_the_release_script_takes_the_arguments_make_passes(self):
         variables = (
