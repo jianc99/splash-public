@@ -115,6 +115,10 @@ inline TargetShardMass merge_masses(Shares shares, uint count,
   return total;
 }
 
+// The groups that take one shard of a row's mass or of its argmax.
+constant constexpr uint kShardThreads = SPLASH_TARGET_SHARD_THREADS;
+constant constexpr uint kShardSimdgroups = kShardThreads / 32;
+
 // One shard's share of a sampled row's softmax denominator: each thread
 // keeps a running maximum and sum of its admitted tokens' weights (an online
 // softmax), combined over the group in a fixed order. The running maximum
@@ -125,8 +129,8 @@ inline void shard_mass(TargetRow row, uint shard,
                        uint thread_index, uint lane, uint simd_group) {
   constexpr uint Shards = SPLASH_TARGET_SAMPLING_SHARDS;
   TargetShardMass mass{-FLT_MAX, 0.0f, 0};
-  for (uint token = shard * 256 + thread_index; token < row.vocabulary;
-       token += Shards * 256) {
+  for (uint token = shard * kShardThreads + thread_index;
+       token < row.vocabulary; token += Shards * kShardThreads) {
     if (!row.admits(token))
       continue;
     const float value = row.logits[token];
@@ -150,7 +154,7 @@ inline void shard_mass(TargetRow row, uint shard,
     group_masses[simd_group] = {simd_maximum, simd_total, simd_admitted};
   threadgroup_barrier(mem_flags::mem_threadgroup);
   if (thread_index == 0)
-    partial = merge_masses(group_masses, 8, row.temperature);
+    partial = merge_masses(group_masses, kShardSimdgroups, row.temperature);
 }
 
 // One shard of each selected row of the sampled lanes.
@@ -164,7 +168,7 @@ kernel void decode_sample_mass_sharded(
     uint thread_index [[thread_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]],
     uint simd_group [[simdgroup_index_in_threadgroup]]) {
-  threadgroup TargetShardMass group_masses[8];
+  threadgroup TargetShardMass group_masses[kShardSimdgroups];
   const uint batch = group.y, index = group.x / SPLASH_TARGET_SAMPLING_SHARDS;
   if (!selects(params, lane_rows, batch, index, true))
     return;
@@ -1110,6 +1114,7 @@ kernel void draft_select_top16_sharded(
   constexpr uint Rows = SPLASH_DRAFT_QUERY_ROWS;
   constexpr uint Positions = SPLASH_DRAFT_PROPOSAL_TOKENS;
   constexpr uint K = SPLASH_DRAFT_CANDIDATES;
+  constexpr uint Threads = SPLASH_DRAFT_TOP16_THREADS, Simdgroups = Threads / 32;
   constexpr uint VectorTokens = 4, ChunkVectors = 16;
   // The row's token columns, the first `columns` of its `stride`: a padded
   // head's columns past them are never read.
@@ -1155,11 +1160,11 @@ kernel void draft_select_top16_sharded(
   }
 
   float threshold = -INFINITY;
-  for (uint chunk = 0; chunk < vectors; chunk += 256 * ChunkVectors) {
+  for (uint chunk = 0; chunk < vectors; chunk += Threads * ChunkVectors) {
     float4 loaded[ChunkVectors];
     float best = -INFINITY;
     for (uint i = 0; i < ChunkVectors; ++i) {
-      uint index = chunk + thread_index + i * 256;
+      uint index = chunk + thread_index + i * Threads;
       loaded[i] = index < vectors ? vector_row[index] : float4(0.0f);
       if (index < vectors) {
         for (uint j = 0; j < VectorTokens; ++j)
@@ -1176,7 +1181,7 @@ kernel void draft_select_top16_sharded(
     threshold = max(threshold, simd_min(above < K ? best : INFINITY));
 
     for (uint i = 0; i < ChunkVectors; ++i) {
-      uint index = chunk + thread_index + i * 256;
+      uint index = chunk + thread_index + i * Threads;
       if (index >= vectors)
         continue;
       uint token = vector_begin + index * VectorTokens;
@@ -1191,8 +1196,8 @@ kernel void draft_select_top16_sharded(
 
   // Sixteen rounds pop the group-wide best head; the simdgroup bests
   // alternate between two slots so one barrier per round suffices.
-  threadgroup float round_values[2][8];
-  threadgroup uint round_ids[2][8];
+  threadgroup float round_values[2][Simdgroups];
+  threadgroup uint round_ids[2][Simdgroups];
   for (uint rank = 0; rank < K; ++rank) {
     float head_value = values[0];
     uint head_id = ids[0];
@@ -1207,7 +1212,7 @@ kernel void draft_select_top16_sharded(
     threadgroup_barrier(mem_flags::mem_threadgroup);
     float best = round_values[slot][0];
     uint best_id = round_ids[slot][0];
-    for (uint other = 1; other < 8; ++other) {
+    for (uint other = 1; other < Simdgroups; ++other) {
       float value = round_values[slot][other];
       uint token = round_ids[slot][other];
       if (top_beats(value, token, best, best_id)) {
@@ -1952,8 +1957,8 @@ inline void argmax_shard(TargetRow row, uint shard, device float &partial_value,
   constexpr uint Shards = SPLASH_TARGET_SAMPLING_SHARDS;
   float best = -INFINITY;
   uint best_index = 0xffffffffu;
-  for (uint token = shard * 256 + thread_index; token < row.vocabulary;
-       token += Shards * 256) {
+  for (uint token = shard * kShardThreads + thread_index;
+       token < row.vocabulary; token += Shards * kShardThreads) {
     if (!row.admits(token))
       continue;
     float value = row.logits[token];
@@ -1974,10 +1979,11 @@ inline void argmax_shard(TargetRow row, uint shard, device float &partial_value,
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   if (simd_group == 0) {
-    float value = lane < 8 ? group_values[lane] : -INFINITY;
+    float value = lane < kShardSimdgroups ? group_values[lane] : -INFINITY;
     float group_best = simd_max(value);
-    uint index =
-        lane < 8 && value == group_best ? group_indices[lane] : 0xffffffffu;
+    uint index = lane < kShardSimdgroups && value == group_best
+                     ? group_indices[lane]
+                     : 0xffffffffu;
     index = simd_min(index);
     if (lane == 0) {
       partial_value = group_best;
@@ -1996,8 +2002,8 @@ kernel void decode_sample_argmax_sharded(
     constant TargetSamplingParams &params [[buffer(5)]],
     uint2 group [[threadgroup_position_in_grid]],
     uint thread_index [[thread_index_in_threadgroup]]) {
-  threadgroup float group_values[8];
-  threadgroup uint group_indices[8];
+  threadgroup float group_values[kShardSimdgroups];
+  threadgroup uint group_indices[kShardSimdgroups];
   const uint batch = group.y, index = group.x / SPLASH_TARGET_SAMPLING_SHARDS;
   if (!selects(params, lane_rows, batch, index, false))
     return;

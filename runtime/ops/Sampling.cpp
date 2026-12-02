@@ -13,6 +13,7 @@ namespace {
 
 constexpr uint32_t kMaximumLanes = SPLASH_MAXIMUM_BATCH_WIDTH;
 constexpr uint32_t kTargetShards = SPLASH_TARGET_SAMPLING_SHARDS;
+constexpr uint32_t kShardThreads = SPLASH_TARGET_SHARD_THREADS;
 constexpr uint32_t kVocabularyThreads = SPLASH_TARGET_VOCABULARY_THREADS;
 constexpr uint32_t kVocabularyGroups = SPLASH_TARGET_VOCABULARY_GROUPS;
 
@@ -292,7 +293,7 @@ void Sampling::addSelection(metal::CommandGraph &graph, const TargetSamplingPara
     graph.add("decode_sample_argmax_sharded",
               {buffers.logits, buffers.constraintMasks, buffers.argmaxValues, buffers.argmaxIndices,
                buffers.laneRows},
-              params, {most * kTargetShards, lanes, 1});
+              params, {most * kTargetShards, lanes, 1}, {kShardThreads, 1, 1});
     graph.add("decode_sample_argmax_reduce",
               {buffers.argmaxValues, buffers.argmaxIndices, buffers.outputTokens, buffers.laneRows}, params,
               {most, lanes, 1}, {32, 1, 1});
@@ -300,7 +301,7 @@ void Sampling::addSelection(metal::CommandGraph &graph, const TargetSamplingPara
   if (params.sampling_mask) {
     graph.add("decode_sample_mass_sharded",
               {buffers.logits, buffers.constraintMasks, buffers.partialMasses, buffers.laneRows}, params,
-              {most * kTargetShards, lanes, 1});
+              {most * kTargetShards, lanes, 1}, {kShardThreads, 1, 1});
     graph.add("decode_sample_vocabulary_search",
               {buffers.logits, buffers.constraintMasks, buffers.partialMasses, buffers.vocabularyRows,
                buffers.laneRows},
