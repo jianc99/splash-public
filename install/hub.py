@@ -4,7 +4,9 @@ A source is one repository at one commit (Repository): listed by the Hub,
 read from that commit's snapshot in the Hub cache, or local files. An
 installation pins every snapshot it links with a ref of its
 own, refs/splash/<installation>/<commit>, so neither pruning the cache nor
-another installation can remove its files. The commit the Hub names for a
+another installation can remove its files; an assembly a server holds when
+another replaces it keeps its snapshots pinned in its own name until it goes
+(upstream.publish, assembly.collect_garbage). The commit the Hub names for a
 default branch is recorded as refs/main, as huggingface_hub records a branch
 it downloads, for installs without the Hub.
 
@@ -199,14 +201,15 @@ def snapshot_of(path) -> Path | None:
 
 def pin_owner(installation: Path) -> str:
     """The refs/splash folder holding an installation's pins, named by its
-    selection link's path, its folders resolved, with each part as its
-    folder lists it (_listed): a case-insensitive volume (APFS) finds the
-    link by its model's ID in any case, and the models root by any case of
-    its path, and a start or a removal by another spelling must pin and
-    unpin as the link's own name does, which garbage collection lists
-    (assembly.collect_garbage). Each installation owns its references; Hub
-    branch updates and other installations must not unpin this
-    installation's current weights."""
+    selection link's path, or, for an assembly a server held when another
+    replaced it, by the assembly's own path (upstream.publish), its folders
+    resolved, with each part as its folder lists it (_listed): a
+    case-insensitive volume (APFS) finds the link by its model's ID in any
+    case, and the models root by any case of its path, and a start or a
+    removal by another spelling must pin and unpin as the link's own name
+    does, which garbage collection lists (assembly.collect_garbage). Each
+    installation owns its references; Hub branch updates and other
+    installations must not unpin this installation's current weights."""
     owner = Path("/")
     for part in (installation.parent.resolve() / installation.name).parts[1:]:
         owner /= _listed(owner, part)
@@ -258,6 +261,13 @@ def pin(path: Path, repo_id: str, installation: Path) -> Path:
     # A pin's content is its own name, so writers never disagree.
     _publish(ref, commit)
     return ref
+
+
+def unpin(ref: Path):
+    """Remove a pin (pinned), and its owner's folder once that is empty."""
+    ref.unlink(missing_ok=True)
+    with suppress(OSError):
+        ref.parent.rmdir()
 
 
 def release(entries, kept, owners, *, keep_shared=False) -> int:
