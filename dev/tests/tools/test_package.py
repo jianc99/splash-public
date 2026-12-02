@@ -829,7 +829,8 @@ class InstallerTests(unittest.TestCase):
         )
 
     def test_printed_tester_instructions_install_from_the_published_repo(self):
-        self.publish("1.0")
+        # The version just uploaded, also with --no-latest, while `latest`
+        # names an earlier one.
         (self.root / "dist").symlink_to(self.releases)
         installer = self.root / "dev/tools/install.sh"
         installer.parent.mkdir(parents=True)
@@ -844,23 +845,6 @@ class InstallerTests(unittest.TestCase):
                 data = Path(data).read_bytes()
             (hub / path_in_repo).write_bytes(data)
 
-        printed = io.StringIO()
-        with (
-            mock.patch.object(publish_test, "ROOT", self.root),
-            mock.patch.object(publish_test, "HfApi") as api,
-            contextlib.redirect_stdout(printed),
-        ):
-            api.return_value.upload_file.side_effect = upload
-            publish_test.main(
-                [
-                    "--version",
-                    "1.0",
-                    "--macos-min",
-                    "26.4",
-                    "--repo",
-                    "owner/splash-releases",
-                ]
-            )
         # This curl serves the uploaded files only to requests that carry the
         # token, as the private repo does.
         commands = self.root / "commands"
@@ -882,20 +866,37 @@ class InstallerTests(unittest.TestCase):
             "shutil.copyfileobj(source, target)\n"
         )
         curl.chmod(0o755)
-        result = subprocess.run(
-            ["/bin/sh", "-c", printed.getvalue().split("run:\n", 1)[1]],
-            env={
-                "PATH": str(commands) + os.pathsep + os.environ["PATH"],
-                "HOME": str(self.root / "home"),
-                "SPLASH_TOKEN": "test-token",
-                "SPLASH_BIN_DIR": str(self.bin),
-            },
-            capture_output=True,
-            text=True,
-        )
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(self.current(), "splash-1.0-arm64-macos26")
-        self.assertIn("app/current/install/launcher.py", self.command.read_text())
+        for version, options in (("1.0", []), ("2.0", ["--no-latest"])):
+            with self.subTest(version=version):
+                self.publish(version)
+                printed = io.StringIO()
+                with (
+                    mock.patch.object(publish_test, "ROOT", self.root),
+                    mock.patch.object(publish_test, "HfApi") as api,
+                    contextlib.redirect_stdout(printed),
+                ):
+                    api.return_value.upload_file.side_effect = upload
+                    publish_test.main(
+                        ["--version", version, "--macos-min", "26.4"]
+                        + ["--repo", "owner/splash-releases", *options]
+                    )
+                result = subprocess.run(
+                    ["/bin/sh", "-c", printed.getvalue().split("run:\n", 1)[1]],
+                    env={
+                        "PATH": str(commands) + os.pathsep + os.environ["PATH"],
+                        "HOME": str(self.root / "home"),
+                        "SPLASH_TOKEN": "test-token",
+                        "SPLASH_BIN_DIR": str(self.bin),
+                    },
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(self.current(), f"splash-{version}-arm64-macos26")
+                self.assertIn(
+                    "app/current/install/launcher.py", self.command.read_text()
+                )
+        self.assertEqual((hub / "latest").read_text(), "1.0\n")
 
 
 if __name__ == "__main__":
