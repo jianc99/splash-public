@@ -371,6 +371,22 @@ class ProtocolPythonTests(unittest.TestCase):
             astuple(p.SUPERVISION),
         )
 
+    def test_the_server_holds_the_wire_to_the_engines_limits(self):
+        """The limits both sides enforce are the engine's, as the golden's
+        limits line holds them."""
+        self.assertEqual(
+            struct.unpack("<7I", read_golden()["limits"]),
+            (
+                p.MAX_FRAME_PAYLOAD_BYTES,
+                p.MAX_STATUS_JSON_BYTES,
+                p.MAX_ERROR_STRING_BYTES,
+                p.MAX_IMAGE_SPANS,
+                p.MAX_IMAGE_PATCHES,
+                p.MAX_THINKING_END_TOKENS,
+                p.MAX_SCORE_TOKENS,
+            ),
+        )
+
     def test_ready_and_start_failure_validation(self):
         """Warming counts its steps, Ready names its tokens and the start
         failure its class, each within what the engine may send."""

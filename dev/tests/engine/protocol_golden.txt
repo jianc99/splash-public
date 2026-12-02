@@ -46,3 +46,15 @@ status_json 53504c4811000701300000000000000028030000000000007b0a202022736368656d
 # little-endian u32 milliseconds, command_timeout, loop_stall, stop,
 # probation, start_retry_window and mask_wait (runtime/Supervision.hpp).
 supervision c0d4010030750000983a000060ea00003075000088130000
+
+# The limits both sides enforce, not a frame: seven little-endian u32s, the
+# most bytes of a frame's payload, of a status's JSON and of an error
+# string, and the most image spans of a request (ProtocolLimits' defaults,
+# which the bootstrap keeps; runtime/engine/Protocol.hpp), patches of an
+# image (ops::kMaximumImagePatches, runtime/ops/Vision.hpp), tokens of a
+# thinking budget's end (kMaximumThinkingEndTokens, Protocol.hpp) and
+# options of a score request (ExecutionLimits::maximumScoreOptions,
+# runtime/model/Model.hpp). The bounds the bootstrap sets for each model
+# (protocolLimitsFor) are not here: the server's copies of their defaults
+# only cap its codec above any model's.
+limits 000000100000000200001000400000000040000040000000ff000000
