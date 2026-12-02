@@ -412,8 +412,9 @@ names this version, to `TEST_RELEASE_REPO` with the developer's own
 exist; `publish_test.py --no-latest` uploads without moving `latest`. It
 prints the command testers run with a read token for the repository in
 `SPLASH_TOKEN`: curl reads the token's header from its standard input, so the
-token is in no command line or URL. The installer requires an Apple Silicon
-Mac on macOS 26.4 or newer. It downloads the version `latest` names, or
+token is in no command line or URL. After `--no-latest`, the command names this
+version in `SPLASH_VERSION`. The installer requires an Apple Silicon Mac on
+macOS 26.4 or newer. It downloads the version `latest` names, or
 `SPLASH_VERSION`, checks its SHA-256, unpacks it under
 `~/Library/Application Support/Splash/app`, points `current` at it, writes a
 `splash` command into `/opt/homebrew/bin` or `/usr/local/bin` when writable,
