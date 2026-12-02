@@ -248,6 +248,17 @@ class InstallerTest(unittest.TestCase):
             installer._hashed_link(models, ["owner/repo", "b" * 40, False, None]),
         )
 
+    def test_a_text_only_selection_keeps_the_name_the_app_finds_it_by(self):
+        # Installations keep their links by this name, and the app lists a
+        # model installed with Text only alone by it: Runtime.textOnlySelection
+        # hashes the same options, which SplashTests pins to the same name.
+        self.assertEqual(
+            installer.selection_link(
+                self.root / "models", "owner/repo:Q4", language_only=True
+            ).name,
+            "322f1b99e584a792642a70c0962fdc9f25a7d7d03d3cf5c1a72db5b5dab50d81",
+        )
+
     def test_a_draft_revision_of_a_local_draft_directory_is_refused(self):
         draft = self.root / "draft"
         draft.mkdir()
