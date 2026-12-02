@@ -73,6 +73,12 @@ using splash::metal::kResidencyKeepAliveSeconds;
 // The watchdog limit of the tests whose commands the GPU holds for 200 ms.
 constexpr double kShortCommandTimeoutSeconds = 0.1;
 
+// A failed check ends the run at once (std::exit), unlike TestChecks.hpp's
+// require, which throws to runTests: tests here hold commands behind gates
+// and keep tickets and futures whose destruction waits for those commands,
+// so unwinding past a check that found one stuck would wait on it for good.
+// runTests still lists and selects the tests; a failure names its check, not
+// its test.
 [[noreturn]] void fail(const std::string &message) {
     std::cerr << "FAIL: " << message << '\n';
     std::exit(1);
