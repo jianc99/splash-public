@@ -410,8 +410,12 @@ NOTE_ALLOWANCE: dict[str, int] = {
 # (EngineMemoryPlan::residentTokensBeside), as its context counts it. 35,180
 # adds 4, with the review of the areas the 1.7.5 review left out (2026-12-02),
 # for the Neural Engine's refusals counted in a row: a start whose split
-# serves keeps its record with none (engine::finishAneFfn).
-ENGINE_LINE_BUDGET = 35_180
+# serves keeps its record with none (engine::finishAneFfn). 35,186 adds 6,
+# with the gap round over the core review (2026-12-02), for a lane's read of a
+# window part that has not started when a failed read poisons its block,
+# which fails with it rather than read the copy that went
+# (Cache::pollTierTransfers), comments included.
+ENGINE_LINE_BUDGET = 35_186
 C_LIKE_SUFFIXES = SOURCE_SUFFIXES | {".swift"}
 HASH_COMMENT_SUFFIXES = {"", ".sh", ".bash", ".fish", ".mk", ".yml", ".yaml", ".toml"}
 C_LIKE_COMMENT = re.compile(
