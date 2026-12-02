@@ -414,8 +414,12 @@ NOTE_ALLOWANCE: dict[str, int] = {
 # with the gap round over the core review (2026-12-02), for a lane's read of a
 # window part that has not started when a failed read poisons its block,
 # which fails with it rather than read the copy that went
-# (Cache::pollTierTransfers), comments included.
-ENGINE_LINE_BUDGET = 35_186
+# (Cache::pollTierTransfers), comments included. 35,197 adds 11, with the
+# review of the core engine and server paths (2026-12-02), for admission that
+# plans, while every lane is resident, only the starts with a lane below their
+# own priority to take, so that a promoted start with none no longer leads them
+# (Engine::admitQueued).
+ENGINE_LINE_BUDGET = 35_197
 C_LIKE_SUFFIXES = SOURCE_SUFFIXES | {".swift"}
 HASH_COMMENT_SUFFIXES = {"", ".sh", ".bash", ".fish", ".mk", ".yml", ".yaml", ".toml"}
 C_LIKE_COMMENT = re.compile(
