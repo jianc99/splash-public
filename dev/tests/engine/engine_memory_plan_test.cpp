@@ -936,25 +936,25 @@ void testCachedStatesKeepTheirRoomBesideAnExactKv() {
     const auto [result, engine] = capped.planned(capped.capMiB * kMiB, capped.stateBytes, refusal);
     const auto [without, roomless] = capped.planned(capped.capMiB * kMiB, 0, refusal);
     require(result.plan && engine && without.plan && roomless, std::string(target.name) + " refused: " + refusal);
-    const EngineMemoryBreakdown *budget = &engine->breakdown(), *today = &roomless->breakdown();
+    const EngineMemoryBreakdown &budget = engine->breakdown(), &today = roomless->breakdown();
     const StreamedMemoryPlan &plan = *result.plan;
     const uint64_t room = states * capped.stateBytes;
-    require(plan.expertBytes && plan.expertBytes < target.experts.allBytes && budget->kvCapacityPages == capacityPages &&
+    require(plan.expertBytes && plan.expertBytes < target.experts.allBytes && budget.kvCapacityPages == capacityPages &&
                 capacityPages / (target.layout.windowPages() * target.layout.windowUnitPages()) == states,
             std::string(target.name) + ": the plan is not the one /status reports, or its tails are miscounted");
-    require(plan.cachedStatesBytes == room && budget->cachedStatesBytes == room &&
-                budget->dynamicBudgetBytes >= budget->laneStateBytes + budget->kvCapacityBytes + room,
+    require(plan.cachedStatesBytes == room && budget.cachedStatesBytes == room &&
+                budget.dynamicBudgetBytes >= budget.laneStateBytes + budget.kvCapacityBytes + room,
             std::string(target.name) + ": the K/V reaches its capacity only with fewer cached states held than its "
                                        "capacity holds the tails of");
-    require(budget->kvCapacityPages == today->kvCapacityPages && budget->kvCapacityTokens == today->kvCapacityTokens &&
-                budget->contextBounds.resident == today->contextBounds.resident &&
+    require(budget.kvCapacityPages == today.kvCapacityPages && budget.kvCapacityTokens == today.kvCapacityTokens &&
+                budget.contextBounds.resident == today.contextBounds.resident &&
                 without.plan->expertBytes - plan.expertBytes == room && !without.plan->cachedStatesBytes,
             std::string(target.name) + ": the states' room moved the K/V or the context, or took other than itself "
                                        "from the experts");
     require(engine->residentTokensBeside(0) ==
-                budget->kvCapacityTokens - model::ExecutionLimits::speculativeScratchTokens,
+                budget.kvCapacityTokens - model::ExecutionLimits::speculativeScratchTokens,
             std::string(target.name) + ": the context beside nothing is not the KV capacity less the scratch");
-    for (uint64_t beside = 0; beside <= 2 * budget->kvExtentBytes; beside += budget->kvPageBytes)
+    for (uint64_t beside = 0; beside <= 2 * budget.kvExtentBytes; beside += budget.kvPageBytes)
       require(engine->residentTokensBeside(beside) == roomless->residentTokensBeside(beside),
               std::string(target.name) + ": the context beside " + std::to_string(beside) +
                   " bytes more is not the room-less plan's");
