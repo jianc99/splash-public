@@ -174,8 +174,6 @@ class LauncherTests(unittest.TestCase):
 
     def test_invalid_bind_address_fails_before_model_work(self):
         with (
-            tempfile.TemporaryDirectory() as temporary,
-            mock.patch.object(launcher, "RUNTIME_DIR", Path(temporary)),
             mock.patch.object(launcher, "_ensure_installed") as install,
             mock.patch.object(launcher.os, "execve") as execute,
             mock.patch("sys.stderr", io.StringIO()) as error,
@@ -400,21 +398,19 @@ class LauncherTests(unittest.TestCase):
                     install.assert_not_called()
 
     def test_busy_port_and_duplicate_serve_fail_before_model_work(self):
-        with tempfile.TemporaryDirectory() as temporary:
-            with (
-                mock.patch.object(launcher, "RUNTIME_DIR", Path(temporary)),
-                mock.patch.object(launcher.socket, "socket") as socket,
-                mock.patch.object(launcher, "_ensure_installed") as install,
-                mock.patch("sys.stderr", io.StringIO()),
-            ):
-                socket.return_value.__enter__.return_value.bind.side_effect = OSError(
-                    "busy"
-                )
+        with (
+            mock.patch.object(launcher.socket, "socket") as socket,
+            mock.patch.object(launcher, "_ensure_installed") as install,
+            mock.patch("sys.stderr", io.StringIO()),
+        ):
+            socket.return_value.__enter__.return_value.bind.side_effect = OSError(
+                "busy"
+            )
+            self.assertEqual(launcher.main(["serve", "--model", MODEL_ID]), 1)
+            with (launcher.RUNTIME_DIR / "serve-8000.lock").open("a+") as held:
+                fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 self.assertEqual(launcher.main(["serve", "--model", MODEL_ID]), 1)
-                with (Path(temporary) / "serve-8000.lock").open("a+") as held:
-                    fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    self.assertEqual(launcher.main(["serve", "--model", MODEL_ID]), 1)
-                install.assert_not_called()
+            install.assert_not_called()
 
     def test_real_port_probe_allows_time_wait_but_rejects_live_listener(self):
         for host, closed in (
@@ -1486,37 +1482,34 @@ class LauncherTests(unittest.TestCase):
             )
 
     def test_a_draft_revision_reaches_the_installer(self):
-        with tempfile.TemporaryDirectory() as temporary:
-            runtime = Path(temporary)
-            with (
-                mock.patch.object(launcher, "RUNTIME_DIR", runtime),
-                mock.patch.object(launcher.socket, "socket"),
-                mock.patch.object(launcher, "_ensure_installed") as install,
-                mock.patch.object(launcher.os, "execve"),
-            ):
-                launcher.main(
-                    ["serve", "--model", MODEL_ID, "--draft-model", "owner/draft"]
-                    + ["--draft-revision", "e" * 40]
-                )
-            (chosen,) = install.call_args.args
-            self.assertEqual(
-                chosen.link,
-                launcher.model_artifacts.selection_link(
-                    chosen.models_root,
-                    MODEL_ID,
-                    draft_model="owner/draft",
-                    draft_revision="e" * 40,
-                ),
+        with (
+            mock.patch.object(launcher.socket, "socket"),
+            mock.patch.object(launcher, "_ensure_installed") as install,
+            mock.patch.object(launcher.os, "execve"),
+        ):
+            launcher.main(
+                ["serve", "--model", MODEL_ID, "--draft-model", "owner/draft"]
+                + ["--draft-revision", "e" * 40]
             )
-            with (
-                mock.patch.object(launcher, "_ensure_runtime"),
-                mock.patch.object(launcher, "_run_held", return_value=0) as run,
-            ):
-                launcher._ensure_installed(chosen)
-            parsed = launcher.model_artifacts.parse_args(run.call_args.args[0][2:])
-            self.assertEqual(
-                (parsed.draft_model, parsed.draft_revision), ("owner/draft", "e" * 40)
-            )
+        (chosen,) = install.call_args.args
+        self.assertEqual(
+            chosen.link,
+            launcher.model_artifacts.selection_link(
+                chosen.models_root,
+                MODEL_ID,
+                draft_model="owner/draft",
+                draft_revision="e" * 40,
+            ),
+        )
+        with (
+            mock.patch.object(launcher, "_ensure_runtime"),
+            mock.patch.object(launcher, "_run_held", return_value=0) as run,
+        ):
+            launcher._ensure_installed(chosen)
+        parsed = launcher.model_artifacts.parse_args(run.call_args.args[0][2:])
+        self.assertEqual(
+            (parsed.draft_model, parsed.draft_revision), ("owner/draft", "e" * 40)
+        )
 
     def test_a_draft_revision_of_a_local_draft_directory_is_refused(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -1605,8 +1598,6 @@ class LauncherTests(unittest.TestCase):
             held["mask"] = signal.pthread_sigmask(signal.SIG_BLOCK, ())
 
         with (
-            tempfile.TemporaryDirectory() as temporary,
-            mock.patch.object(launcher, "RUNTIME_DIR", Path(temporary)),
             mock.patch.object(launcher.socket, "socket"),
             mock.patch.object(launcher, "_ensure_installed"),
             mock.patch.object(launcher.os, "execve", side_effect=execute),
@@ -1884,8 +1875,6 @@ class LauncherTests(unittest.TestCase):
 
     def test_failed_download_never_executes_server(self):
         with (
-            tempfile.TemporaryDirectory() as temporary,
-            mock.patch.object(launcher, "RUNTIME_DIR", Path(temporary)),
             mock.patch.object(launcher.socket, "socket"),
             mock.patch.object(
                 launcher,
@@ -1896,7 +1885,7 @@ class LauncherTests(unittest.TestCase):
             mock.patch("sys.stderr", io.StringIO()),
         ):
             self.assertEqual(launcher.main(["serve", "--model", MODEL_ID]), 1)
-            with (Path(temporary) / "serve-8000.lock").open("a+") as released:
+            with (launcher.RUNTIME_DIR / "serve-8000.lock").open("a+") as released:
                 fcntl.flock(released, fcntl.LOCK_EX | fcntl.LOCK_NB)
         execute.assert_not_called()
 
@@ -2253,8 +2242,6 @@ class LauncherTests(unittest.TestCase):
 
     def test_metadata_write_failure_releases_lock_before_model_work(self):
         with (
-            tempfile.TemporaryDirectory() as temporary,
-            mock.patch.object(launcher, "RUNTIME_DIR", Path(temporary)),
             mock.patch.object(launcher.json, "dump", side_effect=OSError("disk full")),
             mock.patch.object(launcher, "_ensure_installed") as install,
             mock.patch.object(launcher.os, "execve") as execute,
@@ -2263,7 +2250,7 @@ class LauncherTests(unittest.TestCase):
             self.assertEqual(launcher.main(["serve", "--model", MODEL_ID]), 1)
             console_written()
             self.assertIn("disk full", error.getvalue())
-            with (Path(temporary) / "serve-8000.lock").open("a+") as released:
+            with (launcher.RUNTIME_DIR / "serve-8000.lock").open("a+") as released:
                 fcntl.flock(released, fcntl.LOCK_EX | fcntl.LOCK_NB)
         install.assert_not_called()
         execute.assert_not_called()
