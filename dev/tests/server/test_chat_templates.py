@@ -1519,6 +1519,7 @@ class ChatTemplateFrontendTests(unittest.TestCase):
                 chat, None, deadline=fixtures.FOREVER, without_slot=nullcontext
             ),
             float("inf"),
+            0,
             check_context=False,
         ).text
         self.assertTrue(
