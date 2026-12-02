@@ -668,8 +668,6 @@ def main(argv=None):
         )
         for problem in problems:
             print(f"A release would stop here: {problem}.")
-        if folder.exists():
-            shutil.rmtree(folder)
     elif problems:
         sys.exit("\n".join(f"error: {problem}" for problem in problems))
     run = Runner(args.dry_run)
@@ -681,6 +679,9 @@ def main(argv=None):
     except BaseException:
         print(f"Stopped; what it made is in {staged}.", file=sys.stderr)
         raise
+    # An earlier dry run goes only once this one is whole.
+    if folder.exists():
+        shutil.rmtree(folder)
     staged.replace(folder)
     print(f"Wrote {folder}:")
     for path in sorted(folder.rglob("*")):
