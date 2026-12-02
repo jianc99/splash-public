@@ -407,8 +407,11 @@ NOTE_ALLOWANCE: dict[str, int] = {
 # request is scheduled at in its snapshot, which engine-sim's release guard
 # reads. 35,176 adds 1, with the 1.7.5 review's cleanup (2026-12-01), for the
 # cached states' room counted beside a lone request in what the plan holds it
-# (EngineMemoryPlan::residentTokensBeside), as its context counts it.
-ENGINE_LINE_BUDGET = 35_176
+# (EngineMemoryPlan::residentTokensBeside), as its context counts it. 35,180
+# adds 4, with the review of the areas the 1.7.5 review left out (2026-12-02),
+# for the Neural Engine's refusals counted in a row: a start whose split
+# serves keeps its record with none (engine::finishAneFfn).
+ENGINE_LINE_BUDGET = 35_180
 C_LIKE_SUFFIXES = SOURCE_SUFFIXES | {".swift"}
 HASH_COMMENT_SUFFIXES = {"", ".sh", ".bash", ".fish", ".mk", ".yml", ".yaml", ".toml"}
 C_LIKE_COMMENT = re.compile(
