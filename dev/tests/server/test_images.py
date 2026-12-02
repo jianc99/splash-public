@@ -116,13 +116,18 @@ class PrepareTest(unittest.TestCase):
 
         normal = png_bytes(64, 64)
         wide = png_bytes(201, 1)
-        with mock.patch.object(images, "MAX_SOURCE_PIXELS", 64 * 64):
-            self.assertEqual(images.prepare(normal).tokens, 64)
-        with mock.patch.object(images, "MAX_SOURCE_PIXELS", 64 * 64 - 1):
-            with mock.patch.object(Image.Image, "convert") as convert:
-                with self.assertRaisesRegex(images.ImageError, "source image exceeds"):
-                    images.prepare(normal)
-                convert.assert_not_called()
+        for prepare, tokens in ((images.prepare, 64), (images.prepare_inkling, 4)):
+            with self.subTest(prepare=prepare.__name__):
+                with mock.patch.object(images, "MAX_SOURCE_PIXELS", 64 * 64):
+                    self.assertEqual(prepare(normal).tokens, tokens)
+                with mock.patch.object(images, "MAX_SOURCE_PIXELS", 64 * 64 - 1):
+                    with mock.patch.object(Image.Image, "convert") as convert:
+                        with self.assertRaisesRegex(
+                            images.ImageError, "source image exceeds"
+                        ):
+                            prepare(normal)
+                        convert.assert_not_called()
+        # Only Qwen's smart resize bounds the aspect ratio; inkling_size takes any.
         with mock.patch.object(Image.Image, "convert") as convert:
             with self.assertRaisesRegex(images.ImageError, "aspect ratio"):
                 images.prepare(wide)
