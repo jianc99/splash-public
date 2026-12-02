@@ -418,11 +418,14 @@ NOTE_ALLOWANCE: dict[str, int] = {
 # review of the core engine and server paths (2026-12-02), for admission that
 # plans, while every lane is resident, only the starts with a lane below their
 # own priority to take, so that a promoted start with none no longer leads them
-# (Engine::admitQueued). 35,208 adds 11, with the same review, for an image
+# (Engine::admitQueued). 35,236 adds 39, with the same review, for an image
 # start that spills where its images cannot fit beside its KV in memory, short
 # of the SSD cache's quota too, and is refused at once where it starts in
-# memory, however placed (Engine::placement, Engine::admitSpill, Engine::admit).
-ENGINE_LINE_BUDGET = 35_208
+# memory, however placed (Engine::placement, Engine::admitSpill, Engine::admit),
+# and the requests a spilling target's plan runs at once counted beside a
+# request of a served context past its resident one with its KV on the SSD
+# cache, as the engine runs it (EngineMemoryPlan::noteConcurrentRequests).
+ENGINE_LINE_BUDGET = 35_236
 C_LIKE_SUFFIXES = SOURCE_SUFFIXES | {".swift"}
 HASH_COMMENT_SUFFIXES = {"", ".sh", ".bash", ".fish", ".mk", ".yml", ".yaml", ".toml"}
 C_LIKE_COMMENT = re.compile(
