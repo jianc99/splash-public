@@ -996,6 +996,18 @@ struct ServerTests {
         #expect(!report.recovering)
     }
 
+    /// What the app takes of the model a ready server serves, as `/v1/models` lists it: whether it
+    /// takes images, what a request to it may carry, what an effort does to it, and its context.
+    @Test func readsTheServedModel() throws {
+        let golden = Self.goldens.appending(path: "server/models_golden.json")
+        let served = try #require(Server.served(try Data(contentsOf: golden)))
+        #expect(served.input_modalities?.contains("image") == true)
+        #expect(served.limits == Server.Limits(request_bytes: 134_217_728, images: 64, image_bytes: 33_554_432,
+                                               pdf_bytes: 67_108_864, pdf_pages: 64))
+        #expect(served.reasoning == Server.Reasoning(thinks: true, efforts: ["low", "medium", "xhigh"], default: "xhigh"))
+        #expect(served.context_length == 131072)
+    }
+
     @Test func readsTheServeRecord() throws {
         let golden = Self.goldens.appending(path: "server/serve_record_golden.json")
         let record = try JSONDecoder().decode(ServeRecord.self, from: Data(contentsOf: golden))
