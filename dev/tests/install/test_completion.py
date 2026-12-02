@@ -11,12 +11,17 @@ import time
 import unittest
 from pathlib import Path
 
+from install import clients
+
 REPO = Path(__file__).resolve().parents[3]
 COMPLETIONS = REPO / "install/completions"
 SUGGESTED = ("suggested/Model-GGUF:UD-Q4_K_M", "suggested/Model-4bit")
 LOCAL = ("community/custom-splash", "community/linked-splash")
 GGUF = ("unsloth/Model-GGUF:Q8_0", "unsloth/Model-GGUF:UD-Q4_K_M")
 UPSTREAM = (*GGUF, "mlx-community/Model-4bit")
+# The commands the launcher takes: serve and a command for each client.
+AGENTS = tuple(clients.INSTALL_URLS)
+COMMANDS = ("serve", *AGENTS)
 
 
 def bash_paths():
@@ -315,10 +320,6 @@ class CompletionTests(unittest.TestCase):
     def test_actual_bash_completion(self):
         _, directory = self.layout()
         cases = (
-            (
-                ["splash", ""],
-                ["serve", "claude", "codex", "opencode", "hermes", "pi"],
-            ),
             (["splash", "co"], ["codex"]),
             (
                 ["splash", "serve", "--model", ""],
@@ -376,6 +377,16 @@ class CompletionTests(unittest.TestCase):
             ),
         )
         for shell in bash_paths():
+            # The script lists the commands in an order of its own.
+            with self.subTest(shell=shell, words=["splash", ""]):
+                self.assertEqual(
+                    sorted(
+                        self.bash_complete(
+                            shell, directory / "splash.bash", ["splash", ""]
+                        )
+                    ),
+                    sorted(COMMANDS),
+                )
             for words, expected in cases:
                 with self.subTest(shell=shell, words=words):
                     self.assertEqual(
@@ -390,7 +401,7 @@ class CompletionTests(unittest.TestCase):
                         ),
                         expected,
                     )
-            for agent in ("claude", "codex", "opencode", "hermes", "pi"):
+            for agent in AGENTS:
                 with self.subTest(shell=shell, agent=agent):
                     self.assertEqual(
                         self.bash_complete(
@@ -596,6 +607,7 @@ class CompletionTests(unittest.TestCase):
             ),
             ("splash claude --model community/l", "splash claude --model community/l"),
             ("splash pi --model community/l", "splash pi --model community/l"),
+            *((f"splash {command}", f"splash {command} ") for command in COMMANDS),
         ):
             with self.subTest(line=line):
                 self.assertEqual(self.shell_tab(directory / "_splash", line), expected)
@@ -677,10 +689,7 @@ class CompletionTests(unittest.TestCase):
         _, directory = self.layout()
         models = sorted((*SUGGESTED, *LOCAL, *UPSTREAM))
         cases = (
-            (
-                "splash ",
-                sorted(("serve", "claude", "codex", "opencode", "hermes", "pi")),
-            ),
+            ("splash ", sorted(COMMANDS)),
             ("splash co", ["codex"]),
             ("splash serve --model ", models),
             ("splash serve --model community/l", [LOCAL[1]]),
@@ -700,10 +709,7 @@ class CompletionTests(unittest.TestCase):
             # after serve as the first word.
             ("splash --version s", []),
             ("splash opencode serve --model ", []),
-            *(
-                (f"splash {agent} --model ", [])
-                for agent in ("claude", "codex", "opencode", "hermes", "pi")
-            ),
+            *((f"splash {agent} --model ", []) for agent in AGENTS),
         )
         for line, expected in cases:
             with self.subTest(line=line):
