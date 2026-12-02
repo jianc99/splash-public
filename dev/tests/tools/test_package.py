@@ -66,7 +66,7 @@ class PackageTests(unittest.TestCase):
                     mock.patch.object(
                         package.subprocess,
                         "run",
-                        return_value=subprocess.CompletedProcess([], 0),
+                        return_value=subprocess.CompletedProcess([], 0, ""),
                     ) as run,
                     mock.patch.object(
                         package.urllib.request,
@@ -77,7 +77,7 @@ class PackageTests(unittest.TestCase):
                     mock.patch("sys.stdout"),
                 ):
                     package.main(["--version", version, "--macos-min", "26.4"])
-                self.assertEqual(run.call_count, 5)
+                self.assertEqual(run.call_count, 7)
                 with tarfile.open(
                     root / f"dist/splash-{version}-arm64-macos26.tar.gz"
                 ) as archive:
@@ -87,6 +87,59 @@ class PackageTests(unittest.TestCase):
                             content = archive.extractfile(member).read()
                             self.assertNotIn(b"hf_legacycredential", content)
                             self.assertNotIn(b"hf_testcredential", content)
+
+    def test_the_archive_records_the_checkout_it_is_built_from(self):
+        # Its commit and whether it was clean, which make release-app checks
+        # of the archive it carries: one built with an edit, since stashed,
+        # is not taken for its commit's.
+        isolated = {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
+        with (
+            tempfile.TemporaryDirectory() as temporary,
+            mock.patch.dict(os.environ, isolated),
+        ):
+            root = Path(temporary)
+            write_source(root)
+            (root / ".gitignore").write_text("build/\ndist/\n")
+            git = ["git", "-c", "user.name=Test", "-c", "user.email=test@example.com"]
+            for arguments in (["init", "-q"], ["add", "."], ["commit", "-qm", "One"]):
+                subprocess.run(
+                    git + arguments, cwd=root, check=True, capture_output=True
+                )
+            head = subprocess.run(
+                ["git", "rev-parse", "HEAD"],
+                cwd=root,
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout.strip()
+            cached = root / "build/release/python-runtime.tar.gz"
+            cached.parent.mkdir()
+            write_distribution(cached, ("python/bin/python3",))
+            run = subprocess.run
+
+            def build(command, **options):
+                # git answers; the build's own steps are left out.
+                if command[0] == "git":
+                    return run(command, **options)
+                return subprocess.CompletedProcess(command, 0)
+
+            for version, edited in (("1.5.0", False), ("1.5.1", True)):
+                if edited:
+                    (root / "server/server.py").write_text("edited")
+                with (
+                    self.subTest(version=version),
+                    mock.patch.object(package, "ROOT", root),
+                    mock.patch.object(package, "PYTHON_SHA256", package.digest(cached)),
+                    mock.patch.object(package.subprocess, "run", side_effect=build),
+                    mock.patch("sys.stdout"),
+                ):
+                    package.main(["--version", version, "--macos-min", "26.4"])
+                name = package.archive_name(version, "26.4")
+                with tarfile.open(root / f"dist/{name}.tar.gz") as archive:
+                    built = json.load(archive.extractfile(f"{name}/release.json"))
+                self.assertEqual(
+                    built, {"version": version, "commit": head, "clean": not edited}
+                )
 
     def test_release_has_only_runtime_files_and_excludes_credentials(self):
         with tempfile.TemporaryDirectory() as temporary:

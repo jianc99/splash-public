@@ -6,6 +6,7 @@ import plistlib
 import re
 import shlex
 import subprocess
+import tarfile
 import tempfile
 import unittest
 from contextlib import contextmanager, redirect_stderr, redirect_stdout
@@ -250,13 +251,45 @@ class ReleaseAppTests(unittest.TestCase):
         self.assertEqual((name, team), (release_app.UNSET_IDENTITY, "TEAMID"))
         self.assertIn("SIGN_IDENTITY", problem)
 
-    def command_line(self, formula=True):
+    def head(self):
+        """The commit self.root is a checkout of, made the first time."""
+
+        def git(*arguments):
+            return subprocess.run(
+                ["git", "-c", "user.name=Test", "-c", "user.email=test@example.com"]
+                + list(arguments),
+                cwd=self.root,
+                env={
+                    **os.environ,
+                    "GIT_CONFIG_GLOBAL": os.devnull,
+                    "GIT_CONFIG_NOSYSTEM": "1",
+                },
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout.strip()
+
+        if not (self.root / ".git").exists():
+            git("init", "-q")
+            git("commit", "-q", "--allow-empty", "-m", "First")
+        return git("rev-parse", "HEAD")
+
+    def command_line(self, formula=True, built=None):
         """Leave the command line's files of release 1.5.0 in self.root/dist,
-        the formula naming them unless formula is false; return them."""
+        the archive's release.json recording built, by default a clean
+        checkout of self.root's HEAD, and the formula naming the archive and
+        the bottle unless formula is false; return them."""
         dist = self.root / "dist"
         dist.mkdir(exist_ok=True)
         files = [dist / ARCHIVE, dist / f"{ARCHIVE}.sha256", dist / BOTTLE]
-        for path in files:
+        if built is None:
+            built = {"commit": self.head(), "clean": True}
+        record = json.dumps({"version": "1.5.0", **built}).encode()
+        member = tarfile.TarInfo(f"{ARCHIVE.removesuffix('.tar.gz')}/release.json")
+        member.size = len(record)
+        with tarfile.open(files[0], "w:gz") as archive:
+            archive.addfile(member, io.BytesIO(record))
+        for path in files[1:]:
             path.write_text(f"{path.name}\n")
         digests = [package.digest(dist / ARCHIVE), package.digest(dist / BOTTLE)]
         (dist / "splash.rb").write_text(
@@ -284,6 +317,22 @@ class ReleaseAppTests(unittest.TestCase):
                 release_app.command_line("1.5.0", "26.4")[2],
                 f"^dist/splash.rb is not the formula of {re.escape(ARCHIVE)}",
             )
+            # An archive built from another commit, as one made before the
+            # release's last commit was, from HEAD with a change since
+            # stashed, or by a package.py that recorded neither.
+            for built in (
+                {"commit": "0" * 40, "clean": True},
+                {"commit": self.head(), "clean": False},
+                {},
+            ):
+                with self.subTest(built=built):
+                    self.command_line(built=built)
+                    self.assertEqual(
+                        release_app.command_line("1.5.0", "26.4")[2],
+                        f"{ARCHIVE} is not built from a clean checkout of HEAD: "
+                        "remove dist/'s files of 1.5.0, then make package and "
+                        "make package-bottle",
+                    )
 
     def precheck(self, *findings, stdout=None):
         """precheck an app whose notary checks find findings, pairs of a level

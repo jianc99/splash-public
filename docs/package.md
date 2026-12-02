@@ -23,7 +23,10 @@ a temporary tap and remove their installation; they refuse to replace an
 existing Splash installation. The install check requires a poured bottle and
 runs the bundled launcher without a compiler or separate Python installation.
 
-To publish, tag the verified release commit in `incoai/splash` with the version
+To publish, make the archive and the bottle from a clean checkout of the
+verified release commit, its notes committed: a release carries only an
+archive whose `release.json` says `make package` built it from a clean
+checkout of that commit. Tag that commit in `incoai/splash` with the version
 (no `v` prefix), preserving existing history and tags, and make the release
 with `make release-app` ([releases](#releases)). Its folder carries the runtime
 archive, its `.sha256` file and the bottle beside the desktop app's disk images
@@ -248,11 +251,12 @@ candidate, `x.y.z-rc.N`, is a prerelease, never the latest.
 ### Releases
 
 A release is made from its annotated tag, on the Mac that holds the Developer
-ID and the release key, once `make package` and `make package-bottle`
-([package](#package)) have left the command line's files of its version in
-`dist/`, and published by hand. Its notes are `docs/release-notes/<version>.md`,
-committed before the tag; [1.6.0's](release-notes/1.6.0.md) are the first kept
-there, and earlier releases' are only on their GitHub releases:
+ID and the release key, and published by hand, once `make package` and
+`make package-bottle` ([package](#package)) have left in `dist/` the command
+line's files of its version, made from a clean checkout of the tag's commit.
+Its notes are `docs/release-notes/<version>.md`, committed before the tag and
+the archive; [1.6.0's](release-notes/1.6.0.md) are the first kept there, and
+earlier releases' are only on their GitHub releases:
 
 ```sh
 git tag -a $VERSION -m $VERSION    # on the release commit
@@ -269,7 +273,8 @@ that is not the tag's commit, as the app shows the tag's `x.y.z`; an identity no
 keychain holds; no notary credentials; an empty `SPARKLE_PUBLIC_KEY`; a
 `dist/release/<version>` already made; and, unless it is a release candidate,
 `x.y.z-rc.N`, which carries the app alone, a `dist/` without the version's
-runtime archive, its `.sha256` file, its bottle and the formula naming them.
+runtime archive, built from a clean checkout of HEAD as its `release.json`
+records, its `.sha256` file, its bottle and the formula naming them.
 While a renewed certificate and the one it renews are both valid, their
 identities share a name, and `SIGN_IDENTITY` is the SHA-1 that
 `security find-identity -v -p codesigning` lists for the one to sign with.
