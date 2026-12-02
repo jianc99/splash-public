@@ -629,7 +629,7 @@ def busy(status: dict) -> bool:
     decoding or waiting lane, an admission wait, or (schema 7) memory owed to
     a transfer. Restore points waiting for a copy (disk.write_behind.waiting)
     are not work: nothing needs them yet. The agent gate
-    (dev/tests/agent_real.py) judges a request's work by this too."""
+    (dev/tests/agent_real.py) judges the server's work by this too."""
     scheduler, requests = status.get("scheduler") or {}, status.get("requests") or {}
     return bool(
         status.get("active_requests")

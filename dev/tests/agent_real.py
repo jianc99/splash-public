@@ -323,8 +323,8 @@ def idle_status():
     # window, which clears once macOS has registered the memory it shed.
     for _ in range(240):
         value = status(tolerate_critical=True)
-        # No request's work, as the serving benchmark judges it
-        # (clients.busy), and nothing a request held.
+        # No work, as the serving benchmark judges it (clients.busy), and
+        # nothing a request held.
         if (
             value.get("ready")
             and not serving.busy(value)
