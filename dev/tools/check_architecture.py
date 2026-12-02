@@ -404,8 +404,10 @@ NOTE_ALLOWANCE: dict[str, int] = {
 # (Scheduler::promoteStarved), admission that seeks lanes and holds refused
 # starts' followers back by each start's own priority, and the priority a
 # request is scheduled at in its snapshot, which engine-sim's release guard
-# reads.
-ENGINE_LINE_BUDGET = 35_175
+# reads. 35,176 adds 1, with the 1.7.5 review's cleanup (2026-12-01), for the
+# cached states' room counted beside a lone request in what the plan holds it
+# (EngineMemoryPlan::residentTokensBeside), as its context counts it.
+ENGINE_LINE_BUDGET = 35_176
 C_LIKE_SUFFIXES = SOURCE_SUFFIXES | {".swift"}
 HASH_COMMENT_SUFFIXES = {"", ".sh", ".bash", ".fish", ".mk", ".yml", ".yaml", ".toml"}
 C_LIKE_COMMENT = re.compile(
