@@ -2211,6 +2211,55 @@ class UpstreamTest(unittest.TestCase):
         self.prepare(chosen)
         self.assertEqual(sorted(p.name for p in earlier.iterdir()), files)
 
+    def test_an_update_a_server_defers_leaves_a_shared_snapshot_whole(self):
+        # The assembly an update replaced while a server held it goes at the
+        # next collection, here a removal of another model, as the update
+        # would have left it: whole where another tool downloaded into it.
+        fake = fake_hub(self, self.cache)
+        fake.publish(
+            MODEL,
+            "a" * 40,
+            lambda p: (mlx_target(p, DENSE) / "README.md").write_text("notes"),
+        )
+        other = "mlx-community/Qwen3.8-27B-8bit"
+        fake.publish(other, "c" * 40, lambda p: mlx_target(p, DENSE))
+        chosen, second = selection(self.root), selection(self.root, other)
+        self.prepare(chosen)
+        self.prepare(second)
+        fake.hf_hub_download(MODEL, "README.md", revision="a" * 40)
+        earlier = fake.snapshot(MODEL, "a" * 40)
+        files = listing(earlier)
+        _, server = assembly.hold(chosen.link)
+        self.addCleanup(server.close)
+        fake.publish(MODEL, "b" * 40, lambda p: mlx_target(p, DENSE))
+        self.prepare(chosen)
+        server.close()
+        self.remove(second)
+        self.assertEqual(
+            list((chosen.models_root / ".resolved").iterdir()), [chosen.link.resolve()]
+        )
+        self.assertEqual(listing(earlier), files)
+
+    def test_a_removal_frees_what_a_deferred_update_left_beside_it(self):
+        # A GGUF repository's two variants at one commit: an update replaced
+        # one while a server held it, and the other's removal takes the
+        # files of both, which nothing else uses. The removal's own go
+        # first; left, they would pass for another tool's download.
+        fake = FakeHub(self, self.cache)
+        fake.publish("owner/model", "a" * 40, gguf_variants)
+        fake.publish(MOE.draft_repo, DRAFT_COMMIT, lambda p: draft_dir(p, MOE))
+        served = selection(self.root, "owner/model:Q4_K_M")
+        other = selection(self.root, "owner/model:Q8_0")
+        self.prepare(served)
+        self.prepare(other)
+        _, server = assembly.hold(served.link)
+        self.addCleanup(server.close)
+        fake.publish("owner/model", "b" * 40, gguf_variants)
+        self.prepare(served)
+        server.close()
+        self.remove(other)
+        self.assertFalse(fake.snapshot("owner/model", "a" * 40).exists())
+
     def test_a_commit_removed_leaves_no_reference_to_it(self):
         # The Hub's cache scan refuses a repository with a reference to a
         # missing commit, which would hide the commit that stays.
