@@ -1136,14 +1136,23 @@ struct BesideAGrowingLane {
 // Beside a lane of its priority, a start that spilling would not shrink waits for that lane where its projection
 // does not fit beside the lane's projected growth: its 1,030 pages, 1,021 of prompt, and the lane's 9 take five Full
 // extents more where the limit leaves four and a half. It prefills only once the lane has ended, and nothing yields.
-// The parent started it at once, and once memory ran out beside it, the lane was suspended in its reply.
+// The parent started it at once, and once memory ran out beside it, the lane was suspended in its reply. The log says
+// once that the start waits, though it tried again at each retry until the lane ended.
 void testAStartSpillingWouldNotShrinkWaitsForALaneOfItsPriority() {
   BesideAGrowingLane lanes(RequestPriority::Normal);
+  std::vector<std::string> waits;
+  lanes.both.spill.host.governor.ledger().setDecisionLog([&](std::string_view line) {
+    if (line.find("waits for the lanes") != std::string_view::npos)
+      waits.emplace_back(line);
+  });
   const BesideAGrowingLane::AtPrefill at = lanes.start(1'020, RequestPriority::Normal);
   const EngineSnapshot snapshot = lanes.both.spill.engine.snapshot();
   require(!at.beside && snapshot.prioritySuspensions + snapshot.resourceSuspensions == 0,
           "beside a lane of its priority, a start whose projection did not fit beside the lane's growth prefilled "
           "beside it, or a lane yielded");
+  require(waits == std::vector<std::string>{"Memory: start claim of request 2: waits for the lanes in service, its "
+                                            "projection short beside their projected growth"},
+          "the start's wait for the lane was logged " + std::to_string(waits.size()) + " times");
 }
 
 // Above every lane in service, the same start starts at once, as before: beside a Background lane, which does not

@@ -490,6 +490,10 @@ private:
     // It has waited for memory: its start or resume was refused memory, or
     // its lane yielded it (rankOf).
     bool waitedForMemory = false;
+    // Its start waited for the lanes in service, its projection short
+    // beside their projected growth (Denial::projection): the log said so,
+    // once (waitForResources).
+    bool loggedProjectionWait = false;
     // The request refused resources that the latest admission pass held it
     // back behind, without trying it. It counts as held while that request
     // still waits refused (ResourceWaitSnapshot::heldBehindRefusal).
@@ -1235,11 +1239,13 @@ private:
   // it waits for that lane, which it cannot make yield, and a lower lane
   // suspended would wait behind it as long; with every lane lower, each
   // suspension brings one the SSD cache cannot take closer to alone, where
-  // it is decided (inMemory), and one in memory is not refused so (admit). A
-  // start the SSD cache's quota of active KV refused (Denial::diskQuota) waits
-  // for the requests whose active KV holds what it lacks to end, no lane
-  // yielding, and holds back the starts the scheduler wants after it that
-  // compete for the quota (competesForQuota, Request::refusedResources).
+  // it is decided (inMemory), and one in memory is not refused so (admit).
+  // A start's first wait for its projection is logged, once
+  // (Request::loggedProjectionWait). A start the SSD cache's quota of active
+  // KV refused (Denial::diskQuota) waits for the requests whose active KV
+  // holds what it lacks to end, no lane yielding, and holds back the starts
+  // the scheduler wants after it that compete for the quota
+  // (competesForQuota, Request::refusedResources).
   void waitForResources(Request &request, double nowMilliseconds, const Denial &denial);
   // The latest refusal of the request's memory, as a wait or beside lanes
   // that run: what refused it, whether memory is on its way back, and when

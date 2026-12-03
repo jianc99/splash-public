@@ -430,8 +430,11 @@ NOTE_ALLOWANCE: dict[str, int] = {
 # concurrency review (2026-12-02), for a start in memory on a target that can
 # spill that waits, beside a lane of its priority or above, where its
 # projection does not fit beside the lanes' projected growth, as placement
-# asks of a start it may spill (Engine::admit), comments included.
-ENGINE_LINE_BUDGET = 35_258
+# asks of a start it may spill (Engine::admit), comments included. 35,268
+# adds 10, with the same review, for the log's line when a start first waits
+# for the lanes in service, its projection short beside their projected
+# growth (Engine::waitForResources), comments included.
+ENGINE_LINE_BUDGET = 35_268
 C_LIKE_SUFFIXES = SOURCE_SUFFIXES | {".swift"}
 HASH_COMMENT_SUFFIXES = {"", ".sh", ".bash", ".fish", ".mk", ".yml", ".yaml", ".toml"}
 C_LIKE_COMMENT = re.compile(

@@ -443,6 +443,9 @@ void Engine::waitForResources(Request &active, double now, const Denial &denial)
   active.refusedResources = true;
   if (!denial.diskQuota)
     noteMemoryWait(active);
+  if (denial.projection && !std::exchange(active.loggedProjectionWait, true))
+    governor().ledger().note({.cls = ClaimClass::Start, .requestId = active.request.id}, nullptr,
+                             "waits for the lanes in service, its projection short beside their projected growth");
   scheduler_.waitForResources(active.request.id);
   deferResourceRetry(active, now, denial);
   const std::optional<RequestPriority> highest = highestLanePriority();

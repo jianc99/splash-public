@@ -2797,7 +2797,11 @@ The grant that ends a logged wait logs `granted`, since a wait can end in an
 attempt that runs no `free()`, as the pages it waited for land; and a need
 `free()` met whose attempt is still refused logs `met, yet refused again`, the
 ledger having counted room the attempt did not find; the request then waits
-for its next try rather than fail. `/status` shows the
+for its next try rather than fail. A start that waits for the lanes in
+service, its projection short beside their projected growth (Placement,
+above), logs `Memory: start claim of request N: waits for the lanes in
+service, ...` once, as no `free()` runs for it (`Engine::waitForResources`).
+`/status` shows the
 cache's pages (`kv.pages_cache`), its evicted states (`state.evictions`) and
 the pools' shrinks (`memory_governor.accounts`).
 

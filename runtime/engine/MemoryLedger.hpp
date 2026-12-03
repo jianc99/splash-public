@@ -585,6 +585,10 @@ public:
   // find. A request's claim logs it once since its last grant, any other
   // claim each time.
   void refusedAfterMet(ClaimId claim, const Need &need);
+  // A line of the claim's that is no decision of free(): `what` came of its
+  // need, or of the claim where it has none, the engine's own decisions
+  // among them (Engine::waitForResources).
+  void note(const ClaimSpec &spec, const Need *need, std::string_view what) const;
   // One growth pass, which first takes from each pool what it holds above
   // its cap. True when a pool grew.
   bool grow(uint64_t freeBytes, const GrowthHost &host);
@@ -637,9 +641,6 @@ private:
 
   void log(const ClaimSpec &spec, const Need &need, const Run *run, const FreeResult &result,
            bool exempted) const;
-  // A line of the claim's that is no decision of free(): `what` came of its
-  // need, or of the claim where it has none.
-  void note(const ClaimSpec &spec, const Need *need, std::string_view what) const;
 
   std::vector<Account> accounts_;
   std::vector<VictimSource *> sources_;
