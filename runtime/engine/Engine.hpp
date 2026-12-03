@@ -662,14 +662,17 @@ private:
   // lane starts from among it, which Spill, taking less memory, leaves to
   // the requests that follow; a start the SSD cache cannot take has no such
   // choice and goes on as the claim its admission makes finds memory
-  // (inMemory). Its outputs never depend on the mode. It projects the whole
-  // output, which each attempt bounds afresh (admit): a bound an attempt
-  // that did not start left counts for no placement. A placement holds for
-  // the memory it was made in alone: planning places every candidate in
-  // each pass (laneShapes) and each attempt places its start again
-  // (admitQueued), since the room under the limit moves with the memory
-  // outside the engine's buffers, which no change of the engine's own state
-  // names.
+  // (inMemory). A start in memory, whether this test placed it or not (its
+  // projection within the dense history, or its Resident KV no more than its
+  // Spill peak), starts beside a lane of its priority or above only where
+  // the test holds, and otherwise waits for those lanes (admit). Its outputs
+  // never depend on the mode. It projects the whole output, which each
+  // attempt bounds afresh (admit): a bound an attempt that did not start
+  // left counts for no placement. A placement holds for the memory it was
+  // made in alone: planning places every candidate in each pass (laneShapes)
+  // and each attempt places its start again (admitQueued), since the room
+  // under the limit moves with the memory outside the engine's buffers,
+  // which no change of the engine's own state names.
   [[nodiscard]] KvMode placement(const Request &request) const;
   // What `tokens` of a start's Resident KV need now beside every lane's
   // projected growth, as placement prices it, and how much of it what `spec`
@@ -1045,7 +1048,7 @@ private:
     // Not memory but the SSD cache's quota of active KV (ResourceWait).
     bool diskQuota = false;
     // Not an allocation but its projection beside the lanes' projected
-    // growth (inMemory).
+    // growth (inMemory, admit).
     bool projection = false;
     // Refused again after free() met it: the ledger counted room the
     // attempt did not find, which a count afresh may find or take
@@ -1231,7 +1234,8 @@ private:
   // (Denial::projection) while one of its priority or above is in service:
   // it waits for that lane, which it cannot make yield, and a lower lane
   // suspended would wait behind it as long; with every lane lower, each
-  // suspension brings it closer to alone, where it is decided (inMemory). A
+  // suspension brings one the SSD cache cannot take closer to alone, where
+  // it is decided (inMemory), and one in memory is not refused so (admit). A
   // start the SSD cache's quota of active KV refused (Denial::diskQuota) waits
   // for the requests whose active KV holds what it lacks to end, no lane
   // yielding, and holds back the starts the scheduler wants after it that

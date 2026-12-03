@@ -1167,8 +1167,14 @@ what memory holds, as a dense target's is.
   the [expert store](#streamed-experts)'s chunks), counted in whole extents with
   the states its prefill holds, unless its images cannot fit beside its
   prompt's KV in what the memory plan holds one request ([memory and
-  context](#memory-and-context)); any other spills. A request whose KV fits
-  in the pages a spilling request keeps whole anyway keeps its KV in memory.
+  context](#memory-and-context)); any other spills. Beside requests in
+  service of its priority or above, a request that keeps its KV in memory
+  starts only where that KV fits beside what the requests in service are
+  projected to grow into, as above, and otherwise waits for them, making
+  none yield: started, it could run them out of memory, and one would then
+  be suspended in its reply. Beside only requests of a lower priority it
+  starts, and they yield what it lacks. A request whose KV fits in the
+  pages a spilling request keeps whole anyway keeps its KV in memory.
   So does one that cannot spill, the SSD cache closed or its quota short,
   where it fits the context memory holds of one request, its prompt's KV fits
   there beside its images, if any, and memory holds its KV now: beside other

@@ -1040,6 +1040,22 @@ bool Engine::admit(Request &active, double now) {
       settle(active, std::move(*refusal));
       return true;
     }
+  // Beside a lane in service of its priority or above, a start in memory on
+  // a target that can spill starts only where its projection fits beside the
+  // lanes' projected growth: the test placement makes of a start it may
+  // spill, and spares those spilling would not shrink (their projection
+  // within the dense history, or their Resident KV no more than their Spill
+  // peak). Short of it, it waits for them, as one the SSD cache cannot take
+  // does (inMemory), and makes none yield (waitForResources): started, it
+  // ran them out of memory, and the lane of the lowest rank was suspended,
+  // in its reply where it decoded. Above every lane it starts, and they
+  // yield what it lacks; alone it is in service.
+  if (!resuming && config_.spill.capable && active.kvMode == KvMode::Resident && spec.cls == ClaimClass::Start &&
+      highestLanePriority() <= active.request.priority &&
+      !residentRoom(active, spec, projectedTokens(active)).holds()) {
+    waitForResources(active, now, {.projection = true});
+    return false;
+  }
   modelRequest.maxNewTokens = active.outputLimit;
   const auto begin = [&] {
     modelRequest.restoredTokens = lookup.resumeBoundary();

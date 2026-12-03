@@ -1085,6 +1085,103 @@ void testAStartWaitingForALaneOfItsPriorityLeavesLowerLanesRunning() {
               failureDetail(spill.events));
 }
 
+// Memory in Flash-Next's proportions with its hot block floor (FlashNextLanes) beside a lane of `priority`, 251
+// pages that grow into a second Full extent as it decodes its 300 tokens: the engine's limit leaves that lane's
+// extent and four and a half more. Placement keeps in memory untested a start of up to 1,034 pages projected, its
+// Resident KV no more than its Spill peak.
+struct BesideAGrowingLane {
+  static constexpr uint64_t kExtentBytes = 256 * FlashNextLanes::kPages.fullBytes;
+  explicit BesideAGrowingLane(RequestPriority priority) : both(kExtentBytes * 11 / 2) {
+    both.spill.model.spilledReadFloorBytes = 390ULL << 20;
+    EngineRequest lane = Spilling::prompt(1, 1, 250, 300);
+    lane.priority = priority;
+    both.spill.engine.submit(std::move(lane));
+    both.spill.runUntil([&] { return both.spill.events.outputs.contains(1); }, "the lane did not decode");
+  }
+  // At a start's first prefill chunk: whether the lane was in service, and the suspensions so far.
+  struct AtPrefill final {
+    bool beside = false;
+    uint64_t suspensions = 0;
+  };
+  // Submits a start of `pages` pages and a token, and 300 tokens of output, at `priority`, and ticks until both end.
+  AtPrefill start(uint32_t pages, RequestPriority priority) {
+    Spilling &spill = both.spill;
+    EngineRequest start = Spilling::prompt(2, 2, pages, 300);
+    start.priority = priority;
+    spill.engine.submit(std::move(start));
+    std::optional<AtPrefill> at;
+    spill.runUntil(
+        [&] {
+          if (!at && spill.model.prefillChunks[2] > 0) {
+            const EngineSnapshot snapshot = spill.engine.snapshot();
+            at = {.beside = std::ranges::any_of(snapshot.activeRequests,
+                                                [](const ActiveRequestSnapshot &active) {
+                                                  return active.id == 1 && (active.phase == Phase::Prefill ||
+                                                                            active.phase == Phase::Decode);
+                                                }),
+                  .suspensions = snapshot.prioritySuspensions + snapshot.resourceSuspensions};
+          }
+          return idle(spill.engine);
+        },
+        "the requests did not end");
+    require(spill.events.completedCount == 2 && spill.events.failures.empty() &&
+                spill.events.usage.at(1).second == 300 && spill.events.usage.at(2).second == 300 &&
+                spill.engine.snapshot().spill.resident == 2,
+            "the lane and the start did not decode their output in memory" + failureDetail(spill.events));
+    return at.value_or(AtPrefill{});
+  }
+  ShortOfBoth both;
+};
+
+// Beside a lane of its priority, a start that spilling would not shrink waits for that lane where its projection
+// does not fit beside the lane's projected growth: its 1,030 pages, 1,021 of prompt, and the lane's 9 take five Full
+// extents more where the limit leaves four and a half. It prefills only once the lane has ended, and nothing yields.
+// The parent started it at once, and once memory ran out beside it, the lane was suspended in its reply.
+void testAStartSpillingWouldNotShrinkWaitsForALaneOfItsPriority() {
+  BesideAGrowingLane lanes(RequestPriority::Normal);
+  const BesideAGrowingLane::AtPrefill at = lanes.start(1'020, RequestPriority::Normal);
+  const EngineSnapshot snapshot = lanes.both.spill.engine.snapshot();
+  require(!at.beside && snapshot.prioritySuspensions + snapshot.resourceSuspensions == 0,
+          "beside a lane of its priority, a start whose projection did not fit beside the lane's growth prefilled "
+          "beside it, or a lane yielded");
+}
+
+// Above every lane in service, the same start starts at once, as before: beside a Background lane, which does not
+// decode while the Normal start runs, a start of 1,015 pages, whose 1,025 projected memory holds beside the lane's
+// KV but not beside its growth, prefills while the lane is in service and nothing yields; one of 1,020 pages, whose
+// 1,030 take a fifth extent, does too, and the lane yields that extent once the start's KV reaches it. Made to wait
+// as beside a lane of its priority, the start had the lane suspended at once for growth the lane would not make.
+void testAStartAboveEveryLaneStartsAtOnce() {
+  for (const uint32_t pages : {1'015U, 1'020U}) {
+    BesideAGrowingLane lanes(RequestPriority::Background);
+    const BesideAGrowingLane::AtPrefill at = lanes.start(pages, RequestPriority::Normal);
+    const EngineSnapshot snapshot = lanes.both.spill.engine.snapshot();
+    const bool yields = pages == 1'020;
+    require(at.beside && at.suspensions == 0 && snapshot.prioritySuspensions == 0 &&
+                snapshot.resourceSuspensions == (yields ? 1U : 0U) &&
+                lanes.both.spill.model.suspendedIds == (yields ? std::vector<uint64_t>{1} : std::vector<uint64_t>{}),
+            "above a Background lane, a start of " + std::to_string(pages) +
+                " pages did not prefill beside it, or the lane yielded " +
+                std::to_string(snapshot.prioritySuspensions) + " times for its priority and " +
+                std::to_string(snapshot.resourceSuspensions) + " for memory");
+  }
+}
+
+// A start alone is in service and never waits for lanes' growth: one that spilling would not shrink, whose
+// projection, its 701 pages and 4,096 tokens of output, memory does not hold but whose prompt it does, starts at
+// once and completes where its reply stops, at its first decode step.
+void testALoneStartSpillingWouldNotShrinkStartsAtOnce() {
+  ShortOfBoth both(BesideAGrowingLane::kExtentBytes * 7 / 2);
+  Spilling &spill = both.spill;
+  spill.model.spilledReadFloorBytes = 390ULL << 20;
+  spill.model.decodeFinishes = true;
+  spill.engine.submit(Spilling::prompt(1, 1, 700, 4'096));
+  spill.runUntilIdle();
+  require(spill.events.completedCount == 1 && spill.events.failures.empty() &&
+              spill.engine.snapshot().spill.resident == 1,
+          "a lone start whose projection memory did not hold did not start in memory" + failureDetail(spill.events));
+}
+
 // Lane demand counts the hot block floor a prefilling Spill lane waits for, and none once it holds
 // it.
 void testLaneDemandCountsTheHotFloorALaneWaitsFor() {
@@ -4786,6 +4883,10 @@ std::span<const test::TestCase> spillTests() {
       {"testALanesGrowthConvertsNoOtherLane", testALanesGrowthConvertsNoOtherLane},
       {"testAStartWaitingForALaneOfItsPriorityLeavesLowerLanesRunning",
        testAStartWaitingForALaneOfItsPriorityLeavesLowerLanesRunning},
+      {"testAStartSpillingWouldNotShrinkWaitsForALaneOfItsPriority",
+       testAStartSpillingWouldNotShrinkWaitsForALaneOfItsPriority},
+      {"testAStartAboveEveryLaneStartsAtOnce", testAStartAboveEveryLaneStartsAtOnce},
+      {"testALoneStartSpillingWouldNotShrinkStartsAtOnce", testALoneStartSpillingWouldNotShrinkStartsAtOnce},
       {"testLaneDemandCountsTheHotFloorALaneWaitsFor", testLaneDemandCountsTheHotFloorALaneWaitsFor},
       {"testAStartRefusedMemoryCountsNoConversion", testAStartRefusedMemoryCountsNoConversion},
       {"testShortQuotaBoundsWaitsOrRefusesASpillStart", testShortQuotaBoundsWaitsOrRefusesASpillStart},

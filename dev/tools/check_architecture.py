@@ -426,8 +426,12 @@ NOTE_ALLOWANCE: dict[str, int] = {
 # of a served context past its resident one with its KV on the SSD cache, as
 # the engine runs it (EngineMemoryPlan::noteConcurrentRequests); and what the
 # plan holds a lone request beside its images counted in the extents its pool
-# allocates (EngineMemoryPlan::residentTokensBeside).
-ENGINE_LINE_BUDGET = 35_238
+# allocates (EngineMemoryPlan::residentTokensBeside). 35,258 adds 20, with the
+# concurrency review (2026-12-02), for a start in memory on a target that can
+# spill that waits, beside a lane of its priority or above, where its
+# projection does not fit beside the lanes' projected growth, as placement
+# asks of a start it may spill (Engine::admit), comments included.
+ENGINE_LINE_BUDGET = 35_258
 C_LIKE_SUFFIXES = SOURCE_SUFFIXES | {".swift"}
 HASH_COMMENT_SUFFIXES = {"", ".sh", ".bash", ".fish", ".mk", ".yml", ".yaml", ".toml"}
 C_LIKE_COMMENT = re.compile(

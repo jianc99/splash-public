@@ -2544,7 +2544,12 @@ else Resident when what a `Start` claim may take covers its Resident KV, the
 buffers its lane takes that the pool lacks and the lanes' projected growth
 (`Engine::residentRoom`), as the memory plan counts one request
 (`ContextBounds::resident`), not the states its prefill captures, which take
-buffers only where memory has them; else Spill. A Spill start the SSD cache
+buffers only where memory has them; else Spill. Beside a lane of its priority
+or above, a start Resident by either of the first two rules starts only where
+that test holds too, and otherwise waits for the lanes, making none yield
+(`Engine::admit`, `Denial::projection`): started, its growth or theirs ran
+short, and the lane of the lowest rank was suspended. Above every lane it
+starts, and they yield what it lacks; alone it is `InService`. A Spill start the SSD cache
 cannot take (closed, its write budget spent, or its room short of the
 projection) goes on in memory only where its projection fits one request's
 resident context (`Engine::inMemory`). There it starts Resident where the claim its admission makes covers its Resident
