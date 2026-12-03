@@ -53,8 +53,11 @@ a mix's rows between them, must write the same bits, which only an uninstrumente
 the production metallib on the release GPU and toolchain shows
 (`build/engine-tests/qwen4-kernels build/splash.metallib bitwise`, which
 `make test-engine-metal` runs). Shader validation is a separate bounds and
-numerical-closeness gate; it does not establish bitwise equality of
-production code. Before release,
+numerical-closeness gate: a kernel's own load or store outside its MTLBuffer
+fails the test, but one past a view yet inside the view's buffer, and an MPP
+tensor operation's past its binding, go unseen (`METAL_TEST_ENV` in
+`dev/native.mk`). It does not establish bitwise equality of production code.
+Before release,
 compare full-model greedy outputs at the same prompts, cached prefixes and
 batch schedule against the base. Repeat seeded sampled requests within each
 build, and explicitly check base-versus-candidate seeded output when preserving

@@ -221,10 +221,12 @@ bool inside(float got, double exact, double bound) {
 }
 
 // ---------------------------------------------------------------- float projection
-// The input holds exactly the dispatch's rows, so a tile reading past them
-// would fail shader validation. The simdgroup tile reads K in steps of 64
-// inputs, zeros past a row's end: K = 96 and 2080 end in part of a step, and
-// K = 96 leaves six of its eight K parts without one.
+// The input holds exactly the dispatch's rows, so the simdgroup tile's own
+// loads past them would fail shader validation; the neural accelerator's
+// tile reads the input through an MPP tensor, which validation does not
+// check. The simdgroup tile reads K in steps of 64 inputs, zeros past a
+// row's end: K = 96 and 2080 end in part of a step, and K = 96 leaves six of
+// its eight K parts without one.
 int floatProjection(MetalBackend &backend) {
   int failures = 0;
   for (const uint32_t K : {96u, 512u, 2048u, 2080u})
