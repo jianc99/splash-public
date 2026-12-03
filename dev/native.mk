@@ -717,10 +717,26 @@ verify-build-identity: $(TARGET) $(BUILD_ID_HEADER) $(BUILD_ID_STAMP)
 		--header $(BUILD_ID_HEADER) --stamp $(BUILD_ID_STAMP) \
 		$(BUILD_ID_CONSTANT_ARGS) --binary $(TARGET)
 
-# Metal kernel tests run with GPU-side bounds checking so a kernel that writes
-# past host-sized scratch fails here instead of corrupting memory under the
-# real model. (The API debug layer is not enabled: it misestimates the 32-row
-# prefill kernels' threadgroup memory, which Metal itself reports as 32768.)
+# Metal kernel tests run under shader validation, which checks a kernel's own
+# loads and stores against the MTLBuffer each reaches: one outside it reads
+# zero or stores nothing, and its command still completes. The report goes
+# to the system log unless REPORT_TO_STDERR prints it on the test's stderr,
+# and ABORT_ON_FAULT then aborts the test, so a kernel that reads or writes
+# past its buffer fails here instead of reading or overwriting other memory
+# under the real model. A test that holds stderr at the fault
+# (test::capturedStderr) captures the report, which the abort discards: its
+# step fails on the abort alone. Validation knows a buffer's length alone:
+# past a view, an offset into a larger buffer as the runtime cuts its
+# scratch, an access reaches the buffer's next bytes unchecked, so a test
+# that bounds a kernel's output gives it a buffer of its own or checks the
+# bytes after it. Nor does it see an MPP tensor operation's loads and stores
+# past its binding, so a test of a kernel that runs one has to follow each
+# buffer it binds as a tensor with values a load past it would carry into
+# the output and a store past it would overwrite: NaN after a float tensor,
+# as dense-attention does, and codes the test checks for after an int8 one,
+# which holds no NaN. (The API debug layer is not enabled: it misestimates
+# the 32-row prefill kernels' threadgroup memory, which Metal itself reports
+# as 32768.)
 # The Neural Engine's runs (ane-ffn's split, faults and program, and
 # ane-program-faults) go without METAL_TEST_ENV: the Neural Engine's service
 # shares the event an evaluation waits on and signals by the event's Mach
@@ -728,7 +744,8 @@ verify-build-identity: $(TARGET) $(BUILD_ID_HEADER) $(BUILD_ID_STAMP)
 # ane::Program::enqueue refuses it (runtime/ane/Program.mm). So do the
 # bitwise reruns: validation compiles the kernels apart, which can move a
 # value by its last bit, and the bitwise modes refuse to run under it.
-METAL_TEST_ENV := MTL_SHADER_VALIDATION=1
+METAL_TEST_ENV := MTL_SHADER_VALIDATION=1 MTL_SHADER_VALIDATION_REPORT_TO_STDERR=1 \
+	MTL_SHADER_VALIDATION_ABORT_ON_FAULT=1
 test-engine: test-engine-cpu test-engine-metal
 
 # test-engine-cpu runs every suite and fails at its end, naming each that

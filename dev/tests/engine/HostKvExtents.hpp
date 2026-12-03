@@ -26,9 +26,10 @@ namespace splash::test {
 // pages holds only the index plane. Kernels reach a page
 // only through its entries, in a GPU table that names the extents' memory
 // (reachThrough), as kv::PageStorage's tables do. The constructors size each extent exactly, so
-// an access past one fails under shader validation; contiguous() extents
-// lie extentStride() apart in one region, and an access past one runs into
-// its neighbour unchecked.
+// a kernel's own load or store past one fails under shader validation (not
+// an MPP tensor's, as the paged and relative attention tiles read pages);
+// contiguous() extents lie extentStride() apart in one region, and an access
+// past one runs into its neighbour unchecked.
 class HostKvExtents final {
 public:
   struct Extent final {
