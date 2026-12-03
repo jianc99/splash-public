@@ -426,8 +426,11 @@ NOTE_ALLOWANCE: dict[str, int] = {
 # of a served context past its resident one with its KV on the SSD cache, as
 # the engine runs it (EngineMemoryPlan::noteConcurrentRequests); and what the
 # plan holds a lone request beside its images counted in the extents its pool
-# allocates (EngineMemoryPlan::residentTokensBeside).
-ENGINE_LINE_BUDGET = 35_238
+# allocates (EngineMemoryPlan::residentTokensBeside). 35,243 adds 5, with the
+# concurrency review (2026-12-02), for a lane free to run, which keeps no retry
+# time: one already past made a tick that planned nothing ask to be woken at
+# once (Engine::tick).
+ENGINE_LINE_BUDGET = 35_243
 C_LIKE_SUFFIXES = SOURCE_SUFFIXES | {".swift"}
 HASH_COMMENT_SUFFIXES = {"", ".sh", ".bash", ".fish", ".mk", ".yml", ".yaml", ".toml"}
 C_LIKE_COMMENT = re.compile(
