@@ -161,10 +161,8 @@ KvCache::BlockMatch KvCache::insert(uint64_t parentBlock,
       // whole, and the block takes it, once no write reads its own: K/V
       // another command computed can differ in its last bits, and a row's
       // window would read them beside its own command's.
-      if (found.transfer == Transfer::None) {
-        result.previousPage = found.page;
+      if (found.transfer == Transfer::None)
         upgrade(found, physicalPage, window);
-      }
       result.physicalPage = physicalPage;
     }
     return result;
@@ -474,7 +472,6 @@ void KvCache::takeUnit(Block &entry, std::span<const uint32_t> window) {
   }
   entry.window.assign(window.begin(), window.end());
   ++windowUnits_;
-  historyChanged(entry.id, Change::Unit);
   // Whether its copy holds its pages changes with what it holds.
   reindex(entry);
 }
@@ -483,7 +480,6 @@ void KvCache::giveUnitUp(Block &entry) noexcept {
   const std::vector<uint32_t> window = std::move(entry.window);
   entry.window.clear();
   --windowUnits_;
-  historyChanged(entry.id, Change::Unit);
   // Its pages go free unless a lane holds them, which lanes hold together.
   unitsFreed_ += !pool_.pageActive(window.front());
   for (const uint32_t each : window) {
@@ -1121,8 +1117,6 @@ void KvCache::placeOnPage(Block &entry, uint32_t page, std::span<const uint32_t>
   windowUnits_ += window.empty() ? 0 : 1;
   if (entry.page != page)
     historyChanged(entry.id);
-  if (entry.window.empty() != window.empty())
-    historyChanged(entry.id, Change::Unit);
   entry.page = page;
   entry.window.assign(window.begin(), window.end());
   entry.form = kv::PageForm::Full;
