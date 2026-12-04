@@ -1236,9 +1236,9 @@ void testARefittedSplitThatFailsKeepsTheFirst() {
 
 // A first split that does not prepare again after the refitted one lost leaves the GPU alone to this start, its
 // context the start's, and the calibration of the first units remembered, which the next start sets up: the M5 Max's
-// timings choose 6 units and then 7, whose 640-row function takes 6.0 ms (testRefitMovesTheChoice), and the Neural
-// Engine refuses the program of 6 the second time. It ended the start with the GPU alone and nothing remembered, so
-// that every later start calibrated again.
+// timings choose 6 units and then 7, whose 640-row function takes 6.0 ms (testRefitMovesTheChoice), and the program of
+// 6 fails the second time, not as ane::Refused, so no refusal counts. It ended the start with the GPU alone and nothing
+// remembered, so that every later start calibrated again.
 void testAFirstSplitThatDoesNotPrepareAgainIsRemembered() {
   Fake fake;
   fake.time = [] { return refitting(); };
@@ -1258,7 +1258,7 @@ void testAFirstSplitThatDoesNotPrepareAgainIsRemembered() {
   Ran ran = run(fake);
   require(ran.outcome().kind == Kind::Unavailable && !ran.split() && fake.preparedUnits == std::vector{6u, 7u, 6u} &&
               fake.remembered && fake.remembered->aneUnits == 6 && fake.remembered->minimumRows == 553 &&
-              ran.outcome().context == fake.largestSplitContext() &&
+              !fake.remembered->refusals && ran.outcome().context == fake.largestSplitContext() &&
               has(ran.log, "its calibrated share's split was not prepared again: the Neural Engine refused the "
                            "program of 6 units; the next start sets it up as calibrated"),
           "a first split that did not prepare again left nothing remembered: " + ran.log);

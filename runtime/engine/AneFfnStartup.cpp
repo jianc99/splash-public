@@ -135,11 +135,15 @@ std::string splitReason(const AneFfnPrepared &prepared, ops::AneFfn::Shares shar
   return reason.str();
 }
 
-// Why `step` failed on a backend that serves and in a start that goes on, or
-// none, and in `refused` whether the Neural Engine refused it; a cancelled
-// start, an interrupted wait for the ANE or a backend that stopped rethrows.
-std::optional<std::string> failed(const AneFfnModel &model, const std::function<bool()> &cancelled,
-                                  const std::function<void()> &step, bool &refused) {
+struct StepFailure final {
+  std::string reason;
+  bool refused = false;
+};
+// Why `step` failed on a backend that serves and in a start that goes on, and
+// whether the Neural Engine refused it, or none; a cancelled start, an
+// interrupted wait for the ANE or a backend that stopped rethrows.
+std::optional<StepFailure> failed(const AneFfnModel &model, const std::function<bool()> &cancelled,
+                                  const std::function<void()> &step) {
   try {
     step();
     return std::nullopt;
@@ -147,8 +151,7 @@ std::optional<std::string> failed(const AneFfnModel &model, const std::function<
     throw;
   } catch (const std::exception &error) {
     if ((cancelled && cancelled()) || !model.healthy()) throw;
-    refused = dynamic_cast<const ane::Refused *>(&error);
-    return error.what();
+    return StepFailure{error.what(), dynamic_cast<const ane::Refused *>(&error) != nullptr};
   }
 }
 
@@ -244,10 +247,8 @@ AneFfnStart decide(const AneFfnModel &model, const AneFfnSetting &setting, Reque
     const ops::AneFfn::Rows rows{setting.given->minimumRows, twoSteps ? ops::AneFfn::kTwoStepRows : 0};
     const ops::AneFfn::Shares shares{*given, twoSteps ? *given : 0};
     AneFfnPrepared prepared;
-    bool refused = false;
-    if (const std::optional<std::string> reason =
-            failed(model, cancelled, [&] { prepared = model.prepare(shares, rows, false); }, refused))
-      return gpuAlone(Kind::Unavailable, *reason, contextWith(*given), model.plannedBytes(*given));
+    if (const auto error = failed(model, cancelled, [&] { prepared = model.prepare(shares, rows, false); }))
+      return gpuAlone(Kind::Unavailable, error->reason, contextWith(*given), model.plannedBytes(*given));
     AneFfnStart start = planned(*given, Kind::Split,
                                 splitReason(prepared, shares, rows, model.units, true, "",
                                             "set up in " + secondsSince(started)));
@@ -341,8 +342,7 @@ AneFfnFinished finishAneFfn(const AneFfnModel &model, const AneFfnStart &start, 
                                      how + " in " + secondsSince(started));
     return finished(Kind::Split, std::move(reason), std::move(prepared.split));
   };
-  bool refusal = false;
-  const auto failure = [&](const std::function<void()> &step) { return failed(model, cancelled, step, refusal); };
+  const auto failure = [&](const std::function<void()> &step) { return failed(model, cancelled, step); };
   try {
     // The mixer: the rest of the prefill's layer of a full chunk on the GPU
     // alone, beside its FFN layer `gpuAlone`.
@@ -360,10 +360,10 @@ AneFfnFinished finishAneFfn(const AneFfnModel &model, const AneFfnStart &start, 
         // failure keeps the calibration, and a split that serves keeps it with
         // no refusal: they count in a row.
         AneFfnPrepared prepared;
-        if (const auto reason =
+        if (const auto error =
                 failure([&] { prepared = model.prepare(sharesOf(*calibration), rowsOf(*calibration), false); }))
-          return finished(Kind::Unavailable, "its remembered share's split was not prepared: " + *reason + "; " +
-                                                 keep(refusal ? ane_ffn::refused(calibration) : *calibration));
+          return finished(Kind::Unavailable, "its remembered share's split was not prepared: " + error->reason + "; " +
+                                                 keep(error->refused ? ane_ffn::refused(calibration) : *calibration));
         if (Calibration served = *calibration; std::exchange(served.refusals, 0)) model.remember(maxAneUnits, served);
         take(prepared, *calibration);
         return serve(std::move(prepared), *calibration, "", "set up as calibrated before, " + mixers);
@@ -416,8 +416,8 @@ AneFfnFinished finishAneFfn(const AneFfnModel &model, const AneFfnStart &start, 
     // refit whose split cannot be timed or prepared, on a backend that serves
     // and in a start that goes on, says nothing against them.
     const auto refitting = [&](const char *failed, const auto &step) {
-      if (const std::optional<std::string> reason = failure(step))
-        logLine("The Neural Engine FFN split's refitted share was not ", failed, " (", *reason,
+      if (const auto error = failure(step))
+        logLine("The Neural Engine FFN split's refitted share was not ", failed, " (", error->reason,
                 "); its first share serves.");
     };
     std::optional<uint32_t> refitted;
@@ -428,7 +428,7 @@ AneFfnFinished finishAneFfn(const AneFfnModel &model, const AneFfnStart &start, 
       });
     AneFfnPrepared prepared = timedSplit(units);
     uint32_t chosen = units;
-    std::optional<std::string> unprepared;
+    std::optional<StepFailure> unprepared;
     if (refitted && *refitted != units) {
       const ane_ffn::ChunkTimings firstChunks = std::move(prepared.chunks);
       prepared.split.reset();
@@ -461,8 +461,9 @@ AneFfnFinished finishAneFfn(const AneFfnModel &model, const AneFfnStart &start, 
     Calibration made{chosen, least.value_or(0), chunks.gpu, calibration ? calibration->refusals : 0,
                      two.value_or(0), mixerBeside(chunks.gpu[1].milliseconds)};
     if (unprepared)
-      return finished(Kind::Unavailable, "its calibrated share's split was not prepared again: " + *unprepared + "; " +
-                                             keep(refusal ? ane_ffn::refused(calibration, made) : made));
+      return finished(Kind::Unavailable, "its calibrated share's split was not prepared again: " +
+                                             unprepared->reason + "; " +
+                                             keep(unprepared->refused ? ane_ffn::refused(calibration, made) : made));
     take(prepared, made);
     const std::string pipelinedTimed =
         two ? "; two steps " + fixed(pipelined(static_cast<double>(*two) / model.units)) + " ms per " +
