@@ -75,20 +75,13 @@ using splash::metal::MetalBackend;
 using splash::metal::MetalBuffer;
 using splash::test::SyntheticAccounting;
 using splash::test::SyntheticTensor;
+using splash::test::fail;
 using splash::test::rejects;
+using splash::test::require;
 using splash::test::sharedBuffer;
 using splash::test::writeSyntheticModel;
 
 constexpr std::string_view kGgufImageMagic = "MDGG0001";
-
-[[noreturn]] void fail(const std::string &message) {
-    std::cerr << "FAIL: " << message << '\n';
-    std::exit(1);
-}
-
-void require(bool condition, const std::string &message) {
-    if (!condition) fail(message);
-}
 
 // Writes a weight file of the given magic, layer and type whose sections have
 // the given sizes, and returns its size.
@@ -1791,7 +1784,7 @@ int main(int argc, const char *argv[]) {
         }
         std::cout << "PASS model-loading\n";
     } catch (const std::exception &error) {
-        std::cerr << "FAIL: unexpected exception: " << error.what() << '\n';
+        std::cerr << "FAIL: " << error.what() << '\n';
         return 1;
     }
     return 0;
