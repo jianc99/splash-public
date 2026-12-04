@@ -84,6 +84,7 @@ static_assert(SlotFile::slotBytesFor(1) == kHostPageBytes &&
               SlotFile::slotBytesFor(kHostPageBytes) == kHostPageBytes &&
               SlotFile::slotBytesFor(kHostPageBytes + 1) == 2 * kHostPageBytes);
 
+using splash::test::TemporaryDirectory;
 using splash::test::capturedStderr;
 using splash::test::dataBytes;
 using splash::test::rejects;
@@ -329,27 +330,15 @@ static void testPunchedSlotIsReusable() {
 // A directory of the temporary directory, removed with everything in it.
 class Directory final {
 public:
-  Directory() {
-    std::string name = (std::filesystem::temp_directory_path() / "splash-slots-XXXXXX").string();
-    require(::mkdtemp(name.data()) != nullptr, "temporary directory could not be made");
-    path_ = name;
-  }
-  ~Directory() {
-    std::error_code ignored;
-    std::filesystem::remove_all(path_, ignored);
-  }
-  Directory(const Directory &) = delete;
-  Directory &operator=(const Directory &) = delete;
-
-  [[nodiscard]] std::filesystem::path slots() const { return path_ / "slots"; }
-  [[nodiscard]] std::filesystem::path records() const { return path_ / "records"; }
+  [[nodiscard]] std::filesystem::path slots() const { return directory_.path() / "slots"; }
+  [[nodiscard]] std::filesystem::path records() const { return directory_.path() / "records"; }
   [[nodiscard]] SlotFile::Persistence persistence(std::string_view tag = "cache") const {
     const auto bytes = std::as_bytes(std::span(tag));
     return {slots(), records(), {bytes.begin(), bytes.end()}, sizeof(uint64_t)};
   }
 
 private:
-  std::filesystem::path path_;
+  TemporaryDirectory directory_{"splash-slots"};
 };
 
 static std::vector<std::byte> labelOf(uint64_t value) {

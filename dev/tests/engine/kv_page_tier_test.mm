@@ -4,6 +4,7 @@
 #include "tests/engine/TestBuffers.hpp"
 #include "tests/engine/TestChecks.hpp"
 #include "tests/engine/TestDrafts.hpp"
+#include "tests/engine/TestFiles.hpp"
 #include "tests/engine/TestPageEntries.hpp"
 
 #include "engine/MemoryGovernor.hpp"
@@ -11,7 +12,6 @@
 #include "model/KvCopyRead.hpp"
 
 #include <sys/resource.h>
-#include <unistd.h>
 
 #include <algorithm>
 #include <chrono>
@@ -659,9 +659,8 @@ void persistentRoundTrip(metal::MetalBackend &backend, engine::MemoryGovernor &g
   const kv::SlotFormat format(layout);
   const uint64_t slotBytes = SlotFile::slotBytesFor(format.payloadBytes());
   const SlotFile::Options options{.segments = format.segments()};
-  std::string name = (std::filesystem::temp_directory_path() / "splash-kv-tier-XXXXXX").string();
-  require(::mkdtemp(name.data()) != nullptr, "temporary directory could not be made");
-  const std::filesystem::path directory = name;
+  const test::TemporaryDirectory temporary("splash-kv-tier");
+  const std::filesystem::path &directory = temporary.path();
   const SlotFile::Persistence persistence{directory / "kv.slots", directory / "kv.records", {}, 8};
   const auto budget = std::make_shared<DiskBudget>(4 * slotBytes);
   std::vector<std::byte> first, second;
@@ -717,8 +716,6 @@ void persistentRoundTrip(metal::MetalBackend &backend, engine::MemoryGovernor &g
                 !model::readKvCopy(*tier.copy(changed), broken).has_value(),
             "a record of an adopted slot was read against another's checksum");
   }
-  std::error_code ignored;
-  std::filesystem::remove_all(directory, ignored);
 }
 
 // A persistent cache's namespace names its slot format, so dense, spillable and windowed builds never

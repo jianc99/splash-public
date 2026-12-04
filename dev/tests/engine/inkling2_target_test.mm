@@ -52,6 +52,7 @@
 
 #include "Inkling2Fixtures.hpp"
 #include "TestCheckpoint.hpp"
+#include "TestFiles.hpp"
 #include "engine/MemoryGovernor.hpp"
 #include "engine/Types.hpp"
 #include "metal/MetalBackend.hpp"
@@ -66,7 +67,6 @@
 #include "ops/PageStorage.hpp"
 
 #import <Foundation/Foundation.h>
-#include <unistd.h>
 
 #include <algorithm>
 #include <array>
@@ -166,7 +166,6 @@ Fixture writeFixture(const std::filesystem::path &root) {
 // family's drafts read them) through that norm.
 std::filesystem::path writePassThroughRoot(const Fixture &fixture, const std::filesystem::path &root,
                                            std::span<const uint16_t> finalNorm) {
-  std::filesystem::remove_all(root);
   std::filesystem::create_directories(root / "target");
   std::filesystem::copy_file(fixture.root / "target" / "inkling2-fixture.gguf",
                              root / "target" / "inkling2-fixture.gguf");
@@ -671,8 +670,7 @@ double klDivergence(std::span<const float> reference, std::span<const float> eng
 // (`streamed`). A run that captures other ids loads its own (capturing).
 struct Loaded final {
   Loaded(const char *metallib, const std::filesystem::path &fixtureDirectory)
-      : root(std::filesystem::temp_directory_path() / ("inkling2-target-test-" + std::to_string(getpid()))),
-        fixture(written(root)),
+      : root(temporary.path()), fixture(writeFixture(root)),
         expected(readExpected(fixtureDirectory, fixture.layout)), ids(prompt(fixture.layout.tokens())),
         backend(metallib), model(capturing(1)),
         streamed(model::loadModel(
@@ -683,18 +681,13 @@ struct Loaded final {
              .readers = std::make_shared<model::SsdReaders>(model::kSsdReaders)})) {
     require(streamed.expertStore() != nullptr, "the fixture's routed experts did not stream");
   }
-  ~Loaded() { std::filesystem::remove_all(root); }
-
-  static Fixture written(const std::filesystem::path &root) {
-    std::filesystem::remove_all(root);
-    return writeFixture(root);
-  }
 
   // The fixture whose draft reads the kCaptured ids from `first` on.
   [[nodiscard]] model::LoadedModel capturing(uint32_t first) {
     return model::loadModel(backend, root, fixture.descriptor(captureIds(first)));
   }
 
+  test::TemporaryDirectory temporary{"inkling2-target-test"};
   std::filesystem::path root;
   Fixture fixture;
   Expected expected;
@@ -786,13 +779,13 @@ int runDraftRows(Loaded &loaded) {
   std::ranges::sort(order, [&](uint32_t a, uint32_t b) { return logits[a] > logits[b]; });
   require(logits[tokens] > logits[order[0]], "the first padding row does not lead the pass-through draft's logits");
   // Splash's lattice after a prompt of 100 of the fixture's ids.
-  const std::filesystem::path root = loaded.root.string() + "-pass-through";
+  const test::TemporaryDirectory temporary("inkling2-target-test-pass-through");
+  const std::filesystem::path &root = temporary.path();
   writePassThroughRoot(loaded.fixture, root, finalNorm);
   model::LoadedModel model = model::loadModel(loaded.backend, root, loaded.fixture.descriptor(captureIds(1)));
   Harness harness(loaded.backend, model);
   const model::RuntimeInstrumentation::DraftLattice lattice =
       harness.latticeAfter(std::span(loaded.ids).first(100));
-  std::filesystem::remove_all(root);
   const uint32_t positions = SPLASH_DRAFT_PROPOSAL_TOKENS;
   require(lattice.candidates.size() == positions * candidates && lattice.first.size() == candidates,
           "the draft's lattice is not a cycle's");
@@ -861,7 +854,8 @@ int runDraftRows(Loaded &loaded) {
 int runCycleRows(Loaded &loaded) {
   const model::Inkling2LoopLayout &layout = loaded.fixture.layout;
   constexpr uint32_t kCycles = 6;
-  const std::filesystem::path root = loaded.root.string() + "-cycle-rows";
+  const test::TemporaryDirectory temporary("inkling2-target-test-cycle-rows");
+  const std::filesystem::path &root = temporary.path();
   writePassThroughRoot(loaded.fixture, root, std::vector<uint16_t>(layout.hiddenSize, *model::exactBfloat16(1.0F)));
   model::LoadedModel model = model::loadModel(loaded.backend, root, loaded.fixture.descriptor(captureIds(1)));
   Harness harness(loaded.backend, model);
@@ -943,7 +937,6 @@ int runCycleRows(Loaded &loaded) {
                   }().c_str());
       failures += !within;
     }
-  std::filesystem::remove_all(root);
   return failures;
 }
 

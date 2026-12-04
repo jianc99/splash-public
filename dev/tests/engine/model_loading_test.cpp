@@ -3,6 +3,7 @@
 #include "TestBuffers.hpp"
 #include "TestChecks.hpp"
 #include "TestCheckpoint.hpp"
+#include "TestFiles.hpp"
 #include "model/Flint.hpp"
 #include "model/Qwen4Exp.hpp"
 #include "model/SparseRowStore.hpp"
@@ -26,7 +27,6 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
-#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -36,7 +36,6 @@
 #include <limits>
 #include <span>
 #include <string>
-#include <system_error>
 #include <thread>
 #include <tuple>
 #include <utility>
@@ -75,7 +74,7 @@ using splash::metal::MetalBackend;
 using splash::metal::MetalBuffer;
 using splash::test::SyntheticAccounting;
 using splash::test::SyntheticTensor;
-using splash::test::fail;
+using splash::test::TemporaryDirectory;
 using splash::test::rejects;
 using splash::test::require;
 using splash::test::sharedBuffer;
@@ -135,30 +134,6 @@ uint64_t declaredBytes(std::span<const WeightFileRecord> records) {
         result += record.declaredBytes;
     return result;
 }
-
-class TempDirectory final {
-public:
-    TempDirectory() {
-        std::string pattern =
-            (std::filesystem::temp_directory_path() /
-             "splash-model-loading.XXXXXX").string();
-        char *created = mkdtemp(pattern.data());
-        if (!created) fail("unable to create temporary directory");
-        path_ = created;
-    }
-
-    ~TempDirectory() {
-        std::error_code ignored;
-        std::filesystem::remove_all(path_, ignored);
-    }
-
-    [[nodiscard]] const std::filesystem::path &path() const noexcept {
-        return path_;
-    }
-
-private:
-    std::filesystem::path path_;
-};
 
 // A weight file loaded into an image: its sections are aligned views the GPU
 // reads and its memory is tracked; once released, a command that binds it
@@ -1761,7 +1736,7 @@ int main(int argc, const char *argv[]) {
     try {
         testStartupCapabilities();
         MetalBackend backend(argv[1]);
-        TempDirectory temporary;
+        const TemporaryDirectory temporary("splash-model-loading");
         testWeightImages(backend, temporary.path());
         testReservedImages(backend, temporary.path());
         testRestoreAdmission(backend, temporary.path());

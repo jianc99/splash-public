@@ -7,8 +7,7 @@
 #include "model/QwenState.hpp"
 #include "tests/engine/StateCodecReference.hpp"
 #include "tests/engine/TestChecks.hpp"
-
-#include <unistd.h>
+#include "tests/engine/TestFiles.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -649,9 +648,8 @@ void testPersistentStateComesBack(metal::MetalBackend &backend) {
   MemoryGovernor governor(backend, backend.capabilities().recommendedMaxWorkingSetBytes, 1, 1,
                           queryHostMemory, 0);
   const test::ClaimScope start(governor, ClaimClass::Floor);
-  std::string name = (std::filesystem::temp_directory_path() / "splash-states-XXXXXX").string();
-  require(::mkdtemp(name.data()) != nullptr, "temporary directory could not be made");
-  const std::filesystem::path directory = name;
+  const test::TemporaryDirectory temporary("splash-states");
+  const std::filesystem::path &directory = temporary.path();
   const model::SlotFile::Persistence persistence{directory / "state.slots",
                                                  directory / "state.records", {}, 8};
   const auto budget = std::make_shared<model::DiskBudget>(2 * kStateSlotBytes);
@@ -707,8 +705,6 @@ void testPersistentStateComesBack(metal::MetalBackend &backend) {
   require(read && !finishWhenReady(*read), "a state whose slot changed was restored");
   read.reset();
   storage.releaseLane(0, 6);
-  std::error_code ignored;
-  std::filesystem::remove_all(directory, ignored);
 }
 
 // A persistent tier's copy of a state that stays in RAM is written from the
