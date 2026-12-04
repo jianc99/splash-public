@@ -429,8 +429,11 @@ NOTE_ALLOWANCE: dict[str, int] = {
 # allocates (EngineMemoryPlan::residentTokensBeside). 35,243 adds 5, with the
 # concurrency review (2026-12-02), for a lane free to run, which keeps no retry
 # time: one already past made a tick that planned nothing ask to be woken at
-# once (Engine::tick).
-ENGINE_LINE_BUDGET = 35_243
+# once (Engine::tick). 35,264 adds 21, raised by the owner on 2026-12-03 with
+# Splash 1.7.6, for the hot block cache's automatic target, which grows into
+# the readers' memory the history staging already sets aside (planParts'
+# growHotTarget).
+ENGINE_LINE_BUDGET = 35_264
 C_LIKE_SUFFIXES = SOURCE_SUFFIXES | {".swift"}
 HASH_COMMENT_SUFFIXES = {"", ".sh", ".bash", ".fish", ".mk", ".yml", ".yaml", ".toml"}
 C_LIKE_COMMENT = re.compile(
