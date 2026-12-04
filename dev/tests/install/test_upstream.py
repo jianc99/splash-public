@@ -50,11 +50,11 @@ from dev.tests.installer_fixtures import (
 from install import assembly, families, hub, models, paths, upstream
 
 # The engine's refusal of a model of no family Splash serves, naming what
-# tells it apart.
-UNSUPPORTED = (
-    "no supported model has this architecture [(]{}[)]; "
-    "supported: Qwen3.8-27B, Qwen3.6-35B-A3B, Qwen3.5-122B-A10B [(]Ornith-1.5-122B[)], Qwen3.8-Flash-Next"
-)
+# tells it apart, up to the families it lists after "supported: ". Those
+# are the engine's (ModelDescriptor.mm's unsupportedModel, which
+# model_configuration_test checks), and test_suggested_models finds among
+# them each model the README lists.
+UNSUPPORTED = "no supported model has this architecture [(]{}[)]; supported: "
 
 
 def gguf_variants(root):
@@ -1593,8 +1593,7 @@ class UpstreamTest(unittest.TestCase):
         self.assertIn(
             f"Warning: keeping the installed {MODEL}@{'a' * 12}; cannot install "
             f"{MODEL}@{'b' * 40}: no supported model has this architecture (text "
-            "config head_dim: safetensors 128, Qwen3.8-27B 256); supported: Qwen3.8-27B, "
-            "Qwen3.6-35B-A3B, Qwen3.5-122B-A10B (Ornith-1.5-122B), Qwen3.8-Flash-Next",
+            "config head_dim: safetensors 128, Qwen3.8-27B 256); supported: ",
             warnings,
         )
         self.assertEqual(chosen.link.resolve(), installed)
