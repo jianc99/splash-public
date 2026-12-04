@@ -20,6 +20,7 @@ from dev.tests.server_fixtures import (
     console_written,
     response_events,
     responses_body,
+    wait_until,
 )
 from server import protocol as wire
 from server import server as api
@@ -530,10 +531,11 @@ class RequestFailureTests(HarnessTestCase):
         blocking.release.set()
         self.assertEqual(status, 504)
         console.assert_not_called()
-        deadline = time.monotonic() + 5
-        while not records or records[-1]["outcome"] == "started":
-            self.assertLess(time.monotonic(), deadline)
-            time.sleep(0.01)
+        wait_until(
+            lambda: records and records[-1]["outcome"] != "started",
+            "the request's record did not end",
+            timeout=5,
+        )
         self.assertEqual(
             (
                 records[-1]["outcome"],
