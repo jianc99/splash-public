@@ -8,8 +8,11 @@
 
 namespace splash::test {
 
+// Throws message to the test's runner or main, which reports it.
+[[noreturn]] inline void fail(std::string_view message) { throw std::runtime_error(std::string(message)); }
+
 inline void require(bool value, std::string_view message) {
-  if (!value) throw std::runtime_error(std::string(message));
+  if (!value) fail(message);
 }
 
 // How many times slower this build runs than the tests' own (-O2, no

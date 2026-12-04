@@ -14,6 +14,7 @@
 #include "LinearNumerics.hpp"
 #include "NormReference.hpp"
 #include "StateCodecReference.hpp"
+#include "TestChecks.hpp"
 #include "TestFamilies.hpp"
 
 #import <Foundation/Foundation.h>
@@ -21,7 +22,6 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
-#include <cstdlib>
 #include <cstring>
 #include <iostream>
 #include <string>
@@ -41,6 +41,7 @@ using splash::ops::GdnPrefillCapture;
 using splash::ops::GdnShape;
 using splash::ops::GdnStateFormat;
 using splash::ops::NormWeights;
+using splash::test::require;
 
 constexpr uint32_t kHeadDim = 128;
 // The convolution's taps; a state carries the inputs of all but the current
@@ -48,16 +49,6 @@ constexpr uint32_t kHeadDim = 128;
 constexpr uint32_t kTaps = SPLASH_GDN_CONVOLUTION_TAPS, kCarried = kTaps - 1;
 constexpr double kQueryScale = 0.0078125;
 constexpr double kKeyScale = 0.08838834765;
-
-[[noreturn]] void fail(const std::string &message) {
-  std::cerr << "FAIL: " << message << '\n';
-  std::exit(1);
-}
-
-void require(bool condition, const std::string &message) {
-  if (!condition)
-    fail(message);
-}
 
 class Random final {
 public:
@@ -851,7 +842,7 @@ int main(int argc, const char *argv[]) {
     try {
       run(argv[1]);
     } catch (const std::exception &error) {
-      std::cerr << "FAIL: unexpected exception: " << error.what() << '\n';
+      std::cerr << "FAIL: " << error.what() << '\n';
       return 1;
     }
   }

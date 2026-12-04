@@ -70,6 +70,7 @@
 #include "GgufFormatReference.hpp"
 #include "MoeExtents.hpp"
 #include "MoeFixture.hpp"
+#include "TestChecks.hpp"
 #include "metal/abi/Gguf.h"
 #include "metal/abi/MoE.h"
 #include "ops/LaneRows.hpp"
@@ -124,6 +125,8 @@ using splash::ops::LinearScratchSize;
 using splash::ops::Linear;
 using splash::ops::PreparedInput;
 using splash::ops::Projection;
+using splash::test::fail;
+using splash::test::require;
 using namespace gguf_reference;
 using namespace moe_fixture;
 
@@ -183,15 +186,6 @@ constexpr uint32_t kMultiChunkSlots = kExperts / 6 + 1;
 static_assert(kMultiChunkFloorSlots != kMultiChunkSlots && (kExperts - kMultiChunkFloorSlots) % kMultiChunkSlots &&
                   (kExperts - kMultiChunkFloorSlots) / kMultiChunkSlots >= 2,
               "the floor differs from an elastic chunk, and the elastic chunks end in a partial one");
-
-[[noreturn]] void fail(const std::string &message) {
-  std::cerr << "FAIL: " << message << '\n';
-  std::exit(1);
-}
-
-void require(bool condition, const std::string &message) {
-  if (!condition) fail(message);
-}
 
 double silu(double value) { return value / (1.0 + std::exp(-value)); }
 // Where silu has its minimum (silu' = 0).
@@ -2069,7 +2063,7 @@ int main(int argc, const char *argv[]) {
       }
       std::cout << "gguf_moe_test: PASS\n";
     } catch (const std::exception &error) {
-      std::cerr << "FAIL: unexpected exception: " << error.what() << '\n';
+      std::cerr << "FAIL: " << error.what() << '\n';
       return 1;
     }
   }

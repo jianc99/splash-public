@@ -73,10 +73,7 @@ namespace {
 // --cached-states exact: cached states keep the running format, not codes.
 bool exactCachedStates = false;
 
-[[noreturn]] void fail(const std::string &message) {
-  throw std::runtime_error(message);
-}
-
+using splash::test::fail;
 using splash::test::rejects;
 using splash::test::require;
 
