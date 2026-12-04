@@ -4,6 +4,7 @@
 #include "TestFiles.hpp"
 #include "TestKvPool.hpp"
 #include "TestKvTier.hpp"
+#include "TestRegistry.hpp"
 #include "TestWriteBudget.hpp"
 #include "engine/Cache.hpp"
 #include "engine/DiskLabels.hpp"
@@ -19,7 +20,6 @@
 #include <filesystem>
 #include <functional>
 #include <limits>
-#include <iostream>
 #include <map>
 #include <memory>
 #include <numeric>
@@ -2740,70 +2740,70 @@ void testAPrefixWithoutOwnCopiesHoldsBackNoSpill() {
   cache.endRequest(3);
 }
 
+constexpr test::TestCase kTests[] = {
+    {"testCopiesAreLabelled", testCopiesAreLabelled},
+    {"testWindowedCopiesAreTwoParts", testWindowedCopiesAreTwoParts},
+    {"testAFullQuotaGivesUpBothPartsOfACopy", testAFullQuotaGivesUpBothPartsOfACopy},
+    {"testASpentBudgetWritesNoPartOfACopy", testASpentBudgetWritesNoPartOfACopy},
+    {"testAFailedWriteGivesUpBothParts", testAFailedWriteGivesUpBothParts},
+    {"testAWindowPartAddedLaterJoinsItsCopy", testAWindowPartAddedLaterJoinsItsCopy},
+    {"testWindowedPointsComeBackWhole", testWindowedPointsComeBackWhole},
+    {"testACrashWhileAPointIsCopiedLeavesAPointWhole", testACrashWhileAPointIsCopiedLeavesAPointWhole},
+    {"testRecomputedBlocksGetCopiesOfTheirPages", testRecomputedBlocksGetCopiesOfTheirPages},
+    {"testRestorePointsComeBack", testRestorePointsComeBack},
+    {"testSaltedPointsComeBackUnderTheirSalt", testSaltedPointsComeBackUnderTheirSalt},
+    {"testBrokenChainsStayBehind", testBrokenChainsStayBehind},
+    {"testOldestPointGoes", testOldestPointGoes},
+    {"testAPointAQueuedRequestRestoresStays", testAPointAQueuedRequestRestoresStays},
+    {"testAFullQuotaRefusesANewPointRatherThanRotate", testAFullQuotaRefusesANewPointRatherThanRotate},
+    {"testPointKeepsItsChainWhileItsStateIsWritten", testPointKeepsItsChainWhileItsStateIsWritten},
+    {"testAdoptionTrimsToTheLimit", testAdoptionTrimsToTheLimit},
+    {"testLowerLimitKeepsCopiesInUse", testLowerLimitKeepsCopiesInUse},
+    {"testCleanStopRecordsRecency", testCleanStopRecordsRecency},
+    {"testReusedCheckpointsComeBackOrdinary", testReusedCheckpointsComeBackOrdinary},
+    {"testPointWithoutRoomIsRefused", testPointWithoutRoomIsRefused},
+    {"testPointLargerThanTheQuotaIsRefused", testPointLargerThanTheQuotaIsRefused},
+    {"testPersistingStateStaysInRam", testPersistingStateStaysInRam},
+    {"testDurablePointsStayInRam", testDurablePointsStayInRam},
+    {"testOnlyTheNewestPointsAreKept", testOnlyTheNewestPointsAreKept},
+    {"testWritesAreCountedByClass", testWritesAreCountedByClass},
+    {"testASpentBudgetKeepsTheNewestStates", testASpentBudgetKeepsTheNewestStates},
+    {"testRestoresGoFirst", testRestoresGoFirst},
+    {"testCopiesWaitForWritesNeededNow", testCopiesWaitForWritesNeededNow},
+    {"testTemporaryCopiesTakeOnlyFreeRoom", testTemporaryCopiesTakeOnlyFreeRoom},
+    {"testPointsFallDueByProgress", testPointsFallDueByProgress},
+    {"testACrashLosesAtMostAStride", testACrashLosesAtMostAStride},
+    {"testAFullQuotaKeepsTheOtherConversationsPrefix", testAFullQuotaKeepsTheOtherConversationsPrefix},
+    {"testTurnsThroughAFullQuotaWriteEachPageOnce", [] { testTurnsThroughAFullQuotaWriteEachPageOnce(); }},
+    {"testTurnsThroughAFullQuotaWriteEachPageOnce(windowed)",
+     [] { testTurnsThroughAFullQuotaWriteEachPageOnce(CacheWindowPolicy{2, 1}); }},
+    {"testAFullQuotaDoesNotRotate", [] { testAFullQuotaDoesNotRotate(); }},
+    {"testAFullQuotaDoesNotRotate(windowed)", [] { testAFullQuotaDoesNotRotate(CacheWindowPolicy{2, 1}); }},
+    {"testARestoreRefreshesItsChainWithinATick", testARestoreRefreshesItsChainWithinATick},
+    {"testAPointGivenUpAfterItWasDurableIsNoBase", testAPointGivenUpAfterItWasDurableIsNoBase},
+    {"testAPointWhoseChainLostACopyIsNoBase", testAPointWhoseChainLostACopyIsNoBase},
+    {"testACopyGivenUpOnAnotherChainLeavesAPointsBase", testACopyGivenUpOnAnotherChainLeavesAPointsBase},
+    {"testAPointNotDueFallsDueOnceItsBaseIsGivenUp", testAPointNotDueFallsDueOnceItsBaseIsGivenUp},
+    {"testAWindowedCrashLosesAtMostAStride", testAWindowedCrashLosesAtMostAStride},
+    {"testAStateWhoseChainIsNotOnTheSsdIsNoBase", testAStateWhoseChainIsNotOnTheSsdIsNoBase},
+    {"testPointsThatWaitedAreCopiedAStrideApart", testPointsThatWaitedAreCopiedAStrideApart},
+    {"testWritesKeepToTheWriteBudget", testWritesKeepToTheWriteBudget},
+    {"testPointsWaitForTheTier", testPointsWaitForTheTier},
+    {"testRefusedDemotionTakesTheLeafBesideCopiesAhead", testRefusedDemotionTakesTheLeafBesideCopiesAhead},
+    {"testCopiesAheadOfSpilledPagesArePending", testCopiesAheadOfSpilledPagesArePending},
+    {"testTemporaryPointsWaitForTheirRequests", testTemporaryPointsWaitForTheirRequests},
+    {"testCopiesFollowDemandNotAWindow", testCopiesFollowDemandNotAWindow},
+    {"testCopyDemandCountsOnlyWhatGoesAtOnce", testCopyDemandCountsOnlyWhatGoesAtOnce},
+    {"testWriteThroughCopiesAreRestorePoints", testWriteThroughCopiesAreRestorePoints},
+    {"testCleanStopGivesUpCopiesPastAPoint", testCleanStopGivesUpCopiesPastAPoint},
+    {"testRecomputedChainsStayWhole", testRecomputedChainsStayWhole},
+    {"testCommittedPagesTakeTheSpilledChainOfAStateInRam", testCommittedPagesTakeTheSpilledChainOfAStateInRam},
+    {"testAPrefixWithoutOwnCopiesHoldsBackNoSpill", testAPrefixWithoutOwnCopiesHoldsBackNoSpill},
+};
+
 } // namespace
 
-int main() {
-  try {
-    testCopiesAreLabelled();
-    testWindowedCopiesAreTwoParts();
-    testAFullQuotaGivesUpBothPartsOfACopy();
-    testASpentBudgetWritesNoPartOfACopy();
-    testAFailedWriteGivesUpBothParts();
-    testAWindowPartAddedLaterJoinsItsCopy();
-    testWindowedPointsComeBackWhole();
-    testACrashWhileAPointIsCopiedLeavesAPointWhole();
-    testRecomputedBlocksGetCopiesOfTheirPages();
-    testRestorePointsComeBack();
-    testSaltedPointsComeBackUnderTheirSalt();
-    testBrokenChainsStayBehind();
-    testOldestPointGoes();
-    testAPointAQueuedRequestRestoresStays();
-    testAFullQuotaRefusesANewPointRatherThanRotate();
-    testPointKeepsItsChainWhileItsStateIsWritten();
-    testAdoptionTrimsToTheLimit();
-    testLowerLimitKeepsCopiesInUse();
-    testCleanStopRecordsRecency();
-    testReusedCheckpointsComeBackOrdinary();
-    testPointWithoutRoomIsRefused();
-    testPointLargerThanTheQuotaIsRefused();
-    testPersistingStateStaysInRam();
-    testDurablePointsStayInRam();
-    testOnlyTheNewestPointsAreKept();
-    testWritesAreCountedByClass();
-    testASpentBudgetKeepsTheNewestStates();
-    testRestoresGoFirst();
-    testCopiesWaitForWritesNeededNow();
-    testTemporaryCopiesTakeOnlyFreeRoom();
-    testPointsFallDueByProgress();
-    testACrashLosesAtMostAStride();
-    testAFullQuotaKeepsTheOtherConversationsPrefix();
-    testTurnsThroughAFullQuotaWriteEachPageOnce();
-    testTurnsThroughAFullQuotaWriteEachPageOnce(CacheWindowPolicy{2, 1});
-    testAFullQuotaDoesNotRotate();
-    testAFullQuotaDoesNotRotate(CacheWindowPolicy{2, 1});
-    testARestoreRefreshesItsChainWithinATick();
-    testAPointGivenUpAfterItWasDurableIsNoBase();
-    testAPointWhoseChainLostACopyIsNoBase();
-    testACopyGivenUpOnAnotherChainLeavesAPointsBase();
-    testAPointNotDueFallsDueOnceItsBaseIsGivenUp();
-    testAWindowedCrashLosesAtMostAStride();
-    testAStateWhoseChainIsNotOnTheSsdIsNoBase();
-    testPointsThatWaitedAreCopiedAStrideApart();
-    testWritesKeepToTheWriteBudget();
-    testPointsWaitForTheTier();
-    testRefusedDemotionTakesTheLeafBesideCopiesAhead();
-    testCopiesAheadOfSpilledPagesArePending();
-    testTemporaryPointsWaitForTheirRequests();
-    testCopiesFollowDemandNotAWindow();
-    testCopyDemandCountsOnlyWhatGoesAtOnce();
-    testWriteThroughCopiesAreRestorePoints();
-    testCleanStopGivesUpCopiesPastAPoint();
-    testRecomputedChainsStayWhole();
-    testCommittedPagesTakeTheSpilledChainOfAStateInRam();
-    testAPrefixWithoutOwnCopiesHoldsBackNoSpill();
-    std::cout << "Persistent cache tests passed\n";
-  } catch (const std::exception &error) {
-    std::cerr << error.what() << '\n';
-    return 1;
-  }
+int main(int argc, char **argv) {
+  const test::TestGroup groups[] = {{"persistent", kTests}};
+  return test::runTests("persistent-cache", groups, argc, argv);
 }
