@@ -76,6 +76,23 @@ def mlx_target(root, family, *, changes=None):
     return root
 
 
+def vision_target(root):
+    """An MLX target whose checkpoint holds its vision tower, as the app
+    serves it."""
+    shards = {
+        "vision_tower.blocks.0.attn.qkv.weight": "model-00001-of-00002.safetensors",
+        "language_model.lm_head.weight": "model-00002-of-00002.safetensors",
+    }
+    mlx_target(root, DENSE)
+    (root / "model.safetensors").unlink()
+    (root / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": shards})
+    )
+    for name in set(shards.values()):
+        (root / name).write_text(name)
+    (root / "preprocessor_config.json").write_text(json.dumps(PROCESSOR))
+
+
 def draft_dir(root, family, **changes):
     """A DFlash2 release of family's draft: its config.json, with changes
     (dotted keys), and weights."""

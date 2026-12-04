@@ -1,7 +1,6 @@
 import contextlib
 import fcntl
 import io
-import json
 import os
 import shutil
 import tempfile
@@ -12,31 +11,13 @@ from unittest import mock
 from dev.tests.installer_fixtures import (
     DENSE,
     MODEL,
-    PROCESSOR,
     cached_snapshot,
     fake_hub,
-    mlx_target,
     prepared_towers,
     selection,
+    vision_target,
 )
 from install import assembly, cached, hub, models, upstream
-
-
-def vision_target(root):
-    """An MLX target whose checkpoint holds its vision tower, as the app
-    serves it."""
-    shards = {
-        "vision_tower.blocks.0.attn.qkv.weight": "model-00001-of-00002.safetensors",
-        "language_model.lm_head.weight": "model-00002-of-00002.safetensors",
-    }
-    mlx_target(root, DENSE)
-    (root / "model.safetensors").unlink()
-    (root / "model.safetensors.index.json").write_text(
-        json.dumps({"weight_map": shards})
-    )
-    for name in set(shards.values()):
-        (root / name).write_text(name)
-    (root / "preprocessor_config.json").write_text(json.dumps(PROCESSOR))
 
 
 def readme(root):
