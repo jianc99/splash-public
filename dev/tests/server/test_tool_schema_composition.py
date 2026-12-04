@@ -5,7 +5,6 @@ from unittest import mock
 
 from llguidance import LLMatcher
 
-from dev.tests.server import test_partial_tool_output as partial
 from dev.tests.server_fixtures import (
     FakeConstraintFactory,
     FakeRuntime,
@@ -15,7 +14,10 @@ from dev.tests.server_fixtures import (
     no_signed_thinking,
 )
 from dev.tests.tool_output import (
+    PARIS,
     argument_grammar,
+    character_harness,
+    chat_output,
     project,
     streamed_arguments,
     tool_policy,
@@ -346,7 +348,7 @@ class ToolSchemaCompositionTests(HarnessTestCase):
         tool = {"function": {"name": "weather", "parameters": deep[0]}}
         for stream in (False, True):
             with self.subTest(stream=stream):
-                harness = partial.character_harness(partial.PARIS)
+                harness = character_harness(PARIS)
                 self.addCleanup(harness.close)
                 status, _, payload = harness.request(
                     "POST",
@@ -354,7 +356,7 @@ class ToolSchemaCompositionTests(HarnessTestCase):
                     chat_body(tools=[tool], stream=stream),
                 )
                 self.assertEqual(status, 200, payload)
-                items, _ = partial.chat_output(payload, stream)
+                items, _ = chat_output(payload, stream)
                 self.assertEqual(items, [("call", '{"city":"Paris"}')])
 
     def test_a_strict_tool_framed_when_a_call_names_it_never_fails_the_call(self):

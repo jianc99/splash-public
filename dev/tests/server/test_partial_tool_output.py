@@ -5,18 +5,34 @@ import unittest
 from unittest import mock
 
 from dev.tests.server_fixtures import (
+    PATHS,
     FakeRuntime,
     FakeTokenizer,
     Harness,
     PassthroughStreamer,
     Plan,
-    byte_backend,
     chat_body,
     response_events,
     responses_body,
     stream_events,
 )
-from dev.tests.tool_output import project, streamed_arguments, streamed_text
+from dev.tests.tool_output import (
+    PARIS,
+    ROME,
+    SCHEMA,
+    TOOL,
+    append_run,
+    character_harness,
+    character_tokenizer,
+    chat_output,
+    output,
+    project,
+    respond,
+    streamed_arguments,
+    streamed_text,
+    weather_call,
+    weather_request,
+)
 from server import backend as backend_api
 from server import chat_messages
 from server import output as model_output
@@ -33,23 +49,6 @@ from server.tool_schema import (
     normalize_tools,
 )
 
-SCHEMA = {
-    "type": "object",
-    "properties": {"city": {"type": "string"}},
-    "required": ["city"],
-}
-TOOL = {"type": "function", "function": {"name": "weather", "parameters": SCHEMA}}
-
-
-def weather_call(city):
-    return (
-        "<tool_call>\n<function=weather>\n<parameter=city>\n"
-        f"{city}\n</parameter>\n</function>\n</tool_call>"
-    )
-
-
-PARIS, ROME = weather_call("Paris"), weather_call("Rome")
-
 
 def weather_policy():
     return ToolPolicy(
@@ -59,145 +58,6 @@ def weather_policy():
         strict=frozenset(),
         constrained=False,
     )
-
-
-def character_tokenizer(text):
-    """A tokenizer with one token per character of `text`, and the token of
-    each character."""
-    tokenizer = FakeTokenizer()
-    tokenizer.fragments = dict(enumerate(dict.fromkeys(text), 1))
-    tokenizer.backend_tokenizer = byte_backend(tokenizer.fragments)
-    return tokenizer, {value: key for key, value in tokenizer.fragments.items()}
-
-
-def character_harness(text, reason="stop"):
-    """A server whose model writes `text`, one character per token."""
-    tokenizer, token_ids = character_tokenizer(text)
-    return Harness(
-        FakeRuntime(Plan([[token_ids[char]] for char in text], reason=reason)),
-        tokenizer=tokenizer,
-        max_context=8192,
-    )
-
-
-def weather_request(path, stream, thinking):
-    """A request to `path` that offers the weather tool."""
-    effort = "high" if thinking else "none"
-    body = {"model": "test-model", "stream": stream}
-    if path == "/v1/responses":
-        return body | {
-            "input": "Paris",
-            "reasoning": {"effort": effort},
-            "tools": [{"type": "function", **TOOL["function"]}],
-        }
-    body |= {"messages": [{"role": "user", "content": "Paris"}], "max_tokens": 4096}
-    if path == "/v1/messages":
-        return body | {
-            "thinking": {"type": "enabled", "budget_tokens": 2048}
-            if thinking
-            else {"type": "disabled"},
-            "tools": [{"name": "weather", "input_schema": SCHEMA}],
-        }
-    return body | {"reasoning_effort": effort, "tools": [TOOL]}
-
-
-def respond(path, text, stream, thinking, reason="stop"):
-    """The status and body of the response to a weather request whose model
-    writes `text`, one character per token."""
-    harness = character_harness(text, reason)
-    try:
-        status, _, payload = harness.request(
-            "POST", path, weather_request(path, stream, thinking)
-        )
-    finally:
-        harness.close()
-    return status, payload
-
-
-def append_run(items, kind, value):
-    if items and items[-1][0] == kind:
-        items[-1] = (kind, items[-1][1] + value)
-    else:
-        items.append((kind, value))
-
-
-def chat_output(payload, stream):
-    """The reasoning, text and call arguments of a chat completion, in
-    stream order when it streams, and its finish reason."""
-    if not stream:
-        choice = json.loads(payload)["choices"][0]
-        message = choice["message"]
-        items = [
-            (kind, message[field])
-            for kind, field in (("reasoning", "reasoning_content"), ("text", "content"))
-            if message.get(field)
-        ]
-        for call in message.get("tool_calls", []):
-            items.append(("call", call["function"]["arguments"]))
-        return items, choice["finish_reason"]
-    items, finish = [], None
-    for chunk in stream_events(payload):
-        for choice in chunk["choices"]:
-            delta = choice["delta"]
-            for kind, field in (
-                ("reasoning", "reasoning_content"),
-                ("text", "content"),
-            ):
-                if delta.get(field):
-                    append_run(items, kind, delta[field])
-            for call in delta.get("tool_calls", []):
-                if "name" in call["function"]:
-                    items.append(("call", ""))
-                append_run(items, "call", call["function"].get("arguments", ""))
-            finish = choice.get("finish_reason") or finish
-    return items, finish
-
-
-def responses_output(payload, stream):
-    """The reasoning, text and call arguments of a response in output
-    order, and its status; a stream's are those its last event reports."""
-    response = stream_events(payload)[-1]["response"] if stream else json.loads(payload)
-    items = []
-    for item in response["output"]:
-        if item["type"] == "function_call":
-            items.append(("call", item["arguments"]))
-        else:
-            kind = "reasoning" if item["type"] == "reasoning" else "text"
-            items.append((kind, item["content"][0]["text"]))
-    return items, response["status"]
-
-
-def messages_output(payload, stream):
-    """The thinking, text and tool input of a message in block order, and
-    its stop reason."""
-    kinds = {"thinking": "reasoning", "text": "text", "tool_use": "call"}
-    if not stream:
-        message = json.loads(payload)
-        items = []
-        for block in message["content"]:
-            value = (
-                json.dumps(block["input"], separators=(",", ":"))
-                if block["type"] == "tool_use"
-                else block[block["type"]]
-            )
-            items.append((kinds[block["type"]], value))
-        return items, message["stop_reason"]
-    fields = {
-        "thinking_delta": "thinking",
-        "text_delta": "text",
-        "input_json_delta": "partial_json",
-    }
-    items, stop = [], None
-    for event in stream_events(payload):
-        if event["type"] == "content_block_start":
-            items.append((kinds[event["content_block"]["type"]], ""))
-        elif event["type"] == "content_block_delta":
-            field = fields.get(event["delta"]["type"])
-            if field is not None:
-                items[-1] = (items[-1][0], items[-1][1] + event["delta"][field])
-        elif event["type"] == "message_delta":
-            stop = event["delta"]["stop_reason"]
-    return items, stop
 
 
 def text_runs(projected):
@@ -350,13 +210,8 @@ class PartialToolOutputTests(unittest.TestCase):
             (True, "why\n</think>"),
             (False, "\n\nHi"),
         )
-        protocols = {
-            "/v1/chat/completions": chat_output,
-            "/v1/responses": responses_output,
-            "/v1/messages": messages_output,
-        }
         tokenizer, token_ids = character_tokenizer("".join(t for _, t in outputs))
-        for path, parse in protocols.items():
+        for path in PATHS:
             for stream in (False, True):
                 for tools in (False, True):
                     with self.subTest(path=path, stream=stream, tools=tools):
@@ -380,7 +235,7 @@ class PartialToolOutputTests(unittest.TestCase):
                                     "POST", path, request
                                 )
                                 self.assertEqual(status, 200, payload)
-                                answers.append(parse(payload, stream)[0])
+                                answers.append(output(path, payload, stream)[0])
                         finally:
                             harness.close()
                         self.assertEqual(
@@ -500,13 +355,8 @@ class PartialToolOutputTests(unittest.TestCase):
             # With thinking off, the template ended the reasoning in the prompt.
             (False, "Hi</think> there", [("text", "Hi there")]),
         )
-        protocols = {
-            "/v1/chat/completions": chat_output,
-            "/v1/responses": responses_output,
-            "/v1/messages": messages_output,
-        }
         tokenizer, token_ids = character_tokenizer("".join(t for _, t, _ in outputs))
-        for path, parse in protocols.items():
+        for path in PATHS:
             for stream in (False, True):
                 for tools in (False, True):
                     with self.subTest(path=path, stream=stream, tools=tools):
@@ -529,7 +379,9 @@ class PartialToolOutputTests(unittest.TestCase):
                                     "POST", path, request
                                 )
                                 self.assertEqual(status, 200, payload)
-                                self.assertEqual(parse(payload, stream)[0], expected)
+                                self.assertEqual(
+                                    output(path, payload, stream)[0], expected
+                                )
                         finally:
                             harness.close()
 
@@ -538,16 +390,12 @@ class PartialToolOutputTests(unittest.TestCase):
         # </think> outside the call is dropped, and one inside its arguments
         # stays.
         text = "why</think>Sure.</think>" + weather_call("Par</think>is") + "</think>"
-        for path, parse in (
-            ("/v1/chat/completions", chat_output),
-            ("/v1/responses", responses_output),
-            ("/v1/messages", messages_output),
-        ):
+        for path in PATHS:
             for stream in (False, True):
                 with self.subTest(path=path, stream=stream):
                     status, payload = respond(path, text, stream, True)
                     self.assertEqual(status, 200, payload)
-                    items = parse(payload, stream)[0]
+                    items = output(path, payload, stream)[0]
                     self.assertEqual(
                         [(kind, value) for kind, value in items if kind != "call"],
                         [("reasoning", "why"), ("text", "Sure.")],
@@ -897,15 +745,15 @@ class PartialToolOutputTests(unittest.TestCase):
         )
         expected = " \nalpha \t\n beta \t\n"
         self.assertEqual(streamed, expected)
-        for output in (json.loads(payload)["output"], events[-1]["response"]["output"]):
+        for items in (json.loads(payload)["output"], events[-1]["response"]["output"]):
             self.assertEqual(
-                [item["type"] for item in output],
+                [item["type"] for item in items],
                 ["message", "function_call", "message"],
             )
             self.assertEqual(
                 "".join(
                     item["content"][0]["text"]
-                    for item in output
+                    for item in items
                     if item["type"] == "message"
                 ),
                 expected,
@@ -1309,20 +1157,16 @@ class TextAfterToolCallTests(unittest.TestCase):
                 [("text", "Checking both.")] + calls + [("text", "\nDone.")],
             ),
         ):
-            for path, output in (
-                ("/v1/chat/completions", chat_output),
-                ("/v1/responses", responses_output),
-                ("/v1/messages", messages_output),
-            ):
+            for path in PATHS:
                 for stream in (False, True):
                     with self.subTest(text=text, path=path, stream=stream):
                         status, payload = respond(path, text, stream, False)
                         self.assertEqual(status, 200, payload)
-                        items, _ = output(payload, stream)
+                        items, _ = output(path, payload, stream)
                         chat = path == "/v1/chat/completions" and not stream
                         self.assertEqual(items, joined if chat else ordered)
 
-    def check_cut_after_text_following_a_call(self, path, output, complete, finish):
+    def check_cut_after_text_following_a_call(self, path, complete, finish):
         # The model writes text, a call and more text, and the token limit
         # cuts a second call inside its argument: a stream ends it with the
         # arguments it sent, a complete response leaves it out.
@@ -1349,12 +1193,11 @@ class TextAfterToolCallTests(unittest.TestCase):
                     self.assertNotIn(b"<tool_call", payload)
                     items = [("reasoning", "Reasoning.")] if thinking else []
                     items += streamed if stream else complete
-                    self.assertEqual(output(payload, stream), (items, finish))
+                    self.assertEqual(output(path, payload, stream), (items, finish))
 
     def test_chat_keeps_text_after_a_call_at_length(self):
         self.check_cut_after_text_following_a_call(
             "/v1/chat/completions",
-            chat_output,
             [
                 ("text", "First message. \nPost-call text.\n"),
                 ("call", '{"city":"Paris"}'),
@@ -1365,7 +1208,6 @@ class TextAfterToolCallTests(unittest.TestCase):
     def test_responses_keep_text_after_a_call_at_length(self):
         self.check_cut_after_text_following_a_call(
             "/v1/responses",
-            responses_output,
             [
                 ("text", "First message. "),
                 ("call", '{"city":"Paris"}'),
@@ -1377,7 +1219,6 @@ class TextAfterToolCallTests(unittest.TestCase):
     def test_messages_keep_text_after_a_call_at_max_tokens(self):
         self.check_cut_after_text_following_a_call(
             "/v1/messages",
-            messages_output,
             [
                 ("text", "First message. "),
                 ("call", '{"city":"Paris"}'),
@@ -1433,15 +1274,12 @@ class TextAfterToolCallTests(unittest.TestCase):
         )
 
     def test_thinking_only_output_ends_with_an_empty_text_block_in_both_modes(self):
-        for path, output in (
-            ("/v1/responses", responses_output),
-            ("/v1/messages", messages_output),
-        ):
+        for path in ("/v1/responses", "/v1/messages"):
             for stream in (False, True):
                 with self.subTest(path=path, stream=stream):
                     status, payload = respond(path, "Reasoning.</think>", stream, True)
                     self.assertEqual(status, 200, payload)
                     self.assertEqual(
-                        output(payload, stream)[0],
+                        output(path, payload, stream)[0],
                         [("reasoning", "Reasoning."), ("text", "")],
                     )

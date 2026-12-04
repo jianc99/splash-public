@@ -17,13 +17,18 @@ from pathlib import Path
 from unittest import mock
 
 from dev.tests import server_fixtures as fixtures
-from dev.tests.server import test_partial_tool_output as partial
 from dev.tests.tool_output import (
+    PARIS,
+    SCHEMA,
+    character_tokenizer,
+    output,
     project,
     put,
+    respond,
     streamed_arguments,
     streamed_text,
     tool_policy,
+    weather_request,
 )
 from server import output as output_module
 from server import server as api
@@ -53,16 +58,6 @@ THEN_CALL = (
     + '{"args":{"city":"Paris"},"name":"weather"}'
     + END
 )
-
-
-def output(path, payload, stream):
-    """The output items of a response, in order, and how it ended."""
-    read = {
-        "/v1/chat/completions": partial.chat_output,
-        "/v1/messages": partial.messages_output,
-        "/v1/responses": partial.responses_output,
-    }[path]
-    return read(payload, stream)
 
 
 def text_of(items):
@@ -150,7 +145,7 @@ class InklingHarness:
 
     def request(self, path, stream, **extra):
         return self.harness.request(
-            "POST", path, partial.weather_request(path, stream, False) | extra
+            "POST", path, weather_request(path, stream, False) | extra
         )
 
 
@@ -179,7 +174,7 @@ class RejectedCallTests(unittest.TestCase):
         for path in PATHS:
             for stream in (False, True):
                 with self.subTest(path=path, stream=stream):
-                    status, payload = partial.respond(
+                    status, payload = respond(
                         path, "List them.</think>\n\n" + call, stream, True
                     )
                     self.assertEqual(status, 200, payload)
@@ -201,8 +196,8 @@ class RejectedCallTests(unittest.TestCase):
         for path in PATHS:
             for stream in (False, True):
                 with self.subTest(path=path, stream=stream):
-                    status, payload = partial.respond(
-                        path, "Look: " + undeclared + partial.PARIS, stream, False
+                    status, payload = respond(
+                        path, "Look: " + undeclared + PARIS, stream, False
                     )
                     self.assertEqual(status, 200, payload)
                     items, end = output(path, payload, stream)
@@ -297,11 +292,11 @@ class RejectedCallTests(unittest.TestCase):
     def test_a_call_naming_a_declared_tool_in_another_case_is_that_tool_s(self):
         # The request declares weather; the model writes Weather, as Flint
         # writes Claude Code's Bash as bash.
-        call = partial.PARIS.replace("<function=weather>", "<function=Weather>")
+        call = PARIS.replace("<function=weather>", "<function=Weather>")
         for path in PATHS:
             for stream in (False, True):
                 with self.subTest(path=path, stream=stream):
-                    status, payload = partial.respond(path, call, stream, False)
+                    status, payload = respond(path, call, stream, False)
                     self.assertEqual(status, 200, payload)
                     items, end = output(path, payload, stream)
                     self.assertEqual(calls_of(items), ['{"city":"Paris"}'])
@@ -311,7 +306,7 @@ class RejectedCallTests(unittest.TestCase):
     def test_a_name_that_matches_several_declared_tools_by_case_is_its_own(self):
         # Read and READ are both declared: READ is its own tool, and read,
         # which names neither, is returned as written, streamed or not.
-        policy = tool_policy({"Read": partial.SCHEMA, "READ": partial.SCHEMA})
+        policy = tool_policy({"Read": SCHEMA, "READ": SCHEMA})
         for name in ("READ", "read"):
             call = (
                 f"<tool_call>\n<function={name}>\n<parameter=city>\nParis\n"
@@ -448,7 +443,7 @@ class RejectedCallTests(unittest.TestCase):
                 for stream in (False, True):
                     with self.subTest(call=call[:40], path=path, stream=stream):
                         if call == qwen:
-                            status, payload = partial.respond(path, call, stream, False)
+                            status, payload = respond(path, call, stream, False)
                         else:
                             harness = InklingHarness(self, call)
                             status, _, payload = harness.request(path, stream)
@@ -465,7 +460,7 @@ class RejectedCallTests(unittest.TestCase):
         # characters name one, and 257, 10 KB, a line break, a tag's bracket
         # or a name not in NFC name none, so the call is the text the model
         # wrote, held or streamed, read whole or in pieces.
-        policy = tool_policy({"weather": partial.SCHEMA})
+        policy = tool_policy({"weather": SCHEMA})
 
         def inkling(header, name):
             return (
@@ -532,7 +527,7 @@ class RejectedCallTests(unittest.TestCase):
                             self.assertNotIn("tool", [kind for kind, _ in events])
 
     def test_the_projector_returns_an_undeclared_call_however_it_arrives(self):
-        policy = tool_policy({"weather": partial.SCHEMA})
+        policy = tool_policy({"weather": SCHEMA})
         call = (
             "<tool_call>\n<function=search>\n<parameter=q>\nx\n</parameter>\n"
             "</function>\n</tool_call>"
@@ -553,7 +548,7 @@ class RejectedCallTests(unittest.TestCase):
 
     def test_a_call_of_an_undeclared_tool_is_neither_counted_nor_logged(self):
         call = "<tool_call>\n<function=search>\n</function>\n</tool_call>"
-        tokenizer, token_ids = partial.character_tokenizer(call)
+        tokenizer, token_ids = character_tokenizer(call)
         harness = fixtures.Harness(
             fixtures.FakeRuntime(
                 fixtures.Plan([[token_ids[char]] for char in call + call])
@@ -566,7 +561,7 @@ class RejectedCallTests(unittest.TestCase):
             status, _, payload = harness.request(
                 "POST",
                 "/v1/chat/completions",
-                partial.weather_request("/v1/chat/completions", False, False),
+                weather_request("/v1/chat/completions", False, False),
             )
         self.assertEqual(status, 200, payload)
         message = json.loads(payload)["choices"][0]["message"]
@@ -627,13 +622,13 @@ class CutCallTests(unittest.TestCase):
             status, _, payload = InklingHarness(self, inkling).request(path, True)
             return status, payload
 
-        for name, respond in (
-            ("qwen", lambda path: partial.respond(path, qwen, True, False)),
+        for name, answer in (
+            ("qwen", lambda path: respond(path, qwen, True, False)),
             ("inkling", from_inkling),
         ):
             for path in PATHS:
                 with self.subTest(model=name, path=path):
-                    status, payload = respond(path)
+                    status, payload = answer(path)
                     self.assertEqual(status, 200, payload)
                     deltas = [
                         line
@@ -653,8 +648,8 @@ class CutCallTests(unittest.TestCase):
         # Responses' end_turn holds: no call counts as made.
         # The probe: stop ["Paris"] inside the call returned finish "stop"
         # with arguments {"city":".
-        text = "Checking.\n" + partial.PARIS
-        tokenizer, token_ids = partial.character_tokenizer(text)
+        text = "Checking.\n" + PARIS
+        tokenizer, token_ids = character_tokenizer(text)
         for path in PATHS:
             for stream in (False, True):
                 with self.subTest(path=path, stream=stream):
@@ -669,7 +664,7 @@ class CutCallTests(unittest.TestCase):
                     status, _, payload = harness.request(
                         "POST",
                         path,
-                        partial.weather_request(path, stream, False)
+                        weather_request(path, stream, False)
                         | stop_field(path, "Paris"),
                     )
                     self.assertEqual(status, 200, payload)
@@ -693,15 +688,13 @@ class CutCallTests(unittest.TestCase):
         # The text before it and a call that closed before it stay.
         for before, calls in (
             ("Checking.\n", []),
-            (partial.PARIS, ['{"city":"Paris"}']),
+            (PARIS, ['{"city":"Paris"}']),
         ):
             text = before + "<tool_call>\n<function=weather>\n<parameter=city>\nRo"
             for path in PATHS:
                 for stream in (False, True):
                     with self.subTest(before=before, path=path, stream=stream):
-                        status, payload = partial.respond(
-                            path, text, stream, False, "length"
-                        )
+                        status, payload = respond(path, text, stream, False, "length")
                         self.assertEqual(status, 200, payload)
                         if not stream:
                             self.assertNotIn(b"Ro", payload.replace(b"Rome", b""))
@@ -710,9 +703,7 @@ class CutCallTests(unittest.TestCase):
                             calls_of(items),
                             calls + (['{"city":"Ro'] if stream else []),
                         )
-                        self.assertEqual(
-                            text_of(items), before.removesuffix(partial.PARIS)
-                        )
+                        self.assertEqual(text_of(items), before.removesuffix(PARIS))
                         self.assertEqual(end, ENDS["length"][path])
 
     def test_inkling_s_call_the_token_limit_cuts_ends_as_each_mode_ends_one(self):
@@ -734,7 +725,7 @@ class CutCallTests(unittest.TestCase):
 
     def test_a_cut_call_is_counted_and_logged(self):
         text = "<tool_call>\n<function=weather>\n<parameter=city>\nRo"
-        tokenizer, token_ids = partial.character_tokenizer(text)
+        tokenizer, token_ids = character_tokenizer(text)
         harness = fixtures.Harness(
             fixtures.FakeRuntime(
                 fixtures.Plan([[token_ids[char]] for char in text], reason="length")
@@ -747,7 +738,7 @@ class CutCallTests(unittest.TestCase):
             status, _, payload = harness.request(
                 "POST",
                 "/v1/chat/completions",
-                partial.weather_request("/v1/chat/completions", True, False),
+                weather_request("/v1/chat/completions", True, False),
             )
         self.assertEqual(status, 200, payload)
         self.assertEqual(
