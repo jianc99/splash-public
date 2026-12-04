@@ -31,12 +31,7 @@ from tokenizers import (
 from transformers import AutoTokenizer, PreTrainedTokenizerFast
 
 from dev.tests import server_fixtures as fixtures
-from dev.tests.server.test_partial_tool_output import (
-    chat_output,
-    messages_output,
-    responses_output,
-    weather_request,
-)
+from dev.tests.tool_output import output, weather_request
 from install import assembly, paths
 from install.models import ModelError
 from server import chat_templates
@@ -1177,13 +1172,6 @@ class QuoteTests(unittest.TestCase):
         )
 
 
-OUTPUTS = {
-    "/v1/chat/completions": chat_output,
-    "/v1/responses": responses_output,
-    "/v1/messages": messages_output,
-}
-
-
 class SpelledTagTests(fixtures.HarnessTestCase):
     """A tag the model spells with other tokens, as its reasoning or its
     answer does where it quotes the tag, is text wherever the output is read,
@@ -1220,9 +1208,9 @@ class SpelledTagTests(fixtures.HarnessTestCase):
             + self.written(family, chat_format.text_close)
         )
 
-    def respond(self, family, output, path, stream, thinking, **extra):
+    def respond(self, family, tokens, path, stream, thinking, **extra):
         harness = self.harness(
-            fixtures.FakeRuntime(fixtures.Plan([[token] for token in output])),
+            fixtures.FakeRuntime(fixtures.Plan([[token] for token in tokens])),
             tokenizer=family.tokenizer,
             chat_format=family.chat_format,
             max_context=1 << 20,
@@ -1231,7 +1219,7 @@ class SpelledTagTests(fixtures.HarnessTestCase):
         body = weather_request(path, stream, thinking) | extra
         status, _, payload = harness.request("POST", path, body)
         self.assertEqual(status, 200, payload)
-        items, _ = OUTPUTS[path](payload, stream)
+        items, _ = output(path, payload, stream)
         return {
             kind: "".join(value for each, value in items if each == kind)
             for kind in ("reasoning", "text", "call")
@@ -1243,17 +1231,17 @@ class SpelledTagTests(fixtures.HarnessTestCase):
             close = chat_format.think_close
             reasoning = f"The parser ends here on {close} and goes on."
             answer = f"It writes {close} after its reasoning."
-            output = (
+            tokens = (
                 list(chat_format.think_start_ids)
                 + self.written(family, reasoning, spell=True)
                 + [chat_format.think_end_id]
                 + self.answer(family, answer)
             )
-            for path in OUTPUTS:
+            for path in fixtures.PATHS:
                 for stream in (False, True):
                     with self.subTest(family.name, path=path, stream=stream):
                         self.assertEqual(
-                            self.respond(family, output, path, stream, thinking=True),
+                            self.respond(family, tokens, path, stream, thinking=True),
                             {"reasoning": reasoning, "text": answer, "call": ""},
                         )
 
@@ -1278,23 +1266,23 @@ class SpelledTagTests(fixtures.HarnessTestCase):
                 (False, {"reasoning": "", "text": "", "call": '{"city":"Paris"}'}),
                 (True, {"reasoning": "", "text": call, "call": ""}),
             ):
-                output = self.written(family, call, spell=spell)
-                for path in OUTPUTS:
+                tokens = self.written(family, call, spell=spell)
+                for path in fixtures.PATHS:
                     with self.subTest(family.name, path=path, spell=spell):
                         self.assertEqual(
-                            self.respond(family, output, path, False, thinking=False),
+                            self.respond(family, tokens, path, False, thinking=False),
                             expected,
                         )
 
     def test_a_stop_sequence_matches_a_tag_the_model_spells(self):
         for family in served():
             close = family.chat_format.think_close
-            output = self.answer(family, f"It writes {close} after its reasoning.")
+            tokens = self.answer(family, f"It writes {close} after its reasoning.")
             with self.subTest(family.name):
                 self.assertEqual(
                     self.respond(
                         family,
-                        output,
+                        tokens,
                         "/v1/chat/completions",
                         False,
                         thinking=False,
