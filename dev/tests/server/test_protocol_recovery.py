@@ -4,7 +4,7 @@ import unittest
 from itertools import product
 from unittest import mock
 
-from dev.tests.server_fixtures import FakeRuntime, Harness, Plan, stream_events
+from dev.tests.server_fixtures import FakeRuntime, HarnessTestCase, Plan, stream_events
 from dev.tests.tool_output import argument_grammar, project
 from server import errors as api_errors
 from server import server as api
@@ -30,12 +30,7 @@ def thinking(kind, display):
     return {"type": kind, **budget, "display": display}
 
 
-class ProtocolRecoveryTests(unittest.TestCase):
-    def harness(self, runtime, **kwargs):
-        harness = Harness(runtime, **kwargs)
-        self.addCleanup(harness.close)
-        return harness
-
+class ProtocolRecoveryTests(HarnessTestCase):
     def test_hidden_thinking_stream_and_complete_roundtrip(self):
         for display, thinking_type, stream in product(
             ("omitted", "updates"), ("enabled", "adaptive"), (False, True)

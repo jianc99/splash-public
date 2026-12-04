@@ -5,7 +5,6 @@ import gc
 import json
 import threading
 import time
-import unittest
 import weakref
 from unittest import mock
 
@@ -14,12 +13,7 @@ from server import frontend
 from server.dialects import responses as responses_dialect
 
 
-class ResponseLifecycleTests(unittest.TestCase):
-    def harness(self, **kwargs):
-        harness = fixtures.Harness(fixtures.FakeRuntime(), **kwargs)
-        self.addCleanup(harness.close)
-        return harness
-
+class ResponseLifecycleTests(fixtures.HarnessTestCase):
     def test_waiting_requests_do_not_load_history(self):
         harness = self.harness(queue_size=8)
         harness.app.response_store.put(

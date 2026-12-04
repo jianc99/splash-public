@@ -4,13 +4,12 @@ import io
 import json
 import os
 import time
-import unittest
 from unittest import mock
 from xml.etree import ElementTree
 
 from openai import AuthenticationError, OpenAI
 
-from dev.tests.server_fixtures import FakeRuntime, Harness, Plan
+from dev.tests.server_fixtures import FakeRuntime, HarnessTestCase, Plan
 from install import launcher
 from server import http_security, server
 from server.origins import ANY_ORIGIN
@@ -25,7 +24,7 @@ PARSERS = (
 )
 
 
-class ServerAccessTests(unittest.TestCase):
+class ServerAccessTests(HarnessTestCase):
     def test_wildcard_listener_keeps_host_and_api_key_validation(self):
         harness = self.harness(
             host="0.0.0.0", allowed_hosts=("splash.local",), api_key="test-server-key"
@@ -70,8 +69,7 @@ class ServerAccessTests(unittest.TestCase):
             with self.subTest(path=path):
                 blocked = Plan(block=True)
                 runtime = FakeRuntime(Plan([[1, 2, 3]]), blocked, Plan([[1, 2, 3]]))
-                harness = Harness(runtime, api_key="test-server-key")
-                self.addCleanup(harness.close)
+                harness = self.harness(runtime, api_key="test-server-key")
                 headers = {
                     "Content-Type": "application/json",
                     "Authorization": "Bearer test-server-key",
@@ -135,8 +133,7 @@ class ServerAccessTests(unittest.TestCase):
 
     def test_authenticated_generation_uses_all_three_protocols(self):
         runtime = FakeRuntime(*(Plan([[1, 2, 3]]) for _ in range(3)))
-        harness = Harness(runtime, api_key="test-server-key")
-        self.addCleanup(harness.close)
+        harness = self.harness(runtime, api_key="test-server-key")
         messages = [{"role": "user", "content": "hello"}]
         for path, body in (
             ("/v1/chat/completions", {"messages": messages}),
@@ -157,17 +154,11 @@ class ServerAccessTests(unittest.TestCase):
                 self.assertIn(b"answer", data)
         self.assertEqual(len(runtime.requests), 3)
 
-    def harness(self, **kwargs):
-        harness = Harness(FakeRuntime(), **kwargs)
-        self.addCleanup(harness.close)
-        return harness
-
     def test_a_page_of_an_allowed_origin_reads_every_response(self):
         runtime = FakeRuntime(Plan([[1, 2, 3]]), Plan([[1, 2, 3]]))
-        harness = Harness(
+        harness = self.harness(
             runtime, api_key="test-server-key", allowed_origins=("tauri://localhost",)
         )
-        self.addCleanup(harness.close)
         origin = {"Origin": "tauri://localhost"}
         key = {
             "Authorization": "Bearer test-server-key",

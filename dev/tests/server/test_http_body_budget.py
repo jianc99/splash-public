@@ -9,7 +9,6 @@ import math
 import socket
 import threading
 import time
-import unittest
 from types import SimpleNamespace
 from unittest import mock
 
@@ -22,13 +21,7 @@ from server.dialects import responses as responses_dialect
 from server.errors import RequestValidationError
 
 
-class HttpBodyBudgetTests(unittest.TestCase):
-    def harness(self, **kwargs):
-        runtime = kwargs.pop("runtime", fixtures.FakeRuntime())
-        harness = fixtures.Harness(runtime, **kwargs)
-        self.addCleanup(harness.close)
-        return harness
-
+class HttpBodyBudgetTests(fixtures.HarnessTestCase):
     def wait_bytes(self, harness, amount):
         deadline = time.monotonic() + 2
         while time.monotonic() < deadline:
