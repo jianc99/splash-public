@@ -27,6 +27,7 @@ from dev.tests.server_fixtures import (
     keep_stop_signals,
     main_args,
     unprepared_hold,
+    wait_until,
 )
 from install import families
 from server import backend as backend_api
@@ -730,13 +731,6 @@ class ServerMainTests(unittest.TestCase):
             mock.patch.object(backend_api, "print_status"),
         )
 
-    def wait_until(self, predicate, what):
-        deadline = time.monotonic() + 5
-        while not predicate():
-            if time.monotonic() >= deadline:
-                self.fail(f"{what} within 5 s")
-            time.sleep(0.01)
-
     def test_the_record_follows_a_relaunch(self):
         """The record follows the engine's life, not its first start alone:
         once the engine of a ready server fails it says recovering, as the
@@ -757,8 +751,10 @@ class ServerMainTests(unittest.TestCase):
         def serve(fail):
             phases.append(read())
             fail()
-            self.wait_until(
-                lambda: read()["phase"] == "ready", "the record did not say ready"
+            wait_until(
+                lambda: read()["phase"] == "ready",
+                "the record did not say ready",
+                timeout=5,
             )
             phases.append(read())
 
@@ -797,7 +793,9 @@ class ServerMainTests(unittest.TestCase):
             fail()
             self.assertTrue(relaunched.wait(5))
             # One for the failure and one for the relaunch that serves.
-            self.wait_until(lambda: warnings() == 2, "two warnings were not written")
+            wait_until(
+                lambda: warnings() == 2, "two warnings were not written", timeout=5
+            )
 
         with contextlib.ExitStack() as stack:
             for patch in self.main_relaunching(record, serve, relaunch=relaunched.set):

@@ -604,6 +604,16 @@ def console_written():
         raise AssertionError("the console did not write its lines within 5 s")
 
 
+def wait_until(predicate, what="the condition did not hold", *, timeout=2.0):
+    """Wait for `predicate()` to hold, asking each millisecond; a failure
+    naming `what` once `timeout` seconds pass first."""
+    deadline = time.monotonic() + timeout
+    while not predicate():
+        if time.monotonic() >= deadline:
+            raise AssertionError(f"{what} within {timeout} s")
+        time.sleep(0.001)
+
+
 def full_pipe():
     """A pipe that takes nothing more, as one whose reader stalled: its read
     end, its write end, blocking, and the bytes it holds."""

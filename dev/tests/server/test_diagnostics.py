@@ -21,6 +21,7 @@ from dev.tests.server_fixtures import (
     console_written,
     full_pipe,
     reasoning_template,
+    wait_until,
 )
 from server import diagnostics
 from server import server as api
@@ -176,10 +177,11 @@ class DiagnosticsTests(HarnessTestCase):
                         "messages": [{"role": "user", "content": "hello"}],
                     },
                 )
-                deadline = time.monotonic() + 5
-                while not runtime.calls or not runtime.calls[-1].done:
-                    self.assertLess(time.monotonic(), deadline)
-                    time.sleep(0.01)
+                wait_until(
+                    lambda: runtime.calls and runtime.calls[-1].done,
+                    "the engine's call did not end",
+                    timeout=5,
+                )
                 time.sleep(0.2)
                 console_written()
                 ends = [
