@@ -1873,13 +1873,7 @@ class InstalledCodexTests(unittest.TestCase):
 class InstalledPiTests(unittest.TestCase):
     def test_text_tools_and_session_resume_against_splash_http(self):
         from dev.tests.agent_real import events, executed_commands
-        from dev.tests.server_fixtures import (
-            FakeRuntime,
-            FakeTokenizer,
-            Harness,
-            Plan,
-            byte_backend,
-        )
+        from dev.tests.server_fixtures import FakeRuntime, FakeTokenizer, Harness, Plan
 
         # The installed client and production HTTP adapter are real; the
         # controlled runtime answers with one tool call, then plain text.
@@ -1888,7 +1882,6 @@ class InstalledPiTests(unittest.TestCase):
             "<tool_call>\n<function=bash>\n<parameter=command>\n"
             "printf 'pi-tool-ok'\n</parameter>\n</function>\n</tool_call>\n"
         )
-        tokenizer.backend_tokenizer = byte_backend(tokenizer.fragments)
         runtime = FakeRuntime(Plan([[5]]), Plan([[4]]), Plan([[26, 4]]))
         # A key Pi would run as a command or expand if it were saved.
         api_key = "!test-$" + secrets.token_hex(16)

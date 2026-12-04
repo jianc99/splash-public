@@ -198,8 +198,14 @@ class FakeTokenizer:
                 "3\n</parameter>\n</function>\n</tool_call>\n"
             ),
         }
-        self.backend_tokenizer = byte_backend(self.fragments)
         self.templates = []
+
+    # The byte-level backend of the fragments as they are when it is read,
+    # which the server decodes a stream with: a test that changes the
+    # fragments has nothing to rebuild.
+    @property
+    def backend_tokenizer(self):
+        return byte_backend(self.fragments)
 
     # Requests render as their generation prompt alone, a fixed prefix; the
     # source only has to be a template ChatTemplates can probe at startup.

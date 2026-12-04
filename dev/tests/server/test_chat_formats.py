@@ -1092,7 +1092,6 @@ class FlintServingTests(fixtures.HarnessTestCase):
         # to the fragments.
         tokenizer = fixtures.TemplateTokenizer(TEMPLATE)
         tokenizer.fragments = self.FRAGMENTS
-        tokenizer.backend_tokenizer = fixtures.byte_backend(self.FRAGMENTS)
         return super().harness(
             fixtures.FakeRuntime(*plans),
             tokenizer=tokenizer,
@@ -2024,7 +2023,6 @@ class InklingServingTests(fixtures.HarnessTestCase):
     def harness(self, *plans, **options):
         tokenizer = fixtures.TemplateTokenizer(INKLING2_TEMPLATE)
         tokenizer.fragments = self.FRAGMENTS
-        tokenizer.backend_tokenizer = fixtures.byte_backend(self.FRAGMENTS)
         tags = {text: token for token, text in self.TAGS.items()}
         tokenizer.convert_tokens_to_ids = tags.get
         return super().harness(

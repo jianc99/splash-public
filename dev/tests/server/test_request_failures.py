@@ -15,7 +15,6 @@ from dev.tests.server_fixtures import (
     HarnessTestCase,
     Plan,
     anthropic_body,
-    byte_backend,
     chat_body,
     console_written,
     response_events,
@@ -32,7 +31,6 @@ class EndFailTokenizer(FakeTokenizer):
     def __init__(self):
         super().__init__()
         self.fragments[6] = "tail"
-        self.backend_tokenizer = byte_backend(self.fragments)
         self.tail_decodes = 0
 
     def decode(self, token_ids, **kwargs):

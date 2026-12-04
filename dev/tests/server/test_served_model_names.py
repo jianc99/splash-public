@@ -17,7 +17,6 @@ from dev.tests.server_fixtures import (
     FakeTokenizer,
     Harness,
     Plan,
-    byte_backend,
     chat_body,
     engine_ready,
     judgment_body,
@@ -150,7 +149,6 @@ class ServedModelNamesTests(unittest.TestCase):
             "<tool_call>\n<function=echo>\n<parameter=value>\n"
             "1\n</parameter>\n</function>\n</tool_call>\n"
         )
-        tokenizer.backend_tokenizer = byte_backend(tokenizer.fragments)
         for announce in (False, True):
             harness = self.harness(announce=announce, tokenizer=tokenizer)
             for path in PATHS:
