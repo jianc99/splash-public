@@ -77,7 +77,7 @@ def called_names(path, payload, stream):
             return [call["function"]["name"] for call in message.get("tool_calls", [])]
         return [
             call["function"]["name"]
-            for chunk in partial.events(payload)
+            for chunk in fixtures.stream_events(payload)
             for choice in chunk["choices"]
             for call in choice["delta"].get("tool_calls", [])
             if "name" in call["function"]
@@ -86,7 +86,7 @@ def called_names(path, payload, stream):
         blocks = (
             [
                 event["content_block"]
-                for event in partial.events(payload)
+                for event in fixtures.stream_events(payload)
                 if event["type"] == "content_block_start"
             ]
             if stream
@@ -94,7 +94,9 @@ def called_names(path, payload, stream):
         )
         return [block["name"] for block in blocks if block["type"] == "tool_use"]
     response = (
-        partial.events(payload)[-1]["response"] if stream else json.loads(payload)
+        fixtures.stream_events(payload)[-1]["response"]
+        if stream
+        else json.loads(payload)
     )
     return [
         item["name"] for item in response["output"] if item["type"] == "function_call"
@@ -678,7 +680,7 @@ class CutCallTests(unittest.TestCase):
                     self.assertEqual(end, ENDS["stop"][path])
                     if path == "/v1/responses":
                         response = (
-                            partial.events(payload)[-1]["response"]
+                            fixtures.stream_events(payload)[-1]["response"]
                             if stream
                             else json.loads(payload)
                         )

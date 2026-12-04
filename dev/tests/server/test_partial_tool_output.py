@@ -14,6 +14,7 @@ from dev.tests.server_fixtures import (
     chat_body,
     response_events,
     responses_body,
+    stream_events,
 )
 from dev.tests.tool_output import project, streamed_arguments, streamed_text
 from server import backend as backend_api
@@ -38,14 +39,6 @@ SCHEMA = {
     "required": ["city"],
 }
 TOOL = {"type": "function", "function": {"name": "weather", "parameters": SCHEMA}}
-
-
-def events(payload):
-    return [
-        json.loads(line[6:])
-        for line in payload.decode().splitlines()
-        if line.startswith("data: {")
-    ]
 
 
 def weather_call(city):
@@ -143,7 +136,7 @@ def chat_output(payload, stream):
             items.append(("call", call["function"]["arguments"]))
         return items, choice["finish_reason"]
     items, finish = [], None
-    for chunk in events(payload):
+    for chunk in stream_events(payload):
         for choice in chunk["choices"]:
             delta = choice["delta"]
             for kind, field in (
@@ -163,7 +156,7 @@ def chat_output(payload, stream):
 def responses_output(payload, stream):
     """The reasoning, text and call arguments of a response in output
     order, and its status; a stream's are those its last event reports."""
-    response = events(payload)[-1]["response"] if stream else json.loads(payload)
+    response = stream_events(payload)[-1]["response"] if stream else json.loads(payload)
     items = []
     for item in response["output"]:
         if item["type"] == "function_call":
@@ -195,7 +188,7 @@ def messages_output(payload, stream):
         "input_json_delta": "partial_json",
     }
     items, stop = [], None
-    for event in events(payload):
+    for event in stream_events(payload):
         if event["type"] == "content_block_start":
             items.append((kinds[event["content_block"]["type"]], ""))
         elif event["type"] == "content_block_delta":
@@ -270,7 +263,7 @@ class PartialToolOutputTests(unittest.TestCase):
                             )
                             self.assertEqual(status, 200, payload)
                             if stream:
-                                rows = events(payload)
+                                rows = stream_events(payload)
                                 self.assertFalse(
                                     any("error" in row for row in rows), rows
                                 )
@@ -632,7 +625,7 @@ class PartialToolOutputTests(unittest.TestCase):
             "POST", "/v1/chat/completions", {**body, "stream": True}
         )
         self.assertEqual(status, 200, raw)
-        chunks = events(raw)
+        chunks = stream_events(raw)
         self.assertEqual(chunks[-1]["choices"][0]["finish_reason"], "length")
         streamed = "".join(
             call.get("function", {}).get("arguments", "")
@@ -656,7 +649,9 @@ class PartialToolOutputTests(unittest.TestCase):
                 }
                 status, _, raw = harness.request("POST", "/v1/responses", body)
                 self.assertEqual(status, 200, raw)
-                response = events(raw)[-1]["response"] if stream else json.loads(raw)
+                response = (
+                    stream_events(raw)[-1]["response"] if stream else json.loads(raw)
+                )
                 self.assertEqual(response["status"], "incomplete")
                 calls = [
                     (item["status"], item["arguments"])
@@ -841,11 +836,7 @@ class PartialToolOutputTests(unittest.TestCase):
             )
         self.assertEqual((status, stream_status), (200, 200))
         content = json.loads(payload)["choices"][0]["message"]["content"]
-        chunks = [
-            json.loads(line[6:])
-            for line in stream_payload.decode().splitlines()
-            if line.startswith("data: {")
-        ]
+        chunks = stream_events(stream_payload)
         deltas = [chunk["choices"][0]["delta"] for chunk in chunks if chunk["choices"]]
         streamed = "".join(delta.get("content", "") for delta in deltas)
         self.assertIsNone(content)
@@ -867,11 +858,7 @@ class PartialToolOutputTests(unittest.TestCase):
             )
         self.assertEqual((status, stream_status), (200, 200))
         message = json.loads(payload)["choices"][0]["message"]
-        chunks = [
-            json.loads(line[6:])
-            for line in stream_payload.decode().splitlines()
-            if line.startswith("data: {")
-        ]
+        chunks = stream_events(stream_payload)
         deltas = [chunk["choices"][0]["delta"] for chunk in chunks if chunk["choices"]]
         streamed = "".join(delta.get("content", "") for delta in deltas)
         expected = " \nalpha \t\n beta \t\n"
@@ -953,11 +940,7 @@ class PartialToolOutputTests(unittest.TestCase):
         )
         expected = " \nalpha \t"
         chat_message = json.loads(payload)["choices"][0]["message"]
-        chunks = [
-            json.loads(line[6:])
-            for line in stream_payload.decode().splitlines()
-            if line.startswith("data: {")
-        ]
+        chunks = stream_events(stream_payload)
         chat_streamed = "".join(
             chunk["choices"][0]["delta"].get("content", "")
             for chunk in chunks
@@ -1026,11 +1009,7 @@ class PartialToolOutputTests(unittest.TestCase):
 
         expected = "answer <"
         chat_message = json.loads(chat_payload)["choices"][0]["message"]
-        chat_chunks = [
-            json.loads(line[6:])
-            for line in chat_stream_payload.decode().splitlines()
-            if line.startswith("data: {")
-        ]
+        chat_chunks = stream_events(chat_stream_payload)
         chat_streamed = "".join(
             chunk["choices"][0]["delta"].get("content", "")
             for chunk in chat_chunks
@@ -1428,7 +1407,9 @@ class TextAfterToolCallTests(unittest.TestCase):
                 )
                 self.assertEqual(status, 200, payload)
                 response = (
-                    events(payload)[-1]["response"] if stream else json.loads(payload)
+                    stream_events(payload)[-1]["response"]
+                    if stream
+                    else json.loads(payload)
                 )
                 status, _, payload = harness.request(
                     "GET", "/v1/responses/" + response["id"]

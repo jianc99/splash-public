@@ -17,6 +17,7 @@ from dev.tests.server_fixtures import (
     grammar_tokenizers,
     make_frontend,
     rich_weather_tool,
+    stream_events,
 )
 from dev.tests.tool_output import (
     argument_grammar,
@@ -1056,11 +1057,7 @@ class StructuredToolRequestTest(HarnessTestCase):
             status, _, payload = harness.request("POST", "/v1/chat/completions", body)
             self.assertEqual(status, 200, payload)
             self.assertNotIn(b"invalid_model_output", payload)
-            chunks = [
-                json.loads(line[6:])
-                for line in payload.decode().splitlines()
-                if line.startswith("data: ") and line != "data: [DONE]"
-            ]
+            chunks = stream_events(payload)
             self.assertEqual(
                 chunks[-1]["choices"][0]["finish_reason"],
                 "length" if incomplete else "tool_calls",
@@ -1109,11 +1106,7 @@ class StructuredToolRequestTest(HarnessTestCase):
             chat_body(tools=[tool], reasoning_effort="none", stream=True),
         )
         self.assertEqual(status, 200, payload)
-        chunks = [
-            json.loads(line[6:])
-            for line in payload.decode().splitlines()
-            if line.startswith("data: ") and line != "data: [DONE]"
-        ]
+        chunks = stream_events(payload)
         self.assertEqual(chunks[-1]["choices"][0]["finish_reason"], "length")
         self.assertNotIn("<tool_call>", payload.decode())
 

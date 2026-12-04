@@ -19,6 +19,7 @@ from dev.tests.server_fixtures import (
     response_events,
     responses_body,
     rich_weather_tool,
+    stream_events,
 )
 from server import backend as backend_api
 from server import output as model_output
@@ -100,11 +101,7 @@ class ToolCallTests(HarnessTestCase):
             ),
         )
         self.assertEqual(status, 200)
-        chunks = [
-            json.loads(line[6:])
-            for line in payload.decode().splitlines()
-            if line.startswith("data: {")
-        ]
+        chunks = stream_events(payload)
         tool_deltas = [
             call
             for chunk in chunks
@@ -468,11 +465,7 @@ class ToolCallTests(HarnessTestCase):
             ),
         )
         self.assertEqual(status, 200, payload)
-        chunks = [
-            json.loads(line[6:])
-            for line in payload.decode().splitlines()
-            if line.startswith("data: {")
-        ]
+        chunks = stream_events(payload)
         deltas = [chunk["choices"][0]["delta"] for chunk in chunks if chunk["choices"]]
         self.assertEqual("".join(delta.get("content", "") for delta in deltas), "")
         calls = [
@@ -500,11 +493,7 @@ class ToolCallTests(HarnessTestCase):
             ),
         )
         self.assertEqual(status, 200, payload)
-        chunks = [
-            json.loads(line[6:])
-            for line in payload.decode().splitlines()
-            if line.startswith("data: {")
-        ]
+        chunks = stream_events(payload)
         deltas = [
             chunk["choices"][0]["delta"] for chunk in chunks if chunk.get("choices")
         ]
@@ -535,11 +524,7 @@ class ToolCallTests(HarnessTestCase):
                 )
                 self.assertEqual(status, 200, payload)
                 if stream:
-                    chunks = [
-                        json.loads(line[6:])
-                        for line in payload.decode().splitlines()
-                        if line.startswith("data: {")
-                    ]
+                    chunks = stream_events(payload)
                     self.assertFalse(any("error" in chunk for chunk in chunks))
                     deltas = [chunk["choices"][0]["delta"] for chunk in chunks]
                     content = "".join(delta.get("content") or "" for delta in deltas)
@@ -967,11 +952,7 @@ class ToolCallTests(HarnessTestCase):
             ),
         )
         self.assertEqual(status, 200, payload)
-        chunks = [
-            json.loads(line[6:])
-            for line in payload.decode().splitlines()
-            if line.startswith("data: {")
-        ]
+        chunks = stream_events(payload)
         calls = {}
         for chunk in chunks:
             for choice in chunk.get("choices", []):

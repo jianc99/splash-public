@@ -11,6 +11,7 @@ from dev.tests.server_fixtures import (
     chat_body,
     response_events,
     responses_body,
+    stream_events,
 )
 from server.backend import CacheInfo, NativeResult
 from server.metrics import metrics_dict, timings_dict
@@ -41,13 +42,8 @@ class ResponseTimingsTests(HarnessTestCase):
                             harness.close()
                         self.assertEqual(status, 200, payload)
                         if stream:
-                            rows = [
-                                line[6:]
-                                for line in payload.decode().splitlines()
-                                if line.startswith("data: ")
-                            ]
-                            self.assertEqual(rows.pop(), "[DONE]")
-                            chunks = [json.loads(row) for row in rows]
+                            self.assertTrue(payload.endswith(b"data: [DONE]\n\n"))
+                            chunks = stream_events(payload)
                             timed = [chunk for chunk in chunks if "timings" in chunk]
                             self.assertEqual(len(timed), 1)
                             self.assertEqual(

@@ -4,7 +4,7 @@ import unittest
 from itertools import product
 from unittest import mock
 
-from dev.tests.server_fixtures import FakeRuntime, Harness, Plan
+from dev.tests.server_fixtures import FakeRuntime, Harness, Plan, stream_events
 from dev.tests.tool_output import argument_grammar, project
 from server import errors as api_errors
 from server import server as api
@@ -56,11 +56,7 @@ class ProtocolRecoveryTests(unittest.TestCase):
                 self.assertEqual(status, 200, payload)
                 self.assertNotIn(b"because ", payload)
                 if stream:
-                    events = [
-                        json.loads(line[6:])
-                        for line in payload.decode().splitlines()
-                        if line.startswith("data: ")
-                    ]
+                    events = stream_events(payload)
                     deltas = [
                         event["delta"]
                         for event in events
@@ -397,11 +393,7 @@ class ProtocolRecoveryTests(unittest.TestCase):
             },
         )
         self.assertEqual(status, 200, raw)
-        events = [
-            json.loads(line[6:])
-            for line in raw.decode().splitlines()
-            if line.startswith("data: ")
-        ]
+        events = stream_events(raw)
         response = events[-1]["response"]
         self.assertEqual(response["output"][0]["arguments"], '{"city":"Par')
         status, _, raw = harness.request(
