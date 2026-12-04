@@ -366,9 +366,7 @@ class PackageTests(unittest.TestCase):
                 self.assertTrue(results[0][0].is_relative_to(root / "home"))
 
     def test_formula_invokes_bundled_runtime_without_build_or_dependency_install(self):
-        text = package.formula(
-            "1.0", "https://example.org/release.tar.gz", "a" * 64, "26.4"
-        )
+        text = package.formula("https://example.org/release.tar.gz", "a" * 64, "26.4")
         self.assertIn("depends_on macos: :tahoe", text)
         self.assertIn("depends_on SplashMacOSRequirement", text)
         self.assertIn(
@@ -414,9 +412,7 @@ end
 eval STDIN.read
 puts SplashMacOSRequirement.check
 """
-        formula = package.formula(
-            "1.0", "https://example.org/a.tar.gz", "a" * 64, "26.4"
-        )
+        formula = package.formula("https://example.org/a.tar.gz", "a" * 64, "26.4")
         for mac, version, allowed in (
             (True, "26.3", False),
             (True, "26.4", True),
@@ -478,9 +474,7 @@ puts SplashMacOSRequirement.check
             prefix.mkdir()
             formula = root / "splash.rb"
             formula.write_text(
-                package.formula(
-                    "test", "https://example.org/splash.tar.gz", "a" * 64, "26.4"
-                )
+                package.formula("https://example.org/splash.tar.gz", "a" * 64, "26.4")
             )
             # Match Homebrew's parent realpath and relative install_symlink
             # behavior while opt still points at the previously installed keg.
