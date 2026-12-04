@@ -432,8 +432,14 @@ NOTE_ALLOWANCE: dict[str, int] = {
 # once (Engine::tick). 35,264 adds 21, raised by the owner on 2026-12-03 with
 # Splash 1.7.6, for the hot block cache's automatic target, which grows into
 # the readers' memory the history staging already sets aside (planParts'
-# growHotTarget).
-ENGINE_LINE_BUDGET = 35_264
+# growHotTarget). 35,202 takes 62 back, with the 1.7.5 review's cleanup
+# (2026-12-03), for what nothing read: the kept answers of whether a state's
+# tail holds a unit, asked nowhere since 1.7.4, with the events of a unit
+# taken or given up that only their drop read (Cache::dropKept, checkKept,
+# KvCache::historyChanged); the page an upgrade leaves, reported to no caller
+# (KvCache::BlockMatch); and a constant and a getter nothing named
+# (Cache::anyPoint, Cache::sparseHistoryTokens).
+ENGINE_LINE_BUDGET = 35_202
 C_LIKE_SUFFIXES = SOURCE_SUFFIXES | {".swift"}
 HASH_COMMENT_SUFFIXES = {"", ".sh", ".bash", ".fish", ".mk", ".yml", ".yaml", ".toml"}
 C_LIKE_COMMENT = re.compile(

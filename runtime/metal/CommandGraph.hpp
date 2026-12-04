@@ -124,7 +124,6 @@ public:
   // preparations are. Its ops then add their plans' alternates too
   // (alternate()).
   void prepareAlternates() noexcept { preparesAlternates_ = true; }
-  [[nodiscard]] bool preparesAlternates() const noexcept { return preparesAlternates_; }
   // In a graph that prepares alternates, adds a copy of the last dispatch
   // that names `pipeline`: a pipeline the dispatch's op picks for the same
   // step on other inputs, which a start creates too (a decode attention's

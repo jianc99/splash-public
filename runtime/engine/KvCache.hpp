@@ -65,9 +65,6 @@ public:
   struct BlockMatch {
     uint64_t id = 0;
     uint32_t physicalPage = noPage;
-    // From insert(): the page the block left for the writer's (upgrades),
-    // which whoever held it keeps; noPage otherwise.
-    uint32_t previousPage = noPage;
   };
 
   // What moves a block's page from or to the tier: a restore, whose bytes
@@ -111,8 +108,8 @@ public:
   // which holds what another command computed (kvCopied). With a window the
   // writer keeps its page in any case, as its window reads it whole, and a
   // block on a page takes the writer's, once no transfer moves its own
-  // (upgrades): the old page stays with whoever holds it (previousPage), and
-  // the block's copy stays as one of another command's K/V.
+  // (upgrades): the old page stays with whoever holds it, and the block's
+  // copy stays as one of another command's K/V.
   // A writer's window unit (`window`, unitPages pages) comes with its page:
   // a block that takes the page takes the unit too where a state's tail
   // holds the block, and the writer keeps it otherwise.
@@ -177,10 +174,9 @@ public:
   // dropKept): what a search of history (superseded) reads there (Search);
   // the state at it, its class, copies or write (State); a copy or a part
   // of it landing or going, which the tails of the states below it read too
-  // (Copy); a unit taken or given up, which only those tails read (Unit). Past kHistoryChanges unread, the cache drops every
-  // answer.
+  // (Copy). Past kHistoryChanges unread, the cache drops every answer.
   static constexpr size_t kHistoryChanges = 65536;
-  enum class Change : uint8_t { Search, State, Copy, Unit };
+  enum class Change : uint8_t { Search, State, Copy };
   struct HistoryChange final {
     uint64_t block;
     Change change;

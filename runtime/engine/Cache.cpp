@@ -3645,10 +3645,6 @@ KvSpillSnapshot Cache::spillSnapshot() const {
 }
 
 void Cache::checkKept() const {
-  const auto require = [](bool holds, const char *what) {
-    if (!holds)
-      throw std::logic_error(std::string("cache invariant broken: ") + what);
-  };
   // Each answer of history the cache keeps is the one a search finds now: a
   // stale one would release a state a conversation still resumes from, as
   // count and take alike.
@@ -3659,12 +3655,6 @@ void Cache::checkKept() const {
       throw std::logic_error("cache invariant broken: the kept answer of history at block " +
                              std::to_string(block) + " is " + (answer ? "superseded" : "not superseded") +
                              " where a search finds it otherwise");
-  for (const auto &[block, holds] : tailUnits_) {
-    bool unit = false;
-    for (uint64_t id = block, index = 0; id && index < window_->windowPages; ++index, id = kv_.key(id).parent)
-      unit = unit || kv_.holdsUnit(id);
-    require(unit == holds, "the kept answer of a state's tail holding a unit is the tail's");
-  }
 }
 
 void Cache::checkInvariants() const {
@@ -4743,19 +4733,6 @@ bool Cache::keptHistory(uint64_t block) const {
   return answer;
 }
 
-bool Cache::tailHoldsUnit(uint64_t block) const {
-  dropKept();
-  ++searchVisits_;
-  if (const auto found = tailUnits_.find(block); found != tailUnits_.end())
-    return found->second;
-  bool holds = false;
-  for (uint64_t id = block, index = 0; !holds && id && index < window_->windowPages;
-       ++index, id = kv_.key(id).parent, ++searchVisits_)
-    holds = kv_.holdsUnit(id);
-  tailUnits_.emplace(block, holds);
-  return holds;
-}
-
 void Cache::dropKept() const {
   using Change = KvCache::Change;
   if (kv_.historyUnchanged())
@@ -4764,36 +4741,15 @@ void Cache::dropKept() const {
   const std::vector<KvCache::HistoryChange> changes = kv_.takeHistoryChanges(overflow);
   if (overflow) {
     history_.clear();
-    tailUnits_.clear();
     return;
   }
-  if (history_.empty() && tailUnits_.empty())
+  if (history_.empty())
     return;
   searchVisits_ += 2 * changes.size();
   // The answers of a block erased go with it.
   for (const auto &[block, change] : changes)
-    if (!kv_.contains(block)) {
+    if (!kv_.contains(block))
       history_.erase(block);
-      tailUnits_.erase(block);
-    }
-  // A unit taken or given up changes the tails that hold its block: the
-  // states within a window below it.
-  if (window_ && !tailUnits_.empty())
-    for (const auto &[block, change] : changes) {
-      if (change != Change::Unit)
-        continue;
-      if (!kv_.contains(block))
-        continue;
-      for (std::vector<std::pair<uint64_t, uint32_t>> pending{{block, 0}}; !pending.empty();) {
-        const auto [id, depth] = pending.back();
-        pending.pop_back();
-        ++searchVisits_;
-        tailUnits_.erase(id);
-        if (depth + 1 < window_->windowPages)
-          for (const uint64_t child : kv_.children(id))
-            pending.emplace_back(child, depth + 1);
-      }
-    }
   if (history_.empty())
     return;
   static const std::unordered_set<uint64_t> none;
@@ -4827,8 +4783,6 @@ void Cache::dropKept() const {
   std::vector<uint64_t> starts;
   for (const auto &[block, change] : changes) {
     if (!kv_.contains(block))
-      continue;
-    if (change == Change::Unit)
       continue;
     starts.push_back(block);
     if (change != Change::Copy || !persistent_ || !window_)

@@ -912,7 +912,6 @@ public:
   // (RuntimeResourcesConfig), and tests whose chains of a few dozen pages
   // reach it (cache-property runs it at 4 to 8 pages).
   void sparseHistory(uint32_t tokens) noexcept { sparseHistoryTokens_ = tokens; }
-  [[nodiscard]] uint32_t sparseHistoryTokens() const noexcept { return sparseHistoryTokens_; }
 
   // The cache as a source of the units the memory ledger takes, in the order
   // of its walk: free pages first (an empty extent, then compaction toward
@@ -1400,7 +1399,7 @@ private:
   // Sparse history: a superseded point no request uses, leaving memory
   // without a complete SSD copy of its own (its state's and its tail's
   // window parts landed), is written where no point of its chain below it
-  // within the spacing (sparseHistoryTokens) has a copy that stays
+  // within the spacing (sparseHistory) has a copy that stays
   // (copiedBelow): a chain's first point, and then one point past the
   // spacing from the last, so a go-back recomputes at most about the
   // spacing. Its writes go at history's worth (writeWorth), its tail's
@@ -1807,7 +1806,7 @@ private:
   //   history's copy (rank 1: what sparse  rank 0, and the rank-1 copies
   //   history writes)                      used before it
   //   a Spill lane's active KV (`active`), every point
-  //   the limit as it shrinks (anyPoint)
+  //   the limit as it shrinks (Worth{})
   //   a copy in use (`inUse`)              rank 3 too
   // With nothing worth less left the write is refused, and its item leaves
   // without a copy (quotaRefused_). Never given up for a copy: the state the
@@ -1820,7 +1819,6 @@ private:
   // a conversation's chain on the SSD frees only after its tip has gone, so
   // a sum over the orders would see one copy where giving way frees the
   // chain.
-  static constexpr uint64_t anyPoint = std::numeric_limits<uint64_t>::max();
   [[nodiscard]] bool freeDiskSpace(bool inUse, bool active, bool ahead = false, Worth worth = {});
   // freeDiskSpace's choice: the copy it gives up next.
   enum class DiskVictim : uint8_t { WindowPart, KvCopy, StateCopy, StateOnly, StateInUse };
@@ -2178,8 +2176,6 @@ private:
   // reply's end no prompt rendered through is not kept: its answer reads
   // the blocks beside its own (leftBehind), not those below it.
   mutable std::unordered_map<uint64_t, bool> history_;
-  // Kept the same way: whether a state's tail holds a unit (tailHoldsUnit).
-  mutable std::unordered_map<uint64_t, bool> tailUnits_;
   // The nearest point of the block's chain below it, within sparse
   // history's spacing of it, whose copy stays (copyStays), through those
   // that leave without one (0 for none): what sparse history spaces its
@@ -2187,8 +2183,6 @@ private:
   [[nodiscard]] uint64_t copiedBelow(uint64_t block, const std::unordered_set<uint64_t> &gone = {}) const;
   void dropKept() const;
   [[nodiscard]] bool keptHistory(uint64_t block) const;
-  // A block of the state's tail holds a unit.
-  [[nodiscard]] bool tailHoldsUnit(uint64_t block) const;
   // A reply's end no prompt has rendered through: a held reply, a leaf, no
   // request's chain ends there.
   [[nodiscard]] bool unrenderedReply(uint64_t block) const;
