@@ -1,12 +1,11 @@
 #include "TestChecks.hpp"
 #include "TestJson.hpp"
+#include "TestRegistry.hpp"
 #include "engine/MemoryPlan.hpp"
 #include "engine/StreamedMemoryPlan.hpp"
 #include "TestModel.hpp"
 
 #include <array>
-#include <cstdlib>
-#include <iostream>
 #include <limits>
 #include <stdexcept>
 #include <tuple>
@@ -1520,8 +1519,6 @@ void testContextBoundNames() {
           "the context bound is misnamed");
 }
 
-} // namespace
-
 void testDeviceValidationNamesTheMacosFloor() {
   require(!device().validationError(),
           "the reference device reported a validation error");
@@ -1577,57 +1574,59 @@ void testDeviceValidationMessageNamesWhatTheMacHas() {
           "an older macOS was not named against the macOS required");
 }
 
-int main() {
-  try {
-    testUnifiedElasticBudget();
-    testTheContextBesideMoreIsTheCapacityLessWhatItTakes();
-    testTheRequestsRunAtOnceAreTheLanesWhoseStatesFitBesideOne();
-    testBf16BudgetAndStatus();
-    testStateFormatStatus();
-    testMinimumHoldsTheWarmupRunway();
-    testMinimumRequiredBytesIsThePlans();
-    testUserCeilingAndFailure();
-    testDiskTierStateStagingIsBudgeted();
-    testNeuralEngineSplitIsBudgeted();
-    testStreamedTableIsBudgeted();
-    testReservesAreTheModelConstants();
-    testHardBudgetBoundaries();
-    testTheAutomaticBudgetLeavesATenthUnwired();
-    testModelProvidedKvGeometry();
-    testWindowedKvCostsItsFloorWhole();
-    testExtentSizeFollowsThePool();
-    testHotBlockCacheIsDefinedOnce();
-    testFlashNextOnTheThreeMacs();
-    testAutoStreamsTheTableWhereMemoryHoldsIt();
-    testSpillAllowanceFollowsASmallerRequestedContext();
-    testDense35BKeepsMainsPlan();
-    testTheContextBesideMoreIsCountedInThePoolsExtents();
-    testEightLanesArePlannedAsEight();
-    testDenseExplicitContextKeepsMainsExperts();
-    testDenseExplicitContextStreamsExperts();
-    testAWindowedRequestGetsItsKvAndTheExpertsTheRest();
-    testCachedStatesKeepTheirRoomBesideAnExactKv();
-    testAStreamedRequestIsServedTheContextItAsked();
-    testDense35BContextGrowsWithTheBudget();
-    testArenasFollowWhatStreams();
-    testOverridesAndRefusals();
-    testSpillNeedsATierAndRoom();
-    testSpillHoldsTheArenasOfASpillingRuntime();
-    testDiskBoundsTheSpilledContext();
-    testSecondStagingBufferOnlyWhereFree();
-    testServedPlanStagesAsTheSizedPlan();
-    testPlanSetsTheStoresFloor();
-    testEnginePlanServesTheSpilledContext();
-    testASpillingTargetRunsItsLanesBesideTheServedContextsFloor();
-    testResidentContextIsWhatALoneStartTakes();
-    testContextBoundNames();
-    testDeviceValidationNamesTheMacosFloor();
-    testDeviceValidationNamesTheThreadgroupWidth();
-    testDeviceValidationMessageNamesWhatTheMacHas();
-    std::cout << "elastic memory plan tests passed\n";
-    return EXIT_SUCCESS;
-  } catch (const std::exception &error) {
-    std::cerr << "elastic memory plan tests failed: " << error.what() << '\n';
-    return EXIT_FAILURE;
-  }
+constexpr test::TestCase kTests[] = {
+    {"testUnifiedElasticBudget", testUnifiedElasticBudget},
+    {"testTheContextBesideMoreIsTheCapacityLessWhatItTakes", testTheContextBesideMoreIsTheCapacityLessWhatItTakes},
+    {"testTheRequestsRunAtOnceAreTheLanesWhoseStatesFitBesideOne",
+     testTheRequestsRunAtOnceAreTheLanesWhoseStatesFitBesideOne},
+    {"testBf16BudgetAndStatus", testBf16BudgetAndStatus},
+    {"testStateFormatStatus", testStateFormatStatus},
+    {"testMinimumHoldsTheWarmupRunway", testMinimumHoldsTheWarmupRunway},
+    {"testMinimumRequiredBytesIsThePlans", testMinimumRequiredBytesIsThePlans},
+    {"testUserCeilingAndFailure", testUserCeilingAndFailure},
+    {"testDiskTierStateStagingIsBudgeted", testDiskTierStateStagingIsBudgeted},
+    {"testNeuralEngineSplitIsBudgeted", testNeuralEngineSplitIsBudgeted},
+    {"testStreamedTableIsBudgeted", testStreamedTableIsBudgeted},
+    {"testReservesAreTheModelConstants", testReservesAreTheModelConstants},
+    {"testHardBudgetBoundaries", testHardBudgetBoundaries},
+    {"testTheAutomaticBudgetLeavesATenthUnwired", testTheAutomaticBudgetLeavesATenthUnwired},
+    {"testModelProvidedKvGeometry", testModelProvidedKvGeometry},
+    {"testWindowedKvCostsItsFloorWhole", testWindowedKvCostsItsFloorWhole},
+    {"testExtentSizeFollowsThePool", testExtentSizeFollowsThePool},
+    {"testHotBlockCacheIsDefinedOnce", testHotBlockCacheIsDefinedOnce},
+    {"testFlashNextOnTheThreeMacs", testFlashNextOnTheThreeMacs},
+    {"testAutoStreamsTheTableWhereMemoryHoldsIt", testAutoStreamsTheTableWhereMemoryHoldsIt},
+    {"testSpillAllowanceFollowsASmallerRequestedContext", testSpillAllowanceFollowsASmallerRequestedContext},
+    {"testDense35BKeepsMainsPlan", testDense35BKeepsMainsPlan},
+    {"testTheContextBesideMoreIsCountedInThePoolsExtents", testTheContextBesideMoreIsCountedInThePoolsExtents},
+    {"testEightLanesArePlannedAsEight", testEightLanesArePlannedAsEight},
+    {"testDenseExplicitContextKeepsMainsExperts", testDenseExplicitContextKeepsMainsExperts},
+    {"testDenseExplicitContextStreamsExperts", testDenseExplicitContextStreamsExperts},
+    {"testAWindowedRequestGetsItsKvAndTheExpertsTheRest", testAWindowedRequestGetsItsKvAndTheExpertsTheRest},
+    {"testCachedStatesKeepTheirRoomBesideAnExactKv", testCachedStatesKeepTheirRoomBesideAnExactKv},
+    {"testAStreamedRequestIsServedTheContextItAsked", testAStreamedRequestIsServedTheContextItAsked},
+    {"testDense35BContextGrowsWithTheBudget", testDense35BContextGrowsWithTheBudget},
+    {"testArenasFollowWhatStreams", testArenasFollowWhatStreams},
+    {"testOverridesAndRefusals", testOverridesAndRefusals},
+    {"testSpillNeedsATierAndRoom", testSpillNeedsATierAndRoom},
+    {"testSpillHoldsTheArenasOfASpillingRuntime", testSpillHoldsTheArenasOfASpillingRuntime},
+    {"testDiskBoundsTheSpilledContext", testDiskBoundsTheSpilledContext},
+    {"testSecondStagingBufferOnlyWhereFree", testSecondStagingBufferOnlyWhereFree},
+    {"testServedPlanStagesAsTheSizedPlan", testServedPlanStagesAsTheSizedPlan},
+    {"testPlanSetsTheStoresFloor", testPlanSetsTheStoresFloor},
+    {"testEnginePlanServesTheSpilledContext", testEnginePlanServesTheSpilledContext},
+    {"testASpillingTargetRunsItsLanesBesideTheServedContextsFloor",
+     testASpillingTargetRunsItsLanesBesideTheServedContextsFloor},
+    {"testResidentContextIsWhatALoneStartTakes", testResidentContextIsWhatALoneStartTakes},
+    {"testContextBoundNames", testContextBoundNames},
+    {"testDeviceValidationNamesTheMacosFloor", testDeviceValidationNamesTheMacosFloor},
+    {"testDeviceValidationNamesTheThreadgroupWidth", testDeviceValidationNamesTheThreadgroupWidth},
+    {"testDeviceValidationMessageNamesWhatTheMacHas", testDeviceValidationMessageNamesWhatTheMacHas},
+};
+
+} // namespace
+
+int main(int argc, char **argv) {
+  const test::TestGroup groups[] = {{"plan", kTests}};
+  return test::runTests("engine-memory-plan", groups, argc, argv);
 }
