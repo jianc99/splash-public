@@ -4,6 +4,7 @@
 // GPU side.
 #include "HostKvPages.hpp"
 #include "TestChecks.hpp"
+#include "TestFiles.hpp"
 #include "engine/KvPageTier.hpp"
 #include "model/SlotFile.hpp"
 #include "model/SsdReaders.hpp"
@@ -25,7 +26,6 @@
 #include <vector>
 
 #include <sys/resource.h>
-#include <unistd.h>
 
 using namespace splash;
 using engine::KvTransfer;
@@ -149,9 +149,8 @@ void roundTrips(const std::shared_ptr<model::SsdReaders> &readers, kv::Layout la
 // whole segment a read touches, so the restore's buffer holds the slot. A part whose record is lost, as a
 // crash between the two parts' records leaves it, leaves the other part's record alone in its file.
 void adoptedCopiesRestore(const std::shared_ptr<model::SsdReaders> &readers, kv::Layout layout) {
-  std::string name = (std::filesystem::temp_directory_path() / "splash-kv-tier-XXXXXX").string();
-  require(::mkdtemp(name.data()) != nullptr, "temporary directory could not be made");
-  const std::filesystem::path directory = name;
+  const test::TemporaryDirectory temporary("splash-kv-tier");
+  const std::filesystem::path &directory = temporary.path();
   const kv::SlotFormat format(layout);
   const kv::Components all = layout.components();
   const auto records = [&](size_t part) { return directory / ("records." + std::to_string(part)); };
@@ -214,7 +213,6 @@ void adoptedCopiesRestore(const std::shared_ptr<model::SsdReaders> &readers, kv:
     require(files[0]->records().size() == 1 && files[1]->records().empty(),
             "a part's record depends on the other part's file");
   }
-  std::filesystem::remove_all(directory);
   std::cout << "adopted copies restore " << kv::formatName(layout.format) << '\n';
 }
 
@@ -336,9 +334,8 @@ void aPartThatFailsFailsItsCopy(const std::shared_ptr<model::SsdReaders> &reader
                 !tier.demote(blockOf(layout, 0), tier.acquireSlot(all, cached, nullptr), all, WriteClass::Reclaim, {}),
             "a tier whose window file stopped taking writes took one");
   }
-  std::string name = (std::filesystem::temp_directory_path() / "splash-kv-tier-XXXXXX").string();
-  require(::mkdtemp(name.data()) != nullptr, "temporary directory could not be made");
-  const std::filesystem::path directory = name;
+  const test::TemporaryDirectory temporary("splash-kv-tier");
+  const std::filesystem::path &directory = temporary.path();
   const auto open = [&] {
     const auto budget = std::make_shared<DiskBudget>(uint64_t{1} << 30);
     std::vector<std::shared_ptr<SlotFile>> files;
@@ -387,7 +384,6 @@ void aPartThatFailsFailsItsCopy(const std::shared_ptr<model::SsdReaders> &reader
     require(restore[0]->finish() && !restore[1]->finish(),
             "a restore whose window read failed did not fail alone, or the base part did not restore");
   }
-  std::filesystem::remove_all(directory);
   std::cout << "a part that fails fails its copy " << kv::formatName(kvFormat) << '\n';
 }
 

@@ -1,4 +1,5 @@
 #include "TestChecks.hpp"
+#include "TestFiles.hpp"
 #include "engine/CacheDirectory.hpp"
 
 #include <dlfcn.h>
@@ -25,6 +26,7 @@
 #include <vector>
 
 using splash::engine::CacheDirectory;
+using splash::test::TemporaryDirectory;
 using splash::test::rejects;
 using splash::test::require;
 using namespace std::chrono_literals;
@@ -138,18 +140,6 @@ std::string cacheNamespace(char digit) {
 // A root in the temporary directory, removed with everything in it.
 class Root final {
 public:
-  Root() {
-    std::string name = (std::filesystem::temp_directory_path() / "splash-cache-root-XXXXXX").string();
-    require(::mkdtemp(name.data()) != nullptr, "temporary directory could not be made");
-    path_ = std::filesystem::path(name) / "prefix-cache";
-  }
-  ~Root() {
-    std::error_code ignored;
-    std::filesystem::remove_all(path_.parent_path(), ignored);
-  }
-  Root(const Root &) = delete;
-  Root &operator=(const Root &) = delete;
-
   [[nodiscard]] const std::filesystem::path &path() const noexcept { return path_; }
   [[nodiscard]] std::unique_ptr<CacheDirectory> open(const std::string &cacheNamespace = kNamespace,
                                                      std::chrono::milliseconds wait = 0ms) const {
@@ -157,7 +147,8 @@ public:
   }
 
 private:
-  std::filesystem::path path_;
+  TemporaryDirectory directory_{"splash-cache-root"};
+  std::filesystem::path path_ = directory_.path() / "prefix-cache";
 };
 
 void touch(const std::filesystem::path &path) { std::ofstream(path) << "cache"; }
