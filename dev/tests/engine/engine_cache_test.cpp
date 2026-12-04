@@ -4,6 +4,7 @@
 #include "TestChecks.hpp"
 #include "TestKvPool.hpp"
 #include "TestKvTier.hpp"
+#include "TestRegistry.hpp"
 #include "TestWriteBudget.hpp"
 #include "engine/Cache.hpp"
 #include "model/SlotFile.hpp"
@@ -1038,8 +1039,6 @@ void testCheckpointPressurePreservesHotPrefix() {
           "successful checkpoint allocation later displaced the hot prefix");
   cache.endRequest(3);
 }
-
-} // namespace
 
 void recordUse(CacheFixture &fixture, uint32_t tokens) {
   auto lookup = fixture.lookup(tokens);
@@ -9948,248 +9947,260 @@ void testStagedStateFreesItsCopiedChain() {
   cache.checkInvariants();
 }
 
-int main() {
-  try {
-    testStateInUseGoesLast();
-    testKvAStateInUseNeedsGoesLast();
-    testStateUsesAreCountedPerBlock();
-    testKvInUseFollowsItsState();
-    testEndRequestStampsOnlyTheReplayPoint();
-    testKeepResumePointKeepsTheNewestOrdinaryPublication();
-    testStatesInUseAreOrdinary();
-    testInUseGoesWhenWhatLandsReturnsNoPage();
-    testDiskReplacementTakesStatesInUseLast();
-    testPageShortageTakesLeavesInUseLast();
-    testKvAStateInUseNeedsNeverPinsMemory();
-    testOrdinaryDemotionKeepsCopiesInUse();
-    testPromotionSkipsForAStateInUse();
-    testInUseEvictionsCountChoices();
-    testDeadKvGoesBeforeOlderStates();
-    testPendingDemotionLeavesOtherKvOpen();
-    testLargeSharedDiskRestore();
-    testRefusedRestoresStopAtTheFirstRefusal();
-    testPageReuseTakesKvBeforeStates();
-    testLookupKeepsADiskChainsResidentBoundaryWarm();
-    testRestoreKeepsTheBlockItExtends();
-    testDemotionKeepsThePageUnderANewState();
-    testAStateInRamSitsOnAPage();
-    testCancelledRestoreKeepsThePageUnderANewState();
-    testBusyTierPreservesDiskVictim();
-    testCancelledRestoreStopsQueuedReads();
-    testDiskCheckpointRamAccounting();
-    testOrdinaryPublicationUpgradesDiskCheckpoint();
-    testKvDemotionAndRestoreLifecycle();
-    testEvictedCheckpointsAndSupersededPointsStayOnTheSsd();
-    testSparseHistoryWritesAPointEveryEightThousandTokens();
-    testAHistoryWriteTakesNoPointsOnlyCopy();
-    testTailsDropAndParentsFollowToDisk();
-    testDiskCopiesNoStateNeedsGoWithTheLeaf();
-    testRefusedDemotionKeepsTheLeafWhileTransfersLand();
-    testUnusableTierDropsTheLeafInstead();
-    testSpentWriteBudgetWritesNoState();
-    testSpentWriteBudgetKeepsToMemory();
-    testLimitBelowASlotMakesNoRoom();
-    testSecondStateWaitsForTheWrite();
-    testWaitingCheckpointHoldsBackNothingElse();
-    testFullTierStopsTheScan();
-    testRestoresInFlightReturnNothingToAShortfall();
-    testParentGoesWithItsDiskChildrenWhenNoWriteCanStart();
-    testPendingPagesGateAllocation();
-    testTransferFailures();
-    testFailedRestoreDropsTheBlocksBelow();
-    testDemotionCostsNoSecondState();
-    testPromotionIdentityAndDenial();
-    testPromotionNeverDropsAUniqueState();
-    testOpportunisticReplyGoesWithoutAWrite();
-    testRepublicationKeepsTheDiskCopy();
-    testLostStatesAreCounted();
-    testDiskReplacementSpansStatesAndKv();
-    testDiskPublicationLifecycle();
-    testDiskPublicationFailure();
-    testFailedWriteUnderALookup();
-    testInvalidatedStateUnderALookup();
-    testFailedWriteIsCountedAfterItsEntryLeft();
-    testDiskPublicationMakesRoom();
-    testRollingCheckpointsUseTheTier();
-    testDiskQuotaKeepsTheOnlyCopyAQueuedRequestRestores();
-    testCertainReuseByClass();
-    testAFullTemporaryQuotaStillDemotesByReplacingItsOldestCopy();
-    testAFullTemporaryQuotaGivesWayByUseAndKeepsAQueuedRestore();
-    testAFullTemporaryQuotaRefusesAWriteOfAConversationUsedLonger();
-    testConversationsTakingTurnsAtAFullTemporaryQuotaResume();
-    testASideBranchsStateOnTheSsdLeavesTheTipAPoint();
-    testARefusedWriteSearchesTheOrdersOnce();
-    testALeafWhoseWriteFindsNoSlotGoesWithItsSubtree();
-    testAWaitingClaimDemotesAWholeChainRunAtOnce();
-    testAMemoryClaimForAPageTakesACachedPageInPlace();
-    testQuotaWithoutTheKvTier();
-    testInvalidationDuringOffload();
-    testDemotionFreesTheBufferAtOnce();
-    testTierOnlyAddsToTierOff();
-    testDiskPromotionAndInvalidation();
-    testTieredStateLifecycle();
-    testTieredWriteReuseAndFailure();
-    testCheckpointLookupProbeDoesNotPromote();
-    testCheckpointRetirementRespectsUseAndPublicationIdentity();
-    testRestoredCheckpointsKeepTheirEvictionPriority();
-    testCheckpointReclaimPrecedesOlderKv();
-    testCheckpointPinsAndBoundaryUpgrade();
-    testCheckpointPressurePreservesHotPrefix();
-    testSchedulingProbeDoesNotChangeCachePolicy();
-    testValidAdmissionProbePreservesLookupAndAccounting();
-    testProbeRefreshFollowsTheGraph();
-    testProbeRechecksStateChanges();
-    testProbeFallsBackWhenKvChanges();
-    testProbeBindsImageIdentity();
-    testCacheSaltSeparatesPrompts();
-    testProbeCannotCrossCaches();
-    testPageTableReportsWhatChanged();
-    testNewPagesTheWorkDoesNotFillComeCleared();
-    testCacheLookupAndOneTokenReplay();
-    testLazyJunctionMaterialization();
-    testLazyJunctionOnlyAtABranchPoint();
-    testByteLruAndPins();
-    testCheckpointDoesNotOutrankTheResumePoint();
-    testKvEvictionInvalidatesStateFirst();
-    testStatePublicationValidation();
-    testDuplicateProbePromotesStateWithoutLookupAccounting();
-    testUnifiedRecencyAndReleasedByteAccounting();
-    testFinishedRequestLeavesTailKvBeforeItsState();
-    testReclaimCountsDoNotGrowWithTheCache();
-    testTakesDoNotGrowWithTheCache();
-    testLeafFollowsTheUseOfAStateBelowIt();
-    testCompactionReturnsFreePagesBeforeEvicting();
-    testCompactionFollowsOnlyTheMovedBlocks();
-    testCompactionLeavesTheRunway();
-    testCompactionLeavesAPageBeingRestored();
-    testCompactionLeavesAPageBeingDemoted();
-    testReplacementKeepsTheExtentItEmpties();
-    testSpillMovesLandedPagesToTheIndexForm();
-    testSpilledFullExtentsLeaveMemory();
-    testSpillAtTheMemoryWall();
-    testFullReclaimReachesAnIdleSpilledChain();
-    testFullShortfallReleasesEmptyIndexExtents();
-    testCriticalKeepsTheIndexRunway();
-    testIndexShortfallCompactsOnlyFullExtents();
-    testANeedInPlaceEmptiesNoExtentOfItsForm();
-    testAPageNeedOfAFormTheCacheHoldsNoneOfCountsNothing();
-    testReusablePagesCountTheirForm();
-    testPendingPagesCountWritesThatSpill();
-    testWritesThatFreeNothingHoldNothingBack();
-    testWritesShortOfARefusalHoldNothingBack();
-    testMemoryReclaimEmptiesAnExtentBesideWritesThatSpill();
-    testConversionWaitsForItsPagesToSpill();
-    testConversionAtTheWallFindsTheRunway();
-    testUnspillOnlyAsTheOnlyHolder();
-    testAnUnspillLeavesTheHeldFreePages();
-    testWritersMoveOntoPagesBeingWritten();
-    testAFailedRestoresPageIsNeverWritten();
-    testQuotaGivesUpOnlyCopiesNothingReads();
-    testQuotaKeepsTheSpilledLeafOfAStateInRam();
-    testCommittedPagesTakeTheSpilledChainOfAStateInRam();
-    testUnreadableCopyLeavesBeforeTheCommandThatReadIt();
-    testCommitmentsLockQuotaUntilWritten();
-    testACopyWrittenBeforeTheRestoreReturnsItsCommitment();
-    testAWriterBesideARestoreHoldsNoCopyOfIt();
-    testACommitmentLeavesRoomForTheCopiesItsRestoreHolds();
-    testARestoreReadsAChainOnlyAsFarAsItMatches();
-    testWriteThroughResumesBesideCopiesThatFillTheRoom();
-    testFailedWritesKeepTheirCommitment();
-    testPagesPastTheCommitmentCommitTheirSlots();
-    testAConversionsHistoryWithCopiesIsReleasedAtOnce();
-    testEveryHolderDecidesWhetherAPageSpills();
-    testBlocksAreWrittenOnce();
-    testOwedCopiesReturnWhileAnyIsWritten();
-    testRecomputedBlocksSpillToCopiesOfTheirPages();
-    testUnreadableCopyLeavesWithItsHolders();
-    testPoisonedBlockLeavesOnceItsWriteLands();
-    testWritersKeepTheirPages();
-    testWindowUnitsGoWithTheirBlocks();
-    testStateTailsCountOnTheirBlocks();
-    testAUnitLeavesWhenNoLaneOrPointHoldsIt();
-    testStatesNeedTheUnitsOfTheirTail();
-    testHistoryThatSharesAUnitLeavesTogether();
-    testFullShortfallsTakeTheTailsBeforeAnyLeafGoes();
-    testFullShortfallsTakeTheHistoryTheSsdKeeps();
-    testAKeptPointsLandedPartsCostNoNewerPoint();
-    testARoomMadeForAWriteKeepsTheUnitsTheNewTailPins();
-    testRefusedLanesTakeTheTailsBehindThem();
-    testALaneTakesBackTheTailsOfTurnsThatLeftItsChain();
-    testALaneAtTheWallTakesThePointsBehindItAndKeepsItsDurableCopy();
-    testIdleConversationsKeepTheirBasePagesBeforeTheyLoseAnything();
-    testLanesHoldAndLetGoOfUnitsTogether();
-    testFullShortfallsAtTheWallTakeDeadLeavesFirst();
-    testRestoresReturnNothing();
-    testHeldDemotionReturnsNoPage();
-    testImmediateEvictionCountsNoLandingPage();
-    testReturningSplitsLandingAndOwed();
-    testPeekHasNoSideEffects();
-    testResumePointAndWantedChainsAreCertainReuse();
-    testInUseUnitsComeOnlyWithReachInUse();
-    testBurstReclaimTakesWholeExtentsOncePerNeed();
-    testGrowthNeedKeepsTheFreePagesItTakes();
-    testDeviceNeedReachesTheLeavesPastTheStates();
-    testGrowthPastAStateWriteReachesTheIdleChains();
-    testDeviceNeedKeepsKvBesideTheIndexRunway();
-    testDeviceNeedPassesOverLeavesOfFormsOutOfReach();
-    testARefusedRequestWaitsForThePageOnItsWayBack();
-    testAStateNeedCountsTheStagingBufferOnce();
-    testImmediateWalksOfferWhatLandsLaterInItsPlace();
-    testImmediateDeviceWalkPassesOverWhatAWriteFrees();
-    testDeviceWalkOffersTheStagedWriteAsAUnit();
-    testPageWalkOffersEachDeadLeafOnce();
-    testEngineRefusedPageNeedIsADeviceNeed();
-    testPageNeedReachesParentsAndLeavesUnderStates();
-    testDeviceUnitReportsWhatItsDemotionsReturn();
-    testClaimTakesCopiedCacheThenRebuiltPoolsThenWrites();
-    testOwnDemotionsHoldBackTheStore();
-    testDemotionsStopWhereTheyCompleteAnExtent();
-    testAReleaseOfWhatALandingCompletesCountsOnce();
-    testATakeCountsTheLandingItLetsFree();
-    testAReleaseNetsTheLandingAnEarlierTakeCredited();
-    testAnInPlaceTakeCreditsNoLandingPastItsFirstStep();
-    testADiskSubtreeGoesBesideAStateWriteElsewhere();
-    testADemotionStartedBeforeItsChildsCountsNoLanding();
-    testAPointTheQuotaLeftHistoryCountsWithTheQuota();
-    testGrowthCountsNoPageInTransfer();
-    testGrowthCountsNoStateThatWaitsForAWrite();
-    testStagedStateFreesItsCopiedChain();
-    testASpentWriteBudgetOrdersRecoveryPointsAsNoTierDoes();
-    testAHeadConversationsPartBelowStaysAPoint();
-    testReplyStatesNoPromptRenderedThroughAreHistory();
-    testASideRequestFromTheTipLeavesTheTipAPoint();
-    testAShortSideAnswerFromTheTipLeavesTheTipAPoint();
-    testAnEditOfTheLastMessageResumesAtThePreviousReplysEnd();
-    testAConversationGoingOnTwiceMakesItsPointsHistory();
-    testAHeadThatMovesWithItsConversationIsHistoryBehindIt();
-    testASiblingReplyIsNoOrphanWhileItsConversationMayGoOn();
-    testAHeadWithAnotherAppsHeadBelowItStaysAHead();
-    testAHeadOneConversationUsedOutlastsItsTurns();
-    testAReplyLeftInsideTheBlockItSharesWithItsPromptIsHistory();
-    testADurablePointIsHistoryOnlyOnceTheNextHasLandedWhole();
-    testAPointOnTheSsdHoldsItsWindowAsPartsOrUnits();
-    testACompactionLeavesThePagesAWindowPartsReadTouches();
-    testAWindowPartsReadThatWaitsFailsWithAnotherLanesReadOfItsBlock();
-    testAPromotionTakesItsTailAfterItsCopyReclaims();
-    testAWriteMakesNoRoomFromItsOwnCopy();
-    testACopyAheadWritesItsOwnTailOnAPersistentTierAlone();
-    testAFullQuotaGivesUpUnneededWindowPartsFirst();
-    testALaneAtTheWallDemotesThePointsBehindIt();
-    testTheWalkOfAFullPersistentCacheCostsWhatItHolds();
-    testTheCountOfADeepCacheWithNoSsdCostsWhatItHolds();
-    testAClaimOfManyPagesCountsOnceForItsUnit();
-    testATailSearchCostsItsWindow();
-    testASpentWriteBudgetGivesUpAnSsdPointsUnwrittenUnits();
-    testAPageNeedTakesNoHistoryThatHoldsNoPage();
-    testAPageNeedTakesTheLeafUnderHistoryThatHoldsNoPage();
-    testALeafWhoseStateLeftMakingRoomForItsCopyGoesNow();
-    testAReleaseCountsAgainstNoLandingTheClaimWasNotCredited();
-    testALandingBesideTheKeptPagesCreditsNothing();
-    testWhatLeavesAtNoLossGoesFirstWhereNothingIsWritten();
-    std::cout << "engine cache tests passed\n";
-    return 0;
-  } catch (const std::exception &error) {
-    std::cerr << "engine cache tests failed: " << error.what() << '\n';
-    return 1;
-  }
+constexpr test::TestCase kTests[] = {
+    {"testStateInUseGoesLast", testStateInUseGoesLast},
+    {"testKvAStateInUseNeedsGoesLast", testKvAStateInUseNeedsGoesLast},
+    {"testStateUsesAreCountedPerBlock", testStateUsesAreCountedPerBlock},
+    {"testKvInUseFollowsItsState", testKvInUseFollowsItsState},
+    {"testEndRequestStampsOnlyTheReplayPoint", testEndRequestStampsOnlyTheReplayPoint},
+    {"testKeepResumePointKeepsTheNewestOrdinaryPublication", testKeepResumePointKeepsTheNewestOrdinaryPublication},
+    {"testStatesInUseAreOrdinary", testStatesInUseAreOrdinary},
+    {"testInUseGoesWhenWhatLandsReturnsNoPage", testInUseGoesWhenWhatLandsReturnsNoPage},
+    {"testDiskReplacementTakesStatesInUseLast", testDiskReplacementTakesStatesInUseLast},
+    {"testPageShortageTakesLeavesInUseLast", testPageShortageTakesLeavesInUseLast},
+    {"testKvAStateInUseNeedsNeverPinsMemory", testKvAStateInUseNeedsNeverPinsMemory},
+    {"testOrdinaryDemotionKeepsCopiesInUse", testOrdinaryDemotionKeepsCopiesInUse},
+    {"testPromotionSkipsForAStateInUse", testPromotionSkipsForAStateInUse},
+    {"testInUseEvictionsCountChoices", testInUseEvictionsCountChoices},
+    {"testDeadKvGoesBeforeOlderStates", testDeadKvGoesBeforeOlderStates},
+    {"testPendingDemotionLeavesOtherKvOpen", testPendingDemotionLeavesOtherKvOpen},
+    {"testLargeSharedDiskRestore", testLargeSharedDiskRestore},
+    {"testRefusedRestoresStopAtTheFirstRefusal", testRefusedRestoresStopAtTheFirstRefusal},
+    {"testPageReuseTakesKvBeforeStates", testPageReuseTakesKvBeforeStates},
+    {"testLookupKeepsADiskChainsResidentBoundaryWarm", testLookupKeepsADiskChainsResidentBoundaryWarm},
+    {"testRestoreKeepsTheBlockItExtends", testRestoreKeepsTheBlockItExtends},
+    {"testDemotionKeepsThePageUnderANewState", testDemotionKeepsThePageUnderANewState},
+    {"testAStateInRamSitsOnAPage", testAStateInRamSitsOnAPage},
+    {"testCancelledRestoreKeepsThePageUnderANewState", testCancelledRestoreKeepsThePageUnderANewState},
+    {"testBusyTierPreservesDiskVictim", testBusyTierPreservesDiskVictim},
+    {"testCancelledRestoreStopsQueuedReads", testCancelledRestoreStopsQueuedReads},
+    {"testDiskCheckpointRamAccounting", testDiskCheckpointRamAccounting},
+    {"testOrdinaryPublicationUpgradesDiskCheckpoint", testOrdinaryPublicationUpgradesDiskCheckpoint},
+    {"testKvDemotionAndRestoreLifecycle", testKvDemotionAndRestoreLifecycle},
+    {"testEvictedCheckpointsAndSupersededPointsStayOnTheSsd", testEvictedCheckpointsAndSupersededPointsStayOnTheSsd},
+    {"testSparseHistoryWritesAPointEveryEightThousandTokens", testSparseHistoryWritesAPointEveryEightThousandTokens},
+    {"testAHistoryWriteTakesNoPointsOnlyCopy", testAHistoryWriteTakesNoPointsOnlyCopy},
+    {"testTailsDropAndParentsFollowToDisk", testTailsDropAndParentsFollowToDisk},
+    {"testDiskCopiesNoStateNeedsGoWithTheLeaf", testDiskCopiesNoStateNeedsGoWithTheLeaf},
+    {"testRefusedDemotionKeepsTheLeafWhileTransfersLand", testRefusedDemotionKeepsTheLeafWhileTransfersLand},
+    {"testUnusableTierDropsTheLeafInstead", testUnusableTierDropsTheLeafInstead},
+    {"testSpentWriteBudgetWritesNoState", testSpentWriteBudgetWritesNoState},
+    {"testSpentWriteBudgetKeepsToMemory", testSpentWriteBudgetKeepsToMemory},
+    {"testLimitBelowASlotMakesNoRoom", testLimitBelowASlotMakesNoRoom},
+    {"testSecondStateWaitsForTheWrite", testSecondStateWaitsForTheWrite},
+    {"testWaitingCheckpointHoldsBackNothingElse", testWaitingCheckpointHoldsBackNothingElse},
+    {"testFullTierStopsTheScan", testFullTierStopsTheScan},
+    {"testRestoresInFlightReturnNothingToAShortfall", testRestoresInFlightReturnNothingToAShortfall},
+    {"testParentGoesWithItsDiskChildrenWhenNoWriteCanStart", testParentGoesWithItsDiskChildrenWhenNoWriteCanStart},
+    {"testPendingPagesGateAllocation", testPendingPagesGateAllocation},
+    {"testTransferFailures", testTransferFailures},
+    {"testFailedRestoreDropsTheBlocksBelow", testFailedRestoreDropsTheBlocksBelow},
+    {"testDemotionCostsNoSecondState", testDemotionCostsNoSecondState},
+    {"testPromotionIdentityAndDenial", testPromotionIdentityAndDenial},
+    {"testPromotionNeverDropsAUniqueState", testPromotionNeverDropsAUniqueState},
+    {"testOpportunisticReplyGoesWithoutAWrite", testOpportunisticReplyGoesWithoutAWrite},
+    {"testRepublicationKeepsTheDiskCopy", testRepublicationKeepsTheDiskCopy},
+    {"testLostStatesAreCounted", testLostStatesAreCounted},
+    {"testDiskReplacementSpansStatesAndKv", testDiskReplacementSpansStatesAndKv},
+    {"testDiskPublicationLifecycle", testDiskPublicationLifecycle},
+    {"testDiskPublicationFailure", testDiskPublicationFailure},
+    {"testFailedWriteUnderALookup", testFailedWriteUnderALookup},
+    {"testInvalidatedStateUnderALookup", testInvalidatedStateUnderALookup},
+    {"testFailedWriteIsCountedAfterItsEntryLeft", testFailedWriteIsCountedAfterItsEntryLeft},
+    {"testDiskPublicationMakesRoom", testDiskPublicationMakesRoom},
+    {"testRollingCheckpointsUseTheTier", testRollingCheckpointsUseTheTier},
+    {"testDiskQuotaKeepsTheOnlyCopyAQueuedRequestRestores", testDiskQuotaKeepsTheOnlyCopyAQueuedRequestRestores},
+    {"testCertainReuseByClass", testCertainReuseByClass},
+    {"testAFullTemporaryQuotaStillDemotesByReplacingItsOldestCopy",
+     testAFullTemporaryQuotaStillDemotesByReplacingItsOldestCopy},
+    {"testAFullTemporaryQuotaGivesWayByUseAndKeepsAQueuedRestore",
+     testAFullTemporaryQuotaGivesWayByUseAndKeepsAQueuedRestore},
+    {"testAFullTemporaryQuotaRefusesAWriteOfAConversationUsedLonger",
+     testAFullTemporaryQuotaRefusesAWriteOfAConversationUsedLonger},
+    {"testConversationsTakingTurnsAtAFullTemporaryQuotaResume",
+     testConversationsTakingTurnsAtAFullTemporaryQuotaResume},
+    {"testASideBranchsStateOnTheSsdLeavesTheTipAPoint", testASideBranchsStateOnTheSsdLeavesTheTipAPoint},
+    {"testARefusedWriteSearchesTheOrdersOnce", testARefusedWriteSearchesTheOrdersOnce},
+    {"testALeafWhoseWriteFindsNoSlotGoesWithItsSubtree", testALeafWhoseWriteFindsNoSlotGoesWithItsSubtree},
+    {"testAWaitingClaimDemotesAWholeChainRunAtOnce", testAWaitingClaimDemotesAWholeChainRunAtOnce},
+    {"testAMemoryClaimForAPageTakesACachedPageInPlace", testAMemoryClaimForAPageTakesACachedPageInPlace},
+    {"testQuotaWithoutTheKvTier", testQuotaWithoutTheKvTier},
+    {"testInvalidationDuringOffload", testInvalidationDuringOffload},
+    {"testDemotionFreesTheBufferAtOnce", testDemotionFreesTheBufferAtOnce},
+    {"testTierOnlyAddsToTierOff", testTierOnlyAddsToTierOff},
+    {"testDiskPromotionAndInvalidation", testDiskPromotionAndInvalidation},
+    {"testTieredStateLifecycle", testTieredStateLifecycle},
+    {"testTieredWriteReuseAndFailure", testTieredWriteReuseAndFailure},
+    {"testCheckpointLookupProbeDoesNotPromote", testCheckpointLookupProbeDoesNotPromote},
+    {"testCheckpointRetirementRespectsUseAndPublicationIdentity",
+     testCheckpointRetirementRespectsUseAndPublicationIdentity},
+    {"testRestoredCheckpointsKeepTheirEvictionPriority", testRestoredCheckpointsKeepTheirEvictionPriority},
+    {"testCheckpointReclaimPrecedesOlderKv", testCheckpointReclaimPrecedesOlderKv},
+    {"testCheckpointPinsAndBoundaryUpgrade", testCheckpointPinsAndBoundaryUpgrade},
+    {"testCheckpointPressurePreservesHotPrefix", testCheckpointPressurePreservesHotPrefix},
+    {"testSchedulingProbeDoesNotChangeCachePolicy", testSchedulingProbeDoesNotChangeCachePolicy},
+    {"testValidAdmissionProbePreservesLookupAndAccounting", testValidAdmissionProbePreservesLookupAndAccounting},
+    {"testProbeRefreshFollowsTheGraph", testProbeRefreshFollowsTheGraph},
+    {"testProbeRechecksStateChanges", testProbeRechecksStateChanges},
+    {"testProbeFallsBackWhenKvChanges", testProbeFallsBackWhenKvChanges},
+    {"testProbeBindsImageIdentity", testProbeBindsImageIdentity},
+    {"testCacheSaltSeparatesPrompts", testCacheSaltSeparatesPrompts},
+    {"testProbeCannotCrossCaches", testProbeCannotCrossCaches},
+    {"testPageTableReportsWhatChanged", testPageTableReportsWhatChanged},
+    {"testNewPagesTheWorkDoesNotFillComeCleared", testNewPagesTheWorkDoesNotFillComeCleared},
+    {"testCacheLookupAndOneTokenReplay", testCacheLookupAndOneTokenReplay},
+    {"testLazyJunctionMaterialization", testLazyJunctionMaterialization},
+    {"testLazyJunctionOnlyAtABranchPoint", testLazyJunctionOnlyAtABranchPoint},
+    {"testByteLruAndPins", testByteLruAndPins},
+    {"testCheckpointDoesNotOutrankTheResumePoint", testCheckpointDoesNotOutrankTheResumePoint},
+    {"testKvEvictionInvalidatesStateFirst", testKvEvictionInvalidatesStateFirst},
+    {"testStatePublicationValidation", testStatePublicationValidation},
+    {"testDuplicateProbePromotesStateWithoutLookupAccounting", testDuplicateProbePromotesStateWithoutLookupAccounting},
+    {"testUnifiedRecencyAndReleasedByteAccounting", testUnifiedRecencyAndReleasedByteAccounting},
+    {"testFinishedRequestLeavesTailKvBeforeItsState", testFinishedRequestLeavesTailKvBeforeItsState},
+    {"testReclaimCountsDoNotGrowWithTheCache", testReclaimCountsDoNotGrowWithTheCache},
+    {"testTakesDoNotGrowWithTheCache", testTakesDoNotGrowWithTheCache},
+    {"testLeafFollowsTheUseOfAStateBelowIt", testLeafFollowsTheUseOfAStateBelowIt},
+    {"testCompactionReturnsFreePagesBeforeEvicting", testCompactionReturnsFreePagesBeforeEvicting},
+    {"testCompactionFollowsOnlyTheMovedBlocks", testCompactionFollowsOnlyTheMovedBlocks},
+    {"testCompactionLeavesTheRunway", testCompactionLeavesTheRunway},
+    {"testCompactionLeavesAPageBeingRestored", testCompactionLeavesAPageBeingRestored},
+    {"testCompactionLeavesAPageBeingDemoted", testCompactionLeavesAPageBeingDemoted},
+    {"testReplacementKeepsTheExtentItEmpties", testReplacementKeepsTheExtentItEmpties},
+    {"testSpillMovesLandedPagesToTheIndexForm", testSpillMovesLandedPagesToTheIndexForm},
+    {"testSpilledFullExtentsLeaveMemory", testSpilledFullExtentsLeaveMemory},
+    {"testSpillAtTheMemoryWall", testSpillAtTheMemoryWall},
+    {"testFullReclaimReachesAnIdleSpilledChain", testFullReclaimReachesAnIdleSpilledChain},
+    {"testFullShortfallReleasesEmptyIndexExtents", testFullShortfallReleasesEmptyIndexExtents},
+    {"testCriticalKeepsTheIndexRunway", testCriticalKeepsTheIndexRunway},
+    {"testIndexShortfallCompactsOnlyFullExtents", testIndexShortfallCompactsOnlyFullExtents},
+    {"testANeedInPlaceEmptiesNoExtentOfItsForm", testANeedInPlaceEmptiesNoExtentOfItsForm},
+    {"testAPageNeedOfAFormTheCacheHoldsNoneOfCountsNothing", testAPageNeedOfAFormTheCacheHoldsNoneOfCountsNothing},
+    {"testReusablePagesCountTheirForm", testReusablePagesCountTheirForm},
+    {"testPendingPagesCountWritesThatSpill", testPendingPagesCountWritesThatSpill},
+    {"testWritesThatFreeNothingHoldNothingBack", testWritesThatFreeNothingHoldNothingBack},
+    {"testWritesShortOfARefusalHoldNothingBack", testWritesShortOfARefusalHoldNothingBack},
+    {"testMemoryReclaimEmptiesAnExtentBesideWritesThatSpill", testMemoryReclaimEmptiesAnExtentBesideWritesThatSpill},
+    {"testConversionWaitsForItsPagesToSpill", testConversionWaitsForItsPagesToSpill},
+    {"testConversionAtTheWallFindsTheRunway", testConversionAtTheWallFindsTheRunway},
+    {"testUnspillOnlyAsTheOnlyHolder", testUnspillOnlyAsTheOnlyHolder},
+    {"testAnUnspillLeavesTheHeldFreePages", testAnUnspillLeavesTheHeldFreePages},
+    {"testWritersMoveOntoPagesBeingWritten", testWritersMoveOntoPagesBeingWritten},
+    {"testAFailedRestoresPageIsNeverWritten", testAFailedRestoresPageIsNeverWritten},
+    {"testQuotaGivesUpOnlyCopiesNothingReads", testQuotaGivesUpOnlyCopiesNothingReads},
+    {"testQuotaKeepsTheSpilledLeafOfAStateInRam", testQuotaKeepsTheSpilledLeafOfAStateInRam},
+    {"testCommittedPagesTakeTheSpilledChainOfAStateInRam", testCommittedPagesTakeTheSpilledChainOfAStateInRam},
+    {"testUnreadableCopyLeavesBeforeTheCommandThatReadIt", testUnreadableCopyLeavesBeforeTheCommandThatReadIt},
+    {"testCommitmentsLockQuotaUntilWritten", testCommitmentsLockQuotaUntilWritten},
+    {"testACopyWrittenBeforeTheRestoreReturnsItsCommitment", testACopyWrittenBeforeTheRestoreReturnsItsCommitment},
+    {"testAWriterBesideARestoreHoldsNoCopyOfIt", testAWriterBesideARestoreHoldsNoCopyOfIt},
+    {"testACommitmentLeavesRoomForTheCopiesItsRestoreHolds", testACommitmentLeavesRoomForTheCopiesItsRestoreHolds},
+    {"testARestoreReadsAChainOnlyAsFarAsItMatches", testARestoreReadsAChainOnlyAsFarAsItMatches},
+    {"testWriteThroughResumesBesideCopiesThatFillTheRoom", testWriteThroughResumesBesideCopiesThatFillTheRoom},
+    {"testFailedWritesKeepTheirCommitment", testFailedWritesKeepTheirCommitment},
+    {"testPagesPastTheCommitmentCommitTheirSlots", testPagesPastTheCommitmentCommitTheirSlots},
+    {"testAConversionsHistoryWithCopiesIsReleasedAtOnce", testAConversionsHistoryWithCopiesIsReleasedAtOnce},
+    {"testEveryHolderDecidesWhetherAPageSpills", testEveryHolderDecidesWhetherAPageSpills},
+    {"testBlocksAreWrittenOnce", testBlocksAreWrittenOnce},
+    {"testOwedCopiesReturnWhileAnyIsWritten", testOwedCopiesReturnWhileAnyIsWritten},
+    {"testRecomputedBlocksSpillToCopiesOfTheirPages", testRecomputedBlocksSpillToCopiesOfTheirPages},
+    {"testUnreadableCopyLeavesWithItsHolders", testUnreadableCopyLeavesWithItsHolders},
+    {"testPoisonedBlockLeavesOnceItsWriteLands", testPoisonedBlockLeavesOnceItsWriteLands},
+    {"testWritersKeepTheirPages", testWritersKeepTheirPages},
+    {"testWindowUnitsGoWithTheirBlocks", testWindowUnitsGoWithTheirBlocks},
+    {"testStateTailsCountOnTheirBlocks", testStateTailsCountOnTheirBlocks},
+    {"testAUnitLeavesWhenNoLaneOrPointHoldsIt", testAUnitLeavesWhenNoLaneOrPointHoldsIt},
+    {"testStatesNeedTheUnitsOfTheirTail", testStatesNeedTheUnitsOfTheirTail},
+    {"testHistoryThatSharesAUnitLeavesTogether", testHistoryThatSharesAUnitLeavesTogether},
+    {"testFullShortfallsTakeTheTailsBeforeAnyLeafGoes", testFullShortfallsTakeTheTailsBeforeAnyLeafGoes},
+    {"testFullShortfallsTakeTheHistoryTheSsdKeeps", testFullShortfallsTakeTheHistoryTheSsdKeeps},
+    {"testAKeptPointsLandedPartsCostNoNewerPoint", testAKeptPointsLandedPartsCostNoNewerPoint},
+    {"testARoomMadeForAWriteKeepsTheUnitsTheNewTailPins", testARoomMadeForAWriteKeepsTheUnitsTheNewTailPins},
+    {"testRefusedLanesTakeTheTailsBehindThem", testRefusedLanesTakeTheTailsBehindThem},
+    {"testALaneTakesBackTheTailsOfTurnsThatLeftItsChain", testALaneTakesBackTheTailsOfTurnsThatLeftItsChain},
+    {"testALaneAtTheWallTakesThePointsBehindItAndKeepsItsDurableCopy",
+     testALaneAtTheWallTakesThePointsBehindItAndKeepsItsDurableCopy},
+    {"testIdleConversationsKeepTheirBasePagesBeforeTheyLoseAnything",
+     testIdleConversationsKeepTheirBasePagesBeforeTheyLoseAnything},
+    {"testLanesHoldAndLetGoOfUnitsTogether", testLanesHoldAndLetGoOfUnitsTogether},
+    {"testFullShortfallsAtTheWallTakeDeadLeavesFirst", testFullShortfallsAtTheWallTakeDeadLeavesFirst},
+    {"testRestoresReturnNothing", testRestoresReturnNothing},
+    {"testHeldDemotionReturnsNoPage", testHeldDemotionReturnsNoPage},
+    {"testImmediateEvictionCountsNoLandingPage", testImmediateEvictionCountsNoLandingPage},
+    {"testReturningSplitsLandingAndOwed", testReturningSplitsLandingAndOwed},
+    {"testPeekHasNoSideEffects", testPeekHasNoSideEffects},
+    {"testResumePointAndWantedChainsAreCertainReuse", testResumePointAndWantedChainsAreCertainReuse},
+    {"testInUseUnitsComeOnlyWithReachInUse", testInUseUnitsComeOnlyWithReachInUse},
+    {"testBurstReclaimTakesWholeExtentsOncePerNeed", testBurstReclaimTakesWholeExtentsOncePerNeed},
+    {"testGrowthNeedKeepsTheFreePagesItTakes", testGrowthNeedKeepsTheFreePagesItTakes},
+    {"testDeviceNeedReachesTheLeavesPastTheStates", testDeviceNeedReachesTheLeavesPastTheStates},
+    {"testGrowthPastAStateWriteReachesTheIdleChains", testGrowthPastAStateWriteReachesTheIdleChains},
+    {"testDeviceNeedKeepsKvBesideTheIndexRunway", testDeviceNeedKeepsKvBesideTheIndexRunway},
+    {"testDeviceNeedPassesOverLeavesOfFormsOutOfReach", testDeviceNeedPassesOverLeavesOfFormsOutOfReach},
+    {"testARefusedRequestWaitsForThePageOnItsWayBack", testARefusedRequestWaitsForThePageOnItsWayBack},
+    {"testAStateNeedCountsTheStagingBufferOnce", testAStateNeedCountsTheStagingBufferOnce},
+    {"testImmediateWalksOfferWhatLandsLaterInItsPlace", testImmediateWalksOfferWhatLandsLaterInItsPlace},
+    {"testImmediateDeviceWalkPassesOverWhatAWriteFrees", testImmediateDeviceWalkPassesOverWhatAWriteFrees},
+    {"testDeviceWalkOffersTheStagedWriteAsAUnit", testDeviceWalkOffersTheStagedWriteAsAUnit},
+    {"testPageWalkOffersEachDeadLeafOnce", testPageWalkOffersEachDeadLeafOnce},
+    {"testEngineRefusedPageNeedIsADeviceNeed", testEngineRefusedPageNeedIsADeviceNeed},
+    {"testPageNeedReachesParentsAndLeavesUnderStates", testPageNeedReachesParentsAndLeavesUnderStates},
+    {"testDeviceUnitReportsWhatItsDemotionsReturn", testDeviceUnitReportsWhatItsDemotionsReturn},
+    {"testClaimTakesCopiedCacheThenRebuiltPoolsThenWrites", testClaimTakesCopiedCacheThenRebuiltPoolsThenWrites},
+    {"testOwnDemotionsHoldBackTheStore", testOwnDemotionsHoldBackTheStore},
+    {"testDemotionsStopWhereTheyCompleteAnExtent", testDemotionsStopWhereTheyCompleteAnExtent},
+    {"testAReleaseOfWhatALandingCompletesCountsOnce", testAReleaseOfWhatALandingCompletesCountsOnce},
+    {"testATakeCountsTheLandingItLetsFree", testATakeCountsTheLandingItLetsFree},
+    {"testAReleaseNetsTheLandingAnEarlierTakeCredited", testAReleaseNetsTheLandingAnEarlierTakeCredited},
+    {"testAnInPlaceTakeCreditsNoLandingPastItsFirstStep", testAnInPlaceTakeCreditsNoLandingPastItsFirstStep},
+    {"testADiskSubtreeGoesBesideAStateWriteElsewhere", testADiskSubtreeGoesBesideAStateWriteElsewhere},
+    {"testADemotionStartedBeforeItsChildsCountsNoLanding", testADemotionStartedBeforeItsChildsCountsNoLanding},
+    {"testAPointTheQuotaLeftHistoryCountsWithTheQuota", testAPointTheQuotaLeftHistoryCountsWithTheQuota},
+    {"testGrowthCountsNoPageInTransfer", testGrowthCountsNoPageInTransfer},
+    {"testGrowthCountsNoStateThatWaitsForAWrite", testGrowthCountsNoStateThatWaitsForAWrite},
+    {"testStagedStateFreesItsCopiedChain", testStagedStateFreesItsCopiedChain},
+    {"testASpentWriteBudgetOrdersRecoveryPointsAsNoTierDoes", testASpentWriteBudgetOrdersRecoveryPointsAsNoTierDoes},
+    {"testAHeadConversationsPartBelowStaysAPoint", testAHeadConversationsPartBelowStaysAPoint},
+    {"testReplyStatesNoPromptRenderedThroughAreHistory", testReplyStatesNoPromptRenderedThroughAreHistory},
+    {"testASideRequestFromTheTipLeavesTheTipAPoint", testASideRequestFromTheTipLeavesTheTipAPoint},
+    {"testAShortSideAnswerFromTheTipLeavesTheTipAPoint", testAShortSideAnswerFromTheTipLeavesTheTipAPoint},
+    {"testAnEditOfTheLastMessageResumesAtThePreviousReplysEnd",
+     testAnEditOfTheLastMessageResumesAtThePreviousReplysEnd},
+    {"testAConversationGoingOnTwiceMakesItsPointsHistory", testAConversationGoingOnTwiceMakesItsPointsHistory},
+    {"testAHeadThatMovesWithItsConversationIsHistoryBehindIt", testAHeadThatMovesWithItsConversationIsHistoryBehindIt},
+    {"testASiblingReplyIsNoOrphanWhileItsConversationMayGoOn", testASiblingReplyIsNoOrphanWhileItsConversationMayGoOn},
+    {"testAHeadWithAnotherAppsHeadBelowItStaysAHead", testAHeadWithAnotherAppsHeadBelowItStaysAHead},
+    {"testAHeadOneConversationUsedOutlastsItsTurns", testAHeadOneConversationUsedOutlastsItsTurns},
+    {"testAReplyLeftInsideTheBlockItSharesWithItsPromptIsHistory",
+     testAReplyLeftInsideTheBlockItSharesWithItsPromptIsHistory},
+    {"testADurablePointIsHistoryOnlyOnceTheNextHasLandedWhole",
+     testADurablePointIsHistoryOnlyOnceTheNextHasLandedWhole},
+    {"testAPointOnTheSsdHoldsItsWindowAsPartsOrUnits", testAPointOnTheSsdHoldsItsWindowAsPartsOrUnits},
+    {"testACompactionLeavesThePagesAWindowPartsReadTouches", testACompactionLeavesThePagesAWindowPartsReadTouches},
+    {"testAWindowPartsReadThatWaitsFailsWithAnotherLanesReadOfItsBlock",
+     testAWindowPartsReadThatWaitsFailsWithAnotherLanesReadOfItsBlock},
+    {"testAPromotionTakesItsTailAfterItsCopyReclaims", testAPromotionTakesItsTailAfterItsCopyReclaims},
+    {"testAWriteMakesNoRoomFromItsOwnCopy", testAWriteMakesNoRoomFromItsOwnCopy},
+    {"testACopyAheadWritesItsOwnTailOnAPersistentTierAlone", testACopyAheadWritesItsOwnTailOnAPersistentTierAlone},
+    {"testAFullQuotaGivesUpUnneededWindowPartsFirst", testAFullQuotaGivesUpUnneededWindowPartsFirst},
+    {"testALaneAtTheWallDemotesThePointsBehindIt", testALaneAtTheWallDemotesThePointsBehindIt},
+    {"testTheWalkOfAFullPersistentCacheCostsWhatItHolds", testTheWalkOfAFullPersistentCacheCostsWhatItHolds},
+    {"testTheCountOfADeepCacheWithNoSsdCostsWhatItHolds", testTheCountOfADeepCacheWithNoSsdCostsWhatItHolds},
+    {"testAClaimOfManyPagesCountsOnceForItsUnit", testAClaimOfManyPagesCountsOnceForItsUnit},
+    {"testATailSearchCostsItsWindow", testATailSearchCostsItsWindow},
+    {"testASpentWriteBudgetGivesUpAnSsdPointsUnwrittenUnits", testASpentWriteBudgetGivesUpAnSsdPointsUnwrittenUnits},
+    {"testAPageNeedTakesNoHistoryThatHoldsNoPage", testAPageNeedTakesNoHistoryThatHoldsNoPage},
+    {"testAPageNeedTakesTheLeafUnderHistoryThatHoldsNoPage", testAPageNeedTakesTheLeafUnderHistoryThatHoldsNoPage},
+    {"testALeafWhoseStateLeftMakingRoomForItsCopyGoesNow", testALeafWhoseStateLeftMakingRoomForItsCopyGoesNow},
+    {"testAReleaseCountsAgainstNoLandingTheClaimWasNotCredited",
+     testAReleaseCountsAgainstNoLandingTheClaimWasNotCredited},
+    {"testALandingBesideTheKeptPagesCreditsNothing", testALandingBesideTheKeptPagesCreditsNothing},
+    {"testWhatLeavesAtNoLossGoesFirstWhereNothingIsWritten", testWhatLeavesAtNoLossGoesFirstWhereNothingIsWritten},
+};
+
+} // namespace
+
+int main(int argc, char **argv) {
+  const test::TestGroup groups[] = {{"cache", kTests}};
+  return test::runTests("engine-cache", groups, argc, argv);
 }
