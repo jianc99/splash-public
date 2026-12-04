@@ -26,14 +26,6 @@ constexpr double kChunkNoise = 0.02;
 // renumbers.
 constexpr std::string_view kCalibrationTag = "ane-ffn-calibration-4";
 
-// The GPU alone's milliseconds of a chunk's FFN layer by its rows: the line
-// through its timings, which the GPU follows within 1% between them.
-Line gpuAlone(const std::array<ChunkTimings::Gpu, 2> &gpu) {
-  const auto &[low, high] = gpu;
-  const double slope = (high.milliseconds - low.milliseconds) / (high.rows - low.rows);
-  return {low.milliseconds - slope * low.rows, slope};
-}
-
 // The split layer of the function that holds a step of `rows` rows; infinite
 // where none does.
 double functionLayer(const ChunkTimings &timings, uint32_t rows) {
@@ -154,6 +146,12 @@ std::optional<uint32_t> choose(const Model &model, double gpuAlone, uint32_t uni
     if (longest(aneUnits) < longest(chosen)) chosen = aneUnits;
   if (!(at[chosen] <= (1.0 - kMinimumGain) * gpuAlone)) return std::nullopt;
   return chosen;
+}
+
+Line gpuAlone(const std::array<ChunkTimings::Gpu, 2> &gpu) {
+  const auto &[low, high] = gpu;
+  const double slope = (high.milliseconds - low.milliseconds) / (high.rows - low.rows);
+  return {low.milliseconds - slope * low.rows, slope};
 }
 
 // A chunk splits while its function's split layer takes at most kChunkNoise

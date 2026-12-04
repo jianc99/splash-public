@@ -123,6 +123,9 @@ struct ChunkTimings final {
   std::array<Gpu, 2> gpu{};
   std::vector<Function> functions;
 };
+// The GPU alone's milliseconds of a chunk's FFN layer by its rows: the line
+// through its timings `gpu`, which the GPU follows within 1% between them.
+[[nodiscard]] Line gpuAlone(const std::array<ChunkTimings::Gpu, 2> &gpu);
 // The least rows of a chunk the split takes: those from which every larger
 // chunk of the functions splits (AneFfnCalibration.cpp); none when not even
 // a chunk of the most rows does.

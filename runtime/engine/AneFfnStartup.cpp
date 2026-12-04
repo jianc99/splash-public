@@ -446,9 +446,7 @@ AneFfnFinished finishAneFfn(const AneFfnModel &model, const AneFfnStart &start, 
     // The largest one-step chunk timed, against the GPU alone's line.
     const ane_ffn::ChunkTimings &chunks = prepared.chunks;
     const ane_ffn::ChunkTimings::Function &largest = chunks.functions.front();
-    const auto &[low, high] = chunks.gpu;
-    const double alone = low.milliseconds + (high.milliseconds - low.milliseconds) * (largest.rows - low.rows) /
-                                                (high.rows - low.rows);
+    const double alone = ane_ffn::gpuAlone(chunks.gpu)(largest.rows);
     const std::string timed = fixed(largest.split) + " ms per " + std::to_string(largest.rows) +
                               "-row FFN layer against " + fixed(alone) + " on the GPU alone";
     // Each kind where it gains: one step from its least rows, below the
