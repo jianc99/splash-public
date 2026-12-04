@@ -128,7 +128,6 @@ class InklingHarness:
         ids = {value: key for key, value in fragments.items()}
         tokenizer = fixtures.TemplateTokenizer(INKLING2_TEMPLATE)
         tokenizer.fragments = fragments
-        tokenizer.backend_tokenizer = fixtures.byte_backend(fragments)
         chat_format = replace(
             INKLING2,
             think_end_id=ids[END],

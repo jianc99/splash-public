@@ -13,7 +13,6 @@ from dev.tests.server_fixtures import (
     PassthroughStreamer,
     Plan,
     anthropic_body,
-    byte_backend,
     chat_body,
     next_sse_data,
     response_events,
@@ -241,7 +240,6 @@ class ToolCallTests(HarnessTestCase):
             f"<parameter=text>\n{value}\n</parameter>\n"
             "</function>\n</tool_call>"
         )
-        tokenizer.backend_tokenizer = byte_backend(tokenizer.fragments)
         harness = self.harness(
             FakeRuntime(*(Plan([[25]]) for _ in range(4))), tokenizer=tokenizer
         )
@@ -509,7 +507,6 @@ class ToolCallTests(HarnessTestCase):
         # prose, <function= among them, stay text.
         tokenizer = FakeTokenizer()
         tokenizer.fragments[40] = "Fix the </parameter> and <function= handling.\n"
-        tokenizer.backend_tokenizer = byte_backend(tokenizer.fragments)
         tools = [{"type": "function", "function": {"name": "weather"}}]
         prose = tokenizer.fragments[40]
         for stream in (False, True):
@@ -621,7 +618,6 @@ class ToolCallTests(HarnessTestCase):
         tokenizer.fragments[92] = (
             tokenizer.fragments[5] + "<tool_call>\n<function=time>\n</function>\n"
         )
-        tokenizer.backend_tokenizer = byte_backend(tokenizer.fragments)
         harness = self.harness(
             FakeRuntime(Plan([[90], [91]]), Plan([[92]]), Plan([[92]])),
             tokenizer=tokenizer,
@@ -676,7 +672,6 @@ class ToolCallTests(HarnessTestCase):
         cut = "<tool_call>\n<function=time>\n</function>\n"
         tokenizer.fragments[92] = tokenizer.fragments[5] + cut
         tokenizer.fragments[93] = "Checking.\n" + cut
-        tokenizer.backend_tokenizer = byte_backend(tokenizer.fragments)
         harness = self.harness(
             FakeRuntime(*(Plan([[token]]) for token in (92, 92, 93, 93))),
             tokenizer=tokenizer,
@@ -922,7 +917,6 @@ class ToolCallTests(HarnessTestCase):
             "<parameter=count>\ninvalid\n</parameter>\n"
             "</function>\n</tool_call>"
         )
-        tokenizer.backend_tokenizer = byte_backend(tokenizer.fragments)
         schemas = {
             "weather": {
                 "type": "object",

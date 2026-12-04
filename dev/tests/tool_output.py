@@ -10,7 +10,6 @@ from dev.tests.server_fixtures import (
     FakeTokenizer,
     Harness,
     Plan,
-    byte_backend,
     stream_events,
 )
 from server import output as model_output
@@ -102,7 +101,6 @@ def character_tokenizer(text):
     each character."""
     tokenizer = FakeTokenizer()
     tokenizer.fragments = dict(enumerate(dict.fromkeys(text), 1))
-    tokenizer.backend_tokenizer = byte_backend(tokenizer.fragments)
     return tokenizer, {value: key for key, value in tokenizer.fragments.items()}
 
 

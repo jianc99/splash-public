@@ -12,7 +12,6 @@ from dev.tests.server_fixtures import (
     Harness,
     HarnessTestCase,
     Plan,
-    byte_backend,
     chat_body,
     grammar_tokenizers,
     rich_weather_tool,
@@ -548,7 +547,6 @@ class SchemaFallbackTests(HarnessTestCase):
                     "Paris", '["Paris","Paris"]'
                 )
                 tokenizer.fragments[10] = '{"x":["Paris","Paris"]}'
-                tokenizer.backend_tokenizer = byte_backend(tokenizer.fragments)
                 function = {"name": "weather", "parameters": schema}
                 body = {"model": "test-model", "stream": stream}
                 if path == "/v1/responses":

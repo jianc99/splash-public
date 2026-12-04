@@ -16,7 +16,6 @@ from dev.tests.server_fixtures import (
     Harness,
     HarnessTestCase,
     Plan,
-    byte_backend,
     chat_body,
     openai_client,
     request_body,
@@ -105,7 +104,6 @@ class JsonResponseTests(unittest.TestCase):
         tokenizer = FakeTokenizer()
         if fragments:
             tokenizer.fragments.update(enumerate(fragments, 40))
-            tokenizer.backend_tokenizer = byte_backend(tokenizer.fragments)
         harness = Harness(FakeRuntime(), tokenizer=tokenizer, queue_size=32)
         self.addCleanup(harness.close)
         return harness
@@ -572,7 +570,6 @@ class UnicodeWireTests(HarnessTestCase):
             "<tool_call>\n<function=echo>\n<parameter=text>\n"
             "你好世界\n</parameter>\n</function>\n</tool_call>\n"
         )
-        tokenizer.backend_tokenizer = byte_backend(tokenizer.fragments)
         runtime = FakeRuntime(
             Plan([[40]]), Plan([[40]]), Plan([[40]]), Plan([[41]]), Plan([[41]])
         )
