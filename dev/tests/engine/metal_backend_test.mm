@@ -124,7 +124,9 @@ std::atomic<unsigned> memoryQueries{0};
 // struct keeps every binding inside the dispatch, each payload keeps its
 // address and alignment as the graph grows, and a list past the inline
 // capacity moves to the heap with its bindings intact, copied or moved.
-void dispatchBindingsStayInline(const MetalBuffer &buffer) {
+void dispatchBindingsStayInline(const std::string &metallibPath) {
+    MetalBackend backend(metallibPath);
+    const MetalBuffer buffer = sharedBuffer(backend, sizeof(uint32_t));
     constexpr size_t kBindings = splash::metal::kInlineBufferBindings;
     constexpr uint32_t kFirstValue = 7;
     constexpr uint32_t kLaterDispatches = 2048;
@@ -1601,7 +1603,8 @@ void encodersDeclareEachUseOnce(const std::string &metallibPath) {
 
 // Bindings of consecutive entries reach Metal as one run, each buffer at its
 // own offset, in whatever order the dispatch lists them.
-void bindingRunsKeepOffsets(MetalBackend &backend) {
+void bindingRunsKeepOffsets(const std::string &metallibPath) {
+    MetalBackend backend(metallibPath);
     constexpr uint32_t kWords = 8, count = 4;
     MetalBuffer source = sharedBuffer(backend, kWords * sizeof(uint32_t));
     MetalBuffer destination = sharedBuffer(backend, kWords * sizeof(uint32_t));
@@ -1625,7 +1628,8 @@ void bindingRunsKeepOffsets(MetalBackend &backend) {
 // An indirect dispatch runs the grid that an earlier dispatch of its command
 // wrote, at the grid's offset into a view; a grid unaligned in its allocation
 // or past its buffer is refused.
-void indirectGridsRunTheWrittenGrid(MetalBackend &backend) {
+void indirectGridsRunTheWrittenGrid(const std::string &metallibPath) {
+    MetalBackend backend(metallibPath);
     constexpr uint32_t kWords = 8, gridWords = 3, increment = 1;
     MetalBuffer grid = sharedBuffer(backend, 8 * sizeof(uint32_t));
     MetalBuffer written = sharedBuffer(backend, gridWords * sizeof(uint32_t));
@@ -3300,6 +3304,10 @@ void run(const std::string &metallibPath) {
             "threadgroup memory capability is insufficient");
     require(capabilities.maxThreadgroupWidth >= 1024,
             "threadgroup thread capability is insufficient");
+    require(capabilities.gpuCoreCount >= 1 && capabilities.gpuCoreCount <= 4096,
+            "GPU core count was not read from the IORegistry");
+    require(capabilities.meetsMinimumMacos(),
+            "the running macOS version was not recorded");
     const auto probed = splash::metal::probeDeviceCapabilities();
     require(probed.deviceName == capabilities.deviceName &&
                 probed.appleGpuFamily == capabilities.appleGpuFamily &&
@@ -3451,7 +3459,6 @@ void run(const std::string &metallibPath) {
         first.threadsPerThreadgroup = {kViewElementCount, 1, 1};
         std::vector<ComputeDispatch> command{first, first};
         (void)backend.submitCommandAsync(command).wait();
-        dispatchBindingsStayInline(view);
     }
     require(BackendInstrumentation::submittedCommands(backend) == 3,
             "explicit operation list did not use one command buffer");
@@ -3522,13 +3529,6 @@ void run(const std::string &metallibPath) {
     privateBuffer = MetalBuffer{};
     require(backend.memoryStats().allocatedBytes == 0,
             "private allocation release was not tracked");
-
-    bindingRunsKeepOffsets(backend);
-    indirectGridsRunTheWrittenGrid(backend);
-    require(capabilities.gpuCoreCount >= 1 && capabilities.gpuCoreCount <= 4096,
-            "GPU core count was not read from the IORegistry");
-    require(capabilities.meetsMinimumMacos(),
-            "the running macOS version was not recorded");
 
     std::cout << "PASS MetalBackend device=\"" << capabilities.deviceName
               << "\" apple_gpu_family=" << capabilities.appleGpuFamily
@@ -3624,6 +3624,9 @@ std::span<const splash::test::TestCase> behaviourTests() {
         {"addressTables", [] { addressTables(metallib); }},
         {"tablesBringWhatTheyReach", [] { tablesBringWhatTheyReach(metallib); }},
         {"encodersDeclareEachUseOnce", [] { encodersDeclareEachUseOnce(metallib); }},
+        {"dispatchBindingsStayInline", [] { dispatchBindingsStayInline(metallib); }},
+        {"bindingRunsKeepOffsets", [] { bindingRunsKeepOffsets(metallib); }},
+        {"indirectGridsRunTheWrittenGrid", [] { indirectGridsRunTheWrittenGrid(metallib); }},
         {"run", [] { run(metallib); }},
     };
     return kTests;
