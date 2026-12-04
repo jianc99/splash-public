@@ -264,7 +264,11 @@ def build_runtime(destination, version, checkout=None):
     )
 
 
-def formula(version, url, checksum, macos_min):
+def formula(url, checksum, macos_min):
+    """The Homebrew formula for the archive at url. It names no version:
+    Homebrew takes it from the URL, and make package-bottle fails where that
+    is not --version (package_brew.main)."""
+
     # Inputs are encoded as Ruby double-quoted literals with the backslash,
     # the quote and the interpolation opener escaped, so no path or URL can
     # become executable Ruby; double quotes are what `brew audit` expects.
@@ -367,9 +371,7 @@ def main(argv=None):
         args.url
         or f"https://github.com/{REPOSITORY}/releases/download/{args.version}/{archive.name}"
     )
-    (dist / "splash.rb").write_text(
-        formula(args.version, url, checksum, args.macos_min)
-    )
+    (dist / "splash.rb").write_text(formula(url, checksum, args.macos_min))
     print(
         f"Built {archive}; run make package-bottle RELEASE_VERSION={args.version} "
         "before publishing the Homebrew formula."
