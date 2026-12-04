@@ -152,10 +152,10 @@ Timing Measurement::time(uint32_t aneUnits) {
 // this way, against 10.9% (3.6%) over the model's first layers at about
 // 4,096 rows of layers to a command, and chose the same 7 units from about
 // the same least rows (842 the median against 833).
-// The GPU alone's line runs through the least rows and a full chunk, which
-// it follows within 1% between them; from 256 rows it moved Qwen3.8-27B MLX
-// 4-bit's least rows on a 20-core M5 Pro from 1.7.0's 533 to 653, a command
-// of 544 to 640 rows 5-12% slower on the GPU alone.
+// The GPU alone's line (gpuAlone) runs through the least rows and a full
+// chunk; from 256 rows it moved Qwen3.8-27B MLX 4-bit's least rows on a
+// 20-core M5 Pro from 1.7.0's 533 to 653, a command of 544 to 640 rows 5-12%
+// slower on the GPU alone.
 ChunkTimings Measurement::chunks(AneFfn::Shares shares) {
   const std::vector<SwiGluProjections> layers = sampled();
   const std::array<std::vector<uint32_t>, 2> functionRows = AneFfn::programRows(shares);
@@ -165,12 +165,10 @@ ChunkTimings Measurement::chunks(AneFfn::Shares shares) {
   constexpr uint32_t kCount = kSampledLayers - 1;
   const auto gpu = [&](uint32_t chunk) { return ChunkTimings::Gpu{chunk, layer(layers, kCount, chunk)}; };
   ChunkTimings timings{{gpu(AneFfn::kMinimumRows), gpu(AneFfn::kMaximumRows)}, {}};
-  const auto &[low, high] = timings.gpu;
-  const double slope = (high.milliseconds - low.milliseconds) / (high.rows - low.rows);
+  const Line alone = gpuAlone(timings.gpu);
   for (size_t function = rows.size(); function-- > 0;)
     timings.functions.push_back({function ? rows[function - 1] + 1 : rows.front(), rows[function],
-                                 layer(layers, kCount, rows[function], &split,
-                                       low.milliseconds + slope * (rows[function] - low.rows))});
+                                 layer(layers, kCount, rows[function], &split, alone(rows[function]))});
   return timings;
 }
 
