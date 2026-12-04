@@ -1,7 +1,7 @@
 import json
 import unittest
 
-from dev.tests.server_fixtures import FakeRuntime, Harness, Plan, request
+from dev.tests.server_fixtures import FakeRuntime, Harness, Plan, request, stream_events
 from server import protocol as wire
 from server.runtime import RuntimeCall
 
@@ -23,14 +23,6 @@ class ProgressRuntime(FakeRuntime):
                     )
 
         return super().submit(request, on_event=emit, on_complete=on_complete)
-
-
-def events(payload):
-    return [
-        json.loads(line[6:])
-        for line in payload.splitlines()
-        if line.startswith(b"data: ") and line != b"data: [DONE]"
-    ]
 
 
 class PromptProgressTests(unittest.TestCase):
@@ -65,7 +57,7 @@ class PromptProgressTests(unittest.TestCase):
                                 body["messages"] = [{"role": "user", "content": "Hi"}]
                             status, _, payload = harness.request("POST", path, body)
                             self.assertEqual(status, 200, payload)
-                            stream = events(payload)
+                            stream = stream_events(payload)
                             progress = [
                                 event["prompt_progress"]
                                 for event in stream

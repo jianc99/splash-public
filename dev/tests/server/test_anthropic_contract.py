@@ -21,6 +21,7 @@ from dev.tests.server_fixtures import (
     reasoning_template,
     response_events,
     serve_context,
+    stream_events,
 )
 from server import documents
 from server import frontend as request_frontend
@@ -115,14 +116,6 @@ def tool_addition(definition):
 def tool_by_name(kind, name):
     """A system message's tool_addition or tool_removal block naming a tool."""
     return {"type": kind, "tool": {"type": "tool_reference", "name": name}}
-
-
-def stream_events(payload):
-    return [
-        json.loads(line.removeprefix("data: "))
-        for line in payload.decode().splitlines()
-        if line.startswith("data: ")
-    ]
 
 
 class AnthropicAdapterTest(unittest.TestCase):

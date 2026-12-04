@@ -6,7 +6,13 @@ from unittest import mock
 
 from openai import OpenAI
 
-from dev.tests.server_fixtures import FakeRuntime, FakeTokenizer, Harness, Plan
+from dev.tests.server_fixtures import (
+    FakeRuntime,
+    FakeTokenizer,
+    Harness,
+    Plan,
+    stream_events,
+)
 from server import protocol as wire
 from server import server as api
 from server.output import MAX_STOP_CHARACTERS
@@ -36,12 +42,6 @@ class PromptTokenizer(FakeTokenizer):
 
     def __len__(self):
         return self.VOCABULARY
-
-
-def data_events(payload):
-    return [
-        line[6:].decode() for line in payload.splitlines() if line.startswith(b"data: ")
-    ]
 
 
 def next_data(response, seconds=2.0):
@@ -129,9 +129,8 @@ class TextCompletionTests(unittest.TestCase):
         }
         status, content_type, payload = harness.request("POST", "/v1/completions", body)
         self.assertEqual((status, content_type), (200, "text/event-stream"))
-        events = data_events(payload)
-        self.assertEqual(events[-1], "[DONE]")
-        chunks = [json.loads(event) for event in events[:-1]]
+        self.assertTrue(payload.endswith(b"data: [DONE]\n\n"))
+        chunks = stream_events(payload)
         self.assertEqual(len({chunk["id"] for chunk in chunks}), 1)
         self.assertTrue(chunks[0]["id"].startswith("cmpl-"))
         self.assertTrue(all(chunk["object"] == "text_completion" for chunk in chunks))
@@ -162,7 +161,7 @@ class TextCompletionTests(unittest.TestCase):
                     "POST", "/v1/completions", {**body, **options}
                 )
                 self.assertEqual(status, 200, payload)
-                chunks = [json.loads(event) for event in data_events(payload)[:-1]]
+                chunks = stream_events(payload)
                 self.assertEqual(chunks[-1]["choices"][0]["finish_reason"], "stop")
                 self.assertTrue(all("usage" not in chunk for chunk in chunks))
 
@@ -362,7 +361,7 @@ class TextCompletionLifecycleTests(unittest.TestCase):
                     status, _, payload = harness.request("POST", path, request)
                     if stream:
                         self.assertEqual(status, 200)
-                        error = json.loads(data_events(payload)[-2])["error"]
+                        error = stream_events(payload)[-1]["error"]
                         self.assertEqual(error["code"], "request_timeout")
                     else:
                         self.assertEqual(status, 504)
@@ -453,10 +452,9 @@ class TextCompletionLifecycleTests(unittest.TestCase):
                     "POST", path, {**body, "stream": True}
                 )
                 self.assertEqual(status, 200)
-                events = data_events(payload)
-                self.assertEqual(events[-1], "[DONE]")
+                self.assertTrue(payload.endswith(b"data: [DONE]\n\n"))
                 self.assertEqual(
-                    json.loads(events[-2])["error"],
+                    stream_events(payload)[-1]["error"],
                     {
                         "message": "broken",
                         "type": "server_error",

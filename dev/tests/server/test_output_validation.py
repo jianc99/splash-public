@@ -5,7 +5,13 @@ from unittest import mock
 
 from referencing._core import Resolver
 
-from dev.tests.server_fixtures import FakeConstraintFactory, FakeRuntime, Harness, Plan
+from dev.tests.server_fixtures import (
+    FakeConstraintFactory,
+    FakeRuntime,
+    Harness,
+    Plan,
+    stream_events,
+)
 from server import output as model_output
 from server import schema_validation, tool_schema
 from server import server as api
@@ -402,11 +408,7 @@ class OutputValidationTests(unittest.TestCase):
                         status, _, payload = harness.request("POST", path, body)
                     self.assertEqual(status, 200 if stream else 500, payload)
                     if stream:
-                        events = [
-                            json.loads(line[6:])
-                            for line in payload.decode().splitlines()
-                            if line.startswith("data: ") and line != "data: [DONE]"
-                        ]
+                        events = stream_events(payload)
                         errors = [
                             event["error"] for event in events if "error" in event
                         ]

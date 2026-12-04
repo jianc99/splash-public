@@ -598,11 +598,7 @@ class UnicodeWireTests(HarnessTestCase):
         self.assertEqual(status, 200)
         self.assertIn("🌍".encode(), payload)
         self.assertNotIn(b"\\ud83c", payload)
-        chunks = [
-            json.loads(line[6:])
-            for line in payload.decode().splitlines()
-            if line.startswith("data: {")
-        ]
+        chunks = stream_events(payload)
         streamed = "".join(
             chunk["choices"][0]["delta"].get("content", "") for chunk in chunks
         )
@@ -635,11 +631,7 @@ class UnicodeWireTests(HarnessTestCase):
                 self.assertIn("你好世界".encode(), payload)
                 self.assertNotIn(b"\\u4f60", payload)
                 if stream:
-                    chunks = [
-                        json.loads(line[6:])
-                        for line in payload.decode().splitlines()
-                        if line.startswith("data: {")
-                    ]
+                    chunks = stream_events(payload)
                     arguments = "".join(
                         delta["function"].get("arguments", "")
                         for chunk in chunks

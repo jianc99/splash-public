@@ -9,6 +9,7 @@ from dev.tests.server_fixtures import (
     chat_body,
     openai_client,
     responses_body,
+    stream_events,
 )
 from server.chat_format import QWEN
 
@@ -144,13 +145,8 @@ class ChatCompletionTests(HarnessTestCase):
         )
         self.assertEqual(status, 200)
         self.assertEqual(content_type, "text/event-stream")
-        events = [
-            line[6:]
-            for line in payload.decode().splitlines()
-            if line.startswith("data: ")
-        ]
-        self.assertEqual(events[-1], "[DONE]")
-        chunks = [json.loads(event) for event in events[:-1]]
+        self.assertTrue(payload.endswith(b"data: [DONE]\n\n"))
+        chunks = stream_events(payload)
         deltas = [chunk["choices"][0]["delta"] for chunk in chunks if chunk["choices"]]
         self.assertEqual(deltas[0], {"role": "assistant", "content": ""})
         self.assertIn({"reasoning_content": "because "}, deltas)
@@ -237,13 +233,8 @@ class ChatCompletionTests(HarnessTestCase):
             ),
         )
         self.assertEqual((status, content_type), (200, "text/event-stream"))
-        events = [
-            line[6:]
-            for line in payload.decode().splitlines()
-            if line.startswith("data: ")
-        ]
-        self.assertEqual(events[-1], "[DONE]")
-        chunks = [json.loads(event) for event in events[:-1]]
+        self.assertTrue(payload.endswith(b"data: [DONE]\n\n"))
+        chunks = stream_events(payload)
         self.assertEqual(
             chunks[0]["choices"][0]["delta"],
             {"role": "assistant", "content": ""},

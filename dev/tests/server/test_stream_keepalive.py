@@ -12,6 +12,7 @@ from dev.tests.server_fixtures import (
     chat_body,
     next_sse_data,
     responses_body,
+    stream_events,
 )
 from server import backend as backend_api
 from server import protocol as native_wire
@@ -99,11 +100,7 @@ class StreamKeepaliveTests(HarnessTestCase):
                         plan.release.set()
                         payload = response.read()
                         connection.close()
-                chunks = [
-                    json.loads(line[6:])
-                    for line in payload.decode().splitlines()
-                    if line.startswith("data: {")
-                ]
+                chunks = stream_events(payload)
                 finish, final = chunks[-2:]
                 self.assertEqual(finish["choices"][0]["finish_reason"], "stop")
                 self.assertIn("timings", finish)
