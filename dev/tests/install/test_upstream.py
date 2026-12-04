@@ -17,7 +17,6 @@ from unittest import mock
 import httpx
 from huggingface_hub.errors import IncompleteSnapshotError, RepositoryNotFoundError
 
-from dev.tests.install.test_cached import vision_target
 from dev.tests.installer_fixtures import (
     CONFIGS,
     DENSE,
@@ -45,6 +44,7 @@ from dev.tests.installer_fixtures import (
     prepared_towers,
     selection,
     tensor_table,
+    vision_target,
     write_target,
 )
 from install import assembly, families, hub, models, paths, upstream
