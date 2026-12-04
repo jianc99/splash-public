@@ -438,11 +438,13 @@ NOTE_ALLOWANCE: dict[str, int] = {
 # taken or given up that only their drop read (Cache::dropKept, checkKept,
 # KvCache::historyChanged); the page an upgrade leaves, reported to no caller
 # (KvCache::BlockMatch); and a constant and a getter nothing named
-# (Cache::anyPoint, Cache::sparseHistoryTokens). 35,200 takes 2 back, with the
+# (Cache::anyPoint, Cache::sparseHistoryTokens). 35,201 takes 1 back, with the
 # same cleanup (2026-12-04), for the GPU alone's line, which a start's log of
 # its split's timing restated and now reads where the split is judged
-# (ane_ffn::gpuAlone).
-ENGINE_LINE_BUDGET = 35_200
+# (ane_ffn::gpuAlone), less one for a failed step's reason and refusal returned
+# together, where a flag set beside the reason carried the refusal
+# (engine::finishAneFfn).
+ENGINE_LINE_BUDGET = 35_201
 C_LIKE_SUFFIXES = SOURCE_SUFFIXES | {".swift"}
 HASH_COMMENT_SUFFIXES = {"", ".sh", ".bash", ".fish", ".mk", ".yml", ".yaml", ".toml"}
 C_LIKE_COMMENT = re.compile(
