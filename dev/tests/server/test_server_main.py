@@ -26,6 +26,7 @@ from dev.tests.server_fixtures import (
     engine_ready,
     keep_stop_signals,
     main_args,
+    main_starting,
     unprepared_hold,
     wait_until,
 )
@@ -276,33 +277,6 @@ class ServerMainTests(unittest.TestCase):
                     status.call_args_list,
                 )
 
-    def main_starting(self, args, runtime, tokenizer=None, family="Qwen3.8-27B"):
-        """main() over a runtime stand-in, serving a model of `family`, its
-        prints captured: its patches."""
-        return (
-            mock.patch.object(api, "parse_args", return_value=args),
-            unprepared_hold(family),
-            mock.patch.object(api, "load_thinking_key", return_value=None),
-            mock.patch.object(
-                transformers.AutoTokenizer,
-                "from_pretrained",
-                return_value=tokenizer or object(),
-            ),
-            mock.patch.object(api, "validate_tokenizer"),
-            mock.patch.object(api, "ChatTemplates", **NO_THINKING_END),
-            mock.patch.object(
-                api.engine_runtime, "MultiplexedRuntime", return_value=runtime
-            ),
-            mock.patch.object(api, "NativeBackend"),
-            mock.patch.object(api, "ConstraintFactory"),
-            mock.patch.object(api, "Frontend"),
-            mock.patch.object(
-                api, "FrontendServer", return_value=mock.Mock(server_port=8000)
-            ),
-            mock.patch.object(api.signal, "signal"),
-            mock.patch.object(api.os, "getpid", return_value=4242),
-        )
-
     def test_main_serves_the_context_the_engine_announces(self):
         """The engine is authoritative for its context: it refuses a
         --max-context it cannot serve, and the server serves what it
@@ -311,13 +285,11 @@ class ServerMainTests(unittest.TestCase):
             with self.subTest(max_context=max_context):
                 runtime = mock.Mock()
                 runtime.capabilities = engine_ready(window)
-                with contextlib.ExitStack() as stack:
-                    for patch in self.main_starting(
-                        main_args(max_context=max_context), runtime
-                    ):
-                        stack.enter_context(patch)
-                    stack.enter_context(mock.patch.object(api, "check_capabilities"))
-                    status = stack.enter_context(mock.patch.object(api, "print_status"))
+                with (
+                    main_starting(main_args(max_context=max_context), runtime),
+                    mock.patch.object(api, "check_capabilities"),
+                    mock.patch.object(api, "print_status") as status,
+                ):
                     api.main()
                 context = "1,010,000" if window == 1010000 else "256K"
                 status.assert_any_call(
@@ -337,14 +309,12 @@ class ServerMainTests(unittest.TestCase):
             "<|endoftext|>": [248045],
             "<|im_end|>": [248046],
         }[text]
-        with contextlib.ExitStack() as stack:
-            for patch in self.main_starting(
-                main_args(serve_record=record), runtime, tokenizer
-            ):
-                stack.enter_context(patch)
-            status = stack.enter_context(mock.patch.object(api, "print_status"))
-            with self.assertRaises(SystemExit):
-                api.main()
+        with (
+            main_starting(main_args(serve_record=record), runtime, tokenizer),
+            mock.patch.object(api, "print_status") as status,
+            self.assertRaises(SystemExit),
+        ):
+            api.main()
         message = (
             "the tokenizer encodes the stop texts ('<|endoftext|>', "
             "'<|im_end|>') as tokens (248045, 248046), but the native model "
@@ -386,15 +356,13 @@ class ServerMainTests(unittest.TestCase):
         ):
             with self.subTest(kind=written["kind"]):
                 runtime = mock.Mock()
-                with contextlib.ExitStack() as stack:
-                    for patch in self.main_starting(
-                        main_args(serve_record=record), runtime
-                    ):
-                        stack.enter_context(patch)
-                    stack.enter_context(fault)
-                    stack.enter_context(mock.patch.object(api, "print_status"))
-                    with self.assertRaises(ends):
-                        api.main()
+                with (
+                    main_starting(main_args(serve_record=record), runtime),
+                    fault,
+                    mock.patch.object(api, "print_status"),
+                    self.assertRaises(ends),
+                ):
+                    api.main()
                 self.assertEqual(
                     json.loads(record.read_text()),
                     {"pid": 4242, "phase": "failed", "failure": written},
@@ -455,14 +423,12 @@ class ServerMainTests(unittest.TestCase):
                     raise error
 
                 runtime.wait_ready.side_effect = refuse
-                with contextlib.ExitStack() as stack:
-                    for patch in self.main_starting(
-                        main_args(serve_record=record), runtime
-                    ):
-                        stack.enter_context(patch)
-                    status = stack.enter_context(mock.patch.object(api, "print_status"))
-                    with self.assertRaises(SystemExit):
-                        api.main()
+                with (
+                    main_starting(main_args(serve_record=record), runtime),
+                    mock.patch.object(api, "print_status") as status,
+                    self.assertRaises(SystemExit),
+                ):
+                    api.main()
                 self.assertEqual(phases, [{"pid": 4242, "phase": "loading"}, warming])
                 # The console says it too, for a start the app does not follow.
                 status.assert_any_call("Warming up · 3 of 9 steps")
@@ -533,12 +499,12 @@ class ServerMainTests(unittest.TestCase):
 
                 runtime = api.engine_runtime.MultiplexedRuntime(process_factory=spawn)
                 self.addCleanup(runtime.close)
-                with contextlib.ExitStack() as stack:
-                    for patch in self.main_starting(args, runtime):
-                        stack.enter_context(patch)
-                    stack.enter_context(mock.patch.object(api, "print_status"))
-                    with self.assertRaises(SystemExit):
-                        api.main()
+                with (
+                    main_starting(args, runtime),
+                    mock.patch.object(api, "print_status"),
+                    self.assertRaises(SystemExit),
+                ):
+                    api.main()
                 failure = json.loads(record.read_text())["failure"]
                 self.assertEqual(failure["kind"], kind)
                 self.assertIn(names, failure["message"])
@@ -552,13 +518,13 @@ class ServerMainTests(unittest.TestCase):
         command line; the frontend of a model that takes an effort gets it."""
         record = Path(self.enterContext(tempfile.TemporaryDirectory())) / "s.json"
         args = main_args(serve_record=record, reasoning_effort="none")
-        with contextlib.ExitStack() as stack:
-            for patch in self.main_starting(args, mock.Mock(), family="Flint"):
-                stack.enter_context(patch)
-            status = stack.enter_context(mock.patch.object(api, "print_status"))
-            with self.assertRaises(SystemExit):
-                api.main()
-            transformers.AutoTokenizer.from_pretrained.assert_not_called()
+        with (
+            main_starting(args, mock.Mock(), family="Flint") as started,
+            mock.patch.object(api, "print_status") as status,
+            self.assertRaises(SystemExit),
+        ):
+            api.main()
+        started.load.assert_not_called()
         message = (
             "--reasoning-effort cannot set how test-model reasons: a Flint model "
             "decides each turn whether to reason, whatever effort its prompt names"
@@ -570,23 +536,21 @@ class ServerMainTests(unittest.TestCase):
         )
         runtime = mock.Mock()
         runtime.capabilities = engine_ready(131072)
-        with contextlib.ExitStack() as stack:
-            for patch in self.main_starting(args, runtime):
-                stack.enter_context(patch)
-            stack.enter_context(mock.patch.object(api, "check_capabilities"))
-            stack.enter_context(mock.patch.object(api, "print_status"))
+        with (
+            main_starting(args, runtime) as started,
+            mock.patch.object(api, "check_capabilities"),
+            mock.patch.object(api, "print_status"),
+        ):
             api.main()
-            self.assertEqual(api.Frontend.call_args.kwargs["reasoning_effort"], "none")
+        self.assertEqual(started.app_type.call_args.kwargs["reasoning_effort"], "none")
 
     def test_a_port_the_server_cannot_bind_is_recorded_as_the_port(self):
         record = Path(self.enterContext(tempfile.TemporaryDirectory())) / "s.json"
-        with contextlib.ExitStack() as stack:
-            for patch in self.main_starting(
-                main_args(serve_record=record), mock.Mock()
-            ):
-                stack.enter_context(patch)
-            stack.enter_context(mock.patch.object(api, "print_status"))
-            api.FrontendServer.return_value.server_bind.side_effect = OSError(
+        with (
+            main_starting(main_args(serve_record=record), mock.Mock()) as started,
+            mock.patch.object(api, "print_status"),
+        ):
+            started.server_type.return_value.server_bind.side_effect = OSError(
                 48, "Address already in use"
             )
             with self.assertRaises(SystemExit):
@@ -605,12 +569,12 @@ class ServerMainTests(unittest.TestCase):
         runtime = mock.Mock()
         runtime.capabilities = engine_ready(131072)
         phases = []
-        with contextlib.ExitStack() as stack:
-            for patch in self.main_starting(main_args(serve_record=record), runtime):
-                stack.enter_context(patch)
-            stack.enter_context(mock.patch.object(api, "check_capabilities"))
-            stack.enter_context(mock.patch.object(api, "print_status"))
-            server = api.FrontendServer.return_value
+        with (
+            main_starting(main_args(serve_record=record), runtime) as started,
+            mock.patch.object(api, "check_capabilities"),
+            mock.patch.object(api, "print_status"),
+        ):
+            server = started.server_type.return_value
             server.serve_forever.side_effect = lambda: phases.append(
                 (server.server_activate.called, json.loads(record.read_text()))
             )
@@ -836,16 +800,14 @@ class ServerMainTests(unittest.TestCase):
             ),
         ):
             with self.subTest(ends=ends.__name__):
-                with contextlib.ExitStack() as stack:
-                    for patch in self.main_starting(
-                        main_args(serve_record=record), mock.Mock()
-                    ):
-                        stack.enter_context(patch)
-                    stack.enter_context(fault)
-                    stack.enter_context(mock.patch.object(api, "print_status"))
-                    log = stack.enter_context(mock.patch("sys.stderr", io.StringIO()))
-                    with self.assertRaises(ends) as ended:
-                        api.main()
+                with (
+                    main_starting(main_args(serve_record=record), mock.Mock()),
+                    fault,
+                    mock.patch.object(api, "print_status"),
+                    mock.patch("sys.stderr", io.StringIO()) as log,
+                    self.assertRaises(ends) as ended,
+                ):
+                    api.main()
                 if ends is SystemExit:
                     self.assertEqual(ended.exception.code, 1)
                 console_written()
@@ -866,13 +828,13 @@ class ServerMainTests(unittest.TestCase):
         record = directory / "run/s.json"
         runtime = mock.Mock()
         runtime.capabilities = engine_ready(131072)
-        with contextlib.ExitStack() as stack:
-            for patch in self.main_starting(main_args(serve_record=record), runtime):
-                stack.enter_context(patch)
-            stack.enter_context(mock.patch.object(api, "check_capabilities"))
-            output = stack.enter_context(mock.patch("sys.stdout", io.StringIO()))
-            log = stack.enter_context(mock.patch("sys.stderr", io.StringIO()))
-            server = api.FrontendServer.return_value
+        with (
+            main_starting(main_args(serve_record=record), runtime) as started,
+            mock.patch.object(api, "check_capabilities"),
+            mock.patch("sys.stdout", io.StringIO()) as output,
+            mock.patch("sys.stderr", io.StringIO()) as log,
+        ):
+            server = started.server_type.return_value
             server.server_activate.side_effect = lambda: (directory / "run").rename(
                 directory / "moved"
             )
