@@ -203,8 +203,7 @@ AttentionPlan ExecutionPlans::attention(std::span<const kv::ChunkedPrefillParams
 }
 
 // The draft's ring attention splits each (lane, KV head) four ways, 1.7.4's
-// count, until the modeled attention law takes the draft's ring as one of its
-// page sources (draft-attention-sweep measures the counts it weighs).
+// count (draft-attention-sweep times each lane count at each split count).
 constexpr uint32_t kDraftAttentionSplits = 4;
 
 DraftAttentionPlan ExecutionPlans::draftAttention(DraftAttentionShape shape,
