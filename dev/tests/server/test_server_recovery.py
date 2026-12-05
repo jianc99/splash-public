@@ -529,10 +529,7 @@ class ServerRecoveryTests(HarnessTestCase):
         self.assertEqual(app.max_context, READY.max_context_tokens)
         smaller = dataclasses.replace(READY, max_context_tokens=65_536)
         factory.initial_output = native_peer.serialize_event(smaller)
-        with (
-            mock.patch.object(runtime._crash_trace, "dump"),
-            mock.patch.object(backend_api, "print_status"),
-        ):
+        with mock.patch.object(backend_api, "print_status"):
             factory.processes[0].kill()
             wait_until(
                 lambda: (
@@ -712,7 +709,6 @@ class ServerRecoveryTests(HarnessTestCase):
         backend = self.backend(runtime, request_logger)
         for patch in (
             mock.patch.object(supervision, "BACKOFF_BASE_SECONDS", 0.01),
-            mock.patch.object(runtime._crash_trace, "dump"),
             mock.patch.object(backend_api, "print_status"),
         ):
             self.enterContext(patch)
@@ -1592,11 +1588,10 @@ class ServerRecoveryTests(HarnessTestCase):
                 )
                 try:
                     self.assertEqual(runtime.capabilities, READY)
-                    with mock.patch.object(runtime._crash_trace, "dump"):
-                        factory.processes[0].kill()
-                        wait_until(lambda: not runtime.ready)
-                        factory.initial_output = native_peer.serialize_event(restarted)
-                        self.assertTrue(runtime.wait_ready(1))
+                    factory.processes[0].kill()
+                    wait_until(lambda: not runtime.ready)
+                    factory.initial_output = native_peer.serialize_event(restarted)
+                    self.assertTrue(runtime.wait_ready(1))
                     self.assertEqual(runtime.capabilities, restarted)
                     self.assertEqual(len(factory.processes), 2)
                 finally:
