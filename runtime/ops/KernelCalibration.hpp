@@ -183,10 +183,6 @@ struct AttentionCalibration final {
   // relative attention fills (RelativeAttention::decodeSplits); 0 in a row
   // no device made.
   uint32_t cores = 0;
-  // The memory rate of the device's class in bytes a second
-  // (KernelCalibration::memoryBytesPerSecond); 0 for a device that reports no
-  // core count.
-  uint64_t memoryBytesPerSecond = 0;
 };
 
 // A decode step's pass on 8-row expert tiles splits K in two partitions
@@ -691,7 +687,6 @@ inline KernelCalibration KernelCalibration::of(const DeviceCapabilities &device)
       gpu != GpuClass::Apple9 ? kApple10Attention
                               : cores <= kApple9SmallGpuCores ? kApple9SmallAttention : kApple9Attention;
   attention.cores = cores;
-  attention.memoryBytesPerSecond = device.memoryBytesPerSecond;
   const bool pro = gpu == GpuClass::Apple10 && cores >= kApple10ProGpuCores && cores < kApple10LargeGpuCores;
   MoeCalibration moe = !pro                              ? kThirtyTwoRowMoe
                        : cores < kApple10ProMoeFromCores ? kApple10SixteenCoreMoe
