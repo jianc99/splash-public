@@ -5,6 +5,7 @@
 #include "TestKvPool.hpp"
 #include "TestKvTier.hpp"
 #include "TestRegistry.hpp"
+#include "TestStateShelf.hpp"
 #include "TestWriteBudget.hpp"
 #include "engine/Cache.hpp"
 #include "model/SlotFile.hpp"
@@ -8063,39 +8064,6 @@ void testAPageNeedTakesTheLeafUnderHistoryThatHoldsNoPage() {
   cache.endRequest(2);
 }
 
-// A state whose disk copy draws on the quota the KV copies draw on, as the state file's slots do.
-class QuotaState final : public CompositeState {
-public:
-  QuotaState(std::shared_ptr<model::DiskBudget> budget, bool disk) : budget_(std::move(budget)), disk_(disk) {}
-  ~QuotaState() override {
-    if (disk_)
-      budget_->release(bytes());
-  }
-  uint64_t bytes() const noexcept override { return 18; }
-  uint64_t residentBytes() const noexcept override { return disk_ ? 0 : bytes(); }
-  bool writable() const noexcept override { return !disk_; }
-  bool canOffload() const noexcept override { return !disk_; }
-  std::unique_ptr<StateOffload> offload(std::function<void()>) const override { return shelve(); }
-  std::unique_ptr<StateOffload> persist(std::function<void()>) const override { return shelve(); }
-
-private:
-  std::unique_ptr<StateOffload> shelve() const {
-    if (!budget_->reserve(bytes()))
-      return {};
-    struct Written final : StateOffload {
-      std::shared_ptr<const CompositeState> disk;
-      bool ready() const noexcept override { return true; }
-      bool finish() override { return true; }
-      const std::shared_ptr<const CompositeState> &state() const noexcept override { return disk; }
-    };
-    auto written = std::make_unique<Written>();
-    written->disk = std::make_shared<QuotaState>(budget_, true);
-    return written;
-  }
-  std::shared_ptr<model::DiskBudget> budget_;
-  bool disk_;
-};
-
 // A full quota of 168 B, shared by the KV copies (100 B a slot) and the states' (18 B each), holds the copy of a
 // chain a queued request restores and a conversation's state, on the SSD alone, whose leaf waits for a copy. Another
 // state's write is in flight. A request's page reaches that leaf: making room for its copy gives up the state the
@@ -8127,7 +8095,8 @@ void testALeafWhoseStateLeftMakingRoomForItsCopyGoesNow() {
   demoteLeaves(cache, tier, 1);
   cache.setWantedChains({cache.probe(queued, {}).restoredChain()});
   // The conversation whose state the quota holds, and one whose state's write stays in flight.
-  static_cast<void>(conversation(2, 5000, 2, std::make_shared<QuotaState>(budget, false)));
+  const auto shelf = std::make_shared<test::Shelf>(test::Shelf{.quota = budget, .stateBytes = 18});
+  static_cast<void>(conversation(2, 5000, 2, std::make_shared<test::ShelvedState>(shelf, false)));
   require(test::stateStep(cache).gave() && cache.pollTransfers(), "fixture: the conversation's state was not written");
   auto pending = std::make_shared<TransferControl>();
   static_cast<void>(conversation(3, 9000, 1, std::make_shared<TieredState>(pending)));
@@ -9539,7 +9508,8 @@ void testAReleaseNetsTheLandingAnEarlierTakeCredited() {
   auto control = std::make_shared<TransferControl>();
   control->ready = true;
   const uint64_t leaf = cacheConversation(cache, 1, 1, std::make_shared<TieredState>(control));
-  const uint64_t deep = cacheConversation(cache, 2, 6, std::make_shared<QuotaState>(budget, false));
+  const auto shelf = std::make_shared<test::Shelf>(test::Shelf{.quota = budget, .stateBytes = 18});
+  const uint64_t deep = cacheConversation(cache, 2, 6, std::make_shared<test::ShelvedState>(shelf, false));
   for (int state = 0; state < 2; ++state)
     require(test::stateStep(cache).gave() && cache.pollTransfers(), "the states were not written to the SSD");
   require(!cache.stateResident(deep) && !cache.stateResident(leaf), "a state stayed in RAM");
