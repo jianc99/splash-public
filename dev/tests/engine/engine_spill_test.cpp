@@ -316,8 +316,7 @@ void testAUnitsWaitRunsOutWithoutACommand() {
 // time. Once the decoder's step right after a unit of the Foreground prompt meets the wall, its own copies on their
 // way, the prompt's next unit waits for it and no command runs (Scheduler::waitsUntil). The engine asked to be woken at
 // once, for the Normal lane's retry long past, which no tick acts on before that wait ends: its loop polled without
-// blocking meanwhile, and engine-sim's, whose clock moves only to what is due, stood still for good (Flash-Next at the
-// 7:7 store, four subagents).
+// blocking meanwhile.
 void testALaneFreeToRunKeepsNoRetryTime() {
   Spilling spill(100'000, true, {.residentKvBytes = 1'000'000, .pages = {.count = 8192}});
   spill.model.decodeTokens = KvCache::pageTokens;

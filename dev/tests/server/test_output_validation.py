@@ -228,7 +228,7 @@ class OutputValidationTests(unittest.TestCase):
         # verdicts. not, if, contains, disallow and oneOf's at most one branch
         # fail a value for a subschema's accepting it: under them, letting
         # uniqueItems or unevaluatedProperties be would fail the last answers,
-        # which the base validates, an OpenAPI union of closed kinds among
+        # which jsonschema validates, an OpenAPI union of closed kinds among
         # them.
         def at_x(subschema):
             return {"$ref": "#/x", "x": subschema, "$defs": {"never": False}}
@@ -280,7 +280,7 @@ class OutputValidationTests(unittest.TestCase):
         # not kept by: t is reached on 1 first in b's scope, where #node is b,
         # which refuses 1, and then in a's, where it is a, which accepts it,
         # so a verdict kept for t would fail the answer. b reaches a's t
-        # through an $id that names a. The base validates the answer, and
+        # through an $id that names a. jsonschema validates the answer, and
         # llguidance lets the model write it.
         a = {
             "$id": "http://x/a",

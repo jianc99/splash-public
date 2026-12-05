@@ -266,13 +266,20 @@ the same values, the images are the same bytes (`gguf-preparation`).
 target for that variant (`upstream.select_gguf`). A target is a root-level
 `.gguf` file (a lower-case extension, as the native loader requires), the
 parts of a split GGUF at the root named by their model
-(`MODEL-00001-of-0000N.gguf ...`, `upstream.root_targets`), or the parts of a
-split GGUF in a folder, as repositories publish files too large for one
-(`VARIANT/MODEL-VARIANT-00001-of-0000N.gguf`, `upstream.folder_targets`). The
-variant names, in this order: the root target named with the model name the
-root targets share, then `-UD-Q4_K_M`; the folder named `UD-Q4_K_M`, in any
-case; the only root target whose name ends in `-UD-Q4_K_M`, which the
-installer reports when the repository holds several targets. A whole file
+(`MODEL-00001-of-0000N.gguf ...`, `upstream.root_targets`), or a folder's
+GGUF: the parts of a split GGUF, as repositories publish files too large for
+one (`VARIANT/MODEL-VARIANT-00001-of-0000N.gguf`), or one whole file
+(`VARIANT/MODEL.VARIANT.gguf`, as DevQuasar publishes theirs;
+`upstream.folder_targets`). Vision projectors (named `mmproj`), MTP heads
+(`mtp-*.gguf`) and importance matrices (`imatrix*.gguf`, `*-imatrix.gguf`
+and `*.imatrix.gguf`) are never targets, at the root or in a folder
+(`upstream.companion_named`), so a repository of an importance matrix alone
+holds none. The variant names, in this order: the root target named with the
+model name the root targets share, then `-UD-Q4_K_M`; the folder named
+`UD-Q4_K_M`, in any case; the only root target whose name ends in
+`-UD-Q4_K_M`, or, if none does, in `.UD-Q4_K_M` (as `:Q4_K_M` selects
+mradermacher's `MODEL.Q4_K_M.gguf`), which the installer reports when the
+repository holds several targets. A whole file
 beside split parts of its name, such as their merge, is a target of its own,
 which the name selects before the parts, by the variant or, as a repository's
 or a local directory's only name, without one (`upstream.named_target`).
@@ -296,8 +303,10 @@ have it (`ffn_gate_exps.weight (Q8_1) in 40 layers`). The types it accepts:
   F16), which the float projection runs as stored (an F32 one of BF16's
   values as BF16, below), a quantized one as its native rows (as an MLX
   target's quantized router loads);
-- the shared-expert scalar gate: F32, BF16 or Q8_0, loaded as the F32 values
-  it holds;
+- the shared-expert scalar gate and a hyper-connection mix's injection
+  weights: F32, BF16 or any of the linears' formats, loaded as the F32 values
+  they hold, every type but F32 and BF16 decoded on the GPU by its format's
+  gather;
 - the projections a family runs in fp32 (the Qwen4 families' QSA indexer
   projections, Inkling 2's message gates and sink projections): F32 or BF16
   as stored (an F32 one of BF16's values as BF16, below), or any of the
@@ -472,7 +481,9 @@ F32.
 Of Unsloth's files in September 2026 that covers every file of Qwen3.8-27B and
 Qwen3.6-35B-A3B from UD-IQ1_S to UD-Q8_K_XL. llama-quantize's default type
 selection stores alpha and beta in the file type's format (Q4_K in a Q4_K_M),
-as in lmstudio-community's files, so those load too. A format's image takes
+as in lmstudio-community's files, and the Qwen4 families' `hc_*_down_inject`
+in it or another K-quant (Q4_K and Q6_K in mradermacher's Qwen4-35B-A3B
+Q4_K_M), so those load too. A format's image takes
 the bits per weight of its GGUF blocks, but for Q3_K's and Q6_K's padded meta
 units (1/16 bit more), IQ3_S's chunk words (4.06 bits for its 3.44) and BF16's
 and F16's scales (1/8 bit more, 1/2 in their 64-element form).
@@ -939,6 +950,46 @@ that model, 1.5% and 1.0% on its UD-Q4_K_M GGUF, 2.3% and 1.7% on
 Qwen3.6-35B-A3B UD-Q4_K_M. Flint's vocabulary mixes its scripts through all
 its tokens (its first 98,304 hold 98.1% of English text's tokens and 88.5% of
 Russian text's), so its drafts propose from all of them.
+
+## Loop adapters
+
+`--loop-adapter DIRECTORY` runs a looped Qwen4-35B-A3B: an adapter folder of
+`loop_adapter_mlx.json` and `loop_adapter_mlx.safetensors`, as
+[Looped-Qwen4-35B-A3B](https://huggingface.co/sliderforthewin/Looped-Qwen4-35B-A3B)
+(MIT) ships them in `mlx/default_t2` and `mlx/default_t3`, the recurrence of Jason
+Titus's [looped Qwen](https://github.com/jasontitus/loopedqwen-next)
+(see [third-party notices](../THIRD_PARTY_NOTICES)). Other Looped-Qwen4 releases,
+which store their loops otherwise (merged GGUFs or MLX checkpoints, PyTorch
+files, adapters without this manifest), do not load. Its manifest names the
+loop: layers 12 to 27 run `num_passes` times a token (two or three), layers 0
+to 11 and 28 to 39 once, and the base weights serve every pass. Each pass after
+the first starts from an entry that moves the streams that entered the loop
+toward the pass before's exit, and adjusts the inputs of layers 15, 19, 23
+and 27 by mixers of that exit; the norms, low-rank projections and gates of
+both, a file of 24 MB, load as one image (`loop/adapter.bin`) of about twice
+that, as the BF16 projections widen to F32.
+
+Each pass's layers keep their own KV and GDN state: the target runs every
+layer application as a layer of its own, 72 for three passes, so its KV and
+state per token, and its decode work, are about 1.8 times the base model's.
+On a 32-core M5 Max, Looped-Qwen4-35B-A3B decodes Qwen4-35B-A3B MLX 4-bit
+at 137 tok/s with three passes and 178 with two, where the base model runs
+230 (greedy, thinking off, 12 short prompts). A draft reads the last pass's rows of each
+layer it reads (RadixArk's draft layers 19, 23, 27, 31 and 35 become
+applications 51, 55, 59, 63 and 67); though trained on the base model,
+RadixArk's draft accepted 54% of its tokens there against the base model's
+47%. An adapter of identity gates (state and mix gates and gamma 0, kappa 1)
+gives the base model's tokens exactly, three passes and all. The adapter's files
+count in the model's identity, so neither the base model nor another adapter
+reuses its cached prefixes.
+
+Splash runs the release's open-channel recurrence alone: a manifest with
+`loop_cd_omega` other than 0 (LoopCD), `mixer_source` other than `core_exit`,
+`s_hat_mode` other than `rms_match`, `delta_rms_match` false, `sushi_compat`
+true (the release's `sushi` folders), LoRA layers or DFlash bridges, or a loop that is not whole periods of the attention layers
+after the PLE layer, is refused, as is any tensor the steps do not read and a
+target of another family. Without `--loop-adapter` nothing of the loop runs or
+is allocated: Qwen4-35B-A3B serves as before.
 
 ## Vision
 

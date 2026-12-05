@@ -257,10 +257,10 @@ def _any_of(validator, any_of, instance, schema):
 # verdicts; uniqueItems compares each item with each other. Letting one of
 # them be makes its schema accept more, and so makes the rest, and oneOf's at
 # most one branch, accept less, as they fail a value for a subschema's
-# accepting it: under them it would fail answers the base validates. With
+# accepting it: under them it would fail answers jsonschema validates. With
 # them let be too, and oneOf read as anyOf, as the grammar reads it, every
 # keyword left accepts more where its subschemas do, and letting a keyword be
-# fails no answer the base validates.
+# fails no answer jsonschema validates.
 LET_BE = (
     "unevaluatedProperties",
     "unevaluatedItems",

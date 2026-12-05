@@ -443,8 +443,12 @@ NOTE_ALLOWANCE: dict[str, int] = {
 # its split's timing restated and now reads where the split is judged
 # (ane_ffn::gpuAlone), less one for a failed step's reason and refusal returned
 # together, where a flag set beside the reason carried the refusal
-# (engine::finishAneFfn).
-ENGINE_LINE_BUDGET = 35_201
+# (engine::finishAneFfn). 35,206 adds 5, raised by the owner on 2026-12-05
+# with Splash 1.7.7, for serve-native's --loop-adapter, which the model's
+# inspection applies (model::withLoopAdapter); 1.7.7's raises of 5 for a lane
+# free to run (Engine::tick) and 6 for a window-part read whose block a
+# failed read poisoned (Cache::pollTierTransfers) are the 5 and 6 above.
+ENGINE_LINE_BUDGET = 35_206
 C_LIKE_SUFFIXES = SOURCE_SUFFIXES | {".swift"}
 HASH_COMMENT_SUFFIXES = {"", ".sh", ".bash", ".fish", ".mk", ".yml", ".yaml", ".toml"}
 C_LIKE_COMMENT = re.compile(

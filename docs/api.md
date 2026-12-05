@@ -90,8 +90,10 @@ Completions, text completions, Responses and Messages share these fields:
 Chat Completions also takes `messages`, whose system and developer messages may
 carry `tools` of their own, `tools`, `tool_choice` and `parallel_tool_calls`
 ([tool calls](#tool-calls)), `response_format`
-([structured output](#structured-output)), `reasoning_effort` and
-`chat_template_kwargs` ([default reasoning effort](server.md#default-reasoning-effort)),
+([structured output](#structured-output)), `reasoning_effort` (`none`,
+`minimal`, `low`, `medium`, `high`, `xhigh` or `max`; `off` is the same as
+`none`, as Qwen4's template and SGLang name it) and `chat_template_kwargs`
+([default reasoning effort](server.md#default-reasoning-effort)),
 `enable_thinking`, which is `chat_template_kwargs`' `enable_thinking` sent at
 the top level (the two may not differ),
 `thinking_token_budget` ([thinking token budget](server.md#thinking-token-budget)),
@@ -132,7 +134,8 @@ below, `seed`, `stop`, `priority`, `timeout` and `stream` with
 
 Responses takes `input` and `instructions`, function `tools` and `namespace`
 groups of them, custom (freeform) `tools`, `tool_choice`,
-`parallel_tool_calls`, `reasoning.effort`, `thinking_token_budget`,
+`parallel_tool_calls`, `reasoning.effort` (Chat's `reasoning_effort` values),
+`thinking_token_budget`,
 `text.format` for structured output, `max_output_tokens`, the sampling fields,
 Chat's `ignore_eos`, `chat_template_kwargs` and `preserve_thinking`, and `store`
 and `previous_response_id` ([Responses state](#responses-state)). Reasoning
@@ -455,9 +458,7 @@ reasoning or a text the model generated as tokens the text does not encode to
 (`Any` `where` for `Anywhere`), resumes from the state before the generation
 prompt. A response cancelled, failed or ended by a `stop` sequence keeps the
 state at the last boundary its generation crossed, which a next prompt that
-renders back the text up to it resumes from. The Qwen4 architecture,
-Qwen3.8-Flash-Next and Qwen4-35B-A3B alike, keeps no such state
-([internals](internals.md#replay-points-and-checkpoints)).
+renders back the text up to it resumes from.
 
 Such a state is opportunistic: memory that runs short drops it first, and the
 SSD cache never writes it, so a client that never sends a reply back as it came

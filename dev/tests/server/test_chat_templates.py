@@ -1245,7 +1245,8 @@ class ChatTemplateFrontendTests(unittest.TestCase):
     def test_template_kwargs_are_template_variables(self):
         """A request's chat_template_kwargs reach the template: its own
         enable_thinking outranks the reasoning effort and the server default,
-        and a variable only another template reads is probed when first set."""
+        and a variable only another template reads, whatever it holds, is
+        probed when first set."""
         messages = [{"role": "user", "content": "Hi"}]
         qwen = source("qwen36_gguf")
         off, on = {"enable_thinking": False}, {"enable_thinking": True}
@@ -1254,6 +1255,7 @@ class ChatTemplateFrontendTests(unittest.TestCase):
             ({"default_reasoning_effort": "high"}, {}, off, False, 7),
             ({}, {"reasoning_effort": "high"}, off, False, 7),
             ({}, {"reasoning_effort": "none"}, on, True, 5),
+            ({}, {}, {"reasoning_effort": ["high"]}, True, 5),
         ):
             with self.subTest(options=options, extra=extra, kwargs=kwargs):
                 job = chat_frontend(qwen, **options).prepare(
