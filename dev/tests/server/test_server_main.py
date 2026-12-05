@@ -75,35 +75,18 @@ class ServerMainTests(unittest.TestCase):
             self.assertEqual(set(handlers), {signal.SIGTERM, signal.SIGINT})
             handlers[signal.SIGTERM](signal.SIGTERM, None)
 
-        def bind(*_, **__):
-            return server
-
         server.server_bind.side_effect = lambda: order.append("bind")
 
         runtime.wait_ready.side_effect = lambda: order.append("runtime") or True
         server.serve_forever.side_effect = serve
         with (
-            mock.patch.object(api, "parse_args", return_value=args),
-            unprepared_hold(),
-            mock.patch.object(api, "load_thinking_key", return_value=None),
-            mock.patch.object(
-                transformers.AutoTokenizer, "from_pretrained", return_value=tokenizer
-            ),
-            mock.patch.object(api, "validate_tokenizer"),
+            main_starting(args, runtime, tokenizer) as started,
             mock.patch.object(api, "check_capabilities"),
-            mock.patch.object(api, "ChatTemplates", **NO_THINKING_END),
-            mock.patch.object(
-                api.engine_runtime, "MultiplexedRuntime", return_value=runtime
-            ) as runtime_type,
-            mock.patch.object(
-                api, "NativeBackend", return_value=backend
-            ) as backend_type,
-            mock.patch.object(api, "ConstraintFactory", return_value=object()),
-            mock.patch.object(api, "Frontend", return_value=mock.Mock()) as app_type,
-            mock.patch.object(api, "FrontendServer", side_effect=bind),
-            mock.patch.object(api.signal, "signal", side_effect=install),
             mock.patch("sys.stdout", new_callable=io.StringIO),
         ):
+            started.backend_type.return_value = backend
+            started.server_type.return_value = server
+            started.signal.side_effect = install
             api.main()
         self.assertEqual(
             handlers, {signal.SIGTERM: signal.SIG_IGN, signal.SIGINT: signal.SIG_IGN}
@@ -115,23 +98,23 @@ class ServerMainTests(unittest.TestCase):
         closing[signal.SIGINT](signal.SIGINT, None)
         runtime.kill.assert_called_once_with()
         command = ["splash", "serve-native", "model", "auto", "auto"]
-        runtime_type.assert_called_once_with(
+        started.runtime_type.assert_called_once_with(
             command, relaunch_command=mock.ANY, pending_limit=1
         )
         # Every relaunch asks for the context the first engine served.
-        relaunch_command = runtime_type.call_args.kwargs["relaunch_command"]
+        relaunch_command = started.runtime_type.call_args.kwargs["relaunch_command"]
         self.assertEqual(
             relaunch_command(engine_ready(61433)),
             [*command, "--relaunch-context", "61433"],
         )
-        backend_type.assert_called_once_with(
+        started.backend_type.assert_called_once_with(
             runtime,
             tokenizer,
             request_logger=diagnostics.print_request,
             thinking_end=None,
         )
         # No --request-timeout, no deadline.
-        self.assertEqual(app_type.call_args.args[3], math.inf)
+        self.assertEqual(started.app_type.call_args.args[3], math.inf)
         runtime.wait_ready.assert_called_once_with()
         server.serve_forever.assert_called_once()
         server.server_close.assert_called_once()
@@ -180,27 +163,13 @@ class ServerMainTests(unittest.TestCase):
 
                 server.serve_forever.side_effect = serve
                 with (
-                    mock.patch.object(api, "parse_args", return_value=args),
-                    unprepared_hold(),
-                    mock.patch.object(api, "load_thinking_key", return_value=None),
-                    mock.patch.object(
-                        transformers.AutoTokenizer,
-                        "from_pretrained",
-                        return_value=object(),
-                    ),
-                    mock.patch.object(api, "validate_tokenizer"),
+                    main_starting(args, runtime) as started,
                     mock.patch.object(api, "check_capabilities"),
-                    mock.patch.object(api, "ChatTemplates", **NO_THINKING_END),
-                    mock.patch.object(
-                        api.engine_runtime, "MultiplexedRuntime", return_value=runtime
-                    ),
-                    mock.patch.object(api, "NativeBackend", return_value=backend),
-                    mock.patch.object(api, "ConstraintFactory", return_value=object()),
-                    mock.patch.object(api, "Frontend", return_value=mock.Mock()),
-                    mock.patch.object(api, "FrontendServer", return_value=server),
-                    mock.patch.object(api.signal, "signal", side_effect=install),
                     mock.patch("sys.stdout", new_callable=io.StringIO) as output,
                 ):
+                    started.backend_type.return_value = backend
+                    started.server_type.return_value = server
+                    started.signal.side_effect = install
                     api.main()
                     # The drain's last line is printed before it ends serving
                     # (server.shutdown, which the second serve waits on), and
@@ -228,41 +197,16 @@ class ServerMainTests(unittest.TestCase):
                 runtime = mock.Mock()
                 runtime.capabilities = engine_ready(131072, vision=vision)
                 with (
-                    mock.patch.object(api, "parse_args", return_value=args),
-                    unprepared_hold(),
-                    mock.patch.object(api, "load_thinking_key", return_value=None),
-                    mock.patch.object(
-                        transformers.AutoTokenizer,
-                        "from_pretrained",
-                        return_value=object(),
-                    ),
-                    mock.patch.object(api, "validate_tokenizer"),
+                    main_starting(args, runtime) as started,
                     mock.patch.object(api, "check_capabilities"),
-                    mock.patch.object(
-                        api, "ChatTemplates", **NO_THINKING_END
-                    ) as templates_type,
-                    mock.patch.object(
-                        api.engine_runtime,
-                        "MultiplexedRuntime",
-                        return_value=runtime,
-                    ),
-                    mock.patch.object(api, "NativeBackend"),
-                    mock.patch.object(api, "ConstraintFactory"),
-                    mock.patch.object(api, "Frontend") as app_type,
-                    mock.patch.object(
-                        api,
-                        "FrontendServer",
-                        return_value=mock.Mock(server_port=8000),
-                    ),
-                    mock.patch.object(api.signal, "signal"),
                     mock.patch.object(api, "print_status") as status,
                 ):
                     api.main()
                 self.assertIs(
-                    app_type.call_args.kwargs["chat_templates"],
-                    templates_type.return_value,
+                    started.app_type.call_args.kwargs["chat_templates"],
+                    started.templates.return_value,
                 )
-                describe = templates_type.return_value.describe
+                describe = started.templates.return_value.describe
                 describe.assert_called_once_with()
                 self.assertIn(
                     mock.call(f"Chat template · {describe.return_value}"),
@@ -872,40 +816,15 @@ class ServerMainTests(unittest.TestCase):
                 runtime = mock.Mock()
                 runtime.capabilities = engine_ready(131072)
                 with (
-                    mock.patch.object(
-                        api,
-                        "parse_args",
-                        return_value=main_args(allowed_origin=origins, api_key=key),
-                    ),
-                    unprepared_hold(),
-                    mock.patch.object(api, "load_thinking_key", return_value=None),
-                    mock.patch.object(
-                        transformers.AutoTokenizer,
-                        "from_pretrained",
-                        return_value=object(),
-                    ),
-                    mock.patch.object(api, "validate_tokenizer"),
+                    main_starting(
+                        main_args(allowed_origin=origins, api_key=key), runtime
+                    ) as started,
                     mock.patch.object(api, "check_capabilities"),
-                    mock.patch.object(api, "ChatTemplates", **NO_THINKING_END),
-                    mock.patch.object(
-                        api.engine_runtime,
-                        "MultiplexedRuntime",
-                        return_value=runtime,
-                    ),
-                    mock.patch.object(api, "NativeBackend"),
-                    mock.patch.object(api, "ConstraintFactory"),
-                    mock.patch.object(api, "Frontend"),
-                    mock.patch.object(
-                        api,
-                        "FrontendServer",
-                        return_value=mock.Mock(server_port=8000),
-                    ) as server_type,
-                    mock.patch.object(api.signal, "signal"),
                     mock.patch.object(api, "print_status") as status,
                 ):
                     api.main()
                 self.assertEqual(
-                    server_type.call_args.kwargs["allowed_origins"], origins
+                    started.server_type.call_args.kwargs["allowed_origins"], origins
                 )
                 self.assertIs(warning in status.call_args_list, warned)
 
@@ -913,33 +832,18 @@ class ServerMainTests(unittest.TestCase):
         args = main_args(max_context=128, max_memory=32 * 1024**3)
         runtime = mock.Mock()
         runtime.wait_ready.side_effect = api.engine_runtime.EngineUnhealthy("late")
-        backend = mock.Mock()
-        server = mock.Mock()
         with (
-            mock.patch.object(api, "parse_args", return_value=args),
-            unprepared_hold(),
-            mock.patch.object(api, "load_thinking_key", return_value=None),
-            mock.patch.object(
-                transformers.AutoTokenizer, "from_pretrained", return_value=object()
-            ),
-            mock.patch.object(api, "validate_tokenizer"),
+            main_starting(args, runtime) as started,
             mock.patch.object(api, "check_capabilities"),
-            mock.patch.object(api, "ChatTemplates", **NO_THINKING_END),
-            mock.patch.object(
-                api.engine_runtime, "MultiplexedRuntime", return_value=runtime
-            ),
-            mock.patch.object(api, "NativeBackend", return_value=backend),
-            mock.patch.object(api, "ConstraintFactory"),
-            mock.patch.object(api, "FrontendServer", return_value=server),
-            mock.patch.object(api.signal, "signal"),
             mock.patch("sys.stderr", new_callable=io.StringIO) as stderr,
             self.assertRaisesRegex(SystemExit, "1"),
         ):
             api.main()
+        server = started.server_type.return_value
         server.server_bind.assert_called_once_with()
         server.server_activate.assert_not_called()
         server.server_close.assert_called_once_with()
-        backend.close.assert_called_once()
+        started.backend_type.return_value.close.assert_called_once()
         console_written()
         self.assertIn("Error · late", stderr.getvalue())
 
@@ -1225,30 +1129,13 @@ class CustomTemplateStartupTests(unittest.TestCase):
         runtime = mock.Mock()
         runtime.capabilities = engine_ready(131072)
         with (
-            mock.patch.object(api, "parse_args", return_value=args),
-            unprepared_hold(),
-            mock.patch.object(api, "load_thinking_key", return_value=None),
-            mock.patch.object(
-                transformers.AutoTokenizer, "from_pretrained", return_value=object()
-            ) as tokenizer,
-            mock.patch.object(api, "validate_tokenizer"),
+            main_starting(args, runtime) as started,
             mock.patch.object(api, "check_capabilities"),
-            mock.patch.object(api, "ChatTemplates", **NO_THINKING_END) as templates,
-            mock.patch.object(
-                api.engine_runtime, "MultiplexedRuntime", return_value=runtime
-            ) as runtime_type,
-            mock.patch.object(api, "NativeBackend"),
-            mock.patch.object(api, "ConstraintFactory"),
-            mock.patch.object(api, "Frontend"),
-            mock.patch.object(
-                api, "FrontendServer", return_value=mock.Mock(server_port=8000)
-            ),
-            mock.patch.object(api.signal, "signal"),
             mock.patch.object(api, "print_status") as status,
             contextlib.suppress(SystemExit),
         ):
             api.main()
-        return templates, tokenizer, runtime_type, status
+        return started.templates, started.load, started.runtime_type, status
 
     def file_lines(self, status):
         return [

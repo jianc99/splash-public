@@ -12,7 +12,6 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-import transformers
 from llguidance import LLMatcher
 from tokenizers import (
     AddedToken,
@@ -2249,26 +2248,10 @@ class ServedFamilyTests(unittest.TestCase):
         runtime.capabilities = fixtures.engine_ready(131072)
         tokenizer = object()
         with (
-            mock.patch.object(api, "parse_args", return_value=fixtures.main_args()),
-            fixtures.unprepared_hold(family),
-            mock.patch.object(api, "load_thinking_key", return_value=None),
-            mock.patch.object(
-                transformers.AutoTokenizer, "from_pretrained", return_value=tokenizer
-            ),
-            mock.patch.object(api, "validate_tokenizer") as validate,
+            fixtures.main_starting(
+                fixtures.main_args(), runtime, tokenizer, family
+            ) as started,
             mock.patch.object(api, "check_capabilities") as check,
-            mock.patch.object(api, "thinking_end_tokens", return_value=None),
-            mock.patch.object(api, "ChatTemplates"),
-            mock.patch.object(
-                api.engine_runtime, "MultiplexedRuntime", return_value=runtime
-            ) as runtime_type,
-            mock.patch.object(api, "NativeBackend"),
-            mock.patch.object(api, "ConstraintFactory") as factory_type,
-            mock.patch.object(api, "Frontend") as app_type,
-            mock.patch.object(
-                api, "FrontendServer", return_value=mock.Mock(server_port=8000)
-            ),
-            mock.patch.object(api.signal, "signal"),
             mock.patch.object(api, "print_status") as status,
         ):
             try:
@@ -2276,13 +2259,7 @@ class ServedFamilyTests(unittest.TestCase):
             except SystemExit:
                 pass
         return SimpleNamespace(
-            tokenizer=tokenizer,
-            validate=validate,
-            check=check,
-            factory_type=factory_type,
-            app_type=app_type,
-            runtime_type=runtime_type,
-            status=status,
+            **vars(started), tokenizer=tokenizer, check=check, status=status
         )
 
     def test_the_family_s_format_reads_and_constrains_its_output(self):
