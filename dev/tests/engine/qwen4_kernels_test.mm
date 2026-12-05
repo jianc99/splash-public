@@ -31,6 +31,7 @@
 #include "../../../runtime/ops/RoPE.hpp"
 #include "../../../runtime/ops/Sampling.hpp"
 #include "LinearInputReference.hpp"
+#include "LinearNumerics.hpp"
 #include "TestBuffers.hpp"
 #include "metal/abi/BlockIndexer.h"
 #include "metal/abi/KvExtent.h"
@@ -64,6 +65,8 @@ using splash::metal::CommandGraph;
 using splash::metal::MetalBackend;
 using splash::metal::MetalBuffer;
 using splash::ops::NormWeights;
+using splash::test::bf16ToFloat;
+using splash::test::floatToBf16;
 namespace model = splash::model;
 namespace ops = splash::ops;
 
@@ -73,18 +76,7 @@ void check(bool ok, const std::string &what) {
   if (!ok) ++failures;
 }
 
-uint16_t bf16(float v) {
-  uint32_t bits;
-  std::memcpy(&bits, &v, 4);
-  bits += 0x7FFF + ((bits >> 16) & 1);
-  return uint16_t(bits >> 16);
-}
-float f32(uint16_t v) {
-  const uint32_t bits = uint32_t(v) << 16;
-  float out;
-  std::memcpy(&out, &bits, 4);
-  return out;
-}
+float roundBf16(float v) { return bf16ToFloat(floatToBf16(v)); }
 double sigmoid(double x) { return 1.0 / (1.0 + std::exp(-x)); }
 double silu(double x) { return x * sigmoid(x); }
 
@@ -107,7 +99,7 @@ std::vector<float> randoms(std::mt19937 &rng, size_t n, float scale) {
 }
 std::vector<uint16_t> bf16s(const std::vector<float> &v) {
   std::vector<uint16_t> out(v.size());
-  std::transform(v.begin(), v.end(), out.begin(), bf16);
+  std::transform(v.begin(), v.end(), out.begin(), floatToBf16);
   return out;
 }
 // |got - want| within a bf16 step of want plus a small absolute floor.
@@ -178,7 +170,7 @@ void hyperTest(MetalBackend &backend, uint32_t hidden, uint32_t rank) {
       for (uint32_t d = 0; d < hidden; ++d) {
         const uint32_t c = s * hidden + d;
         xn[c] = x[r * width + c] * scale * normPlus[c];
-        okN &= closeBf16(f32(gotN[r * width + c]), xn[c]);
+        okN &= closeBf16(bf16ToFloat(gotN[r * width + c]), xn[c]);
       }
     }
     for (uint32_t j = 0; j < streams; ++j) {
@@ -203,7 +195,7 @@ void hyperTest(MetalBackend &backend, uint32_t hidden, uint32_t rank) {
   const auto gotLow = download<uint16_t>(lowBuffer, rows * rank);
   bool okLow = true;
   for (uint32_t i = 0; i < rows * rank; ++i)
-    okLow &= closeBf16(f32(gotLow[i]), silu(double(f32(bf16(low[i]))) / streams));
+    okLow &= closeBf16(bf16ToFloat(gotLow[i]), silu(double(roundBf16(low[i])) / streams));
   check(okLow, "hyper low: silu(low / streams)");
   const auto gotMix = download<uint16_t>(mixed, rows * hidden);
   bool okMix = true;
@@ -211,8 +203,9 @@ void hyperTest(MetalBackend &backend, uint32_t hidden, uint32_t rank) {
     for (uint32_t d = 0; d < hidden; ++d) {
       double sum = 0;
       for (uint32_t s = 0; s < streams; ++s)
-        sum += double(f32(gotN[r * width + s * hidden + d])) * sigmoid(f32(bf16(gate[r * width + s * hidden + d])));
-      okMix &= closeBf16(f32(gotMix[r * hidden + d]), sum / streams);
+        sum += double(bf16ToFloat(gotN[r * width + s * hidden + d])) *
+               sigmoid(roundBf16(gate[r * width + s * hidden + d]));
+      okMix &= closeBf16(bf16ToFloat(gotMix[r * hidden + d]), sum / streams);
     }
   check(okMix, "hyper mix: mean of streams gated by sigmoid(up)");
 
@@ -228,7 +221,7 @@ void hyperTest(MetalBackend &backend, uint32_t hidden, uint32_t rank) {
     for (uint32_t s = 0; s < streams; ++s)
       for (uint32_t d = 0; d < hidden; ++d) {
         const double want =
-            x[r * width + s * hidden + d] + double(f32(bf16(branch[r * hidden + d]))) * gotW[r * streams + s];
+            x[r * width + s * hidden + d] + double(roundBf16(branch[r * hidden + d])) * gotW[r * streams + s];
         okC &= std::fabs(gotX[r * width + s * hidden + d] - want) <= 1e-5 * (1 + std::fabs(want));
       }
   check(okC, "hyper combine: streams + branch x injection weight");
@@ -241,7 +234,7 @@ void hyperTest(MetalBackend &backend, uint32_t hidden, uint32_t rank) {
   for (uint32_t r = 0; r < rows; ++r)
     for (uint32_t s = 0; s < streams; ++s)
       for (uint32_t d = 0; d < hidden; ++d)
-        okI &= gotInit[r * width + s * hidden + d] == f32(bf16(branch[r * hidden + d]));
+        okI &= gotInit[r * width + s * hidden + d] == roundBf16(branch[r * hidden + d]);
   check(okI, "hyper init: every stream the embedding");
 }
 
@@ -406,7 +399,7 @@ void pleTest(MetalBackend &backend) {
     for (uint32_t s = 0; s < streams; ++s) {
       double ks = 0, qs = 0;
       for (uint32_t d = 0; d < hidden; ++d) {
-        const double kv = f32(bf16(key[r * width + s * hidden + d])), qv = x[r * width + s * hidden + d];
+        const double kv = roundBf16(key[r * width + s * hidden + d]), qv = x[r * width + s * hidden + d];
         ks += kv * kv;
         qs += qv * qv;
       }
@@ -415,19 +408,19 @@ void pleTest(MetalBackend &backend) {
       double dot = 0;
       for (uint32_t d = 0; d < hidden; ++d) {
         const uint32_t c = s * hidden + d;
-        dot += f32(bf16(key[r * width + c])) * ks * knP[c] * x[r * width + c] * qs * qnP[c];
+        dot += roundBf16(key[r * width + c]) * ks * knP[c] * x[r * width + c] * qs * qnP[c];
       }
       const double score = dot / std::sqrt(double(hidden));
       const double g = sigmoid((score > 0 ? 1 : score < 0 ? -1 : 0) * std::sqrt(std::max(std::fabs(score), 1e-6)));
       double vs = 0;
-      for (uint32_t d = 0; d < hidden; ++d) vs += std::pow(f32(bf16(value[r * hidden + d])) * g, 2);
+      for (uint32_t d = 0; d < hidden; ++d) vs += std::pow(roundBf16(value[r * hidden + d]) * g, 2);
       const double cs = 1 / std::sqrt(vs / hidden + 1e-6);
       for (uint32_t d = 0; d < hidden; ++d) {
         const uint32_t c = s * hidden + d;
-        wantG[r * width + c] = f32(bf16(value[r * hidden + d])) * g;
+        wantG[r * width + c] = roundBf16(value[r * hidden + d]) * g;
         wantConv[r * width + c] = wantG[r * width + c] * cs * cnP[c];
         okG &= std::fabs(gotG[r * width + c] - wantG[r * width + c]) <= 1e-4 * (1 + std::fabs(wantG[r * width + c]));
-        okConvIn &= closeBf16(f32(gotConv[r * width + c]), wantConv[r * width + c]);
+        okConvIn &= closeBf16(bf16ToFloat(gotConv[r * width + c]), wantConv[r * width + c]);
       }
     }
   }
@@ -444,7 +437,7 @@ void pleTest(MetalBackend &backend) {
   const auto gotH = download<uint16_t>(histOut, history * width);
   bool okX = true, okH = true;
   auto input = [&](int t, uint32_t c) -> double {
-    return t >= 0 ? f32(gotConv[t * width + c]) : f32(bf16(hist[(history + t) * width + c]));
+    return t >= 0 ? bf16ToFloat(gotConv[t * width + c]) : roundBf16(hist[(history + t) * width + c]);
   };
   for (uint32_t r = 0; r < rows; ++r)
     for (uint32_t c = 0; c < width; ++c) {
@@ -455,7 +448,8 @@ void pleTest(MetalBackend &backend) {
       okX &= std::fabs(gotX[r * width + c] - want) <= 1e-4 * (1 + std::fabs(want));
     }
   for (uint32_t j = 0; j < history; ++j)
-    for (uint32_t c = 0; c < width; ++c) okH &= f32(gotH[j * width + c]) == input(int(rows) - int(history) + int(j), c);
+    for (uint32_t c = 0; c < width; ++c)
+      okH &= bf16ToFloat(gotH[j * width + c]) == input(int(rows) - int(history) + int(j), c);
   check(okX, "PLE convolution: streams + gated + silu(dilated taps over the history)");
   check(okH, "PLE convolution: the history after the sequence");
 
@@ -475,8 +469,8 @@ void pleTest(MetalBackend &backend) {
     for (uint32_t j = 0; j < history; ++j)
       for (uint32_t c = 0; c < width; ++c) {
         const double want = input(int(retained) - int(history) + int(j), c);
-        ok &= f32(got[j * width + c]) == want;
-        okHistory &= f32(gotHistory[j * width + c]) == want;
+        ok &= bf16ToFloat(got[j * width + c]) == want;
+        okHistory &= bf16ToFloat(gotHistory[j * width + c]) == want;
       }
     check(ok, "PLE commit: the history after " + std::to_string(retained) + " retained rows");
     check(okHistory, "PLE history: the history after a sequence's first " + std::to_string(retained) + " rows");
@@ -521,10 +515,10 @@ void pleTreeTest(MetalBackend &backend, std::span<const uint32_t> parents, uint3
   const auto gotX = download<float>(streamsBuffer, rows * width);
   // Input `depth` of row r's path, or before the anchor the history's.
   const auto input = [&](uint32_t r, int depth, uint32_t c) -> double {
-    if (depth < 0) return f32(bf16(hist[(history + depth) * width + c]));
+    if (depth < 0) return roundBf16(hist[(history + depth) * width + c]);
     uint32_t row = r;
     while (tree[row].depth > uint32_t(depth)) row = tree[row].parent;
-    return f32(bf16(conv[row * width + c]));
+    return roundBf16(conv[row * width + c]);
   };
   bool okX = true, differs = false;
   for (uint32_t r = 0; r < rows; ++r)
@@ -534,7 +528,7 @@ void pleTreeTest(MetalBackend &backend, std::span<const uint32_t> parents, uint3
         const int back = int((taps - 1 - k) * dilation);
         sum += tapsW[c * taps + k] * input(r, int(tree[r].depth) - back, c);
         packed += tapsW[c * taps + k] *
-                  (int(r) - back >= 0 ? f32(bf16(conv[(r - back) * width + c])) : f32(bf16(hist[(history + int(r) - back) * width + c])));
+                  (int(r) - back >= 0 ? roundBf16(conv[(r - back) * width + c]) : roundBf16(hist[(history + int(r) - back) * width + c]));
       }
       const double want = x[r * width + c] + gated[r * width + c] + silu(sum);
       okX &= std::fabs(gotX[r * width + c] - want) <= 1e-4 * (1 + std::fabs(want));
@@ -560,7 +554,7 @@ void pleTreeTest(MetalBackend &backend, std::span<const uint32_t> parents, uint3
     bool ok = true;
     for (uint32_t j = 0; j < history; ++j)
       for (uint32_t c = 0; c < width; ++c)
-        ok &= f32(got[j * width + c]) == input(leaf, int(tree[leaf].depth) + 1 - int(history) + int(j), c);
+        ok &= bf16ToFloat(got[j * width + c]) == input(leaf, int(tree[leaf].depth) + 1 - int(history) + int(j), c);
     check(ok, scope + ": the history after the accepted path to row " + std::to_string(leaf));
   }
 }
@@ -582,7 +576,7 @@ constexpr uint64_t kQsaPendingBytes = uint64_t{BLOCK_INDEXER_PENDING} * kQsaDime
 // The bf16 raw keys of a lane's tokens [from, from + rows).
 std::vector<uint16_t> qsaKeys(const QsaLane &lane, uint32_t from, uint32_t rows) {
   std::vector<uint16_t> keys(uint64_t{rows} * kQsaDimension);
-  for (uint64_t i = 0; i < keys.size(); ++i) keys[i] = bf16(lane.raw[uint64_t{from} * kQsaDimension + i]);
+  for (uint64_t i = 0; i < keys.size(); ++i) keys[i] = floatToBf16(lane.raw[uint64_t{from} * kQsaDimension + i]);
   return keys;
 }
 
@@ -756,9 +750,10 @@ void qsaTest(MetalBackend &backend, QsaCase c) {
   // value, a relative 2^-8, past the fp32 kernel's own error.
   const auto nearBf16 = [](double got, double want) { return std::fabs(got - want) <= std::fabs(want) / 256 + 2e-4; };
   std::vector<float> gotQ;
-  for (const uint16_t value : download<uint16_t>(queries, uint64_t{laneRows} * H * D)) gotQ.push_back(f32(value));
+  for (const uint16_t value : download<uint16_t>(queries, uint64_t{laneRows} * H * D))
+    gotQ.push_back(bf16ToFloat(value));
   std::vector<float> gotP;
-  for (const uint16_t value : download<uint16_t>(extent, extents * extentBytes / 2)) gotP.push_back(f32(value));
+  for (const uint16_t value : download<uint16_t>(extent, extents * extentBytes / 2)) gotP.push_back(bf16ToFloat(value));
   const auto gotKeys = download<uint16_t>(keys, uint64_t{laneRows} * D);
   const auto gotMask = download<uint32_t>(mask, uint64_t{laneRows} * words);
   bool okQ = true, okKeys = true, okP = true, okMask = true;
@@ -777,7 +772,7 @@ void qsaTest(MetalBackend &backend, QsaCase c) {
     for (uint32_t b = 0; b < x.tokens / 4; ++b) {
       std::vector<double> mean(D, 0);
       for (uint32_t t = 4 * b; t < 4 * b + 4; ++t)
-        for (uint32_t d = 0; d < D; ++d) mean[d] += f32(bf16(x.raw[uint64_t{t} * D + d])) / 4;
+        for (uint32_t d = 0; d < D; ++d) mean[d] += roundBf16(x.raw[uint64_t{t} * D + d]) / 4;
       const std::vector<double> want = rotate(rmsNorm(mean, knP), 4 * b);
       for (uint32_t d = 0; d < D; ++d) okP &= nearBf16(pooledKey(b)[d], want[d]);
     }
@@ -1110,7 +1105,7 @@ void qsaTreeAsChains(MetalBackend &backend, uint32_t anchor, uint32_t top) {
   const auto treeBlockKeys = download<uint16_t>(tree.blockKeys, uint64_t{rows} * D);
   const auto treeMasks = download<uint32_t>(tree.rowMasks, rows);
   std::vector<float> pooled;
-  for (const uint16_t value : download<uint16_t>(index, index.sizeBytes() / 2)) pooled.push_back(f32(value));
+  for (const uint16_t value : download<uint16_t>(index, index.sizeBytes() / 2)) pooled.push_back(bf16ToFloat(value));
   bool okKeys = true, okScores = true, okBits = true, okMasks = true, okReference = true;
   uint32_t sparseRows = 0, attendedOwn = 0, droppedOwn = 0, differingSiblings = 0;
   for (uint32_t row = 0; row < rows; ++row) {
@@ -1150,11 +1145,11 @@ void qsaTreeAsChains(MetalBackend &backend, uint32_t anchor, uint32_t top) {
     // block the index's pooled keys, from it on its rows' block keys.
     std::vector<float> rowQueries;
     for (const uint32_t value : qsaWords(chain.queries, H * D / 2, depth, 0, H * D / 2)) {
-      rowQueries.push_back(f32(uint16_t(value)));
-      rowQueries.push_back(f32(uint16_t(value >> 16)));
+      rowQueries.push_back(bf16ToFloat(uint16_t(value)));
+      rowQueries.push_back(bf16ToFloat(uint16_t(value >> 16)));
     }
     std::vector<float> stepKeys;
-    for (const uint16_t value : chainKeys) stepKeys.push_back(f32(value));
+    for (const uint16_t value : chainKeys) stepKeys.push_back(bf16ToFloat(value));
     okReference &= qsaSelectsTop(rowQueries, chainBits, complete, top, [&](uint32_t b) -> const float * {
       if (b >= history0) return &stepKeys[uint64_t{4 * b + 3 - anchor} * D];
       const uint32_t page = history.table[b / 8];
@@ -1872,7 +1867,7 @@ void qsaRollbackTest(MetalBackend &backend) {
     for (uint32_t b = first / 4; b < (first + 1 + rows) / 4; ++b) {
       std::vector<double> mean(D, 0);
       for (uint32_t t = 4 * b; t < 4 * b + 4; ++t)
-        for (uint32_t d = 0; d < D; ++d) mean[d] += f32(bf16(key(t)[d])) / 4;
+        for (uint32_t d = 0; d < D; ++d) mean[d] += roundBf16(key(t)[d]) / 4;
       double sum = 0;
       for (double e : mean) sum += e * e;
       const double scale = 1 / std::sqrt(sum / D + 1e-6);
@@ -1880,7 +1875,8 @@ void qsaRollbackTest(MetalBackend &backend) {
       // key norm.
       const auto norm = download<float>(weights.keyNorm.buffer, D);
       for (uint32_t d = 64; d < D; ++d) {
-        const double want = mean[d] * scale * norm[d], got = f32(gotP[(uint64_t{lane.table[b / 8]} * 8 + b % 8) * D + d]);
+        const double want = mean[d] * scale * norm[d],
+                     got = bf16ToFloat(gotP[(uint64_t{lane.table[b / 8]} * 8 + b % 8) * D + d]);
         ok &= std::fabs(got - want) <= std::fabs(want) / 256 + 2e-4;
       }
     }
@@ -1934,7 +1930,7 @@ void streamMeanTest(MetalBackend &backend) {
       const uint32_t row = r - firstRow, d = c - column;
       float sum = 0.0f;
       for (uint32_t stream = 0; stream < streams; ++stream) sum += values[row * width + stream * hidden + d];
-      ok &= value == bf16(sum / float(streams));
+      ok &= value == floatToBf16(sum / float(streams));
     }
   check(ok, "stream mean: each row's streams' mean, bf16, in its slot of wider rows");
 }
