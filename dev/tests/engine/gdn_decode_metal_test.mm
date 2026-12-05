@@ -1997,7 +1997,7 @@ void foldMatchesTheNextStep(MetalBackend &backend, const GdnShape &shape, GdnSta
       std::vector<float> values(uint64_t{valueRows} * kHeadDim);
       for (uint64_t index = 0; index < values.size(); ++index)
         values[index] = format == GdnStateFormat::BFloat16
-                            ? splash::test::codecWiden(reinterpret_cast<const uint16_t *>(stateAt)[index])
+                            ? bf16ToFloat(reinterpret_cast<const uint16_t *>(stateAt)[index])
                             : reinterpret_cast<const float *>(stateAt)[index];
       const std::vector<uint8_t> expected = splash::test::stateCodesReference(values.data(), valueRows, kHeadDim);
       require(!std::memcmp(bytes(fold, cell.convBytes + layer * cell.layout.cachedRecurrentLayerBytes()),
