@@ -2,13 +2,13 @@
 #include "TestChecks.hpp"
 #include "TestKvPool.hpp"
 #include "TestKvTier.hpp"
+#include "TestStateShelf.hpp"
 #include "engine/Cache.hpp"
 #include "model/SlotFile.hpp"
 
 #include <algorithm>
 #include <array>
 #include <cstdint>
-#include <functional>
 #include <iostream>
 #include <iterator>
 #include <map>
@@ -30,46 +30,6 @@ using namespace splash::engine;
 namespace {
 
 using splash::test::require;
-
-// A state the tier takes whenever reclaim or persist writes it, as long as
-// the quota has room for its copy and the file takes writes: the restore
-// points requests resume from. Its copies draw on the quota the KV tier's
-// copies draw on, as the state file's slots do (openDiskTier).
-struct Shelf final {
-  std::shared_ptr<model::DiskBudget> budget;
-  bool takesWrites = true;
-};
-
-class ShelvedState final : public CompositeState {
-public:
-  ShelvedState(std::shared_ptr<Shelf> shelf, bool disk) : shelf_(std::move(shelf)), disk_(disk) {}
-  ~ShelvedState() override {
-    if (disk_) shelf_->budget->release(bytes());
-  }
-  uint64_t bytes() const noexcept override { return 100; }
-  uint64_t residentBytes() const noexcept override { return disk_ ? 0 : bytes(); }
-  bool writable() const noexcept override { return !disk_; }
-  bool canOffload() const noexcept override { return !disk_ && shelf_->takesWrites; }
-  std::unique_ptr<StateOffload> offload(std::function<void()>) const override { return shelve(); }
-  std::unique_ptr<StateOffload> persist(std::function<void()>) const override { return shelve(); }
-
-private:
-  std::unique_ptr<StateOffload> shelve() const {
-    if (!shelf_->budget->reserve(bytes())) return {};
-    struct Written final : StateOffload {
-      std::shared_ptr<const CompositeState> disk;
-      bool ready() const noexcept override { return true; }
-      bool finish() override { return true; }
-      const std::shared_ptr<const CompositeState> &state() const noexcept override { return disk; }
-    };
-    auto written = std::make_unique<Written>();
-    written->disk = std::make_shared<ShelvedState>(shelf_, true);
-    return written;
-  }
-
-  std::shared_ptr<Shelf> shelf_;
-  bool disk_;
-};
 
 // One randomized run of the tiered block store: requests publish, spill, restore, convert, release and end
 // beside reclaims, quota and failing transfers; every step checks Cache::checkInvariants. A run that spills does
@@ -222,7 +182,7 @@ public:
     budget_->setActiveLimitBytes(kSlots * 100);
     cache_.keepDiskLimit();
     tier_.writableFile = chance(50);
-    shelf_->takesWrites = chance(50);
+    shelf_->writable = chance(50);
     tier_.complete();
     static_cast<void>(cache_.pollTransfers());
     cache_.checkInvariants();
@@ -626,7 +586,7 @@ private:
         const uint64_t before = cache_.snapshot().stateCache.promotions;
         cache_.promoteState(lookup, [&] {
           reclaim();
-          return std::make_shared<ShelvedState>(shelf_, false);
+          return std::make_shared<test::ShelvedState>(shelf_, false);
         }, id);
         promotions += cache_.snapshot().stateCache.promotions - before;
       }
@@ -656,7 +616,7 @@ private:
     if (const uint64_t block = cache_.blockAt(id, pages * KvCache::pageTokens);
         chance(tight_ ? 60 : 30) && cache_.stateTailPresent(block, id) && !cache_.reuseStoredState(block)) {
       const bool checkpoint = peeks_ && chance(30);
-      cache_.publishCompositeState(block, std::make_shared<ShelvedState>(shelf_, false), checkpoint, id);
+      cache_.publishCompositeState(block, std::make_shared<test::ShelvedState>(shelf_, false), checkpoint, id);
       // Half the checkpoints are replies' states, which a reply's decode
       // captures, half of those kept, as its request's end keeps one.
       if (checkpoint && chance(50)) {
@@ -923,7 +883,9 @@ private:
   std::shared_ptr<model::DiskBudget> budget_;
   std::optional<CacheSpillPolicy> spill_;
   engine::Cache cache_;
-  std::shared_ptr<Shelf> shelf_ = std::make_shared<Shelf>(Shelf{.budget = budget_});
+  // The states requests resume from: the tier takes each whenever reclaim or persist writes it, as long as the
+  // quota has room for its copy and the file takes writes.
+  std::shared_ptr<test::Shelf> shelf_ = std::make_shared<test::Shelf>(test::Shelf{.quota = budget_});
   uint32_t maximumPages_;
   std::array<std::vector<uint32_t>, 3> bases_;
   std::map<uint64_t, Request> requests_;

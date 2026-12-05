@@ -5,6 +5,7 @@
 #include "TestKvPool.hpp"
 #include "TestKvTier.hpp"
 #include "TestRegistry.hpp"
+#include "TestStateShelf.hpp"
 #include "TestWriteBudget.hpp"
 #include "engine/Cache.hpp"
 #include "engine/DiskLabels.hpp"
@@ -38,76 +39,6 @@ namespace {
 
 using splash::test::require;
 
-// The state copies' disk in these tests: each copy keeps its write's label, as a slot file's record
-// does, and writes land when the shelf is ready.
-class ShelvedState;
-struct Shelf final {
-  std::set<const ShelvedState *> disk;
-  uint32_t capacity = 8;
-  bool ready = true;
-  // The state file takes writes; the write budget it shares with the KV
-  // tier, if any.
-  bool writable = true;
-  std::shared_ptr<const model::DiskBudget> writeBudget;
-  // The quota its copies share with the KV tier's, if any, as the state
-  // file's slots do.
-  std::shared_ptr<model::DiskBudget> quota;
-};
-
-class ShelvedState final : public CompositeState {
-public:
-  ShelvedState(std::shared_ptr<Shelf> shelf, bool disk) : shelf_(std::move(shelf)), disk_(disk) {
-    if (disk_)
-      shelf_->disk.insert(this);
-  }
-  ~ShelvedState() override {
-    if (!disk_)
-      return;
-    shelf_->disk.erase(this);
-    if (shelf_->quota)
-      shelf_->quota->release(bytes());
-  }
-  uint64_t bytes() const noexcept override { return 100; }
-  uint64_t residentBytes() const noexcept override { return disk_ ? 0 : bytes(); }
-  bool writable() const noexcept override { return !disk_; }
-  bool canOffload() const noexcept override {
-    return !disk_ && shelf_->writable && (!shelf_->writeBudget || shelf_->writeBudget->admits());
-  }
-  std::unique_ptr<StateOffload> offload(std::function<void()>) const override {
-    if (shelf_->disk.size() >= shelf_->capacity || (shelf_->quota && !shelf_->quota->reserve(bytes())))
-      return {};
-    return std::make_unique<Written>(shelf_, std::make_shared<ShelvedState>(shelf_, true));
-  }
-  std::unique_ptr<StateOffload> persist(std::function<void()> done) const override {
-    return offload(std::move(done));
-  }
-  void label(std::vector<std::byte> label) const override { label_ = std::move(label); }
-  [[nodiscard]] const std::vector<std::byte> &labelled() const noexcept { return label_; }
-
-private:
-  struct Written final : StateOffload {
-    Written(std::shared_ptr<Shelf> owner, std::shared_ptr<const CompositeState> copy)
-        : shelf(std::move(owner)), disk(std::move(copy)) {}
-    bool ready() const noexcept override { return shelf->ready; }
-    bool finish() override { return true; }
-    const std::shared_ptr<const CompositeState> &state() const noexcept override { return disk; }
-    std::shared_ptr<Shelf> shelf;
-    std::shared_ptr<const CompositeState> disk;
-  };
-
-  std::shared_ptr<Shelf> shelf_;
-  bool disk_;
-  mutable std::vector<std::byte> label_;
-};
-
-std::vector<std::vector<std::byte>> labels(const Shelf &shelf) {
-  std::vector<std::vector<std::byte>> result;
-  for (const ShelvedState *state : shelf.disk)
-    if (!state->labelled().empty())
-      result.push_back(state->labelled());
-  return result;
-}
-
 TokenAdmission admitTokens(engine::Cache &cache, uint64_t requestId, uint64_t tokens) {
   TokenAdmission admission = cache.ensureTokens(requestId, tokens);
   while (!admission.granted() &&
@@ -125,7 +56,7 @@ struct Process final {
   test::TestKvStorage storage{16, 100, 1, 10};
   KvPool pool{storage, 8};
   test::TestKvTier tier;
-  std::shared_ptr<Shelf> shelf = std::make_shared<Shelf>();
+  std::shared_ptr<test::Shelf> shelf = std::make_shared<test::Shelf>(test::Shelf{.capacity = 8});
   bool windowed;
   engine::Cache cache;
 
@@ -182,7 +113,7 @@ struct Process final {
   }
 
   void publish(uint64_t block, bool checkpoint = false, std::optional<uint64_t> lane = std::nullopt) {
-    cache.publishCompositeState(block, std::make_shared<ShelvedState>(shelf, false), checkpoint, lane);
+    cache.publishCompositeState(block, std::make_shared<test::ShelvedState>(shelf, false), checkpoint, lane);
   }
 
   // Copies the restore point at this block ahead of need, as write-behind
@@ -216,7 +147,7 @@ struct Process final {
   [[nodiscard]] std::vector<std::vector<std::byte>> windowLabels() const {
     return tier.labels(kv::Component::Window);
   }
-  [[nodiscard]] std::vector<std::vector<std::byte>> stateLabels() const { return labels(*shelf); }
+  [[nodiscard]] std::vector<std::vector<std::byte>> stateLabels() const { return test::labels(*shelf); }
 
   // Takes back what an earlier process's tier recorded, its copies' base parts and window parts.
   CacheAdoption adopt(const std::vector<std::vector<std::byte>> &kv,
@@ -231,7 +162,7 @@ struct Process final {
     std::vector<PersistedState> recorded;
     for (const auto &label : states)
       recorded.push_back({label, [this](uint32_t) -> std::shared_ptr<const CompositeState> {
-                            return std::make_shared<ShelvedState>(shelf, true);
+                            return std::make_shared<test::ShelvedState>(shelf, true);
                           }});
     return cache.adopt(std::move(blocks), std::move(recorded));
   }
@@ -2681,12 +2612,12 @@ void testAPrefixWithoutOwnCopiesHoldsBackNoSpill() {
   test::TestKvTier tier(true);
   tier.budget = budget;
   tier.transferLimit = 1024;
-  const auto shelf = std::make_shared<Shelf>();
+  const auto shelf = std::make_shared<test::Shelf>();
   shelf->capacity = 100;
   engine::Cache cache(pool, &tier, budget, CacheSpillPolicy{1, 1, true});
   require(cache.spillWritten(SpilledExtents::KeepRunway).granted(), "the Index runway was not allocated");
   const auto publish = [&](uint64_t block) {
-    cache.publishCompositeState(block, std::make_shared<ShelvedState>(shelf, false), false);
+    cache.publishCompositeState(block, std::make_shared<test::ShelvedState>(shelf, false), false);
   };
   // The first conversation's four pages leave RAM for their copies.
   const std::vector<uint32_t> prefix = promptOf(1000, 4);
