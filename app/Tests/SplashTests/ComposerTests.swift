@@ -306,10 +306,7 @@ struct ComposerTests {
     }
 
     private static func composer(in window: NSWindow) -> NSTextView? {
-        func textViews(in view: NSView) -> [NSTextView] {
-            view.subviews.flatMap { ($0 as? NSTextView).map { [$0] } ?? textViews(in: $0) }
-        }
-        return window.contentView.flatMap { textViews(in: $0).first { !$0.isFieldEditor } }
+        window.contentView?.firstTextView
     }
 
     /// A photo as a camera takes one, `width` by `height` pixels, as JPEG.

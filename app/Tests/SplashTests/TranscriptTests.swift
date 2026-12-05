@@ -186,7 +186,7 @@ struct TranscriptTests {
         let webView = try #require(state.transcript.page.webView)
         // The reader clicked in the page, then in the composer.
         #expect(window.makeFirstResponder(webView))
-        let composer = try #require(Self.textViews(in: window.contentView!).first { !$0.isFieldEditor })
+        let composer = try #require(window.contentView?.firstTextView)
         #expect(window.makeFirstResponder(composer))
         func key(_ characters: String, _ code: UInt16) throws -> NSEvent {
             try #require(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
@@ -783,10 +783,6 @@ struct TranscriptTests {
         window.orderFrontRegardless()
         try await waitFor(transcript.page.loaded)
         return (transcript, webView, window)
-    }
-
-    private static func textViews(in view: NSView) -> [NSTextView] {
-        view.subviews.flatMap { ($0 as? NSTextView).map { [$0] } ?? textViews(in: $0) }
     }
 
     /// `value` read until `done` holds of it, or until `seconds` pass: what the page shows once it

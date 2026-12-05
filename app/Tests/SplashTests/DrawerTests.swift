@@ -691,10 +691,7 @@ struct DrawerTests {
     }
 
     private static func textView(in window: NSWindow) -> NSTextView? {
-        func textViews(in view: NSView) -> [NSTextView] {
-            view.subviews.flatMap { ($0 as? NSTextView).map { [$0] } ?? textViews(in: $0) }
-        }
-        return window.contentView.flatMap { textViews(in: $0).first { !$0.isFieldEditor } }
+        window.contentView?.firstTextView
     }
 
     /// The window's log, once it shows some text.
