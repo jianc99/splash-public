@@ -29,9 +29,9 @@ struct ChatScreenTests {
         let field = try Self.field(in: window)
         // The row under the text past Attach Images: the mark, the words and the menu's chevron.
         let slot = CGRect(x: field.minX + 22, y: window.frame.height - field.minY + 8, width: 300, height: 30)
-        let stop = try await Self.frames(of: window) { state.stop() }
+        let stop = try await ServerScreenTests.pictures(of: window) { state.stop() }
         let limit = 1.5 * max(Self.fading(stop.before, slot, window), Self.fading(stop.after, slot, window))
-        let drawn = stop.drawn.map { Self.fading($0, slot, window) }
+        let drawn = stop.drawn.map { Self.fading($0.picture, slot, window) }
         #expect(drawn.allSatisfy { $0 <= limit }, "faint ink against full, per frame: \(drawn), at most \(limit)")
     }
 }
@@ -71,9 +71,9 @@ extension ChatScreenTests {
             }
             return CGFloat((inked.last ?? 0) - (inked.first ?? 0)) / scale
         }
-        let frames = try await Self.frames(of: window) { state.choose("unsloth/flint-GGUF:UD-Q4_K_XL") }
+        let frames = try await ServerScreenTests.pictures(of: window) { state.choose("unsloth/flint-GGUF:UD-Q4_K_XL") }
         let settled = span(frames.after)
-        let drawn = frames.drawn.map(span)
+        let drawn = frames.drawn.map { span($0.picture) }
         #expect(drawn.allSatisfy { abs($0 - settled) <= 2 }, "the slot's span per frame \(drawn), settled \(settled)")
     }
 }
@@ -861,13 +861,13 @@ extension ChatScreenTests {
         }
         func check(_ what: String, _ change: () throws -> Void) async throws {
             var thrown: (any Error)?
-            let frames = try await Self.frames(of: window) { do { try change() } catch { thrown = error } }
+            let frames = try await ServerScreenTests.pictures(of: window) { do { try change() } catch { thrown = error } }
             if let thrown { throw thrown }
             let line = max(tallest(frames.before), tallest(frames.after)) + 2
-            let drawn = frames.drawn.map(tallest)
+            let drawn = frames.drawn.map { tallest($0.picture) }
             #expect(drawn.allSatisfy { $0 <= line }, "\(what): the tallest line of ink per frame \(drawn), a title's \(line)")
             let ending = rows(frames.after)
-            let unlike = frames.drawn.map { zip(rows($0), ending).count { $0 != $1 } }
+            let unlike = frames.drawn.map { zip(rows($0.picture), ending).count { $0 != $1 } }
             #expect(unlike.allSatisfy { $0 == 0 }, "\(what): rows of pixels unlike the list as it ends, per frame: \(unlike)")
         }
         try await check("pinning a chat of yesterday") { state.chats.pin(try id("Bread recipe"), true) }
@@ -997,30 +997,6 @@ extension ChatScreenTests {
         let content = try #require(window.contentView), field = try field(in: window)
         let point = try #require(content.superview).convert(NSPoint(x: field.midX, y: field.midY), from: nil)
         return content.hitTest(point) === content.firstTextView
-    }
-
-    /// The frames `window` draws through `change`: the one before it, `count` drawn some 30 ms
-    /// apart after it, and the one once it has stopped changing, which a slow Mac, as a virtual
-    /// one is, reaches long after the animations' length.
-    static func frames(of window: NSWindow, count: Int = 8, _ change: () -> Void) async throws
-        -> (before: NSBitmapImageRep, drawn: [NSBitmapImageRep], after: NSBitmapImageRep) {
-        func picture() async throws -> NSBitmapImageRep { try #require(await Snapshot.picture(of: window)) }
-        func bytes(_ picture: NSBitmapImageRep) -> Data { Data(bytes: picture.bitmapData!, count: picture.bytesPerRow * picture.pixelsHigh) }
-        let before = try await picture()
-        change()
-        var drawn: [NSBitmapImageRep] = []
-        for _ in 0..<count {
-            pump(0.03)
-            drawn.append(try await picture())
-        }
-        var after = try await picture()
-        for _ in 0..<40 {
-            pump(0.25)
-            let next = try await picture()
-            if bytes(next) == bytes(after) { break }
-            after = next
-        }
-        return (before, drawn, after)
     }
 
     /// How faint the gray ink of `picture` in `rect`, in `window`'s points from its top left, is
