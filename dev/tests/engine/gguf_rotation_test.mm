@@ -27,6 +27,8 @@ using namespace gguf_reference;
 using splash::metal::CommandGraph;
 using splash::metal::MetalBackend;
 using splash::metal::MetalBuffer;
+using splash::test::bf16ToFloat;
+using splash::test::floatToBf16;
 using splash::test::Int8Block;
 using splash::test::int8Block;
 using splash::test::int8Code;
@@ -35,19 +37,6 @@ using splash::test::sharedBuffer;
 namespace {
 
 constexpr uint32_t kBlock = GGUF_ROTATION_BLOCK;
-
-float bf16ToFloat(uint16_t bits) {
-  const uint32_t word = uint32_t{bits} << 16;
-  float value;
-  std::memcpy(&value, &word, 4);
-  return value;
-}
-// Round to nearest even, as the kernels' bfloat conversion.
-uint16_t floatToBf16(float value) {
-  uint32_t word;
-  std::memcpy(&word, &value, 4);
-  return uint16_t((word + 0x7FFF + ((word >> 16) & 1)) >> 16);
-}
 
 template <class T> MetalBuffer upload(MetalBackend &backend, const std::vector<T> &values) {
   MetalBuffer buffer = sharedBuffer(backend, values.size() * sizeof(T));
