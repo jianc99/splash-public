@@ -472,7 +472,7 @@ extension ChatStoreTests.Shown {
 private final class RefusingServer {
     let folder = FileManager.default.temporaryDirectory.appending(path: "splash-refusals-\(UUID().uuidString)")
     let target: ChatTarget
-    private let process = Process()
+    private let process: Process
 
     var chats: URL { folder.appending(path: "chats") }
 
@@ -482,15 +482,7 @@ private final class RefusingServer {
 
     init(_ actions: [String]) throws {
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        process.executableURL = URL(filePath: "/usr/bin/python3")
-        process.arguments = [try #require(Bundle.module.path(forResource: "refusing_server", ofType: "py", inDirectory: "Fakes")),
-                             folder.path] + actions
-        let output = Pipe()
-        process.standardOutput = output
-        try process.run()
-        let port = try #require(String(data: output.fileHandleForReading.availableData, encoding: .utf8)
-            .flatMap { Int($0.trimmingCharacters(in: .whitespacesAndNewlines)) })
-        target = ChatTarget(url: URL(string: "http://127.0.0.1:\(port)")!, model: "a/b", acceptsImages: false, effort: "")
+        (process, target) = try fakeServer("refusing_server", [folder.path] + actions)
     }
 
     /// Lets it go on with the request it holds.

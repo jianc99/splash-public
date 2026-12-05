@@ -1980,19 +1980,12 @@ struct ChatTests {
     @MainActor @Test func keepsConversationsInTheirFolder() async throws {
         let folder = FileManager.default.temporaryDirectory.appending(path: "splash-chat-tests-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: folder) }
-        let server = Process()
-        server.executableURL = URL(filePath: "/usr/bin/python3")
-        server.arguments = [try #require(Bundle.module.path(forResource: "streaming_server", ofType: "py", inDirectory: "Fakes"))]
-        let output = Pipe()
-        server.standardOutput = output
-        try server.run()
+        let (server, target) = try fakeServer("streaming_server")
         defer { server.terminate() }
-        let port = try #require(String(data: output.fileHandleForReading.availableData, encoding: .utf8)
-            .flatMap { Int($0.trimmingCharacters(in: .whitespacesAndNewlines)) })
         let store = ChatStore(folder: folder)
         #expect(store.conversations.isEmpty)
         // A message the server takes makes a conversation, which keeps the question and the answer.
-        store.send("Hello\nthere", attachments: [], to: ChatTarget(url: URL(string: "http://127.0.0.1:\(port)")!, model: "a/b", acceptsImages: false, effort: ""))
+        store.send("Hello\nthere", attachments: [], to: target)
         #expect(store.streaming != nil)
         try await waitFor(store.streaming == nil, "the reply to end")
         #expect(store.current?.title == "Hello")
@@ -2101,18 +2094,10 @@ struct ChatTests {
     @MainActor @Test func aChatTakesTheTitleTheModelSumsItUpIn() async throws {
         let folder = FileManager.default.temporaryDirectory.appending(path: "splash-chat-tests-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: folder) }
-        let server = Process()
-        server.executableURL = URL(filePath: "/usr/bin/python3")
-        server.arguments = [try #require(Bundle.module.path(forResource: "streaming_server", ofType: "py", inDirectory: "Fakes")),
-                            "--title", "“Greeting the user.”"]
-        let output = Pipe()
-        server.standardOutput = output
-        try server.run()
+        let (server, target) = try fakeServer("streaming_server", ["--title", "“Greeting the user.”"])
         defer { server.terminate() }
-        let port = try #require(String(data: output.fileHandleForReading.availableData, encoding: .utf8)
-            .flatMap { Int($0.trimmingCharacters(in: .whitespacesAndNewlines)) })
         let store = ChatStore(folder: folder)
-        store.send("Hello\nthere", attachments: [], to: ChatTarget(url: URL(string: "http://127.0.0.1:\(port)")!, model: "a/b", acceptsImages: false, effort: ""))
+        store.send("Hello\nthere", attachments: [], to: target)
         try await waitFor(store.current != nil, "the server to take the message")
         #expect(store.current?.title == "Hello")
         try await waitFor(store.current?.title == "Greeting the user", "the model's title")
@@ -2124,18 +2109,10 @@ struct ChatTests {
     @MainActor @Test func aChatRenamedKeepsItsName() async throws {
         let folder = FileManager.default.temporaryDirectory.appending(path: "splash-chat-tests-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: folder) }
-        let server = Process()
-        server.executableURL = URL(filePath: "/usr/bin/python3")
-        server.arguments = [try #require(Bundle.module.path(forResource: "streaming_server", ofType: "py", inDirectory: "Fakes")),
-                            "--title", "Not Mine"]
-        let output = Pipe()
-        server.standardOutput = output
-        try server.run()
+        let (server, target) = try fakeServer("streaming_server", ["--title", "Not Mine"])
         defer { server.terminate() }
-        let port = try #require(String(data: output.fileHandleForReading.availableData, encoding: .utf8)
-            .flatMap { Int($0.trimmingCharacters(in: .whitespacesAndNewlines)) })
         let store = ChatStore(folder: folder)
-        store.send("Hello", attachments: [], to: ChatTarget(url: URL(string: "http://127.0.0.1:\(port)")!, model: "a/b", acceptsImages: false, effort: ""))
+        store.send("Hello", attachments: [], to: target)
         try await waitFor(store.current != nil, "the server to take the message")
         let id = try #require(store.current?.id)
         store.rename(id, to: "Mine")
@@ -2167,17 +2144,10 @@ struct ChatTests {
         let stray = folder.appending(path: "\(unread.uuidString).json")
         try Data("not a chat".utf8).write(to: stray)
         // A reply without end: only the stop ends it.
-        let server = Process()
-        server.executableURL = URL(filePath: "/usr/bin/python3")
-        server.arguments = [try #require(Bundle.module.path(forResource: "streaming_server", ofType: "py", inDirectory: "Fakes")), "--endless"]
-        let output = Pipe()
-        server.standardOutput = output
-        try server.run()
+        let (server, target) = try fakeServer("streaming_server", ["--endless"])
         defer { server.terminate() }
-        let port = try #require(String(data: output.fileHandleForReading.availableData, encoding: .utf8)
-            .flatMap { Int($0.trimmingCharacters(in: .whitespacesAndNewlines)) })
         let store = ChatStore(folder: folder)
-        store.send("Hi", attachments: [], to: ChatTarget(url: URL(string: "http://127.0.0.1:\(port)")!, model: "a/b", acceptsImages: false, effort: ""))
+        store.send("Hi", attachments: [], to: target)
         try await waitFor(store.selection != nil, "the server to take the message")
         let streaming = try #require(store.streaming)
         #expect(store.selection == streaming)
@@ -2193,17 +2163,10 @@ struct ChatTests {
     @MainActor @Test func aReplyStreamsApartFromTheConversationsUntilItEnds() async throws {
         let folder = FileManager.default.temporaryDirectory.appending(path: "splash-chat-tests-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: folder) }
-        let server = Process()
-        server.executableURL = URL(filePath: "/usr/bin/python3")
-        server.arguments = [try #require(Bundle.module.path(forResource: "streaming_server", ofType: "py", inDirectory: "Fakes"))]
-        let output = Pipe()
-        server.standardOutput = output
-        try server.run()
+        let (server, target) = try fakeServer("streaming_server")
         defer { server.terminate() }
-        let port = try #require(String(data: output.fileHandleForReading.availableData, encoding: .utf8)
-            .flatMap { Int($0.trimmingCharacters(in: .whitespacesAndNewlines)) })
         let store = ChatStore(folder: folder)
-        store.send("Hi", attachments: [], to: ChatTarget(url: URL(string: "http://127.0.0.1:\(port)")!, model: "a/b", acceptsImages: false, effort: ""))
+        store.send("Hi", attachments: [], to: target)
         // While it streams, the reply holds what came, and the conversation, which the list and
         // the composer read, holds it empty and changes no more.
         try await waitFor(store.reply?.message.text.isEmpty == false)
