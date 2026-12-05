@@ -7298,7 +7298,8 @@ void warmupEos(model::RuntimeContext context, model::LoadedModel &model) {
 
 int main(int argc, char **argv) {
   try {
-    bool imagesOnly = false, warmupEosOnly = false, prefillGroupsOnly = false, spillOnly = false, siblingsOnly = false;
+    enum class Only { None, Spill, WarmupEos, Siblings, Images, PrefillGroups };
+    Only only = Only::None;
     SpillOptions spill;
     kv::Format format = kv::Format::Int8;
     ops::GdnStateFormat stateFormat = ops::GdnStateFormat::Float32;
@@ -7331,7 +7332,9 @@ int main(int argc, char **argv) {
     // path against the same step with its tree's other rows replaced
     // (requirePathsIgnoreTheirSiblings), every expert tile on the staged tile
     // (BackendInstrumentation::stageExpertTiles), then stop: production's
-    // expert tiles stay every other check's.
+    // expert tiles stay every other check's. Of the --*-only options the last
+    // given runs, as an option given twice takes its later value (test-real
+    // gives ORACLE_ARGS after its --siblings-only, dev/native.mk).
     model::ModelLoadOptions loadOptions;
     if (argc < 3)
       fail("usage: model-runtime-oracle METALLIB MODEL_ROOT [--kv-format int8|bf16] [--state-format fp32|bf16] "
@@ -7342,11 +7345,11 @@ int main(int argc, char **argv) {
            "--siblings-only]");
     for (int i = 3; i < argc; ++i) {
       const std::string_view option(argv[i]);
-      if (option == "--images-only") imagesOnly = true;
-      else if (option == "--warmup-eos-only") warmupEosOnly = true;
-      else if (option == "--prefill-groups-only") prefillGroupsOnly = true;
-      else if (option == "--spill-only") spillOnly = true;
-      else if (option == "--siblings-only") siblingsOnly = true;
+      if (option == "--images-only") only = Only::Images;
+      else if (option == "--warmup-eos-only") only = Only::WarmupEos;
+      else if (option == "--prefill-groups-only") only = Only::PrefillGroups;
+      else if (option == "--spill-only") only = Only::Spill;
+      else if (option == "--siblings-only") only = Only::Siblings;
       else if ((option == "--spill-tokens" || option == "--spill-window" || option == "--spill-buffers") &&
                i + 1 < argc) {
         const char *value = argv[++i];
@@ -7403,7 +7406,7 @@ int main(int argc, char **argv) {
       } else fail("unknown model-runtime-oracle option");
     }
     metal::MetalBackend backend(argv[1]);
-    if (siblingsOnly) BackendInstrumentation::stageExpertTiles(backend);
+    if (only == Only::Siblings) BackendInstrumentation::stageExpertTiles(backend);
     const auto &device = backend.capabilities();
     if (const auto error = device.validationError())
       fail(*error);
@@ -7486,11 +7489,10 @@ int main(int argc, char **argv) {
     // A block-sparse target's spill check runs before the split is set up, on
     // a pool and a runtime of its own that the context the oracle asks the
     // split to leave does not count.
-    if (model.descriptor.capabilities.sparseKv &&
-        (spillOnly || !(imagesOnly || warmupEosOnly || prefillGroupsOnly || siblingsOnly)))
+    if (model.descriptor.capabilities.sparseKv && (only == Only::None || only == Only::Spill))
       requireSpilledKvMatchesResident(backend, model, modelRoot, operators, governed, governor, format, stateFormat,
                                       spill);
-    if (spillOnly) {
+    if (only == Only::Spill) {
       require(model.descriptor.capabilities.sparseKv.has_value(), "--spill-only needs a block-sparse target");
       std::cout << "PASS model-runtime-oracle scope=spill-only model=" << model.name()
                 << " (K/V that spilled reads what its pages held)\n";
@@ -7643,7 +7645,7 @@ int main(int argc, char **argv) {
         governedFor(governor, "the runtime arenas")(arenaBytes, [&] { runtime.emplace(context); });
     require(static_cast<bool>(arenas),
             "oracle runtime arenas exceed the oracle Metal budget");
-    if (warmupEosOnly) {
+    if (only == Only::WarmupEos) {
       // The fixture builds its own runtimes one at a time in the admitted
       // runtime's place, outside the admission, so its failures are its own.
       runtime.reset();
@@ -7699,7 +7701,7 @@ int main(int argc, char **argv) {
             "warmup runway fixture failed to recover its KV extent");
     while (states.releaseOneIdle(false)) {
     }
-    if (siblingsOnly) {
+    if (only == Only::Siblings) {
       requirePathsIgnoreTheirSiblings(executor, backend, pages, model.descriptor, targetTokens->samplingSeed, states);
       std::cout << "PASS model-runtime-oracle scope=siblings-only model=" << model.name()
                 << " (a branched lane's path computes what it computes whatever its tree's other rows hold, every "
@@ -7724,10 +7726,10 @@ int main(int argc, char **argv) {
       requireCapturedStateKeepsItsImageRows(executor, backend);
       requireImageRegistryKeepsOnlyHeldRows(executor);
     } else {
-      require(!imagesOnly, "--images-only needs a model that serves vision");
+      require(only != Only::Images, "--images-only needs a model that serves vision");
       std::cout << "image scenarios: skipped, the model serves text only\n";
     }
-    if (imagesOnly) {
+    if (only == Only::Images) {
       std::cout << "PASS model-runtime-oracle scope=images-only model=" << model.name()
                 << " (admission rollback, chunk reclaim, cache-only budget, mixed/repeated images,"
                    " shared, suspended and injected rows, rows a failed chunk encoded,"
@@ -7739,7 +7741,7 @@ int main(int argc, char **argv) {
 
     requireWeightReadsAreTheStoresAlone(executor, model, targetTokens->productionSeed);
     const std::vector<uint32_t> &samplingSeedTokens = targetTokens->samplingSeed;
-    if (prefillGroupsOnly) {
+    if (only == Only::PrefillGroups) {
       requirePrefillGroupMatchesItsChunks(executor, pages, states, samplingSeedTokens,
                                           model.descriptor.hasVision());
       requirePrefillPassesMatchWhole(executor, pages, states, samplingSeedTokens, model.descriptor.hasVision());
