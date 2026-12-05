@@ -298,4 +298,21 @@ private:
   std::vector<Command> commands_;
 };
 
+// The harness ticked at a test's instant: its clock moves there first and
+// never back (a test written for 0 ticks at the harness's start).
+inline bool tickAt(EngineHarness &h, double now) {
+  if (now > h.now())
+    h.advanceTo(now);
+  return h.tick();
+}
+
+// Ticks on from `now` until done() holds, as the harness runs
+// (EngineHarness::runUntil); `now` follows its clock.
+inline void tickUntil(EngineHarness &h, double &now, const std::function<bool()> &done, const char *message) {
+  if (now > h.now())
+    h.advanceTo(now);
+  h.runUntil(done, message, 1000);
+  now = h.now() + 1;
+}
+
 } // namespace splash::test
