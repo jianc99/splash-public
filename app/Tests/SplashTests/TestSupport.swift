@@ -78,6 +78,20 @@ func freePort() -> Int {
     return Int(UInt16(bigEndian: address.sin_port))
 }
 
+/// The fake server `script` of Fakes/, run with `arguments` by the system's Python, for the caller
+/// to terminate, and a target on the port it prints first: model a/b, without images or effort.
+func fakeServer(_ script: String, _ arguments: [String] = []) throws -> (process: Process, target: ChatTarget) {
+    let process = Process()
+    process.executableURL = URL(filePath: "/usr/bin/python3")
+    process.arguments = [try #require(Bundle.module.path(forResource: script, ofType: "py", inDirectory: "Fakes"))] + arguments
+    let output = Pipe()
+    process.standardOutput = output
+    try process.run()
+    let port = try #require(String(data: output.fileHandleForReading.availableData, encoding: .utf8)
+        .flatMap { Int($0.trimmingCharacters(in: .whitespacesAndNewlines)) })
+    return (process, ChatTarget(url: URL(string: "http://127.0.0.1:\(port)")!, model: "a/b", acceptsImages: false, effort: ""))
+}
+
 extension NSView {
     /// The first text view in this view that is no field editor: the composer's, in the Chat.
     var firstTextView: NSTextView? {
