@@ -1024,6 +1024,51 @@ def unprepared_hold(family="Qwen3.8-27B"):
         yield
 
 
+@contextlib.contextmanager
+def main_starting(args, runtime, tokenizer=None, family="Qwen3.8-27B"):
+    """main() on `args` up to serving, over `runtime`, a stand-in for the
+    engine's, and a model of `family` whose tokenizer loads as `tokenizer`:
+    the types it calls, patched, by name. Its pid is 4242, as the serve
+    record's goldens have it; check_capabilities and print_status are the
+    test's to patch or keep."""
+    import transformers
+
+    with (
+        mock.patch.object(api, "parse_args", return_value=args),
+        unprepared_hold(family),
+        mock.patch.object(api, "load_thinking_key", return_value=None),
+        mock.patch.object(
+            transformers.AutoTokenizer,
+            "from_pretrained",
+            return_value=tokenizer or object(),
+        ) as load,
+        mock.patch.object(api, "validate_tokenizer") as validate,
+        mock.patch.object(api, "ChatTemplates", **NO_THINKING_END) as templates,
+        mock.patch.object(
+            api.engine_runtime, "MultiplexedRuntime", return_value=runtime
+        ) as runtime_type,
+        mock.patch.object(api, "NativeBackend") as backend_type,
+        mock.patch.object(api, "ConstraintFactory") as factory_type,
+        mock.patch.object(api, "Frontend") as app_type,
+        mock.patch.object(
+            api, "FrontendServer", return_value=mock.Mock(server_port=8000)
+        ) as server_type,
+        mock.patch.object(api.signal, "signal") as install_handler,
+        mock.patch.object(api.os, "getpid", return_value=4242),
+    ):
+        yield SimpleNamespace(
+            load=load,
+            validate=validate,
+            templates=templates,
+            runtime_type=runtime_type,
+            backend_type=backend_type,
+            factory_type=factory_type,
+            app_type=app_type,
+            server_type=server_type,
+            signal=install_handler,
+        )
+
+
 def make_frontend(
     tokenizer,
     backend,
