@@ -506,30 +506,17 @@ $(TEST_Q8_PREFILL_TEST): dev/tests/engine/q8_chunked_prefill_metal_test.mm \
 		$(ENGINE_LIBRARY) $(TEST_Q8_ATTENTION_LIB)
 $(TEST_GGUF_MOE): dev/tests/engine/gguf_moe_test.mm \
 		$(ENGINE_INSTRUMENTED_METAL_OBJECT) $(ENGINE_LIBRARY) $(TEST_PRODUCTION_LIB)
-# The same test at Qwen3.8-Flash-Next's 512 experts, 10 per token and expert
-# width 640.
+# The same test at its other routings (kRoutings), each named by
+# GGUF_MOE_ROUTING: Qwen3.8-Flash-Next's, Flint's and a biased sigmoid router's.
 $(TEST_GGUF_MOE_E512): dev/tests/engine/gguf_moe_test.mm \
 		$(ENGINE_INSTRUMENTED_METAL_OBJECT) $(ENGINE_LIBRARY) $(TEST_PRODUCTION_LIB)
-$(TEST_GGUF_MOE_E512): ENGINE_TEST_CXXFLAGS += -DGGUF_MOE_HIDDEN=256 -DGGUF_MOE_INTERMEDIATE=640 \
-		-DGGUF_MOE_EXPERTS=512 -DGGUF_MOE_TOP_K=10
-# The same test at Flint's routing: 256 experts, 6 per token by a sigmoid
-# router, expert width 512, and a shared expert of two ungated slices.
+$(TEST_GGUF_MOE_E512): ENGINE_TEST_CXXFLAGS += -DGGUF_MOE_ROUTING=FlashNext
 $(TEST_GGUF_MOE_SIGMOID): dev/tests/engine/gguf_moe_test.mm \
 		$(ENGINE_INSTRUMENTED_METAL_OBJECT) $(ENGINE_LIBRARY) $(TEST_PRODUCTION_LIB)
-$(TEST_GGUF_MOE_SIGMOID): ENGINE_TEST_CXXFLAGS += -DGGUF_MOE_HIDDEN=256 -DGGUF_MOE_INTERMEDIATE=512 \
-		-DGGUF_MOE_EXPERTS=256 -DGGUF_MOE_TOP_K=6 -DGGUF_MOE_ROUTER=SigmoidNormalized \
-		-DGGUF_MOE_SHARED_SLICES=2 -DGGUF_MOE_SHARED_GATE=false
-# The same test at a biased sigmoid router: 16 experts, the top 8 by
-# sigmoid(score) plus a per-expert bias, weights scaled by 8, no shared expert
-# and the SwiGLU softcapped at 4 (gate) and 25 (up), expert width 320 (down
-# rows that are not whole 256-element NVFP4 blocks) on a hidden size of 256,
-# in the formats of the model it serves.
+$(TEST_GGUF_MOE_SIGMOID): ENGINE_TEST_CXXFLAGS += -DGGUF_MOE_ROUTING=Flint
 $(TEST_GGUF_MOE_BIASED): dev/tests/engine/gguf_moe_test.mm \
 		$(ENGINE_INSTRUMENTED_METAL_OBJECT) $(ENGINE_LIBRARY) $(TEST_PRODUCTION_LIB)
-$(TEST_GGUF_MOE_BIASED): ENGINE_TEST_CXXFLAGS += -DGGUF_MOE_HIDDEN=256 -DGGUF_MOE_INTERMEDIATE=320 \
-		-DGGUF_MOE_EXPERTS=16 -DGGUF_MOE_TOP_K=8 -DGGUF_MOE_ROUTER=SigmoidNormalized \
-		-DGGUF_MOE_SHARED_SLICES=0 -DGGUF_MOE_SHARED_GATE=false -DGGUF_MOE_SELECTION_BIAS=true \
-		-DGGUF_MOE_ROUTED_SCALE=8.0f -DGGUF_MOE_GATE_SOFTCAP=4 -DGGUF_MOE_UP_SOFTCAP=25
+$(TEST_GGUF_MOE_BIASED): ENGINE_TEST_CXXFLAGS += -DGGUF_MOE_ROUTING=Biased
 $(TEST_EXPERT_STORE): dev/tests/engine/expert_store_test.mm \
 		$(ENGINE_LIBRARY) $(LIB)
 $(TEST_KV_BLOCK_CACHE): dev/tests/engine/kv_block_cache_test.mm \

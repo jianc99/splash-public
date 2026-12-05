@@ -130,50 +130,57 @@ using splash::test::require;
 using namespace gguf_reference;
 using namespace moe_fixture;
 
-// K = 1024 on the hidden side (16 spans, four 256-input coefficient units)
-// and 512 on the intermediate side, as the 35B's experts.
-// gguf-moe-e512 builds the test at Qwen3.8-Flash-Next's routing: 512
-// experts, top 10, a 640-wide intermediate; gguf-moe-sigmoid at Flint's:
-// 256 experts, top 6 by a sigmoid router, a 512-wide intermediate and a
-// shared expert of two ungated slices, at hidden 256.
-#ifndef GGUF_MOE_HIDDEN
-#define GGUF_MOE_HIDDEN 1024
-#define GGUF_MOE_INTERMEDIATE 512
-#define GGUF_MOE_EXPERTS 16
-#define GGUF_MOE_TOP_K 4
+// The routings the test is built at, one per binary: GGUF_MOE_ROUTING names
+// the build's (dev/native.mk), Qwen35B where none is named. Each lists the
+// fields it does not take from MoeShape's defaults, softmax weights and one
+// gated shared slice.
+enum Routing { Qwen35B, FlashNext, Flint, Biased };
+constexpr MoeShape kRoutings[] = {
+    // gguf-moe: K = 1024 on the hidden side (16 spans, four 256-input
+    // coefficient units) and 512 on the intermediate side, as the 35B's
+    // experts; 16 experts, top 4.
+    {1024, 16, 4, 512},
+    // gguf-moe-e512: Qwen3.8-Flash-Next's 512 experts, top 10, a 640-wide
+    // intermediate, at hidden 256.
+    {256, 512, 10, 640},
+    // gguf-moe-sigmoid: Flint's 256 experts, top 6 by a sigmoid router, a
+    // 512-wide intermediate and a shared expert of two ungated slices, at
+    // hidden 256.
+    {.hiddenSize = 256,
+     .experts = 256,
+     .expertsPerToken = 6,
+     .expertIntermediateSize = 512,
+     .router = splash::ops::MoeRouter::SigmoidNormalized,
+     .sharedSlices = 2,
+     .sharedGate = false},
+    // gguf-moe-biased: 16 experts, the top 8 by sigmoid(score) plus a
+    // per-expert bias, weights scaled by 8, no shared expert and the SwiGLU
+    // softcapped at 4 (gate) and 25 (up), expert width 320 (down rows that are
+    // not whole 256-element NVFP4 blocks) on a hidden size of 256, in the
+    // formats of the model it serves.
+    {.hiddenSize = 256,
+     .experts = 16,
+     .expertsPerToken = 8,
+     .expertIntermediateSize = 320,
+     .router = splash::ops::MoeRouter::SigmoidNormalized,
+     .sharedSlices = 0,
+     .sharedGate = false,
+     .selectionBias = true,
+     .routedScale = 8.0f,
+     .gateSoftcap = 4,
+     .upSoftcap = 25},
+};
+#ifndef GGUF_MOE_ROUTING
+#define GGUF_MOE_ROUTING Qwen35B
 #endif
-#ifndef GGUF_MOE_ROUTER
-#define GGUF_MOE_ROUTER Softmax
-#define GGUF_MOE_SHARED_SLICES 1
-#define GGUF_MOE_SHARED_GATE true
-#endif
-// gguf-moe-biased builds a biased sigmoid router with a routing scale, no
-// shared expert and the softcapped SwiGLU, at 128 experts, top 8, width 1152
-// and hidden 2304.
-#ifndef GGUF_MOE_SELECTION_BIAS
-#define GGUF_MOE_SELECTION_BIAS false
-#define GGUF_MOE_ROUTED_SCALE 1.0f
-#define GGUF_MOE_GATE_SOFTCAP 0
-#define GGUF_MOE_UP_SOFTCAP 0
-#endif
-constexpr uint32_t kHidden = GGUF_MOE_HIDDEN;
-constexpr uint32_t kIntermediate = GGUF_MOE_INTERMEDIATE;
-constexpr uint32_t kExperts = GGUF_MOE_EXPERTS;
-constexpr uint32_t kTopK = GGUF_MOE_TOP_K;
-constexpr uint32_t kSharedSlices = GGUF_MOE_SHARED_SLICES;
-constexpr uint32_t kRoutes = kTopK + kSharedSlices;
-constexpr MoeShape kShape{.hiddenSize = kHidden,
-                          .experts = kExperts,
-                          .expertsPerToken = kTopK,
-                          .expertIntermediateSize = kIntermediate,
-                          .router = splash::ops::MoeRouter::GGUF_MOE_ROUTER,
-                          .sharedSlices = kSharedSlices,
-                          .sharedGate = GGUF_MOE_SHARED_GATE,
-                          .selectionBias = GGUF_MOE_SELECTION_BIAS,
-                          .routedScale = GGUF_MOE_ROUTED_SCALE,
-                          .gateSoftcap = GGUF_MOE_GATE_SOFTCAP,
-                          .upSoftcap = GGUF_MOE_UP_SOFTCAP};
+constexpr MoeShape kShape = kRoutings[GGUF_MOE_ROUTING];
 static_assert(kShape.valid(), "the test's routing is compiled");
+constexpr uint32_t kHidden = kShape.hiddenSize;
+constexpr uint32_t kIntermediate = kShape.expertIntermediateSize;
+constexpr uint32_t kExperts = kShape.experts;
+constexpr uint32_t kTopK = kShape.expertsPerToken;
+constexpr uint32_t kSharedSlices = kShape.sharedSlices;
+constexpr uint32_t kRoutes = kTopK + kSharedSlices;
 // The 64-row passes are compiled for a routing of one shared slice or none
 // (ops::MoePlan refuses two slices 64-row tiles): gguf-moe-sigmoid runs 8- and
 // 32-row tiles alone.
@@ -200,8 +207,8 @@ double gateFactor(double g) {
   return kShape.gateSoftcap ? kShape.gateSoftcap * std::tanh(g / kShape.gateSoftcap) / (1.0 + std::exp(-g)) : silu(g);
 }
 // Found by ternary search; at a gate softcap of 4.
-constexpr double kGateArgmin = GGUF_MOE_GATE_SOFTCAP == 4 ? -1.218755728162627 : kSiluArgmin;
-static_assert(GGUF_MOE_GATE_SOFTCAP == 0 || GGUF_MOE_GATE_SOFTCAP == 4, "the gate factor's minimum is known");
+constexpr double kGateArgmin = kShape.gateSoftcap == 4 ? -1.218755728162627 : kSiluArgmin;
+static_assert(kShape.gateSoftcap == 0 || kShape.gateSoftcap == 4, "the gate factor's minimum is known");
 
 // fp32 accumulation of n exact products: at most n u sum |x w| (u = 2^-24).
 // The simdgroup float tile adds K products, the neural accelerator tile the
