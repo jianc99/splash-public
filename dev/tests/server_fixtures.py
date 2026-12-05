@@ -28,7 +28,7 @@ from tokenizers import Regex, Tokenizer, decoders, models, pre_tokenizers
 from dev.tests import native_peer
 from install import families, launcher
 from server import backend as backend_api
-from server import diagnostics, documents, images, serve_options
+from server import diagnostics, documents, serve_options
 from server import errors as api_errors
 from server import frontend as request_frontend
 from server import protocol as wire
@@ -39,6 +39,7 @@ from server.chat_templates import ChatTemplates
 from server.dialects import responses as responses_dialect
 from server.lru import LRUCache
 from server.origins import parse_allowed_origin
+from server.server import parse_args as parse_server_args
 from server.thinking import ThinkingCodec
 
 # The deadline of a request prepared directly, which never expires.
@@ -957,58 +958,16 @@ NO_THINKING_END = {"return_value.select.return_value.thinking_end": None}
 
 
 def main_args(**overrides):
-    """Parsed command-line arguments for main() tests."""
-    return SimpleNamespace(
-        **{
-            "model_root": "model",
-            "model": "test-model",
-            "served_model_name": [],
-            "announce_served_name": False,
-            "reasoning_effort": None,
-            "sampling_default": [],
-            "default_reasoning_effort": None,
-            "thinking_token_budget": None,
-            "thinking_end_text": None,
-            "chat_template_file": None,
-            "max_context": None,
-            "max_memory": None,
-            "idle_release": None,
-            "max_cache_disk": None,
-            "max_cache_disk_writes": 0,
-            "cache_history_spacing": serve_options.DEFAULT_CACHE_HISTORY_SPACING,
-            "persistent_cache": False,
-            "cache_dir": None,
-            "decode_share": None,
-            "max_concurrent_requests": serve_options.DEFAULT_CONCURRENT_REQUESTS,
-            "disable_ane": False,
-            "recalibrate_ane": False,
-            "activations": None,
-            "loop_adapter": None,
-            "verify_rows": "auto",
-            "max_image_pixels": images.MAX_PIXELS,
-            "request_timeout": None,
-            "shutdown_timeout": serve_options.DEFAULT_SHUTDOWN_TIMEOUT,
-            "queue_size": 1,
-            "host": "127.0.0.1",
-            "allowed_host": [],
-            "allowed_origin": [],
-            "api_key": None,
-            "allow_idle_sleep": False,
-            "no_webui": False,
-            "max_request_size": serve_options.DEFAULT_MAX_REQUEST_BYTES,
-            "port": 0,
-            "binary": "splash",
-            "ple_memory": None,
-            "expert_memory": None,
-            "sparse_kv_memory": None,
-            "weights": "original",
-            "kv_format": "int8",
-            "state_format": "fp32",
-            "cached_states": "int8",
-            "serve_record": None,
-            **overrides,
-        }
-    )
+    """main()'s command line as the server parses it, outside the environment,
+    whose SPLASH_ variables give some defaults: test-model, a name no model id
+    can have, on any port, its queue one request deep, with `overrides`. The
+    parser is bound at import, since tests patch api.parse_args to return
+    main_args()."""
+    with mock.patch.dict(os.environ, clear=True):
+        parsed = parse_server_args(
+            "model --model owner/model --port 0 --binary splash --queue-size 1".split()
+        )
+    return SimpleNamespace(**{**vars(parsed), "model": "test-model", **overrides})
 
 
 @contextlib.contextmanager
