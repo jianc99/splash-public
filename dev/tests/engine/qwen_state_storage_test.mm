@@ -106,7 +106,7 @@ void fillState(const model::GdnParityBuffers &cell, const model::GdnStateLayout 
       x ^= x << 13; x ^= x >> 7; x ^= x << 17;
       const float value = static_cast<float>(x % 2'000'001) / 1e6F - 1.0F;
       if (layout.format == ops::GdnStateFormat::BFloat16)
-        static_cast<uint16_t *>(layer.contents())[i] = test::codecBf16(value);
+        static_cast<uint16_t *>(layer.contents())[i] = test::floatToBf16(value);
       else
         static_cast<float *>(layer.contents())[i] = value;
     }
@@ -119,7 +119,7 @@ std::vector<float> recurrentValues(const uint8_t *at, uint64_t count, const mode
   std::vector<float> values(count);
   for (uint64_t i = 0; i < count; ++i)
     values[i] = layout.format == ops::GdnStateFormat::BFloat16
-                    ? test::codecWiden(reinterpret_cast<const uint16_t *>(at)[i])
+                    ? test::bf16ToFloat(reinterpret_cast<const uint16_t *>(at)[i])
                     : reinterpret_cast<const float *>(at)[i];
   return values;
 }
@@ -135,9 +135,9 @@ void decodeRecurrent(std::vector<uint8_t> &cell, const model::GdnStateLayout &la
     const auto *scales = reinterpret_cast<const uint16_t *>(codes.data() + state_codec_scales_offset(rows, columns));
     for (uint64_t i = 0; i < values.size(); ++i) {
       const float decoded = static_cast<float>(static_cast<int8_t>(codes[i])) *
-                            test::codecWiden(scales[i / SPLASH_STATE_CODEC_BLOCK]);
+                            test::bf16ToFloat(scales[i / SPLASH_STATE_CODEC_BLOCK]);
       if (layout.format == ops::GdnStateFormat::BFloat16)
-        reinterpret_cast<uint16_t *>(at)[i] = test::codecBf16(decoded);
+        reinterpret_cast<uint16_t *>(at)[i] = test::floatToBf16(decoded);
       else
         reinterpret_cast<float *>(at)[i] = decoded;
     }

@@ -14,7 +14,6 @@
 // state_codec_test.metal's kernel).
 #include "metal/CommandGraph.hpp"
 #include "metal/MetalBackend.hpp"
-#include "model/Bfloat16.hpp"
 #include "ops/StateCodec.hpp"
 
 #include "StateCodecReference.hpp"
@@ -39,11 +38,11 @@ using splash::metal::MetalBuffer;
 using splash::ops::GdnStateFormat;
 using splash::ops::StateCodec;
 using splash::ops::StateCodecShape;
+using splash::test::bf16ToFloat;
+using splash::test::floatToBf16;
 using splash::test::require;
 
 constexpr uint32_t kBlock = SPLASH_STATE_CODEC_BLOCK;
-using splash::test::codecBf16;
-using splash::test::codecWiden;
 
 class Random final {
 public:
@@ -96,7 +95,7 @@ void runCase(MetalBackend &backend, uint32_t rows, uint32_t layers, GdnStateForm
   require(shape.valid(), label + "the shape is not valid");
   std::vector<float> values = stateValues(shape, rows * 31 + layers);
   if (format == GdnStateFormat::BFloat16)
-    for (float &value : values) value = codecWiden(codecBf16(value));
+    for (float &value : values) value = bf16ToFloat(floatToBf16(value));
 
   MetalBuffer state = splash::test::sharedBuffer(backend, uint64_t{layers} * shape.stateLayerBytes);
   MetalBuffer codes = splash::test::sharedBuffer(backend, uint64_t{layers} * shape.codesLayerBytes);
@@ -113,7 +112,7 @@ void runCase(MetalBackend &backend, uint32_t rows, uint32_t layers, GdnStateForm
       if (format == GdnStateFormat::Float32)
         std::memcpy(at, &value, 4);
       else {
-        const uint16_t narrow = codecBf16(value);
+        const uint16_t narrow = floatToBf16(value);
         std::memcpy(at, &narrow, 2);
       }
     }
@@ -134,7 +133,7 @@ void runCase(MetalBackend &backend, uint32_t rows, uint32_t layers, GdnStateForm
     const std::byte *layerDecoded = data<std::byte>(decoded) + layer * shape.stateLayerBytes;
     for (uint64_t index = 0; index < layerValues; ++index) {
       const float value = values[layer * layerValues + index];
-      const float step = codecWiden(layerScales[index / kBlock]);
+      const float step = bf16ToFloat(layerScales[index / kBlock]);
       const float exact = static_cast<float>(layerCodes[index]) * step;
       float got = 0.0F;
       if (format == GdnStateFormat::Float32) {
@@ -143,8 +142,8 @@ void runCase(MetalBackend &backend, uint32_t rows, uint32_t layers, GdnStateForm
       } else {
         uint16_t narrow = 0;
         std::memcpy(&narrow, layerDecoded + index * 2, 2);
-        require(narrow == codecBf16(exact), label + "a decoded bf16 value is not its code times its scale, rounded");
-        got = codecWiden(narrow);
+        require(narrow == floatToBf16(exact), label + "a decoded bf16 value is not its code times its scale, rounded");
+        got = bf16ToFloat(narrow);
       }
       // Half a step, and the bf16 rounding of a bf16 state's value.
       const double bound = 0.5 * step * (1.0 + 1e-6) +
@@ -196,7 +195,7 @@ void nonFiniteBlocks(MetalBackend &backend, GdnStateFormat format, bool fold) {
     finite[block] = false;
   }
   if (format == GdnStateFormat::BFloat16)
-    for (float &value : values) value = codecWiden(codecBf16(value));
+    for (float &value : values) value = bf16ToFloat(floatToBf16(value));
   const uint64_t element = splash::ops::elementBytes(format);
   MetalBuffer state = splash::test::sharedBuffer(backend, shape.stateBytes());
   MetalBuffer codes = splash::test::sharedBuffer(backend, shape.codesBytes());
@@ -205,7 +204,7 @@ void nonFiniteBlocks(MetalBackend &backend, GdnStateFormat format, bool fold) {
     if (format == GdnStateFormat::Float32)
       std::memcpy(data<std::byte>(state) + i * element, &values[i], 4);
     else {
-      const uint16_t narrow = codecBf16(values[i]);
+      const uint16_t narrow = floatToBf16(values[i]);
       std::memcpy(data<std::byte>(state) + i * element, &narrow, 2);
     }
   }
@@ -240,7 +239,7 @@ void nonFiniteBlocks(MetalBackend &backend, GdnStateFormat format, bool fold) {
       else {
         uint16_t narrow = 0;
         std::memcpy(&narrow, data<std::byte>(decoded) + index * 2, 2);
-        got = codecWiden(narrow);
+        got = bf16ToFloat(narrow);
       }
       if (!finite[block])
         require(std::isnan(got), where + "restored a value as " + std::to_string(got) + ", not NaN");

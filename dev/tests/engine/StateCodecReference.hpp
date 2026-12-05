@@ -1,5 +1,6 @@
 #pragma once
 
+#include "LinearNumerics.hpp"
 #include "metal/abi/StateCodec.h"
 
 #include <algorithm>
@@ -9,20 +10,6 @@
 #include <vector>
 
 namespace splash::test {
-
-inline uint16_t codecBf16(float value) {
-  uint32_t bits = 0;
-  std::memcpy(&bits, &value, sizeof bits);
-  bits += 0x7FFFu + ((bits >> 16) & 1u);
-  return static_cast<uint16_t>(bits >> 16);
-}
-
-inline float codecWiden(uint16_t value) {
-  const uint32_t bits = uint32_t{value} << 16;
-  float result = 0.0F;
-  std::memcpy(&result, &bits, sizeof result);
-  return result;
-}
 
 // What ops::StateCodec stores of a layer of `rows` value rows of `columns`
 // values: every value's code, then every block's scale
@@ -40,8 +27,8 @@ inline std::vector<uint8_t> stateCodesReference(const float *values, uint32_t ro
     float amax = 0.0F;
     for (uint32_t i = 0; i < block; ++i)
       amax = std::isfinite(blockValues[i]) ? std::max(amax, std::fabs(blockValues[i])) : INFINITY;
-    const uint16_t scale = std::isfinite(amax) ? codecBf16(amax * (1.0F / 127.0F)) : uint16_t{0x7FC0};
-    const float wide = codecWiden(scale);
+    const uint16_t scale = std::isfinite(amax) ? floatToBf16(amax * (1.0F / 127.0F)) : uint16_t{0x7FC0};
+    const float wide = bf16ToFloat(scale);
     for (uint32_t i = 0; i < block; ++i) {
       const auto code = static_cast<int8_t>(
           wide > 0.0F && std::isfinite(wide) ? std::clamp(std::nearbyint(blockValues[i] / wide), -127.0F, 127.0F)
