@@ -42,14 +42,13 @@ struct DeviceCapabilities {
     // the total thread count for every dispatch.
     uint64_t maxThreadgroupWidth = 0;
     bool hasUnifiedMemory = false;
-    // The memory rate the laws read (ops::KernelCalibration::memoryBytesPerSecond), in bytes a second: a plain
-    // read of a 256 MiB private buffer on a GPU left alone, as a constant of the device's class, its GPU class
-    // and core count (classMemoryBytesPerSecond), which the reading of a device sets. It is not measured at a
-    // start: a probe took another process's share of the GPU for the device's rate (a 16-core M5 Pro read 147
-    // to 251 GB/s beside a second process's steps against 291 alone, and a 32-core M5 Max left alone 429.5 or
-    // 450.9), the plans followed it, and one build's greedy output then differed from start to start. 0 for a
-    // device that reports no core count: the matrix tile then takes no split (ops matrixSplits) and a decode
-    // attention's page model no share of DRAM (ops::decodePassNanoseconds).
+    // The memory rate the matrix tile's split law reads (ops::KernelCalibration::memoryBytesPerSecond), in bytes
+    // a second: a plain read of a 256 MiB private buffer on a GPU left alone, as a constant of the device's
+    // class, its GPU class and core count (classMemoryBytesPerSecond), which the reading of a device sets. It is
+    // not measured at a start: a probe took another process's share of the GPU for the device's rate (a 16-core
+    // M5 Pro read 147 to 251 GB/s beside a second process's steps against 291 alone, and a 32-core M5 Max left
+    // alone 429.5 or 450.9), the plans followed it, and one build's greedy output then differed from start to
+    // start. 0 for a device that reports no core count: the matrix tile then takes no split (ops matrixSplits).
     uint64_t memoryBytesPerSecond = 0;
 
     [[nodiscard]] constexpr GpuClass gpuClass() const noexcept {

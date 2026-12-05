@@ -1,8 +1,8 @@
 // The draft's attention core (DraftAttention::addDecode: the split and the
 // reduce), timed as a decode cycle runs it: a stream of `layers` layers of
-// distinct rings in one command, for each lane count and split count, so that
-// the attention law's costs of the draft's ring can be fitted on every core
-// count.
+// distinct rings in one command, for each lane count and split count, so
+// that the draft's split count (ExecutionPlans.cpp kDraftAttentionSplits)
+// can be weighed against the others.
 // Kernel timings: the rings hold random values, every lane's cache at
 // `cache` tokens (past the window, its ring is full and wrapped).
 //

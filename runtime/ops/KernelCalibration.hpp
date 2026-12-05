@@ -157,37 +157,6 @@ struct DenseTileCalibration final {
   uint32_t wideInputs, wideFromHalves;
 };
 
-// A decode step's single-pass tile on a GPU family (AttentionPlanning.hpp
-// decodePassNanoseconds and decodePagesPerSplit): its costs, each a
-// threadgroup's or a core's, fitted to forced splits over streams of layers
-// of distinct K/V.
-struct DecodeTileCosts final {
-  // The tile's threadgroups the GPU keeps resident, every four cores (its
-  // registers' and threadgroup memory's share of a core, which need not be a
-  // whole number of threadgroups): past them a split waits for a later wave.
-  uint32_t residentPerFourCores = 0;
-  // A split's fixed time: the dispatch's launch, its tile's staging and K/V
-  // store, and its partials' publish and arrival (ns).
-  uint32_t splitNs = 0;
-  // A page's time for a threadgroup alone on the GPU, with bf16 queries and
-  // with INT8, and a biased page's more (ns).
-  uint32_t pageNs = 0;
-  uint32_t int8PageNs = 0;
-  uint32_t biasNs = 0;
-  // What a page takes a threadgroup more for each other of its wave's on its
-  // core (ns), and for its wave's share of the DRAM's rate: each threadgroup
-  // of the wave reads its page at this share of it (permille).
-  uint32_t corePageNs = 0;
-  uint32_t dramSharePermille = 0;
-  // The last split's combine, a split it combines (ns).
-  uint32_t combineNs = 0;
-  // The pages a threadgroup reads from which a step's waves lose their
-  // synchrony (0: they keep it): past the resident threadgroups, a step of
-  // threadgroups of `per` pages each takes per / (per + queuePages) of its
-  // time as a queue's (decodePassNanoseconds).
-  uint32_t queuePages = 0;
-};
-
 struct AttentionCalibration final {
   // A dense tile of a sequence of tiles, a prompt chunk's or a 9- to 16-row
   // lane's, takes one history split per this many pages its rows read.
@@ -269,8 +238,8 @@ struct KernelCalibration final {
   MoeCalibration moe;
   DraftKernelCalibration draft;
   // The memory rate of the device's class (DeviceCapabilities::memoryBytesPerSecond: a plain read in bytes a
-  // second, by GPU family and core count), which the laws take per core over `cores`; 0 for a device that reports
-  // no core count.
+  // second, by GPU family and core count), which the matrix tile's split law reads (MatrixLaw); 0 for a device
+  // that reports no core count.
   uint64_t memoryBytesPerSecond = 0;
 
   [[nodiscard]] static KernelCalibration of(const DeviceCapabilities &device) noexcept;
