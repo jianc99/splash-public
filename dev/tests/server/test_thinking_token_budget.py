@@ -5,8 +5,6 @@ import unittest
 from dataclasses import replace
 from unittest import mock
 
-import transformers
-
 from dev.tests import server_fixtures as fixtures
 from server import protocol as wire
 from server import server
@@ -415,41 +413,22 @@ class ThinkingEndTextTests(unittest.TestCase):
             # The default ignores the caller's setting.
             os.environ.pop("SPLASH_THINKING_END_TEXT", None)
             args = server.parse_args(["model", "--model", "owner/model", *flags])
-        http = mock.Mock()
+        runtime = mock.Mock(**{"wait_ready.return_value": False})
         with (
-            mock.patch.object(server, "parse_args", return_value=args),
-            fixtures.unprepared_hold(),
-            mock.patch.object(server.signal, "signal"),
-            mock.patch.object(server, "load_thinking_key", return_value=None),
-            mock.patch.object(
-                transformers.AutoTokenizer,
-                "from_pretrained",
-                return_value=self.tokenizer(),
-            ),
-            mock.patch.object(server, "validate_tokenizer"),
-            # Qwen's templates close a reasoning with a line break.
-            mock.patch.object(
-                server,
-                "ChatTemplates",
-                **{"return_value.select.return_value.thinking_end": "\n</think>"},
-            ),
-            mock.patch.object(server, "FrontendServer", return_value=http),
-            mock.patch.object(
-                server.engine_runtime,
-                "MultiplexedRuntime",
-                **{"return_value.wait_ready.return_value": False},
-            ) as native,
-            mock.patch.object(server, "NativeBackend") as backend,
-            mock.patch.object(server, "ConstraintFactory"),
+            fixtures.main_starting(args, runtime, self.tokenizer()) as started,
             mock.patch("sys.stderr", new_callable=io.StringIO) as stderr,
             mock.patch("sys.stdout", new_callable=io.StringIO),
-            self.assertRaises(SystemExit) as raised,
         ):
-            server.main()
+            # Qwen's templates close a reasoning with a line break.
+            started.templates.return_value.select.return_value.thinking_end = (
+                "\n</think>"
+            )
+            with self.assertRaises(SystemExit) as raised:
+                server.main()
         self.assertEqual(raised.exception.code, 1)
-        http.server_activate.assert_not_called()
+        started.server_type.return_value.server_activate.assert_not_called()
         fixtures.console_written()
-        return stderr.getvalue(), native, backend
+        return stderr.getvalue(), started.runtime_type, started.backend_type
 
     def test_startup_refuses_a_text_and_stops_the_engine_it_started(self):
         stderr, native, _ = self.start("--thinking-end-text=Time is up.")

@@ -8,8 +8,6 @@ from pathlib import Path
 from unittest import mock
 from urllib.parse import quote
 
-import transformers
-
 from dev.tests.server_fixtures import (
     PATHS,
     CharTokenizer,
@@ -22,12 +20,12 @@ from dev.tests.server_fixtures import (
     judgment_body,
     keep_stop_signals,
     main_args,
+    main_starting,
     make_frontend,
     request_body,
     server_arguments,
     stream_events,
     tool_request,
-    unprepared_hold,
 )
 from install import launcher
 from server import serve_options
@@ -340,31 +338,15 @@ class ServedModelNamesTests(unittest.TestCase):
         runtime.capabilities = engine_ready(131072)
         args = main_args(served_model_name=["local"], announce_served_name=True)
         with (
-            mock.patch.object(api, "parse_args", return_value=args),
-            unprepared_hold(),
-            mock.patch.object(api, "load_thinking_key", return_value=None),
-            mock.patch.object(
-                transformers.AutoTokenizer, "from_pretrained", return_value=object()
-            ),
-            mock.patch.object(api, "validate_tokenizer"),
+            main_starting(args, runtime) as started,
             mock.patch.object(api, "check_capabilities"),
-            mock.patch.object(api, "thinking_end_tokens", return_value=None),
-            mock.patch.object(api, "ChatTemplates"),
-            mock.patch.object(
-                api.engine_runtime, "MultiplexedRuntime", return_value=runtime
-            ),
-            mock.patch.object(api, "NativeBackend"),
-            mock.patch.object(api, "ConstraintFactory"),
-            mock.patch.object(api, "Frontend") as app_type,
-            mock.patch.object(
-                api, "FrontendServer", return_value=mock.Mock(server_port=8000)
-            ),
-            mock.patch.object(api.signal, "signal"),
             mock.patch.object(api, "print_status"),
         ):
             api.main()
-        self.assertEqual(app_type.call_args.kwargs["served_model_names"], ["local"])
-        self.assertIs(app_type.call_args.kwargs["announce_served_name"], True)
+        self.assertEqual(
+            started.app_type.call_args.kwargs["served_model_names"], ["local"]
+        )
+        self.assertIs(started.app_type.call_args.kwargs["announce_served_name"], True)
 
     def test_launcher_forwards_repeated_aliases(self):
         keep_stop_signals(self)
