@@ -10,7 +10,6 @@
 #include "engine/Engine.hpp"
 
 #include <algorithm>
-#include <functional>
 #include <memory>
 #include <numeric>
 #include <optional>
@@ -33,23 +32,6 @@ using splash::test::State;
 namespace {
 
 using splash::test::require;
-
-// The harness ticked at a test's instant: its clock moves there first and
-// never back (a test written for 0 ticks at the harness's start).
-bool tickAt(test::EngineHarness &h, double now) {
-  if (now > h.now())
-    h.advanceTo(now);
-  return h.tick();
-}
-
-// Ticks on from `now` until done() holds, as the harness runs
-// (EngineHarness::runUntil); `now` follows its clock.
-void tickUntil(test::EngineHarness &h, double &now, const std::function<bool()> &done, const char *message) {
-  if (now > h.now())
-    h.advanceTo(now);
-  h.runUntil(done, message, 1000);
-  now = h.now() + 1;
-}
 
 // Ticks as the harness runs until the engine has published `publications`
 // checkpoints.

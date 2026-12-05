@@ -33,23 +33,6 @@ namespace {
 using splash::test::rejects;
 using splash::test::require;
 
-// The harness ticked at a test's instant: its clock moves there first and
-// never back (a test written for 0 ticks at the harness's start).
-bool tickAt(test::EngineHarness &h, double now) {
-  if (now > h.now())
-    h.advanceTo(now);
-  return h.tick();
-}
-
-// Ticks on from `now` until done() holds, as the harness runs
-// (EngineHarness::runUntil); `now` follows its clock.
-void tickUntil(test::EngineHarness &h, double &now, const std::function<bool()> &done, const char *message) {
-  if (now > h.now())
-    h.advanceTo(now);
-  h.runUntil(done, message, 1000);
-  now = h.now() + 1;
-}
-
 void testConcurrentColdPrefixesComputeOnce() {
   test::EngineHarness h({.pages = 64});
   Executor &model = h.model;
