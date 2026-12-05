@@ -729,7 +729,6 @@ public:
     return {.ok = true};
   }
   uint64_t releaseIdleBuffer(bool keepLane) noexcept override {
-    keptLane = keepLane;
     poolStates(std::exchange(*evictedStateBytes, 0));
     if (!keepLane && pooledLaneBytes)
       return giveBackStates(std::exchange(pooledLaneBytes, 0));
@@ -936,7 +935,6 @@ public:
   // The cached states whose buffers the pool lacks for one activation (Model::statesToActivate).
   std::function<std::optional<uint32_t>()> statesLacked;
   uint64_t reclaimedIdleStateBytes = 0;
-  bool keptLane = false;
   // Called when a resident request gives its lane back.
   std::function<void()> laneReleased;
   bool *kvGrowthBlocked = nullptr;
