@@ -1461,6 +1461,7 @@ class RuntimeTests(unittest.TestCase):
             + [("splash", "serve-native", str(READY.max_context_tokens))] * 2,
         )
 
+    @thresholds(stop_grace=0.3)
     def test_a_relaunch_should_be_ready_a_start_after_its_spawn(self):
         # An engine's start runs from its spawn to Ready. A relaunch spawns
         # once the engine before has exited and should take as long as the
@@ -1491,11 +1492,6 @@ class RuntimeTests(unittest.TestCase):
             mock.patch.object(old, "terminate"),
             mock.patch.object(
                 old, "kill", side_effect=lambda: killed.append(time.monotonic())
-            ),
-            mock.patch.object(
-                runtime,
-                "_thresholds",
-                dataclasses.replace(runtime._thresholds, stop_grace=0.3),
             ),
             ThreadPoolExecutor(max_workers=1) as executor,
         ):
@@ -2215,6 +2211,7 @@ class RuntimeTests(unittest.TestCase):
         self.assertIsInstance(failure[0], engine_runtime.RuntimeClosed)
         self.assertIsNotNone(factory.processes[0].poll())
 
+    @thresholds(stop_grace=0.05)
     def test_stop_process_kills_an_engine_that_ignores_sigterm(self):
         class StubbornProcess(FakeProcess):
             def terminate(self):
@@ -2226,13 +2223,8 @@ class RuntimeTests(unittest.TestCase):
             startup_timeout=10.0,
         )
         try:
-            with mock.patch.object(
-                runtime,
-                "_thresholds",
-                dataclasses.replace(runtime._thresholds, stop_grace=0.05),
-            ):
-                started = time.monotonic()
-                runtime._stop_process(process, None)
+            started = time.monotonic()
+            runtime._stop_process(process, None)
             self.assertEqual(process.poll(), -9)
             self.assertLess(time.monotonic() - started, 2.0)
         finally:
@@ -2262,6 +2254,7 @@ class RuntimeTests(unittest.TestCase):
         self.assertFalse(closing.is_alive())
         self.assertEqual(process.poll(), -9)
 
+    @thresholds(stop_grace=0.05)
     def test_kill_fallback_ends_an_engine_that_survives_terminate(self):
         class StubbornProcess(FakeProcess):
             def terminate(self):
@@ -2273,12 +2266,7 @@ class RuntimeTests(unittest.TestCase):
             startup_timeout=10.0,
         )
         try:
-            with mock.patch.object(
-                runtime,
-                "_thresholds",
-                dataclasses.replace(runtime._thresholds, stop_grace=0.05),
-            ):
-                runtime._arm_kill_fallback(process)
+            runtime._arm_kill_fallback(process)
             deadline = time.monotonic() + 2.0
             while process.poll() is None and time.monotonic() < deadline:
                 time.sleep(0.005)
@@ -2293,10 +2281,8 @@ class RuntimeTests(unittest.TestCase):
             call.result(1.0)
         self.assertFalse(runtime.ready)
 
+    @thresholds(stop_grace=0.05)
     def test_relaunch_never_spawns_beside_an_engine_that_does_not_exit(self):
-        patcher = thresholds(stop_grace=0.05)
-        patcher.start()
-        self.addCleanup(patcher.stop)
         old = StuckEngine()
         factory = engine_factory(old)
         runtime = engine_runtime.MultiplexedRuntime(
@@ -2311,10 +2297,8 @@ class RuntimeTests(unittest.TestCase):
         self.assertLess(time.monotonic() - started, 2.0)
         self.assertEqual(len(factory.made), 1)
 
+    @thresholds(stop_grace=0.05)
     def test_relaunch_spawns_only_after_the_old_engine_has_exited(self):
-        patcher = thresholds(stop_grace=0.05)
-        patcher.start()
-        self.addCleanup(patcher.stop)
         order = []
         # It exits past a shutdown grace after its SIGKILL, before the deadline.
         old = StuckEngine(exit_after=0.3, order=order)
@@ -2329,10 +2313,8 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual(order, ["old exited", "spawn"])
         self.assertEqual(len(factory.made), 2)
 
+    @thresholds(stop_grace=0.05)
     def test_stop_process_reports_whether_the_engine_exits_by_the_deadline(self):
-        patcher = thresholds(stop_grace=0.05)
-        patcher.start()
-        self.addCleanup(patcher.stop)
         runtime = engine_runtime.MultiplexedRuntime(process_factory=FakeProcess)
         self.addCleanup(runtime.close)
         # SIGTERM ends it.
@@ -2370,10 +2352,8 @@ class RuntimeTests(unittest.TestCase):
         self.assertGreaterEqual(elapsed, 0.1)
         self.assertLess(elapsed, 0.9)
 
+    @thresholds(stop_grace=0.2)
     def test_close_waits_for_the_engine_to_exit_past_its_sigkill(self):
-        patcher = thresholds(stop_grace=0.2)
-        patcher.start()
-        self.addCleanup(patcher.stop)
         # It outlasts the shutdown grace and exits after its SIGKILL.
         old = StuckEngine(exit_after=0.15)
         runtime = engine_runtime.MultiplexedRuntime(
@@ -2383,10 +2363,8 @@ class RuntimeTests(unittest.TestCase):
         runtime.close()
         self.assertIsNotNone(old.poll())
 
+    @thresholds(stop_grace=0.05)
     def test_later_attempt_waits_for_the_same_old_engine_then_spawns(self):
-        patcher = thresholds(stop_grace=0.05)
-        patcher.start()
-        self.addCleanup(patcher.stop)
         old = StuckEngine()
         factory = engine_factory(old)
         runtime = engine_runtime.MultiplexedRuntime(
@@ -2404,10 +2382,8 @@ class RuntimeTests(unittest.TestCase):
         self.assertIs(factory.made[0], old)
         self.assertIsNone(factory.made[1].poll())
 
+    @thresholds(stop_grace=1.0)
     def test_relaunch_never_spawns_past_its_deadline(self):
-        patcher = thresholds(stop_grace=1.0)
-        patcher.start()
-        self.addCleanup(patcher.stop)
         old = StuckEngine()
         factory = engine_factory(old)
         runtime = engine_runtime.MultiplexedRuntime(
@@ -2611,15 +2587,13 @@ class RuntimeTests(unittest.TestCase):
         send_success(factory.processes[0], call)
         call.result(0.5)
 
+    @thresholds(write_progress=0.02)
     def test_cancel_write_timeout_fails_generation(self):
         factory = FakeFactory()
         runtime = engine_runtime.MultiplexedRuntime(
             process_factory=factory, eager_start=True
         )
         self.addCleanup(runtime.close)
-        runtime._thresholds = dataclasses.replace(
-            runtime._thresholds, write_progress=0.02
-        )
         call = runtime.submit(request(1))
         with runtime._write_lock:
             self.assertTrue(call.cancel())
@@ -2656,6 +2630,7 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual(frame.request_id, call.request_id)
         self.assertEqual(frame.prompt_tokens, (1, 2))
 
+    @thresholds(write_progress=0.15)
     def test_partial_os_pipe_write_fails_generation_and_releases_all_calls(self):
         process = FakeProcess(1000)
         process.stdin.close()
@@ -2672,9 +2647,6 @@ class RuntimeTests(unittest.TestCase):
             process_factory=factory, eager_start=True
         )
         self.addCleanup(runtime.close)
-        runtime._thresholds = dataclasses.replace(
-            runtime._thresholds, write_progress=0.15
-        )
         failure_state = []
 
         def completed(_call):
@@ -2824,6 +2796,8 @@ class RuntimeTests(unittest.TestCase):
                 call.result(1.0)
         self.assertEqual(heard, [frozenset({call.fingerprint})])
 
+    # A reader that waited for itself would outlast the result's wait.
+    @thresholds(stop_grace=30.0)
     def test_a_broken_pipe_met_on_the_reader_fails_the_engine_at_once(self):
         """A write from an event callback runs on the reader, which cannot
         wait for itself to fail the engine."""
@@ -2832,8 +2806,6 @@ class RuntimeTests(unittest.TestCase):
             process_factory=factory, eager_start=True
         )
         self.addCleanup(runtime.close)
-        # A reader that waited for itself would outlast the result's wait.
-        runtime._thresholds = dataclasses.replace(runtime._thresholds, stop_grace=30.0)
         heard = []
         runtime.on_engine_failure = lambda _error, _served, started, _exit: (
             heard.append(started)
