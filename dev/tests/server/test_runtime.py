@@ -1391,14 +1391,13 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual(runtime.capabilities, READY)
         smaller = dataclasses.replace(READY, max_context_tokens=65_536)
         factory.initial_output = native_peer.serialize_event(smaller)
-        with mock.patch.object(runtime._crash_trace, "dump"):
-            factory.processes[0].kill()
-            self.assertTrue(runtime.wait_ready(1))
-            self.assertEqual(runtime.capabilities, smaller)
-            factory.initial_output = b""
-            factory.processes[1].kill()
-            # Kept while the next engine starts.
-            self.assertEqual(runtime.capabilities, smaller)
+        factory.processes[0].kill()
+        self.assertTrue(runtime.wait_ready(1))
+        self.assertEqual(runtime.capabilities, smaller)
+        factory.initial_output = b""
+        factory.processes[1].kill()
+        # Kept while the next engine starts.
+        self.assertEqual(runtime.capabilities, smaller)
         self.assertEqual(runtime._first_ready, READY)
 
     def test_the_first_engines_warming_is_heard_before_its_ready(self):
@@ -1416,9 +1415,8 @@ class RuntimeTests(unittest.TestCase):
         runtime.on_warming = lambda event: heard.append((event, runtime.ready))
         self.assertTrue(runtime.wait_ready(1))
         self.assertEqual(heard, [(event, False) for event in warming])
-        with mock.patch.object(runtime._crash_trace, "dump"):
-            factory.processes[0].kill()
-            self.assertTrue(runtime.wait_ready(1))
+        factory.processes[0].kill()
+        self.assertTrue(runtime.wait_ready(1))
         self.assertEqual(len(factory.processes), 2)
         self.assertEqual(heard, [(event, False) for event in warming])
 
@@ -1499,7 +1497,6 @@ class RuntimeTests(unittest.TestCase):
                 "_thresholds",
                 dataclasses.replace(runtime._thresholds, stop_grace=0.3),
             ),
-            mock.patch.object(runtime._crash_trace, "dump"),
             ThreadPoolExecutor(max_workers=1) as executor,
         ):
             failed = time.monotonic()
@@ -1859,20 +1856,19 @@ class RuntimeTests(unittest.TestCase):
         self.addCleanup(runtime.close)
         failures = []
         runtime.on_engine_failure = lambda error, *_: failures.append(error)
-        with mock.patch.object(runtime._crash_trace, "dump"):
-            with self.assertRaises(engine_runtime.EngineStartFailed) as caught:
-                runtime.wait_ready(1)
-            self.assertEqual(str(caught.exception), message)
-            self.assertEqual(caught.exception.event, event)
-            self.assertEqual(caught.exception.code, "start_failed")
-            # The engine is stopped; it never served, so on_engine_failure
-            # hears nothing.
-            factory.processes[0].wait(1)
-            self.assertFalse(runtime.ready)
-            self.assertEqual(failures, [])
-            # A failed start does not keep the next one from starting.
-            factory.initial_output = None
-            self.assertTrue(runtime.wait_ready(1))
+        with self.assertRaises(engine_runtime.EngineStartFailed) as caught:
+            runtime.wait_ready(1)
+        self.assertEqual(str(caught.exception), message)
+        self.assertEqual(caught.exception.event, event)
+        self.assertEqual(caught.exception.code, "start_failed")
+        # The engine is stopped; it never served, so on_engine_failure
+        # hears nothing.
+        factory.processes[0].wait(1)
+        self.assertFalse(runtime.ready)
+        self.assertEqual(failures, [])
+        # A failed start does not keep the next one from starting.
+        factory.initial_output = None
+        self.assertTrue(runtime.wait_ready(1))
         self.assertEqual(len(factory.processes), 2)
 
     def test_a_start_failure_after_ready_breaks_the_protocol(self):
@@ -2141,10 +2137,9 @@ class RuntimeTests(unittest.TestCase):
         engine = factory.processes[0]
         engine.send(wire.StartEvent(call.request_id, 0, 0))
         wait_until(lambda: call.started, "the request did not start")
-        with mock.patch.object(runtime._crash_trace, "dump"):
-            engine.kill()
-            with self.assertRaises(engine_runtime.EngineUnhealthy):
-                call.result(1.0)
+        engine.kill()
+        with self.assertRaises(engine_runtime.EngineUnhealthy):
+            call.result(1.0)
         [(error, _served, fingerprints, exit_status)] = heard
         self.assertEqual(fingerprints, frozenset({started.fingerprint}))
         self.assertNotIn(queued.fingerprint, fingerprints)
