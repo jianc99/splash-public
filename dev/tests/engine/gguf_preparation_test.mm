@@ -42,6 +42,8 @@
 
 using namespace gguf_fixtures;
 using namespace gguf_reference;
+using splash::test::bf16ToFloat;
+using splash::test::floatToBf16;
 
 namespace {
 
@@ -653,9 +655,9 @@ void checkFloatExperts(MetalBackend &backend, const std::filesystem::path &direc
             rowValues(MXFP8, native.data() + uint64_t{row} * rowBytes(MXFP8, e.columns), e.columns,
                       values.data() + uint64_t{row} * e.columns);
           for (size_t i = 0; i < values.size(); ++i) {
-            const uint16_t bits = f2bf(values[i]);
+            const uint16_t bits = floatToBf16(values[i]);
             std::memcpy(tensor.data.data() + 2 * i, &bits, 2);
-            if (bf2f(bits) != values[i]) throw std::runtime_error("an MXFP8 value no BF16 holds");
+            if (bf16ToFloat(bits) != values[i]) throw std::runtime_error("an MXFP8 value no BF16 holds");
           }
         } else {
           // Values of the scale makeNative draws for a 16-bit tensor, which F16 and Q8_0 hold.
@@ -663,7 +665,7 @@ void checkFloatExperts(MetalBackend &backend, const std::filesystem::path &direc
           for (size_t i = 0; i < values.size(); ++i) {
             uint16_t bits;
             std::memcpy(&bits, tensor.data.data() + 2 * i, 2);
-            values[i] = c.type == F16 ? h2f(bits) : bf2f(bits);
+            values[i] = c.type == F16 ? h2f(bits) : bf16ToFloat(bits);
           }
         }
         std::vector<uint8_t> rows;
@@ -1268,12 +1270,12 @@ void checkFloatSources(MetalBackend &backend, const std::filesystem::path &direc
       std::vector<uint8_t> globalScale(4), rowScales(2 * rows);
       std::memcpy(globalScale.data(), &global, 4);
       for (uint32_t r = 0; r < rows; ++r) {
-        const uint16_t bits = f2bf(std::uniform_real_distribution<float>(0.0005f, 0.004f)(rng));
+        const uint16_t bits = floatToBf16(std::uniform_real_distribution<float>(0.0005f, 0.004f)(rng));
         std::memcpy(rowScales.data() + 2 * r, &bits, 2);
       }
       if (compressed)
         setTensorScales(native, f, K, [&](uint32_t r) {
-          return f == NVFP4 ? 1.0f / global : bf2f(uint16_t(rowScales[2 * r] | rowScales[2 * r + 1] << 8));
+          return f == NVFP4 ? 1.0f / global : bf16ToFloat(uint16_t(rowScales[2 * r] | rowScales[2 * r + 1] << 8));
         });
       std::vector<uint8_t> codes, scales, scale(4);
       for (uint32_t r = 0; r < rows; ++r)
@@ -1345,7 +1347,7 @@ void checkFloatSources(MetalBackend &backend, const std::filesystem::path &direc
   // F32 1 + w, exact for these bf16 values.
   std::vector<uint8_t> weights(2 * 512);
   for (size_t i = 0; i < weights.size(); i += 2) {
-    const uint16_t bits = f2bf(std::uniform_real_distribution<float>(-0.5f, 0.5f)(rng));
+    const uint16_t bits = floatToBf16(std::uniform_real_distribution<float>(-0.5f, 0.5f)(rng));
     std::memcpy(weights.data() + i, &bits, 2);
   }
   const auto root = directory / "centered-norm";
@@ -1363,7 +1365,7 @@ void checkFloatSources(MetalBackend &backend, const std::filesystem::path &direc
   for (size_t i = 0; i < expected.size(); ++i) {
     uint16_t bits;
     std::memcpy(&bits, weights.data() + 2 * i, 2);
-    expected[i] = 1.0f + bf2f(bits);
+    expected[i] = 1.0f + bf16ToFloat(bits);
   }
   std::memcpy(got.data(), actual.data() + plan.copies.front().destination, got.size() * 4);
   check(got == expected, "transformers RMSNorm weight read as the F32 1 + w");
@@ -1538,8 +1540,8 @@ void checkInkling2Checkpoints(MetalBackend &backend, const std::filesystem::path
   const auto bfloatBytes = [](std::vector<float> &values) {
     std::vector<uint8_t> bytes(values.size() * 2);
     for (size_t i = 0; i < values.size(); ++i) {
-      const uint16_t bits = f2bf(values[i]);
-      values[i] = bf2f(bits);
+      const uint16_t bits = floatToBf16(values[i]);
+      values[i] = bf16ToFloat(bits);
       std::memcpy(bytes.data() + 2 * i, &bits, 2);
     }
     return bytes;

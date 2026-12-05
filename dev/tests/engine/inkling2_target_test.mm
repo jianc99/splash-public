@@ -739,7 +739,7 @@ int runDraftRows(Loaded &loaded) {
     gguf_reference::rowValues(gguf_reference::Q80, table.data.data() + uint64_t{row} * bytes, hidden, values.data());
     return values;
   };
-  const auto bf16 = [](float value) { return gguf_reference::bf2f(gguf_reference::f2bf(value)); };
+  const auto bf16 = [](float value) { return test::bf16ToFloat(test::floatToBf16(value)); };
   // An RMS norm in fp32 into bf16 rows, as the engine's.
   const auto normed = [&](std::vector<float> rows, const auto &weight) {
     double squares = 0.0;
@@ -763,8 +763,8 @@ int runDraftRows(Loaded &loaded) {
   }
   std::vector<uint16_t> finalNorm(hidden);
   for (uint32_t i = 0; i < hidden; ++i) {
-    finalNorm[i] = gguf_reference::f2bf(float(weights[i] / std::sqrt(squares / hidden)));
-    weights[i] = gguf_reference::bf2f(finalNorm[i]);
+    finalNorm[i] = test::floatToBf16(float(weights[i] / std::sqrt(squares / hidden)));
+    weights[i] = test::bf16ToFloat(finalNorm[i]);
   }
   row = normed(row, [&](uint32_t i) { return weights[i]; });
   std::vector<float> logits(layout.vocabularySize);
