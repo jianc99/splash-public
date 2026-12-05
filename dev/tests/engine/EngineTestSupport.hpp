@@ -200,51 +200,59 @@ struct SpillPages final {
   uint32_t groupPages = 4;
 };
 
+// What a Spilling fixture is built with beside its slots and `always`.
+struct SpillOptions final {
+  uint64_t residentKvBytes = 100'000;
+  uint32_t residentTokens = 0;
+  uint32_t extentPages = 4;
+  // What one of the model's prefill commands may hold (Executor::groupRows,
+  // passes), which the engine takes as it is built.
+  std::function<void(Executor &)> shape;
+  std::optional<GovernorLimits> limits;
+  bool governed = false;
+  SpillPages pages{};
+  // The engine's resource wait limit.
+  double resourceWait = engine::kResourceWaitTimeoutMilliseconds;
+  // The KV the memory plan holds a lone request beside its images
+  // (EngineConfig::residentTokensBeside), none checking none.
+  std::function<uint64_t(uint64_t)> residentTokensBeside;
+};
+
 // An engine whose requests may spill (EngineConfig::spill): Full pages of 100
 // bytes and Index pages of 10 unless `pages` says, four to an extent unless
-// `extent` says, the Index runway allocated; a tier of 100-byte slots whose
-// quota, active KV's limit included, holds `slots`; a dense history and a
-// window of a page each. With `always` every request spills, its pages
+// `extentPages` says, the Index runway allocated; a tier of 100-byte slots
+// whose quota, active KV's limit included, holds `slots`; a dense history and
+// a window of a page each. With `always` every request spills, its pages
 // moving to the index form as their copies land; otherwise placement
 // decides, a Spill request's pages staying Full until a claim releases them,
 // and a request that cannot spill starting Resident within
 // `residentTokens` (by default those of `residentKvBytes`). Decode runs to
 // each request's output limit. A governed fixture's KV extents and the
-// model's state buffers allocate through its GovernedHost, whose limit
-// limit() sets.
+// model's state buffers allocate through its GovernedHost, whose governor's
+// limit is kGovernedLimitBytes unless `limits` says, as limit() and room()
+// assume; an ungoverned fixture's governor has `limits`, by default
+// GovernorLimits{}.
 struct Spilling {
-  // The pages of an extent, of a type of its own for a call to name.
-  struct Extent final {
-    uint32_t pages;
-  };
-  struct Governed final {};
   using Pages = SpillPages;
-  // `shape` sets what one of the model's prefill commands may hold
-  // (Executor::groupRows, passes), which the engine takes as it is built;
-  // `resourceWait` is the engine's resource wait limit, and
-  // `residentTokensBeside` the KV the memory plan holds a lone request beside
-  // its images (EngineConfig::residentTokensBeside), none checking none.
-  explicit Spilling(uint32_t slots, bool always = true, uint64_t residentKvBytes = 100'000,
-                    uint32_t residentTokens = 0, Extent extent = {4}, const std::function<void(Executor &)> &shape = {},
-                    const GovernorLimits &limits = {}, bool governed = false, Pages pages = {},
-                    double resourceWait = engine::kResourceWaitTimeoutMilliseconds,
-                    std::function<uint64_t(uint64_t)> residentTokensBeside = {})
-      : storage(pages.count, pages.fullBytes, extent.pages, pages.indexBytes),
+  explicit Spilling(uint32_t slots, bool always = true, SpillOptions options = {})
+      : storage(options.pages.count, options.pages.fullBytes, options.extentPages, options.pages.indexBytes),
         budget(std::make_shared<model::DiskBudget>(uint64_t{slots} * 100, [this] { return now; })),
         cache(pool, &tier, budget, engine::CacheSpillPolicy{1, 1, always}),
-        host(limits),
-        engine((shape ? shape(model) : void(),
+        host(options.limits.value_or(options.governed ? GovernorLimits{.limitBytes = kGovernedLimitBytes}
+                                                      : GovernorLimits{})),
+        engine((options.shape ? options.shape(model) : void(),
                 config(always,
-                       residentTokens ? residentTokens
-                                      : static_cast<uint32_t>(residentKvBytes / 100 * engine::KvCache::pageTokens),
-                       host, pages, resourceWait, std::move(residentTokensBeside))),
+                       options.residentTokens ? options.residentTokens
+                                              : static_cast<uint32_t>(options.residentKvBytes / 100 *
+                                                                      engine::KvCache::pageTokens),
+                       host, options.pages, options.resourceWait, std::move(options.residentTokensBeside))),
                cache, model, events) {
     tier.budget = budget;
     tier.transferLimit = 1024;
     {
       // A governed runway is the start's, under its Floor claim.
       std::optional<ClaimScope> start;
-      if (governed) {
+      if (options.governed) {
         host.through(storage);
         host.bookStates(model);
         start.emplace(host.governor, engine::ClaimClass::Floor);
@@ -255,10 +263,6 @@ struct Spilling {
     model.decodeFinishes = false;
   }
 
-  // A governed fixture, its governor's limit kGovernedLimitBytes.
-  explicit Spilling(Governed, uint32_t slots, bool always = true, Extent extent = {4},
-                    const std::function<void(Executor &)> &shape = {})
-      : Spilling(slots, always, 100'000, 0, extent, shape, {.limitBytes = kGovernedLimitBytes}, true) {}
   static constexpr uint64_t kGovernedLimitBytes = 1ULL << 20;
 
   static engine::EngineConfig config(bool always, uint32_t residentTokens, GovernedHost &host, Pages pages = {},
