@@ -87,9 +87,11 @@ private:
   std::shared_ptr<const CompositeState> disk_ = std::make_shared<DiskState>();
 };
 
-// With a pool, it is a captured state whose buffers return to the model's
-// pool once the cache lets go of them, like State's. A persistent tier also
-// writes its copy while it stays in RAM (persist).
+// A captured state whose copy a persistent tier writes while it stays in
+// RAM (persist), and a reclaim writes as it leaves RAM through a staging
+// copy (offload), as the model's states are written; the copy is a
+// DiskState. With a pool, its buffers return to the model's pool once the
+// cache lets go of them, like State's.
 class OffloadState final : public CompositeState {
 public:
   explicit OffloadState(std::shared_ptr<OffloadControl> control,
@@ -112,27 +114,6 @@ public:
 private:
   std::shared_ptr<OffloadControl> control_;
   std::shared_ptr<uint64_t> pool_;
-};
-
-// A captured state whose copy a persistent tier writes while it stays in
-// RAM (persist), and a reclaim writes as it leaves RAM through a staging
-// copy (offload), as the model's states are written; the copy is a
-// DiskState.
-class KeptState final : public CompositeState {
-public:
-  explicit KeptState(std::shared_ptr<OffloadControl> control) : control_(std::move(control)) {}
-  uint64_t bytes() const noexcept override { return 64; }
-  bool writable() const noexcept override { return true; }
-  bool canOffload() const noexcept override { return true; }
-  std::unique_ptr<StateOffload> offload(std::function<void()>) const override {
-    return std::make_unique<OffloadTicket>(control_);
-  }
-  std::unique_ptr<StateOffload> persist(std::function<void()>) const override {
-    return std::make_unique<OffloadTicket>(control_);
-  }
-
-private:
-  std::shared_ptr<OffloadControl> control_;
 };
 
 struct RestoreControl {
@@ -686,7 +667,7 @@ public:
   // The production model's pool releases the buffers beyond a lane's with
   // keepLane, else all of them (QwenStateStorage::idleBytes); the fake's are
   // those of the states the cache let go of and of `evictedStates` more (none
-  // under KeptState), of the pool a start leaves with `afterStart`, less what
+  // with keptTier), of the pool a start leaves with `afterStart`, less what
   // refills a lane's footprint with keepLane, else with the footprint pooled.
   // Nothing without `memory`.
   uint64_t idleBufferBytes(uint32_t evictedStates, bool afterStart, bool keepLane) const noexcept override {
@@ -880,8 +861,8 @@ public:
   uint32_t snapshots = 0;
   uint32_t diskSnapshots = 0;
   std::shared_ptr<OffloadControl> stateTier;
-  // With it, captured states are KeptStates whose copies land when it says
-  // so.
+  // With it, captured states are OffloadStates whose copies land when it
+  // says so and whose buffers never return to the model's pool.
   std::shared_ptr<OffloadControl> keptTier;
   // With it, captured states are OffloadStates, written as the cache lets
   // them leave RAM, their copies landing when it says so.
@@ -1176,7 +1157,7 @@ private:
   std::shared_ptr<const CompositeState> seal(Reservation &reservation) {
     std::shared_ptr<uint64_t> pool = reservation.seal();
     if (keptTier)
-      return std::make_shared<KeptState>(keptTier);
+      return std::make_shared<OffloadState>(keptTier);
     if (offloadTier)
       return std::make_shared<OffloadState>(offloadTier, std::move(pool));
     return std::make_shared<State>(std::move(pool));
