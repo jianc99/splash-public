@@ -998,8 +998,10 @@ struct ServerSwitchPictures {
                 }
             }
             /// Waits for `condition`, letting the app's own work on the main actor run meanwhile.
-            func until(_ condition: () -> Bool) async {
+            func until(_ condition: () -> Bool, _ what: String) async throws {
+                let deadline = ContinuousClock.now + .seconds(30)
                 while !condition() {
+                    try #require(ContinuousClock.now < deadline, "timed out waiting for \(what)")
                     pump(0.002)
                     await Task.yield()
                 }
@@ -1009,13 +1011,13 @@ struct ServerSwitchPictures {
             for step in ["loaded", "warm"] { try FileManager.default.removeItem(at: fake.root.appending(path: step)) }
             state.start(qwen)
             await frames("2-stop")
-            await until { state.server.phase == .starting && state.server.model == qwen }
+            try await until({ state.server.phase == .starting && state.server.model == qwen }, "\(qwen) to start")
             await frames("3-start")
             signal("loaded")
-            await until { state.server.step == .warming }
+            try await until({ state.server.step == .warming }, "the warm-up")
             await frames("4-warm")
             signal("warm")
-            await until { state.server.phase == .ready }
+            try await until({ state.server.phase == .ready }, "\(qwen) ready")
             await frames("5-ready")
         }
     }

@@ -864,7 +864,7 @@ struct TranscriptPictures {
         // and drawn as on screen from the first, whose Reading shows half a second in.
         transcript.page.load()
         Snapshot.drawsOffScreen(try #require(transcript.page.webView))
-        while !transcript.page.loaded { try await Task.sleep(for: .milliseconds(20)) }
+        try await waitFor(transcript.page.loaded, "the page to load")
         let question = ChatMessage(role: .user, text: "Why is the sea salty?")
         let thought = (1...14).map { "Line \($0) of the model’s thinking, which goes on for a while to wrap." }.joined(separator: "\n")
         let states: [(String, ChatMessage, () -> ChatStore.Live, Bool)] = [
