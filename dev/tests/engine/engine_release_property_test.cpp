@@ -44,8 +44,13 @@ constexpr uint64_t kFullPageBytes = 423'936, kIndexPageBytes = 24'576;
 // hold every extent the limit could hold of Index pages (RuntimeResources).
 struct Wall final {
   explicit Wall(uint32_t extentPages, uint32_t pageIds, const std::function<void(Executor &)> &shape = {})
-      : spill{65'536, false, 0, 200'000, Spilling::Extent{extentPages}, shape, {}, true,
-              Spilling::Pages{.count = pageIds, .fullBytes = kFullPageBytes, .indexBytes = kIndexPageBytes}} {
+      : spill{65'536, false,
+              {.residentTokens = 200'000,
+               .extentPages = extentPages,
+               .shape = shape,
+               .limits = test::GovernorLimits{},
+               .governed = true,
+               .pages = {.count = pageIds, .fullBytes = kFullPageBytes, .indexBytes = kIndexPageBytes}}} {
     spill.model.spilledReadFloorBytes = (390ULL << 20) / 256 * extentPages;
     spill.model.stagingPageBytes = 36'864;
   }

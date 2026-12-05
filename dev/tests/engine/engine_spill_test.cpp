@@ -76,7 +76,7 @@ void testAClosedTierRefusesAStartPastTheResidentContext() {
 // the lanes' growth, even past the resident context, Spill where it does not; dense history never spills.
 void testAdmissionSpillsWhatMemoryCannotHold() {
   // Memory holds 200 pages, the resident context 100.
-  Spilling spill(1024, false, 100 * 100, 0, {4}, {}, {.limitBytes = 200 * 100});
+  Spilling spill(1024, false, {.residentKvBytes = 100 * 100, .limits = test::GovernorLimits{.limitBytes = 200 * 100}});
   // Eight pages of prompt and 32K tokens of output: the output is clipped at
   // 4,096 tokens, so it projects 137 pages, which memory holds.
   spill.engine.submit(Spilling::prompt(1, 1, 8, 32'768));
@@ -168,7 +168,7 @@ void testConversionCommitsTheHistoryWithoutCopies() {
 // whole output rather than ending at the wall.
 void testConversionSpillsAHistoryWithCopies() {
   // The room beside the lanes holds 20 pages, as does the resident context.
-  Spilling spill(400, false, 2'000, 0, {4}, {}, {.limitBytes = 2'000});
+  Spilling spill(400, false, {.residentKvBytes = 2'000, .limits = test::GovernorLimits{.limitBytes = 2'000}});
   // Ten pages and 4,096 tokens of output do not fit: the first turn spills,
   // its pages written through, and is cancelled while it decodes.
   spill.engine.submit(Spilling::prompt(1, 1, 10, 4'096));
@@ -199,7 +199,7 @@ void testConversionSpillsAHistoryWithCopies() {
 // beside a prefill in passes the next pass ran first: a decode gap of 1,066 ms against the 838 ms of a pass and a
 // decode command in engine-sim's churn.
 void testAConversionWithCopiesRunsInTheCommandItConvertsFor() {
-  Spilling spill(400, false, 2'000, 0, {4}, {}, {.limitBytes = 2'000});
+  Spilling spill(400, false, {.residentKvBytes = 2'000, .limits = test::GovernorLimits{.limitBytes = 2'000}});
   spill.engine.submit(Spilling::prompt(1, 1, 10, 4'096));
   spill.runUntil([&] { return spill.events.outputs.contains(1); }, "the first turn did not decode");
   for (int step = 0; step < 50; ++step) {
@@ -266,7 +266,7 @@ double convertBesideAPrompt(Spilling &spill) {
 // it, the idle engine asks for no wakeup. It asked for the wait's end, a time in the past, until the next command
 // committed, so its loop polled with no timeout for as long as it stayed idle.
 void testAUnitsWaitEndsWithItsLanes() {
-  Spilling spill(400, false, 1'000'000, 0, {4}, {}, {}, false, {.count = 2048});
+  Spilling spill(400, false, {.residentKvBytes = 1'000'000, .pages = {.count = 2048}});
   static_cast<void>(convertBesideAPrompt(spill));
   spill.engine.cancel(1, 0.0);
   spill.engine.cancel(2, 0.0);
@@ -288,7 +288,7 @@ void testAUnitsWaitEndsWithItsLanes() {
 // either: the engine asks for no wakeup at a time already past while it waits for the copies, 200 ms here. It asked
 // for the wait's end after 89 of the 98 ticks that did nothing, until the decoder's retry committed a command.
 void testAUnitsWaitRunsOutWithoutACommand() {
-  Spilling spill(400, false, 1'000'000, 0, {4}, {}, {}, false, {.count = 2048});
+  Spilling spill(400, false, {.residentKvBytes = 1'000'000, .pages = {.count = 2048}});
   static_cast<void>(convertBesideAPrompt(spill));
   uint32_t idleTicks = 0, past = 0;
   for (uint32_t step = 0; step < 200; ++step) {
@@ -319,7 +319,7 @@ void testAUnitsWaitRunsOutWithoutACommand() {
 // blocking meanwhile, and engine-sim's, whose clock moves only to what is due, stood still for good (Flash-Next at the
 // 7:7 store, four subagents).
 void testALaneFreeToRunKeepsNoRetryTime() {
-  Spilling spill(100'000, true, 1'000'000, 0, {4}, {}, {}, false, {.count = 8192});
+  Spilling spill(100'000, true, {.residentKvBytes = 1'000'000, .pages = {.count = 8192}});
   spill.model.decodeTokens = KvCache::pageTokens;
   spill.model.commandTimes = [](const BatchPlan &, std::span<const ModelBatchItem>) {
     return test::CommandTimes{.wallMilliseconds = 10.0};
@@ -386,7 +386,7 @@ void testALaneFreeToRunKeepsNoRetryTime() {
 // The prompt's TTFT shows its unit's wait for the decoder whose memory lands (TtftPart::UnitWait), all of it, which
 // it counted as the rest's idle time.
 void testAUnitsWaitCountsInItsPromptsTtft() {
-  Spilling spill(400, false, 1'000'000, 0, {4}, {}, {}, false, {.count = 2048});
+  Spilling spill(400, false, {.residentKvBytes = 1'000'000, .pages = {.count = 2048}});
   const double converted = convertBesideAPrompt(spill);
   const double waitEnd = *spill.engine.nextWakeupMilliseconds();
   for (; spill.now <= waitEnd; spill.now += 1.0)
@@ -494,7 +494,7 @@ KvMode kvMode(const Spilling &spill, uint64_t id) {
 // extent the limit could hold of Index pages: 8,192 held 32 extents, and the runway's refill failed for ids.
 struct FlashNextLanes {
   static constexpr Spilling::Pages kPages{.count = 65'536, .fullBytes = 423'936, .indexBytes = 24'576};
-  Spilling spill{16'384, false, 0, 200'000, Spilling::Extent{256}, {}, {}, false, kPages};
+  Spilling spill{16'384, false, {.residentTokens = 200'000, .extentPages = 256, .pages = kPages}};
   FlashNextLanes() { spill.model.spilledReadFloorBytes = 390ULL << 20; }
   // No Full extent more: the bytes held, in whole Full pages.
   void wall() { spill.storage.budgetPages = static_cast<uint32_t>(spill.storage.allocatedBytes() / kPages.fullBytes); }
@@ -508,7 +508,12 @@ struct FlashNextGoverned {
   static constexpr uint64_t kStartRoomBytes = 300ULL << 20;
   explicit FlashNextGoverned(const std::function<void(Executor &)> &shape = {},
                              const Spilling::Pages &pages = FlashNextLanes::kPages)
-      : spill{16'384, false, 0, 200'000, Spilling::Extent{256}, shape, {}, true, pages} {
+      : spill{16'384, false, {.residentTokens = 200'000,
+                              .extentPages = 256,
+                              .shape = shape,
+                              .limits = test::GovernorLimits{},
+                              .governed = true,
+                              .pages = pages}} {
     spill.model.spilledReadFloorBytes = 390ULL << 20;
     spill.model.stagingPageBytes = 36'864;
   }
@@ -609,7 +614,11 @@ void testALaneConvertsOnlyWithAnIndexRunway() {
 
 // A growth only the host refuses never converts: the host exemption grows the lane Resident.
 void testAGrowthTheHostRefusesDoesNotConvert() {
-  Spilling spill{16'384, false, 0, 200'000, Spilling::Extent{256}, {}, {}, true, FlashNextLanes::kPages};
+  Spilling spill{16'384, false, {.residentTokens = 200'000,
+                                 .extentPages = 256,
+                                 .limits = test::GovernorLimits{},
+                                 .governed = true,
+                                 .pages = FlashNextLanes::kPages}};
   spill.model.spilledReadFloorBytes = 390ULL << 20;
   spill.engine.submit(Spilling::prompt(1, 1, 2'046, 200));
   spill.runUntil([&] { return spill.events.outputs.contains(1); }, "the lane did not decode");
@@ -736,7 +745,11 @@ void testAShortLaneDoesNotConvert() {
 // and not the SSD cache, which holds none of its KV.
 void testALoneResidentWallNamesItsModeAndPhase() {
   const test::GovernorLimits limits;
-  Spilling spill{16'384, false, 0, 200'000, Spilling::Extent{256}, {}, limits, true, FlashNextLanes::kPages};
+  Spilling spill{16'384, false, {.residentTokens = 200'000,
+                                 .extentPages = 256,
+                                 .limits = limits,
+                                 .governed = true,
+                                 .pages = FlashNextLanes::kPages}};
   // A 64K prompt that starts Resident, as while the SSD cache takes no writes.
   spill.tier.writableFile = false;
   spill.engine.submit(Spilling::prompt(1, 1, 2'046, 200));
@@ -794,7 +807,11 @@ void testALanesGrowthConvertsNoOtherLane() {
 // A lane whose spill would free about 101 MiB past the hot block floor, short of the 103.5 MiB extent
 // its growth lacks, does not convert; a store unit meets the extent and it decodes Resident.
 void testALaneFreeingLessThanItsNeedDoesNotConvert() {
-  Spilling spill{16'384, false, 0, 200'000, Spilling::Extent{256}, {}, {}, true, FlashNextLanes::kPages};
+  Spilling spill{16'384, false, {.residentTokens = 200'000,
+                                 .extentPages = 256,
+                                 .limits = test::GovernorLimits{},
+                                 .governed = true,
+                                 .pages = FlashNextLanes::kPages}};
   spill.model.spilledReadFloorBytes = 390ULL << 20;
   test::FakeElasticPool experts("experts", spill.host.memory, 128ULL << 20, 0, 1, 1, 1);
   static_cast<void>(spill.host.governor.ledger().addPool(experts));
@@ -824,7 +841,11 @@ void poolTheNextLanesBuffers(Spilling &spill, uint64_t bytes) {
 // of it held as the next lane's pooled buffers.
 struct ShortOfBoth {
   explicit ShortOfBoth(uint64_t room, uint64_t pooled = 0, uint32_t slots = 1'000)
-      : spill{slots, false, 0, 200'000, Spilling::Extent{256}, {}, {}, true, FlashNextLanes::kPages} {
+      : spill{slots, false, {.residentTokens = 200'000,
+                             .extentPages = 256,
+                             .limits = test::GovernorLimits{},
+                             .governed = true,
+                             .pages = FlashNextLanes::kPages}} {
     if (pooled)
       poolTheNextLanesBuffers(spill, pooled);
     const uint64_t limit = test::GovernorLimits{}.limitBytes;
@@ -996,7 +1017,11 @@ void testALoneStartWithinTheResidentContextStarts() {
   constexpr uint64_t extent = 256 * FlashNextLanes::kPages.fullBytes, lane = 276'496'384;
   for (const uint64_t slack : {uint64_t{0}, extent / 2, extent - 1})
     for (const Unspillable way : kUnspillable) {
-      Spilling spill{1'000, false, 0, 65'521, Spilling::Extent{256}, {}, {}, true, FlashNextLanes::kPages};
+      Spilling spill{1'000, false, {.residentTokens = 65'521,
+                                    .extentPages = 256,
+                                    .limits = test::GovernorLimits{},
+                                    .governed = true,
+                                    .pages = FlashNextLanes::kPages}};
       spill.model.laneFootprintBytes = lane;
       spill.host.memory.hold("states", lane);
       spill.model.heldStateBytes = lane;
@@ -1160,7 +1185,7 @@ void testAStartWaitingForALaneOfItsPriorityLeavesLowerLanesRunning() {
 // Lane demand counts the hot block floor a prefilling Spill lane waits for, and none once it holds
 // it.
 void testLaneDemandCountsTheHotFloorALaneWaitsFor() {
-  Spilling spill(Spilling::Governed{}, 1024, true);
+  Spilling spill(1024, true, {.governed = true});
   spill.model.spilledReadFloorBytes = 50'000;
   spill.engine.submit(Spilling::prompt(1, 1, 40, 64));
   uint64_t waiting = 0;
@@ -1276,7 +1301,8 @@ void testAQuotaWaitHoldsBackOnlyStartsCompetingForIt() {
   // The room beside the lanes holds 20 pages, so a projection past it spills;
   // one within a page stays Resident, and none fits the resident context
   // alone.
-  Spilling spill(10, false, 0, KvCache::pageTokens, {4}, {}, {.limitBytes = 20 * 100});
+  Spilling spill(10, false, {.residentTokens = KvCache::pageTokens,
+                             .limits = test::GovernorLimits{.limitBytes = 20 * 100}});
   const auto submit = [&](uint64_t id, uint32_t tokens, uint32_t output) {
     EngineRequest value = request(id, std::vector<uint32_t>(tokens, static_cast<uint32_t>(id)));
     value.maxNewTokens = output;
@@ -1324,7 +1350,8 @@ void testAQuotaWaitHoldsBackOnlyStartsCompetingForIt() {
 void testADeclinedQuotaRefusalKeepsItsScope() {
   // As in testAQuotaWaitHoldsBackOnlyStartsCompetingForIt: the first
   // request commits the whole quota and the second waits for it.
-  Spilling spill(10, false, 0, KvCache::pageTokens, {4}, {}, {.limitBytes = 20 * 100});
+  Spilling spill(10, false, {.residentTokens = KvCache::pageTokens,
+                             .limits = test::GovernorLimits{.limitBytes = 20 * 100}});
   const auto submit = [&](uint64_t id, uint32_t tokens, uint32_t output,
                           RequestPriority priority = RequestPriority::Normal) {
     EngineRequest value = request(id, std::vector<uint32_t>(tokens, static_cast<uint32_t>(id)));
@@ -1367,7 +1394,9 @@ void testAResidentStartDoesNotHoldAQuotaWaitOpen() {
   // As in testAQuotaWaitHoldsBackOnlyStartsCompetingForIt: the first
   // request commits the whole quota and the second waits for it.
   constexpr double kLimit = 5'000.0;
-  Spilling spill(10, false, 0, KvCache::pageTokens, {4}, {}, {.limitBytes = 20 * 100}, false, {}, kLimit);
+  Spilling spill(10, false, {.residentTokens = KvCache::pageTokens,
+                             .limits = test::GovernorLimits{.limitBytes = 20 * 100},
+                             .resourceWait = kLimit});
   const auto submit = [&](uint64_t id, uint32_t tokens, uint32_t output, RequestPriority priority) {
     EngineRequest value = request(id, std::vector<uint32_t>(tokens, static_cast<uint32_t>(id)));
     value.maxNewTokens = output;
@@ -1416,7 +1445,7 @@ void testAResidentStartDoesNotHoldAQuotaWaitOpen() {
 // admitted ahead of a Spill start refused the quota, it keeps that start's wait open while it works,
 // past the wait's limit, and the Spill start runs once it ends.
 void testALaneHoldingCopiesHoldsAQuotaWaitOpen() {
-  Spilling spill(12, false, 2'000, 0, {4}, {}, {.limitBytes = 2'000});
+  Spilling spill(12, false, {.residentKvBytes = 2'000, .limits = test::GovernorLimits{.limitBytes = 2'000}});
   const auto mode = [&](uint64_t id) {
     for (const ActiveRequestSnapshot &active : spill.engine.snapshot().activeRequests)
       if (active.id == id)
@@ -1467,7 +1496,7 @@ void testALaneHoldingCopiesHoldsAQuotaWaitOpen() {
 // start, while a Resident start whose chain has no copies starts beside the refusal.
 void testAQuotaRefusalHoldsBackAStartRestoringUnheldCopies() {
   // Active KV may take 12 of the 48 slots: cached copies keep the rest.
-  Spilling spill(48, false, 2'000, 0, {4}, {}, {.limitBytes = 2'000});
+  Spilling spill(48, false, {.residentKvBytes = 2'000, .limits = test::GovernorLimits{.limitBytes = 2'000}});
   spill.budget->setActiveLimitBytes(12 * 100);
   // Only Spill requests write copies: a Resident turn's chain stays without.
   spill.tier.writeLimits[static_cast<size_t>(WriteClass::Persist)] = 0;
@@ -1532,7 +1561,7 @@ void testAQuotaRefusalHoldsBackAStartRestoringUnheldCopies() {
 // quota counts a held copy once, however many lanes hold its block. A quota refusal it follows does
 // not hold it back, and it starts beside the refusal.
 void testAStartRestoringHeldCopiesStartsBesideAQuotaRefusal() {
-  Spilling spill(12, false, 2'000, 0, {4}, {}, {.limitBytes = 2'000});
+  Spilling spill(12, false, {.residentKvBytes = 2'000, .limits = test::GovernorLimits{.limitBytes = 2'000}});
   const auto submit = [&](uint64_t id, std::vector<uint32_t> tokens, uint32_t output) {
     EngineRequest value = request(id, std::move(tokens));
     value.maxNewTokens = output;
@@ -1578,7 +1607,7 @@ void testAStartRestoringHeldCopiesStartsBesideAQuotaRefusal() {
 // bounded to what the quota holds, and active KV stays within its limit, revoking no commitment.
 void testASpillStartCountsTheCopiesItRestores() {
   // Active KV may take 12 of the 48 slots: cached copies keep the rest.
-  Spilling spill(48, false, 2'000, 0, {4}, {}, {.limitBytes = 2'000});
+  Spilling spill(48, false, {.residentKvBytes = 2'000, .limits = test::GovernorLimits{.limitBytes = 2'000}});
   spill.budget->setActiveLimitBytes(12 * 100);
   const auto submit = [&](uint64_t id, std::vector<uint32_t> tokens, uint32_t output) {
     EngineRequest value = request(id, std::move(tokens));
@@ -1617,7 +1646,8 @@ void testASpillStartCountsTheCopiesItRestores() {
 // take the chain that probe found meanwhile: a quota refusal it follows reads that chain only as
 // far as the cache still has it, and the start waits on.
 void testAQuotaRefusalReadsOnlyTheChainAStartKeeps() {
-  Spilling spill(10, false, 0, KvCache::pageTokens, {4}, {}, {.limitBytes = 20 * 100});
+  Spilling spill(10, false, {.residentTokens = KvCache::pageTokens,
+                             .limits = test::GovernorLimits{.limitBytes = 20 * 100}});
   // No cached copy is written: a cached chain stays without copies.
   spill.tier.writeLimits[static_cast<size_t>(WriteClass::Persist)] = 0;
   spill.tier.writeLimits[static_cast<size_t>(WriteClass::Reclaim)] = 0;
@@ -1670,7 +1700,7 @@ void testAQuotaRefusalReadsOnlyTheChainAStartKeeps() {
 // up from the state the probe found: with that state's block taken, it threw "unknown KV cache
 // block" out of the tick.
 void testAPlacementCountsOnlyTheChainAStartKeeps() {
-  Spilling spill(64, false, 0, 64 * KvCache::pageTokens);
+  Spilling spill(64, false, {.residentTokens = 64 * KvCache::pageTokens});
   const auto submit = [&](uint64_t id, std::vector<uint32_t> tokens, uint32_t output) {
     EngineRequest value = request(id, std::move(tokens));
     value.maxNewTokens = output;
@@ -1715,8 +1745,7 @@ void testAPlacementCountsOnlyTheChainAStartKeeps() {
 void testAStartThatCannotSpillStartsResidentWhereMemoryHoldsIt() {
   for (const bool closed : {true, false})
     for (const bool buffers : {true, false}) {
-      Spilling spill(8, false, 0, 50 * KvCache::pageTokens, {4}, {}, {.limitBytes = Spilling::kGovernedLimitBytes},
-                     true);
+      Spilling spill(8, false, {.residentTokens = 50 * KvCache::pageTokens, .governed = true});
       spill.tier.writableFile = !closed;
       // The room holds 20 pages, so placement spills; the resident context is 50, and the next lane's
       // pooled buffers, where it has them, hold 60 more.
@@ -1763,8 +1792,9 @@ void testAnImageThatCannotFitBesideItsKvSpills() {
   for (const bool closed : {false, true})
     for (const bool always : {false, true}) {
       // Memory holds 200 pages, the resident context 100, and the quota 60: one start's 40, not two.
-      Spilling spill(60, always, 100 * 100, 0, {4}, {}, {.limitBytes = 200 * 100}, false, {},
-                     kResourceWaitTimeoutMilliseconds, beside);
+      Spilling spill(60, always, {.residentKvBytes = 100 * 100,
+                                  .limits = test::GovernorLimits{.limitBytes = 200 * 100},
+                                  .residentTokensBeside = beside});
       spill.tier.writableFile = !closed;
       spill.model.imageBytes = 600 * 1024;
       const std::string when = std::string(always ? " under --kv-spill always" : "") +
@@ -1799,7 +1829,7 @@ void testAnImageThatCannotFitBesideItsKvSpills() {
 // when the budget will cover it.
 void testWriteBudgetRefusalSaysWhenToRetry() {
   // Every start spills, and none fits in memory alone.
-  Spilling spill(64, true, 100'000, KvCache::pageTokens);
+  Spilling spill(64, true, {.residentTokens = KvCache::pageTokens});
   // 1,600 bytes a day, 400 at once: four slots.
   spill.budget->setWriteBudget(1'600);
   // The first request commits the eight pages of its projection and writes
@@ -1825,7 +1855,7 @@ void testWriteBudgetRefusalSaysWhenToRetry() {
 // A Spill prompt whose history holds Index pages runs as prefill groups; a Resident one as chunks.
 void testPrefillGroupsFollowIndexPages() {
   for (const bool spills : {false, true}) {
-    Spilling spill(256, spills, 100'000, 0, {4}, test::commandShape(4 * model::ExecutionLimits::prefillTokenBudget));
+    Spilling spill(256, spills, {.shape = test::commandShape(4 * model::ExecutionLimits::prefillTokenBudget)});
     spill.model.time(test::heavyHistoryTarget());
     // 128 pages and a token: three chunks, or fewer commands with groups.
     spill.engine.submit(Spilling::prompt(1, 1, 128, 1));
@@ -1842,7 +1872,7 @@ void testPrefillGroupsFollowIndexPages() {
 // nothing, and the blocks its first chunk computes take the Spill request's Index pages
 // (KvCache::insert).
 void testALaneThatTakesSpilledBlocksAsItPrefillsRunsPrefillGroups() {
-  Spilling spill(1024, true, 100'000, 0, {4}, test::commandShape(4 * model::ExecutionLimits::prefillTokenBudget));
+  Spilling spill(1024, true, {.shape = test::commandShape(4 * model::ExecutionLimits::prefillTokenBudget)});
   spill.model.time(test::heavyHistoryTarget());
   // Eight pages, four more of its own and a token: its pages but its dense
   // and window pages spill.
@@ -1910,7 +1940,7 @@ void testSpilledFullExtentsLeaveOnceNoPromptGrows() {
 // Under the host's pause a Spill prompt's landed pages still move to Index pages, so a prompt that
 // fits only spilled completes.
 void testSpillMovesThroughTheHostPause() {
-  Spilling spill(Spilling::Governed{}, 1024);
+  Spilling spill(1024, true, {.governed = true});
   // The governor's host refuses growth unless a request in service needs
   // it, then the engine's limit: 90 Full pages.
   spill.limit(90 * 100);
@@ -1936,7 +1966,10 @@ struct LandingLane {
     const KvPoolSnapshot pool = spill.pool.snapshot();
     return pool.allocatedBytes - pool.index.allocatedBytes;
   }
-  Spilling spill{4'096, true, 100'000, 0, Spilling::Extent{256}, {}, {}, true, FlashNextLanes::kPages};
+  Spilling spill{4'096, true, {.extentPages = 256,
+                               .limits = test::GovernorLimits{},
+                               .governed = true,
+                               .pages = FlashNextLanes::kPages}};
 };
 
 // Under critical pressure, which refuses every allocation the host's rule judges, a Spill lane's landed pages
@@ -2039,7 +2072,10 @@ void testMovesThatEmptyNoFullExtentWaitAtCriticalPressure() {
 // extents they release pay for the next Index extent (Engine::landedExtents), so its landed pages move past the
 // Index runway. Once memory refuses its KV the prompt yields, and it resumes and completes once the pressure lifts.
 void testASpillingPromptKeepsNoFullExtentAtCriticalPressure() {
-  Spilling spill{4'096, true, 100'000, 0, Spilling::Extent{256}, {}, {}, true, FlashNextLanes::kPages};
+  Spilling spill{4'096, true, {.extentPages = 256,
+                               .limits = test::GovernorLimits{},
+                               .governed = true,
+                               .pages = FlashNextLanes::kPages}};
   const uint64_t extent = uint64_t{spill.pool.extentPages()} * FlashNextLanes::kPages.fullBytes;
   const auto emptyFullExtents = [&] {
     const KvPoolSnapshot pool = spill.pool.snapshot();
@@ -2230,7 +2266,7 @@ void testSpillResumeBoundLeavesOutputPastItsAnchor() {
 // A Spill request suspended in its prompt holds no anchor: a quota of its prompt's pages bounds it
 // to the one token its prompt's last step selects.
 void testSpillResumeInItsPromptHoldsNoAnchor() {
-  Spilling spill(20, true, 100'000, 0, {4}, test::commandShape(KvCache::pageTokens));
+  Spilling spill(20, true, {.shape = test::commandShape(KvCache::pageTokens)});
   // No copies: the request holds its whole history without any.
   spill.allowSpillWrites(false);
   // 95 tokens of prompt end a token short of the third page, and each
@@ -2267,7 +2303,7 @@ void testSpillResumeInItsPromptHoldsNoAnchor() {
 // nothing, and a score that ends so is one the server takes for a broken engine.
 void testASpillResumeWithNoOutputIsRefusedOutOfQuota() {
   for (const bool score : {false, true}) {
-    Spilling spill(20, true, 100'000, 0, {4}, test::commandShape(KvCache::pageTokens));
+    Spilling spill(20, true, {.shape = test::commandShape(KvCache::pageTokens)});
     // No copies: the request holds its whole history without any.
     spill.allowSpillWrites(false);
     // Three pages of prompt, and each prefill command takes a page of them.
@@ -2329,7 +2365,7 @@ void testSpillResumeTakesItsReplaysPagesAsItRuns() {
 // While a Resident resume waits for memory the pools do not grow into it: it resumes Resident on
 // that room, with no store take-back and no conversion.
 void testAWaitingResumeFindsTheMemoryItsKvHeldFree() {
-  Spilling spill(Spilling::Governed{}, 1024, false);
+  Spilling spill(1024, false, {.governed = true});
   test::FakeElasticPool experts("experts", spill.host.memory, 1'000, 0, 16, 16, 0);
   static_cast<void>(spill.host.governor.ledger().addPool(experts));
   // The engine's limit holds the projection of a request with 4,096 tokens
@@ -2389,7 +2425,7 @@ void testDecodeLeavesOutALaneRefusedItsHotFloor() {
 void testARefusedDecodeTakesThePrefillLanesMemory() {
   for (const bool writesInFlight : {false, true}) {
     // With writes in flight, extents of 64 pages, which the requests share.
-    Spilling spill(1024, true, 100'000, 0, Spilling::Extent{writesInFlight ? 64u : 4u});
+    Spilling spill(1024, true, {.extentPages = writesInFlight ? 64u : 4u});
     // Lane 3's floor fits only while the prompt's lane is not resident.
     spill.model.spilledReadsRoom = [&](uint64_t id) {
       const auto prompt = spill.model.requests.find(2);
@@ -2445,7 +2481,7 @@ void testARefusedDecodeTakesThePrefillLanesMemory() {
 // back.
 void testRefusedModelMemoryTakesWhatGivesMemoryBack() {
   // Extents of 64 pages, which the requests share.
-  Spilling spill(1024, true, 100'000, 0, Spilling::Extent{64});
+  Spilling spill(1024, true, {.extentPages = 64});
   // An earlier conversation leaves its spilled chain cached, its pages
   // holding their index.
   const std::vector<uint32_t> earlier(40 * KvCache::pageTokens + 1, 1);
@@ -2479,7 +2515,7 @@ void testALoneLaneWaitsForTheChainANeighbourLeft() {
     // Extents of 16 pages, which the requests share. Every state goes
     // straight to the SSD. The quota holds the Spill lane's commitment but
     // not the neighbour's, which stays Resident.
-    Spilling spill(Spilling::Governed{}, 128, true, Spilling::Extent{16});
+    Spilling spill(128, true, {.extentPages = 16, .governed = true});
     spill.model.deniedReservations = std::numeric_limits<uint32_t>::max();
     spill.model.stateTier = std::make_shared<OffloadControl>();
     spill.model.stateTier->ready = true;
@@ -2532,8 +2568,10 @@ void testAWaitingFloorKeepsTheMemoryOnItsWayBack() {
     // Extents of 16 pages. Every state goes straight to the SSD. The quota
     // holds the Spill lane's commitment but not the prompt's, which stays
     // Resident.
-    Spilling spill(Spilling::Governed{}, 128, true, Spilling::Extent{16},
-                   test::commandShape(model::ExecutionLimits::prefillTokenBudget, passes, passes > 1));
+    Spilling spill(128, true,
+                   {.extentPages = 16,
+                    .shape = test::commandShape(model::ExecutionLimits::prefillTokenBudget, passes, passes > 1),
+                    .governed = true});
     spill.model.deniedReservations = std::numeric_limits<uint32_t>::max();
     spill.model.stateTier = std::make_shared<OffloadControl>();
     spill.model.stateTier->ready = true;
@@ -2599,7 +2637,7 @@ void testAWaitingFloorKeepsTheMemoryOnItsWayBack() {
 // and a tick that runs nothing leaves a wakeup that is not yet due.
 void testAHeldSpillLaneLeavesTheFloorToTheWaiter() {
   for (const bool holdsFloor : {false, true}) {
-    Spilling spill(Spilling::Governed{}, 1024, true, Spilling::Extent{16});
+    Spilling spill(1024, true, {.extentPages = 16, .governed = true});
     spill.model.deniedReservations = std::numeric_limits<uint32_t>::max();
     spill.model.stateTier = std::make_shared<OffloadControl>();
     spill.model.stateTier->ready = true;
@@ -2687,7 +2725,7 @@ void testAHeldSpillLaneLeavesTheFloorToTheWaiter() {
 
 // A start refused memory on its way back holds no lane: a Resident prompt beside it goes on.
 void testAWaitingStartHoldsNoLane() {
-  Spilling spill(Spilling::Governed{}, 128, true, Spilling::Extent{16});
+  Spilling spill(128, true, {.extentPages = 16, .governed = true});
   spill.model.deniedReservations = std::numeric_limits<uint32_t>::max();
   spill.model.stateTier = std::make_shared<OffloadControl>();
   spill.model.stateTier->ready = true;
@@ -2733,7 +2771,7 @@ void testAWaitingStartHoldsNoLane() {
 // A lane held for a waiting floor ends its command at the state boundary its pages reach, taking
 // no page past its capacity.
 void testAHeldLaneEndsItsCommandAtItsCapacity() {
-  Spilling spill(Spilling::Governed{}, 1024, true, Spilling::Extent{16}, test::commandShape(498));
+  Spilling spill(1024, true, {.extentPages = 16, .shape = test::commandShape(498), .governed = true});
   spill.model.deniedReservations = std::numeric_limits<uint32_t>::max();
   spill.model.stateTier = std::make_shared<OffloadControl>();
   spill.model.stateTier->ready = true;
@@ -2806,8 +2844,9 @@ void testAHeldLaneEndsItsCommandAtItsCapacity() {
 // command's lane is cancelled between them.
 void testAJoinerHeldBackLeavesACommandItsPasses() {
   for (const bool cancelled : {false, true}) {
-    Spilling spill(Spilling::Governed{}, 1024, true, Spilling::Extent{16},
-                   test::commandShape(4 * model::ExecutionLimits::prefillTokenBudget, 4, true));
+    Spilling spill(1024, true, {.extentPages = 16,
+                                .shape = test::commandShape(4 * model::ExecutionLimits::prefillTokenBudget, 4, true),
+                                .governed = true});
     spill.model.deniedReservations = std::numeric_limits<uint32_t>::max();
     spill.model.stateTier = std::make_shared<OffloadControl>();
     spill.model.stateTier->ready = true;
@@ -2904,7 +2943,7 @@ void testAJoinerHeldBackLeavesACommandItsPasses() {
 
 // A wait for memory that never lands holds the lanes ranked below it for the wait limit, no longer.
 void testAWaitThatNeverLandsHoldsLanesUpToItsLimit() {
-  Spilling spill(Spilling::Governed{}, 128, true, Spilling::Extent{16});
+  Spilling spill(128, true, {.extentPages = 16, .governed = true});
   spill.model.deniedReservations = std::numeric_limits<uint32_t>::max();
   spill.model.stateTier = std::make_shared<OffloadControl>();
   spill.model.stateTier->ready = true;
@@ -2990,7 +3029,7 @@ void testALoneSpillLaneWaitsForItsOwnCopies() {
         Case{1, false, false, "a lone Spill lane failed while its dense history's copy was written"},
         Case{4, false, true, "a lone Spill lane failed at a wall the Index runway could not refill at"}}) {
     // Extents of 16 pages. Every state goes straight to the SSD.
-    Spilling spill(Spilling::Governed{}, 1024, true, Spilling::Extent{16});
+    Spilling spill(1024, true, {.extentPages = 16, .governed = true});
     spill.model.deniedReservations = std::numeric_limits<uint32_t>::max();
     spill.model.stateTier = std::make_shared<OffloadControl>();
     spill.model.stateTier->ready = true;
@@ -3039,7 +3078,7 @@ void testALaneRefusedBeforeItsFirstCommandWritesItsChain() {
   // Extents of 16 pages. Every state goes straight to the SSD. The model's
   // staging of a prompt's history takes memory the governor admits: that of
   // 60 pages is more than an extent's.
-  Spilling spill(Spilling::Governed{}, 1024, true, Spilling::Extent{16});
+  Spilling spill(1024, true, {.extentPages = 16, .governed = true});
   spill.model.memory = &spill.host.memory;
   spill.model.admission = spill.host.governor.allocationAdmission();
   spill.model.stagingPageBytes = 30;
@@ -4068,8 +4107,10 @@ void testAReleaseLeavesNoLaneWithoutItsFloor() {
 // longer one's 193 rows past its whole commands beside the shorter.
 void testTwoSpillLanesWithoutIndexPagesPrefillTogether() {
   // Flash-Next's pages, and an engine's limit short of one extent: every start spills.
-  Spilling spill{16'384, false, 0, 200'000, Spilling::Extent{256}, {}, {.limitBytes = 50ULL << 20}, false,
-                 FlashNextLanes::kPages};
+  Spilling spill{16'384, false, {.residentTokens = 200'000,
+                                 .extentPages = 256,
+                                 .limits = test::GovernorLimits{.limitBytes = 50ULL << 20},
+                                 .pages = FlashNextLanes::kPages}};
   std::vector<std::vector<uint64_t>> prefills;
   spill.model.commandTimes = [&](const BatchPlan &plan, std::span<const ModelBatchItem>) {
     if (plan.kind == WorkKind::Prefill) {
@@ -4388,7 +4429,7 @@ void testFailedRestoreReturnsTheCommitment() {
 // and the lane's next page comes from the prompt's cached pages: it runs to its end.
 void testALaneTakesCachedPagesInPlace() {
   for (const uint64_t room : {0, 50, 100}) {
-    Spilling spill(Spilling::Governed{}, 1024, true, Spilling::Extent{4}, test::commandShape(KvCache::pageTokens));
+    Spilling spill(1024, true, {.shape = test::commandShape(KvCache::pageTokens), .governed = true});
     spill.limit(spill.held() + 1'100);
     EngineRequest lane = Spilling::prompt(2, 2, 12, 200);
     lane.deadlineMilliseconds = 1e9;
@@ -4435,7 +4476,7 @@ void testWithNoSpillLaneTheRunwayRefillsInTheControlPass() {
 // A disk-only chain restored into Full and Index pages at the wall keeps the free pages its refused
 // attempt took, and the start runs from its cached prefix.
 void testARestoreOfTwoFormsKeepsTheFreePagesItTakes() {
-  Spilling spill(Spilling::Governed{}, 1024, true, Spilling::Extent{16});
+  Spilling spill(1024, true, {.extentPages = 16, .governed = true});
   spill.model.deniedReservations = std::numeric_limits<uint32_t>::max();
   spill.model.stateTier = std::make_shared<OffloadControl>();
   spill.model.stateTier->ready = true;
@@ -4475,7 +4516,7 @@ void testARestoreOfTwoFormsKeepsTheFreePagesItTakes() {
 // A Spill prompt preempted past its first checkpoint resumes from its durable prefix, never from 0,
 // though its copies land a tick late.
 void testPreemptedSpillPrefillResumesFromItsDurablePrefix() {
-  Spilling spill(Spilling::Governed{}, 1024, true, Spilling::Extent{4}, test::commandShape(KvCache::pageTokens));
+  Spilling spill(1024, true, {.shape = test::commandShape(KvCache::pageTokens), .governed = true});
   spill.model.memory = &spill.host.memory;
   spill.model.admission = spill.host.governor.allocationAdmission();
   // Each lane's state takes buffers of its own from the governor.
@@ -4523,7 +4564,7 @@ void testPreemptedSpillPrefillResumesFromItsDurablePrefix() {
 // Placement counts no expert store unit: 17 Full pages in 1,000 bytes of room spill, though a
 // 2,000-byte unit above the store's floor would hold them.
 void testPlacementCountsNoExpertStore() {
-  Spilling governed(Spilling::Governed{}, 1024, false);
+  Spilling governed(1024, false, {.governed = true});
   test::FakeElasticPool experts("experts", governed.host.memory, 2'000, 0, 1, 1, 1);
   static_cast<void>(governed.host.governor.ledger().addPool(experts));
   governed.limit(governed.held() + 1'000);
@@ -4538,7 +4579,7 @@ void testPlacementCountsNoExpertStore() {
 void testPlacementNeverSpillsWhenSpillTakesMore() {
   // Resident KV holds 2 pages; five pages and a token of prompt and a token
   // of output project 6 pages, all of which a Spill lane keeps Full.
-  Spilling spill(1024, false, 2 * 100);
+  Spilling spill(1024, false, {.residentKvBytes = 2 * 100});
   spill.engine.submit(Spilling::prompt(1, 1, 5, 1));
   spill.runUntilIdle();
   const SpillRequestsSnapshot counts = spill.engine.snapshot().spill;
@@ -4555,7 +4596,7 @@ void testPlacementCountsTheHotFloorIdleExtentsWouldHold() {
     bool spills;
   };
   for (const Case &each : {Case{0, 0, true}, Case{1'000, 0, false}, Case{1'000, 1'000, false}}) {
-    Spilling spill(Spilling::Governed{}, 1024, false);
+    Spilling spill(1024, false, {.governed = true});
     spill.model.spilledReadFloorBytes = each.floor;
     spill.model.staleHotBytes = each.stale;
     spill.limit(spill.held() + 1'500);
@@ -4577,7 +4618,7 @@ void testPlacementCountsTheHotFloorIdleExtentsWouldHold() {
 // An admission that changes the ledger places the next candidate again: of two prompts that fit
 // one at a time, the second starts Spill.
 void testAnAdmissionPlacesTheNextCandidateAgain() {
-  Spilling spill(Spilling::Governed{}, 1024, false);
+  Spilling spill(1024, false, {.governed = true});
   spill.limit(spill.held() + 2'500);
   spill.engine.submit(Spilling::prompt(1, 1, 16, 1));
   spill.engine.submit(Spilling::prompt(2, 2, 16, 1));
@@ -4598,7 +4639,7 @@ void testAnAdmissionPlacesTheNextCandidateAgain() {
 // Placement counts the idle state buffers a start frees: 17 Full pages fit 1,500 bytes of room
 // beside 1,000 idle bytes.
 void testPlacementCountsIdleStateBuffers() {
-  Spilling spill(Spilling::Governed{}, 1024, false);
+  Spilling spill(1024, false, {.governed = true});
   spill.host.memory.hold("states", 1'000);
   spill.model.heldStateBytes += 1'000;
   spill.model.reclaimableIdleStateBytes = 1'000;
@@ -4632,8 +4673,11 @@ void testPlacementCountsWholeExtentsAndTheLanesStates() {
   };
   // 15 whole extents beside the states; 15.25 extents of pages without them; 14 and the states.
   for (const Case &each : {Case{3'839, laneStates, true}, Case{3'903, 0, true}, Case{3'583, laneStates, false}}) {
-    Spilling spill{16'384, false, 0, 200'000, Spilling::Extent{256}, {}, {.limitBytes = 4ULL << 30}, true,
-                   FlashNextLanes::kPages};
+    Spilling spill{16'384, false, {.residentTokens = 200'000,
+                                   .extentPages = 256,
+                                   .limits = test::GovernorLimits{.limitBytes = 4ULL << 30},
+                                   .governed = true,
+                                   .pages = FlashNextLanes::kPages}};
     spill.model.laneFootprintBytes = each.states;
     spill.host.memory.hold("limit", (4ULL << 30) - spill.held() - 31 * extent / 2);
     spill.engine.submit(Spilling::prompt(1, 1, each.pages, 1));
@@ -4660,7 +4704,7 @@ void testPlacementCountsWholeExtentsAndTheLanesStates() {
 void testPlacementCountsTheLanesBuffersAStartTakesFromThePool() {
   constexpr uint64_t lane = 128, state = 64, shortRoom = 1'100;
   for (const uint64_t room : {shortRoom, shortRoom + lane}) {
-    Spilling spill(Spilling::Governed{}, 1024, false, Spilling::Extent{4}, test::commandShape(KvCache::pageTokens));
+    Spilling spill(1024, false, {.shape = test::commandShape(KvCache::pageTokens), .governed = true});
     spill.model.laneFootprintBytes = lane;
     spill.model.decodeFinishes = true;
     for (uint32_t each = 2; each < 5; ++each) {
@@ -4695,7 +4739,7 @@ void testPlacementCountsANextTurnsStartAtWhatItAllocates() {
   constexpr uint64_t lane = 128, state = 64;
   for (const uint64_t idle : {uint64_t{0}, lane})
     for (const bool fits : {false, true}) {
-      Spilling spill(Spilling::Governed{}, 1024, false, Spilling::Extent{4}, test::commandShape(KvCache::pageTokens));
+      Spilling spill(1024, false, {.shape = test::commandShape(KvCache::pageTokens), .governed = true});
       spill.model.laneFootprintBytes = lane;
       spill.model.decodeFinishes = true;
       spill.engine.submit(Spilling::prompt(2, 2, 3, 1));
@@ -4728,7 +4772,7 @@ void testPlacementCountsANextTurnsStartAtWhatItAllocates() {
 void testPlacementCountsTheLanesGrowthInTheSameExtents() {
   constexpr uint64_t shortRoom = 4'600;
   for (const uint64_t room : {shortRoom, uint64_t{4'800}}) {
-    Spilling spill(Spilling::Governed{}, 1024, false);
+    Spilling spill(1024, false, {.governed = true});
     spill.model.time(test::passingTarget());
     EngineRequest lane = Spilling::prompt(3, 3, 7, 200);
     lane.deadlineMilliseconds = 1e9;
@@ -4759,7 +4803,7 @@ void testPlacementCountsTheLanesGrowthInTheSameExtents() {
 // no room: a cached follow-up starts Resident, uncached or past the room it spills.
 void testPlacementCountsTheChainItRestoresInMemory() {
   for (const bool cached : {true, false}) {
-    Spilling spill(1024, false, 60 * 100, 0, {4}, {}, {.limitBytes = Spilling::kGovernedLimitBytes}, true);
+    Spilling spill(1024, false, {.residentKvBytes = 60 * 100, .governed = true});
     if (cached) {
       spill.engine.submit(Spilling::prompt(1, 1, 32, 1));
       spill.runUntilIdle();
@@ -4779,7 +4823,7 @@ void testPlacementCountsTheChainItRestoresInMemory() {
     spill.runUntilIdle();
   }
   {
-    Spilling spill(1024, false, 60 * 100, 0, {4}, {}, {.limitBytes = Spilling::kGovernedLimitBytes}, true);
+    Spilling spill(1024, false, {.residentKvBytes = 60 * 100, .governed = true});
     auto states = std::make_shared<OffloadControl>();
     states->ready = true;
     spill.model.offloadTier = states;
