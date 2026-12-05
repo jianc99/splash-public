@@ -32,6 +32,7 @@
 //   paths against each other;
 // - the logit finish's softcap and padding rows.
 #include "ChainRows.hpp"
+#include "LinearNumerics.hpp"
 #include "message_gate_reference.h"
 #include "../../../runtime/metal/CommandGraph.hpp"
 #include "../../../runtime/metal/MetalBackend.hpp"
@@ -68,6 +69,8 @@ using splash::metal::BufferStorage;
 using splash::metal::CommandGraph;
 using splash::metal::MetalBackend;
 using splash::metal::MetalBuffer;
+using splash::test::bf16ToFloat;
+using splash::test::floatToBf16;
 namespace ops = splash::ops;
 
 int failures = 0;
@@ -76,19 +79,7 @@ void check(bool ok, const std::string &what) {
   if (!ok) ++failures;
 }
 
-uint16_t bf16(float v) {
-  uint32_t bits;
-  std::memcpy(&bits, &v, 4);
-  bits += 0x7FFF + ((bits >> 16) & 1);
-  return uint16_t(bits >> 16);
-}
-float f32(uint16_t v) {
-  const uint32_t bits = uint32_t(v) << 16;
-  float out;
-  std::memcpy(&out, &bits, 4);
-  return out;
-}
-double roundBf16(double v) { return f32(bf16(static_cast<float>(v))); }
+double roundBf16(double v) { return bf16ToFloat(floatToBf16(static_cast<float>(v))); }
 
 template <class T> MetalBuffer upload(MetalBackend &backend, const std::vector<T> &values) {
   MetalBuffer buffer = backend.allocateBuffer(std::max<uint64_t>(values.size() * sizeof(T), 16), BufferStorage::Shared,
@@ -113,12 +104,12 @@ std::vector<float> randoms(std::mt19937 &rng, size_t n, float scale) {
 // Values a bf16 holds exactly, as a projection's rows and a GGUF's F32
 // copies of bf16 weights are.
 std::vector<float> bf16Values(std::vector<float> v) {
-  for (float &x : v) x = f32(bf16(x));
+  for (float &x : v) x = roundBf16(x);
   return v;
 }
 std::vector<uint16_t> bf16s(const std::vector<float> &v) {
   std::vector<uint16_t> out(v.size());
-  std::transform(v.begin(), v.end(), out.begin(), bf16);
+  std::transform(v.begin(), v.end(), out.begin(), floatToBf16);
   return out;
 }
 // Within a bf16 step of want plus a small absolute floor: an fp32 result
@@ -228,7 +219,7 @@ ConvRun runPrompt(MetalBackend &backend, const ConvCase &c, std::span<const ops:
   if (sum) {
     for (float v : download<float>(result, size_t{c.rows} * channels)) r.outputs.push_back(v);
   } else {
-    for (uint16_t v : download<uint16_t>(result, size_t{c.rows} * channels)) r.outputs.push_back(f32(v));
+    for (uint16_t v : download<uint16_t>(result, size_t{c.rows} * channels)) r.outputs.push_back(bf16ToFloat(v));
   }
   for (const MetalBuffer &s : out) r.states.push_back(download<uint16_t>(s, size_t{kStateRows} * stride));
   for (const ops::ShortConvCapture &s : states)
@@ -280,7 +271,7 @@ void convPromptTest(MetalBackend &backend, ops::ShortConvShape shape) {
           const bool own = col >= state.column && col < state.column + shape.channels;
           const double want = own ? input(s, int(lanes[s].rows) - int(kStateRows) + int(j), col - state.column)
                                   : c.states[s][size_t{j} * state.stride + col];
-          okState &= f32(got.states[s][size_t{j} * state.stride + col]) == want;
+          okState &= bf16ToFloat(got.states[s][size_t{j} * state.stride + col]) == want;
         }
     check(okState, scope + ": each sequence's state after its rows, its columns alone");
   }
@@ -299,7 +290,7 @@ void convPromptTest(MetalBackend &backend, ops::ShortConvShape shape) {
   const std::array<ops::LaneRows, 1> four{{{0, 4}}}, five{{{0, 5}}};
   const ConvRun a = runPrompt(backend, first, four, ops::ShortConvOutput::Plain);
   second.states = {std::vector<float>(a.states[0].size())};
-  for (size_t i = 0; i < a.states[0].size(); ++i) second.states[0][i] = f32(a.states[0][i]);
+  for (size_t i = 0; i < a.states[0].size(); ++i) second.states[0][i] = bf16ToFloat(a.states[0][i]);
   const ConvRun b = runPrompt(backend, second, five, ops::ShortConvOutput::Plain);
   std::vector<double> split = a.outputs;
   split.insert(split.end(), b.outputs.begin(), b.outputs.end());
@@ -314,7 +305,7 @@ void convPromptTest(MetalBackend &backend, ops::ShortConvShape shape) {
   for (size_t q = 0; q < captures.size(); ++q)
     for (uint32_t j = 0; j < kStateRows; ++j)
       for (uint32_t ch = 0; ch < shape.channels; ++ch)
-        okCaptures &= f32(got.captured[q][size_t{j} * state.stride + state.column + ch]) ==
+        okCaptures &= bf16ToFloat(got.captured[q][size_t{j} * state.stride + state.column + ch]) ==
                       input(captures[q].sequence, int(captures[q].row) - int(kStateRows) + int(j), ch);
   check(okCaptures, scope + ": six states captured inside two sequences by the convolution's dispatches");
 }
@@ -374,9 +365,9 @@ void convTreeTest(MetalBackend &backend, ops::ShortConvShape shape) {
           return t >= 0 ? c.input[size_t(lanes[l].first + t) * shape.channels + ch]
                         : c.states[l][size_t(int(kStateRows) + t) * state.stride + col];
         });
-        ok &= closeBf16(f32(got[size_t{r} * shape.channels + ch]), y);
+        ok &= closeBf16(bf16ToFloat(got[size_t{r} * shape.channels + ch]), y);
         differs |= std::fabs(packed - y) > 1e-2;
-        okTape &= f32(gotTape[size_t{r} * state.stride + col]) == c.input[size_t{r} * shape.channels + ch];
+        okTape &= bf16ToFloat(gotTape[size_t{r} * state.stride + col]) == c.input[size_t{r} * shape.channels + ch];
       }
   check(differs, scope + ": a row's packed predecessors are not its path's");
   check(ok, scope + ": each row taps its path, then its lane's state");
@@ -387,7 +378,7 @@ void convTreeTest(MetalBackend &backend, ops::ShortConvShape shape) {
     for (uint32_t col = 0; col < state.stride; ++col)
       fullTape[size_t{r} * state.stride + col] = col >= state.column && col < state.column + shape.channels
                                                      ? c.input[size_t{r} * shape.channels + col - state.column]
-                                                     : f32(bf16(float(r * 0.25 + col * 1e-3)));
+                                                     : roundBf16(r * 0.25 + col * 1e-3);
   const MetalBuffer fullTapeBuffer = upload(backend, bf16s(fullTape));
   // Lane 0 accepts the path to row 6 (rows 0, 1, 5, 6: 2, 3, 4 and 7
   // rejected) or to row 1; lane 1 its whole chain or its anchor alone.
@@ -415,7 +406,7 @@ void convTreeTest(MetalBackend &backend, ops::ShortConvShape shape) {
             while (tree[row].depth > uint32_t(depth)) row = lanes[l].first + tree[row].parent;
             want = fullTape[size_t{row} * state.stride + col];
           }
-          okCommit &= f32(gotState[size_t{j} * state.stride + col]) == want;
+          okCommit &= bf16ToFloat(gotState[size_t{j} * state.stride + col]) == want;
         }
     }
     check(okCommit, scope + ": the commit of the paths to row " + std::to_string(leaf) + " and " +
@@ -531,7 +522,7 @@ void convPairTest(MetalBackend &backend, ops::ShortConvShape shape, bool oneProj
   for (size_t i = 0; i < pair.size(); ++i) {
     const auto want = download<uint16_t>(alone[i].output, values16), got = download<uint16_t>(pair[i].output, values16);
     same &= want == got;
-    for (size_t v = 0; v < values16; ++v) close &= closeBf16(f32(got[v]), f32(want[v]), 0);
+    for (size_t v = 0; v < values16; ++v) close &= closeBf16(bf16ToFloat(got[v]), bf16ToFloat(want[v]), 0);
   }
   check(exact ? same : close, scope + (exact ? ": each output bit for bit its own dispatch's"
                                              : ": each output within a bf16 step of its own dispatch's"));
@@ -724,8 +715,8 @@ void combineConvolutionTest(MetalBackend &backend, bool exact) {
       for (uint32_t r = k.lanes[l].first; r < k.lanes[l].first + k.lanes[l].rows; ++r)
         for (uint32_t ch = 0; ch < channels; ++ch) {
           const size_t i = size_t{r} * channels + ch, t = size_t{r} * state.stride + state.column + ch;
-          same &= exact ? got[i] == want[i] : closeBf16(f32(got[i]), f32(want[i]));
-          sameTape &= exact ? gotTape[t] == wantTape[t] : closeBf16(f32(gotTape[t]), f32(wantTape[t]));
+          same &= exact ? got[i] == want[i] : closeBf16(bf16ToFloat(got[i]), bf16ToFloat(want[i]));
+          sameTape &= exact ? gotTape[t] == wantTape[t] : closeBf16(bf16ToFloat(gotTape[t]), bf16ToFloat(wantTape[t]));
           // Input `depth` along the row's path, or the lane's state's.
           const auto input = [&](int depth) -> double {
             if (depth < 0) return c.states[l][size_t(int(kStateRows) + depth) * state.stride + state.column + ch];
@@ -740,8 +731,8 @@ void combineConvolutionTest(MetalBackend &backend, bool exact) {
           // bf16(y) on the fp32 residual: one bf16 step of y, then the sum's
           // (as convPromptTest's RoundedSum).
           const double total = c.residual[i] + y;
-          ok &= std::fabs(f32(got[i]) - total) <= std::fabs(y) / 128 + std::fabs(total) / 128 + 1e-3;
-          okTape &= closeBf16(f32(gotTape[t]), sum(r, ch));
+          ok &= std::fabs(bf16ToFloat(got[i]) - total) <= std::fabs(y) / 128 + std::fabs(total) / 128 + 1e-3;
+          okTape &= closeBf16(bf16ToFloat(gotTape[t]), sum(r, ch));
         }
     for (uint32_t r = 0; r < rows; ++r)
       for (uint32_t col = 0; col < state.stride; ++col) {
@@ -849,7 +840,7 @@ void mixTest(MetalBackend &backend, uint32_t stack, uint32_t queries, bool curre
       for (uint32_t d = 0; d < m.hidden; ++d) squares += want[size_t{q} * m.hidden + d] * want[size_t{q} * m.hidden + d];
       const double inverse = 1 / std::sqrt(squares / m.hidden + 1e-6);
       for (uint32_t d = 0; d < m.hidden; ++d)
-        okNormalized &= closeBf16(f32(gotNormalized[(size_t{r} * queries + q) * m.hidden + d]),
+        okNormalized &= closeBf16(bf16ToFloat(gotNormalized[(size_t{r} * queries + q) * m.hidden + d]),
                                   want[size_t{q} * m.hidden + d] * inverse);
     }
   }
@@ -877,7 +868,7 @@ void mixTest(MetalBackend &backend, uint32_t stack, uint32_t queries, bool curre
         squares += want[size_t{q} * m.hidden + d] * want[size_t{q} * m.hidden + d];
       const double inverse = 1 / std::sqrt(squares / m.hidden + 1e-6);
       for (uint32_t d = 0; d < m.hidden; ++d)
-        okNorm &= closeBf16(f32(gotRows[size_t{r} * m.hidden + d]),
+        okNorm &= closeBf16(bf16ToFloat(gotRows[size_t{r} * m.hidden + d]),
                             want[size_t{q} * m.hidden + d] * inverse * m.norms[q][d]);
     }
   }
@@ -942,14 +933,14 @@ void normEpilogueTest(MetalBackend &backend) {
           for (uint32_t r = 0; r < rows; ++r) {
             double squares = 0;
             for (uint32_t c = 0; c < width; ++c) {
-              const double x = f32(rowValues[size_t{r} * width + c]);
+              const double x = bf16ToFloat(rowValues[size_t{r} * width + c]);
               squares += x * x;
             }
             const double inverse = 1 / std::sqrt(squares / width + 1e-6);
             for (uint32_t c = 0; c < width; ++c) {
               const size_t i = size_t{r} * width + c;
-              ok &= closeBf16(f32(got[i]), f32(rowValues[i]) * inverse * weights[c]);
-              okKernel &= closeBf16(f32(got[i]), f32(kernel[i]));
+              ok &= closeBf16(bf16ToFloat(got[i]), bf16ToFloat(rowValues[i]) * inverse * weights[c]);
+              okKernel &= closeBf16(bf16ToFloat(got[i]), bf16ToFloat(kernel[i]));
             }
           }
           const std::string scope = "RMS norm epilogue of " + std::to_string(rows) + " rows of " +
@@ -1200,7 +1191,7 @@ void convolvedMixTest(MetalBackend &backend, bool exact) {
         same &= gotCurrent[i] == wantCurrent[i] ||
                 (!exact && (closeF32(gotCurrent[i], wantCurrent[i]) || closeBf16(gotCurrent[i], wantCurrent[i])));
         same &= gotNormalized[i] == wantNormalized[i] ||
-                (!exact && closeBf16(f32(gotNormalized[i]), f32(wantNormalized[i])));
+                (!exact && closeBf16(bf16ToFloat(gotNormalized[i]), bf16ToFloat(wantNormalized[i])));
         if (!normed) same &= gotOutput[i] == wantOutput[i] || (!exact && closeBf16(gotOutput[i], wantOutput[i]));
       }
       for (uint32_t r = 0; r < rows; ++r) {
@@ -1456,7 +1447,7 @@ void gateTest(MetalBackend &backend, uint32_t rows, uint32_t gates, bool sharedX
       for (uint32_t r = 0; r < rows; ++r) {
         const auto want = c.reference(g, r);
         for (uint32_t d = 0; d < hidden; ++d)
-          ok &= closeBf16(f32(got[bfloat16][g][size_t{r} * hidden + d]), want[d], 2e-3);
+          ok &= closeBf16(bf16ToFloat(got[bfloat16][g][size_t{r} * hidden + d]), want[d], 2e-3);
       }
     }
   }
@@ -1563,17 +1554,19 @@ void gatePathsTest(MetalBackend &backend) {
       for (uint32_t r = 0; r < rows; ++r) {
         double squares = 0;
         for (uint32_t d = 0; d < hidden; ++d) {
-          const double value = f32(a[size_t{r} * hidden + d]);
+          const double value = bf16ToFloat(a[size_t{r} * hidden + d]);
           squares += value * value;
         }
         const double size = std::sqrt(squares / hidden);
         for (size_t i = size_t{r} * hidden; i < size_t{r + 1} * hidden; ++i) {
           if (a[i] == b[i]) continue;
           ++differ;
-          const double larger = std::max({std::fabs(double(f32(a[i]))), std::fabs(double(f32(b[i]))), size});
+          const double larger =
+              std::max({std::fabs(double(bf16ToFloat(a[i]))), std::fabs(double(bf16ToFloat(b[i]))), size});
           int exponent = 0;
           std::frexp(larger, &exponent);
-          steps = std::max(steps, std::fabs(double(f32(a[i])) - f32(b[i])) / std::ldexp(1.0, exponent - 8));
+          steps = std::max(steps,
+                           std::fabs(double(bf16ToFloat(a[i])) - bf16ToFloat(b[i])) / std::ldexp(1.0, exponent - 8));
         }
       }
     }
