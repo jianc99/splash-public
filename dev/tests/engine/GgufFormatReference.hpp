@@ -230,11 +230,6 @@ std::vector<uint8_t> makeNative(Fmt f, uint32_t N, uint32_t K, std::mt19937 &rng
 // MLX affine (metal/abi/QuantFormat.h): the loader's native block {bf16 s, bf16 z, codes}, code l of a block at
 // bits [l b, l b + b) of its codes; value = fma(code, s, z), as the kernels compute it in fp32.
 inline bool affine(Fmt f) { return quant_affine_format(f); }
-inline float bf2f(uint16_t u) { const uint32_t v = uint32_t(u) << 16; float f; memcpy(&f, &v, 4); return f; }
-inline uint16_t f2bf(float f) {   // nearest, ties to even
-  uint32_t v; memcpy(&v, &f, 4);
-  return uint16_t((v + 0x7FFF + ((v >> 16) & 1)) >> 16);
-}
 inline uint32_t affineCode(const uint8_t *codes, uint32_t bits, uint32_t l) {
   const uint32_t at = l * bits, shift = at % 8;
   uint32_t word = codes[at / 8];
@@ -296,7 +291,9 @@ std::vector<uint8_t> makeAffineNative(Fmt f, uint32_t N, uint32_t K, std::mt1993
   for (size_t b = 0; b < v.size() / fi.block_bytes; ++b) {
     uint8_t *blk = v.data() + b * fi.block_bytes;
     const float s = scale();
-    const uint16_t sb = f2bf(s), zb = f2bf(-bf2f(sb) * float((1u << bits) - 1) * center(rng));
+    const uint16_t sb = splash::test::floatToBf16(s);
+    const uint16_t zb =
+        splash::test::floatToBf16(-splash::test::bf16ToFloat(sb) * float((1u << bits) - 1) * center(rng));
     memcpy(blk, &sb, 2); memcpy(blk + 2, &zb, 2);
   }
   return v;
@@ -371,7 +368,7 @@ inline void groupPack(Fmt f, const uint8_t *row, uint32_t g, float vals[32], uin
     uint16_t sb, zb; memcpy(&sb, blk, 2); memcpy(&zb, blk + 2, 2);
     for (uint32_t e = 0; e < 32; ++e) {
       const uint32_t code = affineCode(blk + 4, bits, 32 * j + e);
-      vals[e] = std::fma(float(code), bf2f(sb), bf2f(zb));
+      vals[e] = std::fma(float(code), splash::test::bf16ToFloat(sb), splash::test::bf16ToFloat(zb));
       lo[quant_slot(e)] = uint8_t(code & ((1u << low) - 1));
       hi[quant_slot(e)] = uint8_t(code >> low);
     }

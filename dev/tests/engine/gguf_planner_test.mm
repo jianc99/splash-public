@@ -761,7 +761,7 @@ std::vector<float> float16Values(const test_gguf::Bytes &bits, uint32_t type) {
   std::vector<float> values(bits.size() / 2);
   for (size_t i = 0; i < values.size(); ++i) {
     const uint16_t h = uint16_t(bits[2 * i] | bits[2 * i + 1] << 8);
-    values[i] = type == model::ggml::kF16 ? gguf_reference::h2f(h) : gguf_reference::bf2f(h);
+    values[i] = type == model::ggml::kF16 ? gguf_reference::h2f(h) : splash::test::bf16ToFloat(h);
   }
   return values;
 }

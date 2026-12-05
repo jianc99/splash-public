@@ -916,7 +916,7 @@ void testSyntheticBlockModel(MetalBackend &backend, const std::filesystem::path 
         std::vector<float> values(bits.size());
         for (size_t i = 0; i < bits.size(); ++i) {
             bits[i] = float16 ? gguf_reference::f2h(weight(rng)) : splash::test::floatToBf16(weight(rng));
-            values[i] = float16 ? gguf_reference::h2f(bits[i]) : gguf_reference::bf2f(bits[i]);
+            values[i] = float16 ? gguf_reference::h2f(bits[i]) : splash::test::bf16ToFloat(bits[i]);
         }
         unquantized("language_model.lm_head", float16 ? "F16" : "BF16", bits);
         for (const Float16Weights weights : {Float16Weights::Q8_0, Float16Weights::Published}) {
