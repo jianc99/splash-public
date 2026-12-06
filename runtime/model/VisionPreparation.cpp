@@ -1,6 +1,5 @@
 #include "model/VisionPreparation.hpp"
 #include "model/Bfloat16.hpp"
-#include "model/GgufFile.hpp"
 #include "model/GgufImageLayout.hpp"
 #include "model/WeightImages.hpp"
 #include "model/WeightLayout.hpp"
@@ -15,8 +14,9 @@
 namespace splash::model::vision {
 namespace {
 
-// A Q8_0 block: an F16 scale and 32 int8 quants.
-constexpr uint64_t kQ8Values = 32, kQ8BlockBytes = 34;
+// Q8_0's blocks (block_q8_0: an F16 scale, then 32 int8 quants) and its
+// planes' layout.
+constexpr const QuantFormat &kQ8_0 = kQuantFormats[GGUF_FMT_Q80];
 
 // The source bytes of `columns` values of a BF16, F16 or F32 tensor.
 uint64_t sourceBytes(const SourceTensor &tensor, uint64_t columns) {
@@ -47,7 +47,7 @@ bool convert(const SourceTensor &tensor, const uint8_t *source, uint16_t *destin
 }
 
 // A Q8_0 matrix's planes (metal/abi/QuantFormat.h): its codes and scales.
-GgufPlaneBytes q8Planes(const Section &s) { return ggufPlaneBytes(kQuantFormats[GGUF_FMT_Q80], s.rows, s.columns); }
+GgufPlaneBytes q8Planes(const Section &s) { return ggufPlaneBytes(kQ8_0, s.rows, s.columns); }
 
 // Source bytes and patch values of one task.
 struct Staging {
@@ -62,8 +62,8 @@ struct Staging {
 // Q8_0 tensor's.
 void addQ8Tasks(uint8_t *image, const Section &s, std::vector<std::function<void(Staging &)>> &tasks) {
   const auto parts = static_cast<uint32_t>(s.inputs.size());
-  const uint32_t partRows = s.rows / parts, groups = s.columns / kQ8Values;
-  const uint64_t rowBytes = groups * kQ8BlockBytes;
+  const uint32_t partRows = s.rows / parts, groups = s.columns / kQ8_0.block_elements;
+  const uint64_t rowBytes = uint64_t{groups} * kQ8_0.block_bytes;
   const auto [plane0, meta] = q8PlaneOffsets(s);
   const auto batchRows = static_cast<uint32_t>(std::clamp<uint64_t>(kLoadStepBytes / rowBytes, 1, partRows));
   for (uint32_t part = 0; part < parts; ++part)
@@ -76,10 +76,10 @@ void addQ8Tasks(uint8_t *image, const Section &s, std::vector<std::function<void
         for (uint32_t r = 0; r < count; ++r) {
           const uint32_t n = part * partRows + row + r;
           for (uint32_t g = 0; g < groups; ++g) {
-            const uint8_t *block = staging.source.data() + r * rowBytes + g * kQ8BlockBytes;
+            const uint8_t *block = staging.source.data() + r * rowBytes + uint64_t{g} * kQ8_0.block_bytes;
             const uint64_t record = quant_tile_index(n, g, groups);
-            uint8_t *codes = image + plane0 + record * kQ8Values;
-            for (uint32_t e = 0; e < kQ8Values; ++e) codes[quant_slot(e)] = block[2 + e];
+            uint8_t *codes = image + plane0 + record * kQ8_0.block_elements;
+            for (uint32_t e = 0; e < kQ8_0.block_elements; ++e) codes[quant_slot(e)] = block[2 + e];
             std::memcpy(image + meta + record * 2, block, 2);
           }
         }
@@ -170,7 +170,7 @@ void placeSections(Plan &plan) {
 // stacked tensors whole 64-row plane tiles.
 bool q8Shape(const Section &s, size_t parts) {
   return s.projection && parts && s.storedColumns == s.columns && s.rows / parts % QUANT_TILE_ROWS == 0 &&
-         s.columns % ggufColumnUnit(kQuantFormats[GGUF_FMT_Q80]) == 0;
+         s.columns % ggufColumnUnit(kQ8_0) == 0;
 }
 
 void placeQ8Matrices(Plan &plan) {
@@ -207,7 +207,9 @@ void writeVision(std::span<uint8_t> destination, const Plan &plan) {
     }
     const GgufPlaneBytes planes = q8Planes(s);
     const auto [plane0, meta] = q8PlaneOffsets(s);
-    const GgufTensorDescriptor descriptor{ggml::kQ8_0, s.rows, s.columns, 32, 0, 2, 1, planes.plane0, 0, planes.meta};
+    const GgufTensorDescriptor descriptor{kQ8_0.ggml_type, s.rows, s.columns,
+                                          kQ8_0.plane0_bytes, kQ8_0.plane1_bytes, kQ8_0.meta_bytes, kQ8_0.meta_groups,
+                                          planes.plane0, planes.plane1, planes.meta};
     const auto bytes = descriptor.encode();
     std::memcpy(destination.data() + s.offset, bytes.data(), bytes.size());
     extents.insert(extents.end(), {{s.offset, bytes.size()}, {plane0, planes.plane0}, {meta, planes.meta}});
