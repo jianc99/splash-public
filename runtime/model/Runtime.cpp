@@ -2661,8 +2661,7 @@ struct Runtime::Impl {
           item.tokenCount - captureRows(outputs.captures[lane]);
       states.updateLengths(entry.stateLane, lengths);
       entry.promptComplete = nextLength == entry.promptTokens;
-      ModelStepResult result{entry.id, item.tokenCount, {}, false,
-                             DecodeStage::Regular, 0, 0};
+      ModelStepResult result{.requestId = entry.id, .consumedPromptTokens = item.tokenCount};
       if (entry.promptComplete && !entry.replayingGeneration) {
         entry.pendingToken.reset();
         if (!entry.scoreTokens.empty()) {
@@ -3598,13 +3597,10 @@ struct Runtime::Impl {
       const uint32_t accepted =
           std::min(laneResult.accepted, laneResult.retained - 1);
       const uint32_t verified = std::min(laneResult.rows.rows, laneResult.maximumRetained) - 1;
-      results.push_back({entry.id,
-                         0,
-                         std::move(output),
-                         false,
-                         DecodeStage::Regular,
-                         verified - std::min(verified, laneResult.endDrafts),
-                         accepted - std::min(accepted, laneResult.endDrafts)});
+      results.push_back({.requestId = entry.id,
+                         .outputTokens = std::move(output),
+                         .draftedTokens = verified - std::min(verified, laneResult.endDrafts),
+                         .acceptedDraftTokens = accepted - std::min(accepted, laneResult.endDrafts)});
       ModelStepResult &result = results.back();
       if (entry.generatedTokens < entry.maxNewTokens)
         emitTerminalAnchor(entry, result);

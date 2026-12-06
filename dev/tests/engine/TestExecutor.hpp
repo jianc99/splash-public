@@ -364,10 +364,10 @@ public:
       state.awaitingMask = state.awaitingMask || awaitsMask;
       if (last && !awaitsMask)
         state.anchorLimit = outputLimits.at(item.requestId);
-      ModelStepResult step{item.requestId, item.tokenCount, {}, false,
-                           awaitsMask ? DecodeStage::ApplyInitialMask
-                                      : DecodeStage::Regular,
-                           0, 0};
+      ModelStepResult step{.requestId = item.requestId,
+                           .consumedPromptTokens = item.tokenCount,
+                           .nextDecodeStage = awaitsMask ? DecodeStage::ApplyInitialMask
+                                                         : DecodeStage::Regular};
       if (last && !state.scoreTokens.empty()) {
         step.finished = true;
         if (invalidScores.contains(item.requestId))
@@ -409,8 +409,7 @@ public:
       if (plan.decodeStage == DecodeStage::ApplyInitialMask) {
         // Selects the first token under its mask and drafts nothing.
         state.anchorLimit = limit;
-        result.push_back({item.requestId, 0, {}, false, DecodeStage::Regular,
-                          0, 0});
+        result.push_back({.requestId = item.requestId});
       } else {
         // The fake's step at the last budgeted token stands for the
         // runtime's emission of that anchor as it selects it, under the
@@ -425,8 +424,7 @@ public:
             item.requestId == poisonRequest && poisonToken
                 ? std::vector<uint32_t>{*poisonToken}
                 : std::vector<uint32_t>(emitted, 42);
-        ModelStepResult step{item.requestId, 0, tokens, decodeFinishes,
-                             DecodeStage::Regular, 0, 0};
+        ModelStepResult step{.requestId = item.requestId, .outputTokens = tokens, .finished = decodeFinishes};
         step.outputTokensWithoutKv = decodeTokensWithoutKv;
         // A cycle seals the state it captures once the tokens it stores, all
         // it emits but a terminal anchor, reach its boundary.
