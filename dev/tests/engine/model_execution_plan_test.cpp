@@ -114,13 +114,13 @@ model::LoadedModel loadedModel(const decltype(Weights::layout) &family = {},
         layer.mixer = std::move(gdn);
       }
       if constexpr (std::is_same_v<Weights, model::Qwen3_8Weights>) {
-        layer.gateProjection = projection(layout.intermediateSize, layout.hiddenSize);
-        layer.upProjection = layer.gateProjection;
-        layer.downProjection = projection(layout.hiddenSize, layout.intermediateSize);
+        layer.ffn.gate = projection(layout.intermediateSize, layout.hiddenSize);
+        layer.ffn.up = layer.ffn.gate;
+        layer.ffn.down = projection(layout.hiddenSize, layout.intermediateSize);
       }
       if constexpr (std::is_same_v<Weights, model::FlintWeights>) {
         if (i < layout.leadingDenseLayers) {
-          layer.ffn = model::FlintDenseFfnWeights{
+          layer.ffn = model::DenseFfnWeights{
               .gate = projection(layout.intermediateSize, layout.hiddenSize),
               .up = projection(layout.intermediateSize, layout.hiddenSize),
               .down = projection(layout.hiddenSize, layout.intermediateSize)};
@@ -164,13 +164,13 @@ model::LoadedModel loadedModel(const decltype(Weights::layout) &family = {},
 void checkGateUpLayers() {
   auto dense = loadedModel<model::Qwen3_8Weights>();
   auto &target = std::get<model::Qwen3_8Weights>(dense.target);
-  const ops::Projection up = target.layers.front().upProjection;
-  target.layers.front().upProjection = ops::Projection(
+  const ops::Projection up = target.layers.front().ffn.up;
+  target.layers.front().ffn.up = ops::Projection(
       up.outputSize, up.inputSize + 256,
       ops::BlockWeights{{ops::QuantizedSegment::planes(GGUF_FMT_Q4K, up.outputSize, up.inputSize + 256, {}, {}, {})}});
   rejects([&] { static_cast<void>(model::qwenTargetGeometry(target, dense.draft.layout.targetLayerIds())); },
           "fused gate/up projections must have matching shapes", "mismatched fused gate/up shapes reached execution");
-  target.layers.front().upProjection = up;
+  target.layers.front().ffn.up = up;
   // The last layer's gate in F16 and its up in Q8_0.
   const auto planes = [&](uint32_t format) {
     return ops::Projection(
@@ -178,8 +178,8 @@ void checkGateUpLayers() {
         ops::BlockWeights{{ops::QuantizedSegment::planes(format, up.outputSize, up.inputSize, {}, {}, {})}});
   };
   auto &mixed = target.layers.back();
-  mixed.gateProjection = planes(GGUF_FMT_F16);
-  mixed.upProjection = planes(GGUF_FMT_Q80);
+  mixed.ffn.gate = planes(GGUF_FMT_F16);
+  mixed.ffn.up = planes(GGUF_FMT_Q80);
   for (uint32_t family : {9U, 10U, 11U}) {
     DeviceCapabilities device;
     device.appleGpuFamily = family;
@@ -214,8 +214,8 @@ void checkGateUpLayers() {
         // Apple10 and Apple11, at rows the storage of the target's projections
         // over a step's rows holds (ops::Linear::storageRows).
         if (rows > ops::kMaximumDecodeTileRows) continue;
-        const auto pair = plans.decodeLinear().plan(mixed.upProjection, rows,
-                                                    ops::LinearEpilogue::GateUp, &mixed.gateProjection);
+        const auto pair = plans.decodeLinear().plan(mixed.ffn.up, rows,
+                                                    ops::LinearEpilogue::GateUp, &mixed.ffn.gate);
         const auto paired = pair.scratchSize();
         uint32_t storage = 0;
         for (const auto &shape : geometry.target.decodeProjections)
@@ -765,7 +765,7 @@ void checkDenseHalves() {
 // sizes; an empty one would drop its workspace from the bound silently.
 void checkUnsizedProjection() {
   auto broken = loadedModel<model::Qwen3_8Weights>();
-  std::get<model::Qwen3_8Weights>(broken.target).layers.back().downProjection = ops::Projection();
+  std::get<model::Qwen3_8Weights>(broken.target).layers.back().ffn.down = ops::Projection();
   rejects([&] {
     static_cast<void>(model::RuntimeGeometry::from(broken, kv::Format::Int8, ops::GdnStateFormat::Float32));
   }, "invalid model runtime geometry", "a target projection without sizes reached arena sizing");

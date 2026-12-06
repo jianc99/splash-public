@@ -36,9 +36,9 @@ void rotateInputs(metal::MetalBackend &backend, Qwen3_8Weights &weights, const G
       rotate(mixer.outputProjection);
     }, layer.mixer);
     if (auto *gdn = std::get_if<QwenGdnWeights>(&layer.mixer)) gdn->outputHeadOrder = ops::GdnHeadOrder::Grouped;
-    rotate(layer.gateProjection);
-    rotate(layer.upProjection);
-    rotate(layer.downProjection);
+    rotate(layer.ffn.gate);
+    rotate(layer.ffn.up);
+    rotate(layer.ffn.down);
   }
   rotate(weights.logitsProjection);
   weights.tokenEmbedding.rotation.signs = signsOf(weights.tokenEmbedding.inputSize);
@@ -48,20 +48,12 @@ void rotateInputs(metal::MetalBackend &backend, Qwen3_8Weights &weights, const G
 
 } // namespace
 
-const ops::BlockMoeWeights *qwenMoeBlock(const Qwen3_8LayerWeights &) noexcept { return nullptr; }
-std::optional<ops::SwiGluProjections> denseFfn(const Qwen3_8LayerWeights &layer) noexcept {
-  return ops::SwiGluProjections{&layer.gateProjection, &layer.upProjection, &layer.downProjection};
-}
-
 Qwen3_8Weights loadQwen3_8Weights(metal::MetalBackend &backend, Qwen3_8Layout layout,
                                   const QwenTargetFiles &files) {
   const auto readFfn = [&](WeightFile &file, Qwen3_8LayerWeights &layer, const BlockTargetFormat &format, uint32_t) {
-    layer.gateProjection =
-        format.projection(file, layout.intermediateSize, layout.hiddenSize, "mlp-gate");
-    layer.upProjection =
-        format.projection(file, layout.intermediateSize, layout.hiddenSize, "mlp-up");
-    layer.downProjection =
-        format.projection(file, layout.hiddenSize, layout.intermediateSize, "mlp-down");
+    layer.ffn = {format.projection(file, layout.intermediateSize, layout.hiddenSize, "mlp-gate"),
+                 format.projection(file, layout.intermediateSize, layout.hiddenSize, "mlp-up"),
+                 format.projection(file, layout.hiddenSize, layout.intermediateSize, "mlp-down")};
   };
   Qwen3_8Weights weights = loadQwenTarget<Qwen3_8Weights>(
       backend, layout, files, [&](auto &loader, const BlockTargetFormat &format, const MoeExperts &) {

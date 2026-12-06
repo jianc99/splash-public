@@ -853,9 +853,9 @@ void testSyntheticBlockModel(MetalBackend &backend, const std::filesystem::path 
                     std::vector<uint32_t>{format("q_proj"), format("k_proj"), format("v_proj")} &&
                 segmentFormats(attention.outputProjection) == std::vector<uint32_t>{format("o_proj")},
             "a block attention did not keep its modules' formats");
-    require(segmentFormats(weights.layers[1].gateProjection) == std::vector<uint32_t>{format("gate_proj")} &&
-                segmentFormats(weights.layers[1].upProjection) == std::vector<uint32_t>{format("up_proj")} &&
-                segmentFormats(weights.layers[1].downProjection) == std::vector<uint32_t>{format("down_proj")} &&
+    require(segmentFormats(weights.layers[1].ffn.gate) == std::vector<uint32_t>{format("gate_proj")} &&
+                segmentFormats(weights.layers[1].ffn.up) == std::vector<uint32_t>{format("up_proj")} &&
+                segmentFormats(weights.layers[1].ffn.down) == std::vector<uint32_t>{format("down_proj")} &&
                 segmentFormats(weights.logitsProjection) == std::vector<uint32_t>{format("lm_head")} &&
                 weights.tokenEmbedding.rows().formatId == format("embed_tokens"),
             "a block FFN, head or token table did not keep its module's format");
@@ -992,9 +992,9 @@ void testSyntheticFloatModel(MetalBackend &backend, const std::filesystem::path 
                 segmentFormats(attention.inputProjection) ==
                     std::vector<uint32_t>{GGUF_FMT_NVFP4, GGUF_FMT_NVFP4, GGUF_FMT_NVFP4} &&
                 segmentFormats(attention.outputProjection) == fp8 &&
-                segmentFormats(weights.layers[1].gateProjection) == nvfp4 &&
-                segmentFormats(weights.layers[1].upProjection) == nvfp4 &&
-                segmentFormats(weights.layers[1].downProjection) == nvfp4 &&
+                segmentFormats(weights.layers[1].ffn.gate) == nvfp4 &&
+                segmentFormats(weights.layers[1].ffn.up) == nvfp4 &&
+                segmentFormats(weights.layers[1].ffn.down) == nvfp4 &&
                 segmentFormats(weights.logitsProjection) == fp8 &&
                 weights.tokenEmbedding.rows().formatId == GGUF_FMT_BF16,
             "a " + name + " target did not keep its modules' formats and its bf16 token table");
