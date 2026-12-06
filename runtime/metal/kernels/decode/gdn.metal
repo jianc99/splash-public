@@ -480,12 +480,11 @@ inline void gdn_decode_transform(threadgroup GdnDecodeShared<HeadDim, Rows> &sha
 // Gated RMSNorm of one row's recurrent output for this value head, one
 // simdgroup per row with dimensions 32g + lane: the lane assignment and the
 // channel-order sum of the four simd_sum partials reproduce the prefill gate,
-// gdn_gate_phase, whose four simdgroups add their partials in that order.
-// Reassociation is off and the operations are written in the order the
-// compiler emits for gdn_gate_phase, so the rows are bitwise the same: with
-// fast-math reassociation this shape rounded about one output in 10^5
-// differently. Leaves the gated row in shared.rows for the out-projection
-// table.
+// gdn_gate_phase, whose four simdgroups add their partials in that order,
+// and each output is gdn_gated_value's, as there, so the rows are bitwise
+// the same. Reassociation is off: with fast-math reassociation this shape
+// rounded about one output in 10^5 differently. Leaves the gated row in
+// shared.rows for the out-projection table.
 template <uint KeyHeads, uint ValueHeads, uint HeadDim, uint ConvDim,
           uint PackedWidth, uint Rows, class W>
 inline void gdn_decode_gate(threadgroup GdnDecodeShared<HeadDim, Rows> &shared,
@@ -515,11 +514,7 @@ inline void gdn_decode_gate(threadgroup GdnDecodeShared<HeadDim, Rows> &shared,
   const float inverse = rsqrt(total / HeadDim + kRmsEpsilon);
   for (uint g = 0; g < Groups; ++g) {
     const uint dim = 32 * g + lane;
-    const bfloat normalized = bfloat((value[g] * inverse) * float(weight[g]));
-    const float z = float(gate[g]);
-    // Qwen3.5 gates by silu(z), the Qwen4 architecture by sigmoid(z).
-    const bfloat gated = bfloat((float(normalized) * (sigmoid_gate ? 1.0f : z)) /
-                                (1.0f + fast::exp2(-1.44269504089f * z)));
+    const bfloat gated = gdn_gated_value(value[g], inverse, float(weight[g]), float(gate[g]), sigmoid_gate);
     hidden[hidden_base + dim] = gated;
     shared.rows[token * HeadDim + dim] = gated;
   }

@@ -105,6 +105,18 @@ inline uint gdn_output_head(uint head, bool tiled) {
   return tiled ? (head % HeadsPerKey) * KeyHeads + head / HeadsPerKey : head;
 }
 
+// One output of a gated RMSNorm: `value` times its row's inverse RMS and
+// its norm weight, rounded to bf16, then gated by its gate input z: by
+// silu(z) for Qwen3.5, by sigmoid(z) for the Qwen4 architecture, as the
+// rounded value times z (or 1) over 1 + e^-z, in that order (reassociate
+// off). The prefill and decode gates (gdn_gate_phase, gdn_decode_gate) both
+// write it, so that their rows agree bit for bit.
+inline bfloat gdn_gated_value(float value, float inverse, float weight, float z, bool sigmoid_gate) {
+#pragma clang fp reassociate(off)
+  const bfloat normalized = bfloat((value * inverse) * weight);
+  return bfloat((float(normalized) * (sigmoid_gate ? 1.0f : z)) / (1.0f + fast::exp2(-1.44269504089f * z)));
+}
+
 // Gated RMSNorm of the recurrent row of one task (token, value head), one
 // thread per dimension, stored at the head's output position. Prefill
 // dispatches one task per threadgroup; decode runs gdn_decode_gate, which
@@ -129,11 +141,7 @@ gdn_gate_phase(device const bfloat *recurrent, device const bfloat *packed,
   float value = float(recurrent[base + thread_index]);
   const float inverse = rms_inverse_of_sums<Simdgroups>(
       value * value, HeadDim, scratch, thread_index, lane, simd_group);
-  bfloat normalized =
-      bfloat(value * inverse * float(norm_weight[thread_index]));
-  float gate = float(packed[token * PackedWidth + ZOffset + head * HeadDim +
-                            thread_index]);
-  // Qwen3.5 gates by silu(z), the Qwen4 architecture by sigmoid(z).
-  float gated = sigmoid_gate ? splash_sigmoid(gate) : splash_silu(gate);
-  hidden[hidden_base + thread_index] = bfloat(float(normalized) * gated);
+  hidden[hidden_base + thread_index] = gdn_gated_value(
+      value, inverse, float(norm_weight[thread_index]),
+      float(packed[token * PackedWidth + ZOffset + head * HeadDim + thread_index]), sigmoid_gate);
 }
