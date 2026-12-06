@@ -15,8 +15,8 @@
 
 Within `server/`, `server.py` owns HTTP and startup: one route table that
 names each endpoint's handler and error shape, admission, body reading, and
-the collection of each generation and the guard of its stream. Each API has
-one module in `dialects/` that holds its whole contract: its routes'
+the wait for each generation's events and the guard of its stream. Each API
+has one module in `dialects/` that holds its whole contract: its routes'
 handlers, how its requests convert to Chat, its complete and streamed
 answers, its error shape and its state (`openai.py` for Chat and text
 completions, `anthropic.py` for Messages, `responses.py` for Responses and
@@ -29,7 +29,8 @@ error shape of OpenAI's APIs, which also answers on paths of no API;
 `backend.py` owns native request lifecycles. `output.py` parses
 generated text as it arrives, one parser serving streamed and complete
 responses alike, in the family's chat format (`chat_format.py`), and
-`constraints.py` compiles token constraints. Messages and
+collects each generation into its answer; `constraints.py` compiles token
+constraints. Messages and
 Responses build streamed and complete responses from the same block sequence.
 Streamed and complete answers differ where a streamed call cannot be taken
 back ([Tool calls](api.md#tool-calls)): a call cut by the token limit or a

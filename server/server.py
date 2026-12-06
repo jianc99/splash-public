@@ -4,6 +4,7 @@ module in dialects/."""
 
 import argparse
 import errno
+import functools
 import json
 import math
 import os
@@ -27,11 +28,10 @@ from urllib.parse import unquote
 from install import assembly
 from install.models import ModelError
 
-from . import dialects, json_codec, serve_options, serve_record, unix_socket
+from . import dialects, json_codec, output, serve_options, serve_record, unix_socket
 from . import runtime as engine_runtime
 from .backend import (
     NativeBackend,
-    NativeResult,
     ThinkingEndError,
     thinking_end_tokens,
 )
@@ -66,13 +66,6 @@ from .images import MAX_ASPECT, MAX_IMAGE_BYTES
 from .latency import RequestLatency
 from .metrics import prometheus_metrics
 from .origins import ANY_ORIGIN
-from .output import (
-    ReasoningSplitter,
-    StreamingToolCallProjector,
-    rejected_calls_line,
-    unmark,
-    validate_response_content,
-)
 from .protocol import MAX_IMAGE_SPANS
 from .thinking import ThinkingCodec, ThinkingKeyError, load_thinking_key
 
@@ -188,44 +181,6 @@ class Route:
     # too, a fresh request id: TypeSafe's SDK reads one on the routes it
     # calls.
     request_id_header: str | None = None
-
-
-@dataclass(slots=True)
-class Collected:
-    """A generation as FrontendHandler.collect gathered it."""
-
-    reasoning: str
-    content: str
-    tool_calls: list
-    result: NativeResult
-    # The output ended inside its reasoning.
-    reasoning_open: bool
-    # The token limit or a stop sequence ended the output inside a call.
-    cut_in_call: bool
-    # The id of that call where it had started streaming, which then ends
-    # incomplete with the arguments it sent; None where the call was held,
-    # and is not returned (a call that did not close is not one).
-    cut_call: str | None = None
-
-    @property
-    def cut(self):
-        """Whether the output's end cut its last block short: the token limit
-        cuts any block, but a held call has none, so a call cut before it
-        streamed leaves the block before it whole; a stop sequence, which
-        text may end at where the client asks, cuts only a streamed call."""
-        if self.cut_call is not None:
-            return True
-        return self.result.reason == "length" and not self.cut_in_call
-
-    @property
-    def called(self):
-        """Whether the output's tool calls count as made: the token limit did
-        not end the output, and it cut none."""
-        return (
-            bool(self.tool_calls)
-            and not self.cut_in_call
-            and self.result.reason != "length"
-        )
 
 
 class FrontendHandler(BaseHTTPRequestHandler):
@@ -799,115 +754,19 @@ class FrontendHandler(BaseHTTPRequestHandler):
             # A connection keepalive dropped fails its read with ETIMEDOUT.
             return True
 
-    def _finalize_content(self, content, job, result, projector, cut_in_call):
-        """The content and calls of the output, and the events the stream
-        still owes. The token limit cuts the output wherever it ends, and a
-        stop sequence the call it ends inside; text before a stop sequence is
-        the text the client asked for. An answer without calls is validated
-        against the response format only when the model ended it. `content`
-        is read only without a projector, which otherwise holds it."""
-        ended = result.reason != "length" and result.stop_sequence is None
-        if projector is None:
-            if ended:
-                validate_response_content(content, job.response_validator)
-            return content, [], []
-        content, tool_calls, events = projector.finish(
-            result.reason == "length" or cut_in_call
+    def collect(self, job, *, on_idle=None, **options):
+        """Gather a generation until it is done (output.collect), waiting for
+        each of its events as next_event waits, with on_idle called while the
+        stream is idle; then report the calls not returned and the schema
+        keywords the output was generated without."""
+        collected = output.collect(
+            job, functools.partial(self.next_event, job, on_idle), **options
         )
-        content, tool_calls = unmark(content), unmark(tool_calls)
-        if ended and not tool_calls:
-            validate_response_content(content, job.response_validator)
-        return content, tool_calls, events
-
-    def collect(
-        self,
-        job,
-        *,
-        on_start=None,
-        on_text=None,
-        on_tool_delta=None,
-        on_idle=None,
-        on_progress=None,
-        streaming=False,
-    ):
-        """Gather a generation until it is done. The callbacks receive the
-        start, each piece of output, the idle waits and prompt progress:
-        streams send them, and complete Messages and Responses gather the
-        output into blocks."""
-        splitter = ReasoningSplitter(job.thinking, job.may_call_tools, job.chat_format)
-        # A chat answer is parsed as it arrives whether it streams or not:
-        # its calls where tools may be called, and in any answer, a close of
-        # the reasoning the model writes after its reasoning ended is
-        # dropped. A text completion, without a chat template, is its text as
-        # written.
-        projector = (
-            StreamingToolCallProjector(
-                job.tool_policy,
-                job.public_id,
-                job.response_validator is not None,
-                job.chat_format.call_syntax,
-                job.chat_format.think_close,
-                streaming=streaming,
-            )
-            if job.tool_policy is not None or job.reasoning is not None
-            else None
-        )
-        reasoning, content, result = [], [], None
-
-        # The text the splitter and the projector read keeps the marks of the
-        # tags the model spelled (CallbackStreamer), and nothing they return
-        # does (unmark).
-        def publish(events):
-            if on_text is None:
-                return
-            for kind, value in events:
-                if kind == "tool":
-                    on_tool_delta(unmark(value))
-                elif text := unmark(value):
-                    on_text(kind, text)
-
-        def append(field, text):
-            if field == "content" and projector is not None:
-                publish(projector.put(text))
-            elif text := unmark(text):
-                (reasoning if field == "reasoning_content" else content).append(text)
-                publish([(field, text)])
-
-        while result is None:
-            kind, value = self.next_event(job, on_idle)
-            if kind == "start" and on_start is not None:
-                on_start()
-            elif kind == "text":
-                for field, text in splitter.put(value):
-                    append(field, text)
-            elif kind == "progress" and on_progress is not None:
-                on_progress(value)
-            elif kind == "done":
-                result = value
-        for field, text in splitter.finish():
-            append(field, text)
-        cut_in_call = (
-            projector is not None
-            and projector.in_call
-            and (result.reason == "length" or result.stop_sequence is not None)
-        )
-        content_text, tool_calls, events = self._finalize_content(
-            "".join(content), job, result, projector, cut_in_call
-        )
-        publish(events)
-        if projector is not None and projector.rejections:
-            self._report_rejected_calls(job, projector.rejections)
+        if collected.rejections:
+            self._report_rejected_calls(job, collected.rejections)
         if unenforced := getattr(job.response_validator, "unenforced", None):
             self._report_unenforced(job, unenforced)
-        return Collected(
-            "".join(reasoning),
-            content_text,
-            tool_calls,
-            result,
-            splitter.reasoning,
-            cut_in_call,
-            None if projector is None else projector.cut_call,
-        )
+        return collected
 
     @staticmethod
     def _report(job, subject, said):
@@ -921,7 +780,7 @@ class FrontendHandler(BaseHTTPRequestHandler):
         """Count the calls the output wrote that were not returned as calls,
         and say so in one line (_report)."""
         self.app.rejected_calls.add(reasons)
-        self._report(job, "Tool calls", rejected_calls_line(reasons))
+        self._report(job, "Tool calls", output.rejected_calls_line(reasons))
 
     def _report_unenforced(self, job, unenforced):
         """Count the schema keywords a best-effort answer was generated
