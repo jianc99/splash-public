@@ -3496,40 +3496,33 @@ struct Runtime::Impl {
     for (uint32_t lane = 0; lane < items.size(); ++lane)
       commits = commits && lanes[lane].failure.empty() && unreadable[lane].empty();
     const auto learning = AwakeClock::now();
-    for (uint32_t lane = 0; lane < items.size() && commits && verifyBudget && !forcedStep; ++lane) {
-      const DecodeLaneResult &laneResult = lanes[lane];
-      Request &entry = *laneResult.request;
-      if (entry.lookupChain.empty() || entry.constraint == ConstraintMode::TokenMask)
-        continue;
-      const uint32_t size =
-          std::min(*contents<uint32_t>(decodeArena->get(lane, DecodeTensor::DraftTreeSizes), "draft tree size"),
-                   ExecutionLimits::targetVerifyRows);
-      const std::span<const uint32_t> treeTokens(
-          contents<uint32_t>(decodeArena->get(lane, DecodeTensor::DraftTreeTokens), "draft tree tokens"), size);
-      const std::span<const ops::TreeRow> tree(
-          contents<ops::TreeRow>(decodeArena->get(lane, DecodeTensor::DraftTrees), "draft trees"), size);
-      const std::span<const uint32_t> candidates(
-          contents<uint32_t>(decodeArena->get(lane, DecodeTensor::Candidates), "draft candidates"),
-          uint64_t{kDraftProposalTokens} * SPLASH_DRAFT_CANDIDATES);
-      const LookupOutcome outcome =
-          lookupOutcome(entry.lookupChain, treeTokens, tree, std::min(laneResult.rows.rows, size),
-                        {retainedTokens(laneResult), laneResult.retained}, candidates);
-      if (!outcome.verified.empty())
-        lookupAcceptance.observe(samplingEnabled(entry), entry.lookupLength, outcome.verified, outcome.accepted);
-    }
     if (verifyBudget && commits && !forcedStep) {
       std::array<VerifyBudget::Lane, kLaneCount> observed{};
       for (uint32_t lane = 0; lane < items.size(); ++lane) {
         const DecodeLaneResult &laneResult = lanes[lane];
-        const uint32_t size = std::min(
-            *contents<uint32_t>(decodeArena->get(lane, DecodeTensor::DraftTreeSizes), "draft tree size"),
-            ExecutionLimits::targetVerifyRows);
+        const Request &entry = *laneResult.request;
+        const uint32_t size =
+            std::min(*contents<uint32_t>(decodeArena->get(lane, DecodeTensor::DraftTreeSizes), "draft tree size"),
+                     ExecutionLimits::targetVerifyRows);
+        const std::span<const uint32_t> treeTokens(
+            contents<uint32_t>(decodeArena->get(lane, DecodeTensor::DraftTreeTokens), "draft tree tokens"), size);
+        const std::span<const ops::TreeRow> tree(
+            contents<ops::TreeRow>(decodeArena->get(lane, DecodeTensor::DraftTrees), "draft trees"), size);
+        if (!entry.lookupChain.empty() && entry.constraint != ConstraintMode::TokenMask) {
+          const std::span<const uint32_t> candidates(
+              contents<uint32_t>(decodeArena->get(lane, DecodeTensor::Candidates), "draft candidates"),
+              uint64_t{kDraftProposalTokens} * SPLASH_DRAFT_CANDIDATES);
+          const LookupOutcome outcome =
+              lookupOutcome(entry.lookupChain, treeTokens, tree, std::min(laneResult.rows.rows, size),
+                            {retainedTokens(laneResult), laneResult.retained}, candidates);
+          if (!outcome.verified.empty())
+            lookupAcceptance.observe(samplingEnabled(entry), entry.lookupLength, outcome.verified, outcome.accepted);
+        }
         // The lane's retained tokens are its target's selections along its
         // path, which label each row of its tree under one of them.
-        observed[lane].samples = samplingEnabled(*laneResult.request);
+        observed[lane].samples = samplingEnabled(entry);
         observed[lane].labels = VerifyBudget::treeLabels(
-            {contents<uint32_t>(decodeArena->get(lane, DecodeTensor::DraftTreeTokens), "draft tree tokens"), size},
-            {contents<ops::TreeRow>(decodeArena->get(lane, DecodeTensor::DraftTrees), "draft trees"), size},
+            treeTokens, tree,
             {contents<float>(decodeArena->get(lane, DecodeTensor::DraftTreeScores), "draft tree scores"), 2 * size},
             {contents<float>(decodeArena->get(lane, DecodeTensor::DraftTreeCaps), "draft tree caps"), size},
             {retainedTokens(laneResult), std::min(laneResult.retained, laneResult.ownSelections)});
@@ -3543,12 +3536,13 @@ struct Runtime::Impl {
     for (uint32_t lane = 0; lane < items.size(); ++lane) {
       DecodeLaneResult &laneResult = lanes[lane];
       Request &entry = *laneResult.request;
+      // The lane's masks served this cycle alone, whatever it commits.
+      entry.maskWords.clear();
+      entry.verifyMaskRows = 0;
       if (!unreadable[lane].empty()) {
         // The cycle attended blocks whose K/V could not be read: its state
         // and tokens are not committed, and the engine ends the request,
         // which may run again.
-        entry.maskWords.clear();
-        entry.verifyMaskRows = 0;
         results.push_back({.requestId = entry.id, .unreadableKvBlocks = std::move(unreadable[lane])});
         continue;
       }
@@ -3556,8 +3550,6 @@ struct Runtime::Impl {
         // The cycle's state and tokens are not committed; the engine ends
         // the request.
         entry.resultInvalid = true;
-        entry.maskWords.clear();
-        entry.verifyMaskRows = 0;
         results.push_back({.requestId = entry.id,
                            .failure = std::move(laneResult.failure)});
         continue;
@@ -3583,8 +3575,6 @@ struct Runtime::Impl {
       // The mask row after the path of its deepest retained row.
       keepGrammarChain(entry, static_cast<uint32_t>(std::bit_width(laneResult.retainedRows)),
                        targetTokens[laneResult.retained - 1]);
-      entry.maskWords.clear();
-      entry.verifyMaskRows = 0;
       keepChances(entry, lane, laneResult.forcedChain);
       // The end replaced the first proposals, which acceptance keeps as far
       // as the lane retains them; the draft proposed the others, and the
