@@ -1,14 +1,11 @@
 #include "InklingVision.hpp"
 
-#include "Checked.hpp"
 #include "metal/abi/Vision.h"
 #include "ops/BufferExtent.hpp"
 #include "ops/DenseAttention.hpp"
 
 #include <algorithm>
-#include <array>
 #include <cmath>
-#include <limits>
 #include <stdexcept>
 #include <string>
 
@@ -28,34 +25,6 @@ constexpr VisionLayout kTower = kInklingVisionLayout;
 static_assert(kTower.headDimension == 64 && kTower.heads * kTower.headDimension == kTower.hiddenSize &&
                   kTower.mergedHiddenSize == kTower.hiddenSize * kTower.spatialMerge * kTower.spatialMerge,
               "Inkling vision kernels' assumptions");
-
-// Scratch tensor byte sizes for one encoder sized to maximumPatches, whose
-// images have a token more, their class token's. The projections read whole
-// row tiles, and a Q8_0 one writes them into the residual rows where they
-// hold them (DenseLinear::add), attention reads whole key tiles, and the merger reads the patch
-// rows as (patches / 4, 4096), which the normalized rows (its input) and the
-// q/k/v rows (its hidden rows) hold.
-std::array<uint64_t, 11> scratchLayout(const VisionLayout &layout, uint32_t maximumPatches) {
-  const uint32_t tokens = maximumPatches + 1;
-  const uint64_t rows = DenseLinear::paddedRows(tokens);
-  const uint64_t padded = DenseAttention::paddedKeys(tokens);
-  const uint64_t mergedRows = DenseLinear::paddedRows(maximumPatches / 4);
-  const uint64_t hidden = layout.hiddenSize;
-  const uint64_t headRows = uint64_t{layout.heads} * padded;
-  return {
-      rows * layout.paddedPatchDimension * kBf16Bytes,                                // Patches
-      uint64_t{tokens} * layout.headDimension * kFloatBytes,                          // RopeCos
-      uint64_t{tokens} * layout.headDimension * kFloatBytes,                          // RopeSin
-      rows * hidden * kFloatBytes,                                                    // Hidden
-      std::max(rows * hidden, mergedRows * layout.mergedHiddenSize) * kBf16Bytes,     // Normalized
-      std::max(rows * 3 * hidden, mergedRows * layout.mergedHiddenSize) * kBf16Bytes, // Qkv
-      rows * layout.intermediateSize * kBf16Bytes,                                    // Intermediate
-      headRows * layout.headDimension * kBf16Bytes,                                   // Queries
-      headRows * layout.headDimension * kBf16Bytes,                                   // Keys
-      headRows * layout.headDimension * kBf16Bytes,                                   // Values
-      rows * hidden * kBf16Bytes,                                                     // Context
-  };
-}
 
 void requireLayout(const VisionLayout &layout) {
   if (layout != visionLayout(VisionTower::Inkling, layout.outputHiddenSize) || !layout.outputHiddenSize)
@@ -95,42 +64,53 @@ void requireWeights(const VisionWeights &model) {
                               "vision merger down projection");
 }
 
+// The tower's scratch sizes once its layout and then its weights pass; the
+// layout comes first, as the weights are checked against it.
+ImageEncoder::ScratchSizes checkedSizes(const VisionWeights &model, uint32_t maximumPatches) {
+  const ImageEncoder::ScratchSizes sizes = InklingVision::scratchSizes(model.layout, maximumPatches);
+  requireWeights(model);
+  return sizes;
+}
+
 } // namespace
 
-uint64_t InklingVision::scratchBytes(const VisionLayout &layout, uint32_t maximumPatches) {
+// Scratch tensor byte sizes for one encoder sized to maximumPatches, whose
+// images have a token more, their class token's. The projections read whole
+// row tiles, and a Q8_0 one writes them into the residual rows where they
+// hold them (DenseLinear::add), attention reads whole key tiles, and the merger reads the patch
+// rows as (patches / 4, 4096), which the normalized rows (its input) and the
+// q/k/v rows (its hidden rows) hold.
+ImageEncoder::ScratchSizes InklingVision::scratchSizes(const VisionLayout &layout, uint32_t maximumPatches) {
   requireLayout(layout);
-  if (!maximumPatches || maximumPatches % 4)
-    throw std::invalid_argument("vision scratch must cover a positive multiple of four patches");
-  uint64_t total = 0;
-  for (uint64_t bytes : scratchLayout(layout, maximumPatches)) {
-    const uint64_t aligned = alignUp(bytes);
-    if (aligned > std::numeric_limits<uint64_t>::max() - total)
-      throw std::overflow_error("vision scratch byte count overflows");
-    total += aligned;
-  }
-  return total;
+  const uint32_t tokens = maximumPatches + 1;
+  const uint64_t rows = DenseLinear::paddedRows(tokens);
+  const uint64_t padded = DenseAttention::paddedKeys(tokens);
+  const uint64_t mergedRows = DenseLinear::paddedRows(maximumPatches / 4);
+  const uint64_t hidden = layout.hiddenSize;
+  const uint64_t headRows = uint64_t{layout.heads} * padded;
+  return {
+      rows * layout.paddedPatchDimension * kBf16Bytes,                                // Patches
+      uint64_t{tokens} * layout.headDimension * kFloatBytes,                          // RopeCos
+      uint64_t{tokens} * layout.headDimension * kFloatBytes,                          // RopeSin
+      rows * hidden * kFloatBytes,                                                    // Hidden
+      std::max(rows * hidden, mergedRows * layout.mergedHiddenSize) * kBf16Bytes,     // Normalized
+      std::max(rows * 3 * hidden, mergedRows * layout.mergedHiddenSize) * kBf16Bytes, // Qkv
+      rows * layout.intermediateSize * kBf16Bytes,                                    // Intermediate
+      headRows * layout.headDimension * kBf16Bytes,                                   // Queries
+      headRows * layout.headDimension * kBf16Bytes,                                   // Keys
+      headRows * layout.headDimension * kBf16Bytes,                                   // Values
+      rows * hidden * kBf16Bytes,                                                     // Context
+  };
 }
 
 InklingVision::InklingVision(metal::MetalBackend &backend, const VisionWeights &model, uint32_t maximumPatches)
-    : model_(model), maximumPatches_(maximumPatches), dense_(backend.capabilities()) {
-  const uint64_t total = scratchBytes(model.layout, maximumPatches);
-  requireWeights(model);
-  // New backend buffers are zero-filled, so padding rows read by whole tiles
-  // start finite.
-  arena_ = backend.allocateBuffer(total, metal::BufferStorage::Shared, "vision-scratch");
-  uint64_t cursor = 0;
-  const auto layout = scratchLayout(model.layout, maximumPatches);
-  for (uint32_t index = 0; index < layout.size(); ++index) {
-    scratch_[index] = backend.view(arena_, cursor, layout[index]);
-    cursor += alignUp(layout[index]);
-  }
-  if (cursor != total) throw std::logic_error("vision scratch arena mismatch");
-}
+    : ImageEncoder(backend, maximumPatches, checkedSizes(model, maximumPatches)), model_(model),
+      dense_(backend.capabilities()) {}
 
 void InklingVision::encode(CommandGraph &graph, ImageGrid grid, const MetalBuffer &pixels,
                            const MetalBuffer &embeddings) const {
   const VisionLayout &layout = model_.layout;
-  if (!grid.valid() || grid.patches() > maximumPatches_)
+  if (!grid.valid() || grid.patches() > maximumPatches())
     throw std::invalid_argument("image grid exceeds the vision encoder");
   requireBytes(pixels, grid.pixelBytes(layout.patchSize), "image pixel");
   requireBytes(embeddings, uint64_t{grid.mergedTokens()} * layout.outputHiddenSize * kBf16Bytes, "image embedding");
