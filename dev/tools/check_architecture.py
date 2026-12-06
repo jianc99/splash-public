@@ -451,8 +451,12 @@ NOTE_ALLOWANCE: dict[str, int] = {
 # 35,218 adds 12, with the 1.7.5 review's cleanup (2026-12-05), for the file
 # of its own the cache's history moves to unchanged (CacheHistory.cpp:
 # Cache::deepestTakenBack to supersededNow, and checkKept): its includes, its
-# namespace and the comment that heads it.
-ENGINE_LINE_BUDGET = 35_218
+# namespace and the comment that heads it. 35,228 adds 10, with the same
+# cleanup (2026-12-05), for the file of its own the cache's spilling moves
+# to unchanged (CacheSpill.cpp: Cache::spillingWrites to spillSnapshot): its
+# includes and its namespace, and the <algorithm> Cache.hpp includes for
+# completedExtents, which moves into Cache's class for both files to call.
+ENGINE_LINE_BUDGET = 35_228
 C_LIKE_SUFFIXES = SOURCE_SUFFIXES | {".swift"}
 HASH_COMMENT_SUFFIXES = {"", ".sh", ".bash", ".fish", ".mk", ".yml", ".yaml", ".toml"}
 C_LIKE_COMMENT = re.compile(

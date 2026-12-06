@@ -30,6 +30,7 @@ CACHE_SOURCES := \
 	runtime/engine/StateCache.cpp \
 	runtime/engine/Cache.cpp \
 	runtime/engine/CacheHistory.cpp \
+	runtime/engine/CacheSpill.cpp \
 	runtime/engine/WriteBehind.cpp
 BACKEND_CONTROL_SOURCES := \
 	runtime/engine/Scheduler.cpp \
