@@ -27,7 +27,7 @@ FlintWeights loadFlintWeights(metal::MetalBackend &backend, FlintLayout layout, 
           if (layout.isMoeLayer(index)) {
             layer.ffn = readMoeBlock(file, layout, experts, layout.moeBlock(index));
           } else {
-            layer.ffn = FlintDenseFfnWeights{
+            layer.ffn = DenseFfnWeights{
                 format.projection(file, layout.intermediateSize, layout.hiddenSize, "mlp-gate"),
                 format.projection(file, layout.intermediateSize, layout.hiddenSize, "mlp-up"),
                 format.projection(file, layout.hiddenSize, layout.intermediateSize, "mlp-down")};
@@ -38,15 +38,6 @@ FlintWeights loadFlintWeights(metal::MetalBackend &backend, FlintLayout layout, 
         readQwenTargetHead(result, layout, loader, format);
         return result;
       });
-}
-
-const ops::BlockMoeWeights *qwenMoeBlock(const FlintLayerWeights &layer) noexcept {
-  return std::get_if<ops::BlockMoeWeights>(&layer.ffn);
-}
-
-std::optional<ops::SwiGluProjections> denseFfn(const FlintLayerWeights &layer) noexcept {
-  if (const auto *dense = std::get_if<FlintDenseFfnWeights>(&layer.ffn)) return dense->projections();
-  return std::nullopt;
 }
 
 } // namespace splash::model
