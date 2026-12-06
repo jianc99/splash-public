@@ -203,9 +203,14 @@ static_assert(sizeof(SelectorBatchParams) == 28 + 4 * SPLASH_MAXIMUM_BATCH_WIDTH
 // The most tokens a host chain proposes: a verify block's rows after its
 // anchor.
 #define SPLASH_TREE_CHAIN_TOKENS (SPLASH_TARGET_VERIFY_ROWS - 1u)
-// A host chain token's estimates, by its agreement with the draft at its
-// depth (model::LookupAgreement): the draft's most likely candidate there,
-// another of its candidates, none of them, or past the draft's positions.
+// A host chain token's agreement with the draft at its depth, which indexes
+// its estimates (model::LookupAgreement takes these values): the draft's
+// most likely candidate there, another of its candidates, none of them, or
+// past the draft's positions.
+#define SPLASH_AGREEMENT_TOP 0u
+#define SPLASH_AGREEMENT_CANDIDATE 1u
+#define SPLASH_AGREEMENT_ABSENT 2u
+#define SPLASH_AGREEMENT_UNKNOWN 3u
 #define SPLASH_TREE_AGREEMENTS 4u
 // The most children a tree's draft row takes: a greedy lane's most likely
 // candidates, a sampled lane's draws (DraftTreeParams). On Qwen3.8-27B's

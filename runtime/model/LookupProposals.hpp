@@ -5,6 +5,7 @@
 // what follows now, which a decode cycle can verify beside the draft's.
 // LookupIndex finds that earlier occurrence; LookupAcceptance estimates how
 // likely the target accepts each token copied from it.
+#include "metal/abi/Sampling.h"
 #include "ops/LaneRows.hpp"
 
 #include <array>
@@ -101,16 +102,18 @@ private:
 };
 
 // How a lookup token compares with the draft's candidates at its depth (the
-// selector's most likely tokens at that proposal position).
+// selector's most likely tokens at that proposal position). Its values are
+// the codes that index a host chain token's estimates in the draft
+// selector's tree (metal/abi/Sampling.h).
 enum class LookupAgreement : uint8_t {
   // The draft's most likely token there.
-  Top,
+  Top = SPLASH_AGREEMENT_TOP,
   // Another of its candidates.
-  Candidate,
+  Candidate = SPLASH_AGREEMENT_CANDIDATE,
   // None of them.
-  Absent,
+  Absent = SPLASH_AGREEMENT_ABSENT,
   // Not known: the draft proposes no token at that depth, or has not run.
-  Unknown,
+  Unknown = SPLASH_AGREEMENT_UNKNOWN,
 };
 
 // The probability that the target accepts a lookup token given that it
@@ -130,7 +133,7 @@ public:
   // 8-15 and 16 or more.
   static constexpr uint32_t kLengthBuckets = 6;
   static constexpr uint32_t kDepthBuckets = 6;
-  static constexpr uint32_t kAgreements = 4;
+  static constexpr uint32_t kAgreements = SPLASH_TREE_AGREEMENTS;
   using Table = std::array<std::array<std::array<float, kAgreements>, kDepthBuckets>, kLengthBuckets>;
 
   // [length][depth][agreement], fitted on 161,360 labels: each token of a
