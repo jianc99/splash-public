@@ -295,6 +295,7 @@ ENGINE_CPP_SOURCES := \
 	runtime/engine/Cache.cpp \
 	runtime/engine/CacheHistory.cpp \
 	runtime/engine/CacheSpill.cpp \
+	runtime/engine/CacheTier.cpp \
 	runtime/engine/WriteBehind.cpp \
 	runtime/engine/Engine.cpp \
 	runtime/engine/EngineMemory.cpp \
