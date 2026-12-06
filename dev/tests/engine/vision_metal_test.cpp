@@ -1,9 +1,11 @@
 // The vision encoder's checks of what it reads, each buffer at its extent and
 // refused one element short: every weight of the tower when the encoder is
 // built, and an image's pixels and embedding rows when it encodes; the
-// tower's blocks, refused one fewer or one more than its layout names; and
-// the pipelines a start prepares, which an image of any size encodes with.
-// The test only encodes; every tensor is a view of one unwritten buffer.
+// tower's blocks, refused one fewer or one more than its layout names; the
+// encoder's patches, refused unless a positive multiple of four once the
+// weights pass; and the pipelines a start prepares, which an image of any
+// size encodes with. The test only encodes; every tensor is a view of one
+// unwritten buffer.
 #include "TestBuffers.hpp"
 #include "TestChecks.hpp"
 #include "metal/CommandGraph.hpp"
@@ -114,6 +116,15 @@ void run(metal::MetalBackend &backend) {
                   "vision tower holds " + std::to_string(depth) + " blocks, needs " + std::to_string(layout.depth),
                   "a tower of " + std::to_string(depth) + " blocks was accepted");
   }
+  // The weights are checked before the patches: a tower short a block is
+  // refused for it whatever patches its encoder would hold.
+  test::rejects([&] { const ops::Vision vision(backend, model, 6); }, "a positive multiple of four patches",
+                "an encoder of 6 patches was accepted");
+  VisionWeights shallow = model;
+  shallow.blocks.pop_back();
+  test::rejects([&] { const ops::Vision vision(backend, shallow, 6); },
+                "vision tower holds " + std::to_string(layout.depth - 1) + " blocks",
+                "an encoder of 6 patches for a tower short a block was accepted");
 
   requireExtent(backend, pixels, kGrid.pixelBytes(layout.patchSize), 1, "image pixel",
                 [&](metal::CommandGraph &graph, const metal::MetalBuffer &view) {

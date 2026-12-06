@@ -267,7 +267,8 @@ void checkPatchRows(MetalBackend &backend, uint32_t rows) {
 
 // The encoder's reads: every weight at its extent and one element short,
 // the class token's two rows, a tower of one block too few or too many, and
-// an image's pixels (20-pixel patches) and embedding rows.
+// an image's pixels (20-pixel patches) and embedding rows; and its patches,
+// refused unless a positive multiple of four once the weights pass.
 void checkEncoderExtents(MetalBackend &backend) {
   using ops::DenseWeights;
   using ops::LayerNormWeights;
@@ -355,8 +356,15 @@ void checkEncoderExtents(MetalBackend &backend) {
                   "vision tower holds " + std::to_string(depth) + " blocks, needs " + std::to_string(kLayout.depth),
                   "a tower of " + std::to_string(depth) + " blocks was accepted");
   }
-  test::rejects([&] { static_cast<void>(ops::InklingVision::scratchBytes(ops::VisionLayout{.outputHiddenSize = 2304}, 4)); },
+  test::rejects([&] { static_cast<void>(ops::InklingVision::scratchSizes(ops::VisionLayout{.outputHiddenSize = 2304}, 4)); },
                 "Inkling vision kernels are specialized", "a Qwen layout was accepted");
+  test::rejects([&] { const ops::InklingVision vision(backend, model, 6); }, "a positive multiple of four patches",
+                "an encoder of 6 patches was accepted");
+  VisionWeights shallow = model;
+  shallow.blocks.pop_back();
+  test::rejects([&] { const ops::InklingVision vision(backend, shallow, 6); },
+                "vision tower holds " + std::to_string(kLayout.depth - 1) + " blocks",
+                "an encoder of 6 patches for a tower short a block was accepted");
   test::requireExtent(backend, pixels, kGrid.pixelBytes(kPatch), 1, "image pixel",
                       [&](CommandGraph &graph, const MetalBuffer &view) { encode(graph, model, view, embeddings); });
   test::requireExtent(backend, embeddings, embeddings.sizeBytes(), kBf16Bytes, "image embedding",

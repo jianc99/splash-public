@@ -5,6 +5,7 @@
 #include "ops/DenseLinear.hpp"
 #include "ops/Normalization.hpp"
 
+#include <array>
 #include <cstdint>
 #include <memory>
 #include <vector>
@@ -146,55 +147,8 @@ struct ImageGrid final {
 // model has behind this interface.
 class ImageEncoder {
 public:
-  virtual ~ImageEncoder() = default;
-
-  // The scratch footprint of the layout's tower's encoder before
-  // construction, so the caller can reserve it.
-  [[nodiscard]] static uint64_t scratchBytes(const VisionLayout &layout, uint32_t maximumPatches);
-  // The encoder of the tower the weights' layout names; throws unless they
-  // hold every weight of it.
-  [[nodiscard]] static std::shared_ptr<ImageEncoder> make(metal::MetalBackend &backend, const VisionWeights &model,
-                                                          uint32_t maximumPatches);
-  // Creates the pipelines an image of any size encodes with, encoding none,
-  // on an encoder of the fewest patches (MetalBackend::preparePipelines);
-  // none for a tower its kernels do not take.
-  static void preparePipelines(metal::MetalBackend &backend, const VisionWeights &model);
-
-  // Its scratch arena as Metal allocates it (MetalBuffer::allocatedBytes).
-  [[nodiscard]] virtual uint64_t arenaBytes() const noexcept = 0;
-  // The most patches an image it encodes may have.
-  [[nodiscard]] virtual uint32_t maximumPatches() const noexcept = 0;
-  virtual void encode(metal::CommandGraph &graph, ImageGrid grid, const metal::MetalBuffer &pixels,
-                      const metal::MetalBuffer &embeddings) const = 0;
-};
-
-// Qwen3.5's tower, from resized pixels. Its projections, LayerNorms and
-// attention are the shared dense operators (ops/DenseLinear.hpp,
-// ops/Normalization.hpp, ops/DenseAttention.hpp).
-class Vision final : public ImageEncoder {
-public:
-  // Scratch footprint before construction, so the caller can reserve it.
-  [[nodiscard]] static uint64_t
-  scratchBytes(const VisionLayout &layout, uint32_t maximumPatches);
-
-  // Throws unless `model` holds every weight of the tower its layout names.
-  Vision(metal::MetalBackend &backend, const VisionWeights &model,
-         uint32_t maximumPatches);
-  Vision(const Vision &) = delete;
-  Vision &operator=(const Vision &) = delete;
-
-  [[nodiscard]] uint64_t arenaBytes() const noexcept override {
-    return arena_.allocatedBytes();
-  }
-  [[nodiscard]] uint32_t maximumPatches() const noexcept override {
-    return maximumPatches_;
-  }
-
-  void encode(metal::CommandGraph &graph, ImageGrid grid,
-              const metal::MetalBuffer &pixels,
-              const metal::MetalBuffer &embeddings) const override;
-
-private:
+  // The arena's tensors, in its order; each tower sizes them for its layout
+  // (scratchSizes).
   enum class Scratch : uint32_t {
     Patches,
     RopeCos,
@@ -209,15 +163,69 @@ private:
     Context,
     Count,
   };
+  // Each tensor's bytes, by Scratch.
+  using ScratchSizes = std::array<uint64_t, static_cast<size_t>(Scratch::Count)>;
+
+  virtual ~ImageEncoder() = default;
+  ImageEncoder(const ImageEncoder &) = delete;
+  ImageEncoder &operator=(const ImageEncoder &) = delete;
+
+  // The scratch footprint of the layout's tower's encoder before
+  // construction, so the caller can reserve it.
+  [[nodiscard]] static uint64_t scratchBytes(const VisionLayout &layout, uint32_t maximumPatches);
+  // The encoder of the tower the weights' layout names; throws unless they
+  // hold every weight of it.
+  [[nodiscard]] static std::shared_ptr<ImageEncoder> make(metal::MetalBackend &backend, const VisionWeights &model,
+                                                          uint32_t maximumPatches);
+  // Creates the pipelines an image of any size encodes with, encoding none,
+  // on an encoder of the fewest patches (MetalBackend::preparePipelines);
+  // none for a tower its kernels do not take.
+  static void preparePipelines(metal::MetalBackend &backend, const VisionWeights &model);
+
+  // Its scratch arena as Metal allocates it (MetalBuffer::allocatedBytes).
+  [[nodiscard]] uint64_t arenaBytes() const noexcept { return arena_.allocatedBytes(); }
+  // The most patches an image it encodes may have.
+  [[nodiscard]] uint32_t maximumPatches() const noexcept { return maximumPatches_; }
+  virtual void encode(metal::CommandGraph &graph, ImageGrid grid, const metal::MetalBuffer &pixels,
+                      const metal::MetalBuffer &embeddings) const = 0;
+
+protected:
+  // Allocates the arena of a tower's tensors, each on whole pages of it;
+  // throws unless maximumPatches is a positive multiple of four.
+  ImageEncoder(metal::MetalBackend &backend, uint32_t maximumPatches, const ScratchSizes &sizes);
 
   [[nodiscard]] const metal::MetalBuffer &scratch(Scratch tensor) const noexcept {
     return scratch_[static_cast<uint32_t>(tensor)];
   }
-  const VisionWeights &model_;
+
+private:
   uint32_t maximumPatches_ = 0;
-  DenseLinear dense_;
   metal::MetalBuffer arena_;
   metal::MetalBuffer scratch_[static_cast<uint32_t>(Scratch::Count)];
+};
+
+// Qwen3.5's tower, from resized pixels. Its projections, LayerNorms and
+// attention are the shared dense operators (ops/DenseLinear.hpp,
+// ops/Normalization.hpp, ops/DenseAttention.hpp).
+class Vision final : public ImageEncoder {
+public:
+  // Its scratch tensors' bytes before construction, which
+  // ImageEncoder::scratchBytes sums; throws unless the layout is this
+  // tower's.
+  [[nodiscard]] static ScratchSizes
+  scratchSizes(const VisionLayout &layout, uint32_t maximumPatches);
+
+  // Throws unless `model` holds every weight of the tower its layout names.
+  Vision(metal::MetalBackend &backend, const VisionWeights &model,
+         uint32_t maximumPatches);
+
+  void encode(metal::CommandGraph &graph, ImageGrid grid,
+              const metal::MetalBuffer &pixels,
+              const metal::MetalBuffer &embeddings) const override;
+
+private:
+  const VisionWeights &model_;
+  DenseLinear dense_;
 };
 
 } // namespace splash::ops
