@@ -51,3 +51,19 @@ inline void draft_context_store(device const bfloat *context, device uchar *wind
     groups[ulong(at.slot) * at.groups + at.group] = half2(scale, minimum);
   }
 }
+
+// Loads one row and group of the context rows from the slot of its position.
+inline void draft_context_load(device const uchar *window, device bfloat *context,
+                               constant DraftContextWindowParams &params,
+                               DraftContextGroup at, uint lane) {
+  device const half2 *groups = reinterpret_cast<device const half2 *>(
+      window + draft_context_codes_bytes(params.width));
+  const half2 group = groups[ulong(at.slot) * at.groups + at.group];
+  const uchar byte = window[ulong(at.slot) * (params.width / 2) +
+                            at.group * (SPLASH_DRAFT_CONTEXT_GROUP / 2) + lane];
+  const float scale = float(group.x), minimum = float(group.y);
+  device bfloat *values = context + ulong(at.row) * params.width +
+                          at.group * SPLASH_DRAFT_CONTEXT_GROUP + 2 * lane;
+  values[0] = bfloat(fma(float(byte & 15), scale, minimum));
+  values[1] = bfloat(fma(float(byte >> 4), scale, minimum));
+}
