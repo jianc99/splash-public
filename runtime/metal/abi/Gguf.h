@@ -251,3 +251,8 @@ inline constexpr uint64_t gguf_rotation_int8_bytes(uint32_t width, uint64_t rows
 inline constexpr uint32_t gguf_decode_int8_position(uint32_t t) {
   return 16u * (((t & 15u) >> 2) >> 1) + 4u * (t & 3u) + ((t >> 4) | ((((t & 15u) >> 2) & 1u) << 1));
 }
+// The function constant that gives a pipeline its row groups (ops::int8RowGroups), set on every dispatch:
+// gguf_rotate_int8's, the only constant of its source, and the int8 fused tiles', past the three formats of the bf16
+// fused pipelines compiled beside them (kernels/common/gguf_segments.h), which they do not read.
+#define GGUF_ROTATION_ROW_GROUPS_CONSTANT 0u
+#define GGUF_INT8_ROW_GROUPS_CONSTANT 3u

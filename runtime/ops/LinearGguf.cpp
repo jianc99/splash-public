@@ -328,7 +328,8 @@ void Linear::addGguf(metal::CommandGraph &graph, const LinearBuffers &b,
     if (plan.configuration().decodeInt8) {
       // In int8 activations the rotation writes int8 rows and their scales for the plan's storage rows
       // (gguf_rotate_int8), which the staged plan's int8 tiles read, in their row groups: one group's rows of the
-      // workload, or every group's rows, as the tiles compute them.
+      // workload, or every group's rows, as the tiles compute them. The groups are the pipeline's one function
+      // constant (GGUF_ROTATION_ROW_GROUPS_CONSTANT).
       const uint32_t rows = plan.storageRows();
       const Int8RowGroups groups = int8RowGroups(rows);
       requireBytes(b.scratch.rotated, gguf_rotation_int8_bytes(k, rows), "projection int8 rows");
@@ -403,10 +404,12 @@ void Linear::addGgufStaged(metal::CommandGraph &graph, const LinearBuffers &b,
     bindings.insert(bindings.end(), {b.output, partials, counters});
     if (config.decodeInt8) {
       // The int8 tiles take segments of one format, each format a kernel of its own, specialized to the dispatch's
-      // row groups (function constant 3; 0-2 are the bf16 fused pipelines' formats).
+      // row groups (GGUF_INT8_ROW_GROUPS_CONSTANT).
       graph.add(std::string("gguf_decode_int8_") + segments.front().name() + "_fused_m" + std::to_string(height),
                 std::move(bindings), params, tileGrid(segmentColumns(p)), {GGUF_STAGED_THREADS, 1, 1});
-      graph.specialize(std::array<uint32_t, 4>{0, 0, 0, groups});
+      std::array<uint32_t, GGUF_INT8_ROW_GROUPS_CONSTANT + 1> constants{};
+      constants[GGUF_INT8_ROW_GROUPS_CONSTANT] = groups;
+      graph.specialize(constants);
       return;
     }
     graph.add("gguf_decode_fused_m" + std::to_string(height), std::move(bindings), params, tileGrid(segmentColumns(p)),
