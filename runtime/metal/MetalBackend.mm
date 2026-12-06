@@ -1748,7 +1748,9 @@ struct MetalBackend::Impl {
     }
 
     // The buffers a host step adds after the one it ends: its beside
-    // dispatches', its awake spin's, and the one after it.
+    // dispatches', its awake spin's, and the one after it. checkEvents
+    // counts them before they are made (addedBuffers), the spin's whether
+    // or not it is encoded: a buffer added here is counted there.
     struct HostStepJoin {
         __strong id<MTLCommandBuffer> beside = nil, awake = nil, next = nil;
     };
