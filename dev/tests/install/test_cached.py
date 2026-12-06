@@ -84,7 +84,7 @@ class CachedTest(unittest.TestCase):
         build = assembly.build
 
         def older(models_root, record, files):
-            for key in upstream.OPTION_KEYS:
+            for key in assembly.OPTION_KEYS:
                 del record[key]
             return build(models_root, record, files)
 
@@ -100,9 +100,9 @@ class CachedTest(unittest.TestCase):
         before = [one.link.resolve() for one in chosen]
         fake.requests.clear(), fake.downloads.clear()
         with mock.patch("huggingface_hub.constants.HF_HUB_OFFLINE", True):
-            upstream.bring_records_current(chosen[0].models_root)
+            assembly.bring_records_current(chosen[0].models_root)
             record = assembly.verify(chosen[0].link)
-            self.assertLessEqual(upstream.OPTION_KEYS, record.keys())
+            self.assertLessEqual(assembly.OPTION_KEYS, record.keys())
             self.assertNotEqual(chosen[0].link.resolve(), before[0])
             # The other's files are gone: it stays as it was.
             self.assertEqual(chosen[1].link.resolve(), before[1])
