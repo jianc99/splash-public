@@ -31,7 +31,6 @@ from __future__ import annotations
 
 import functools
 import json
-import os
 import sys
 import tempfile
 from contextlib import redirect_stdout
@@ -88,7 +87,7 @@ def prepare_local_model(
     a draft of another model), naming any file of them but the target in
     its reason; an OSError is a failure of the file system.
     """
-    target = _path(target)
+    target = models.local_path(target)
     try:
         return _prepare_paths(target, draft, mmproj, language_only, models_dir)
     except ModelError as error:
@@ -98,8 +97,8 @@ def prepare_local_model(
 def _prepare_paths(target, draft, mmproj, language_only, models_dir):
     """prepare_local_model of an absolute target, whose ModelError gives the
     reason alone."""
-    draft = None if draft is None else _path(draft)
-    mmproj = None if mmproj is None else _path(mmproj)
+    draft = None if draft is None else models.local_path(draft)
+    mmproj = None if mmproj is None else models.local_path(mmproj)
     models_root = Path(models_dir).expanduser().resolve()
     return _prepare(target, draft, mmproj, language_only, models_root)
 
@@ -154,13 +153,6 @@ def _prepared_tower(target, mmproj, source, inspected, scratch):
     if checked is not inspected:
         print(f"{target} serves text only: {checked.vision_note}.", flush=True)
     return checked
-
-
-def _path(value) -> Path:
-    """value as an absolute path whose parent is resolved: a file's own name
-    stays, as a Hub cache file's link to its blob does."""
-    path = Path(os.path.abspath(Path(value).expanduser()))
-    return path.parent.resolve() / path.name
 
 
 def _inspect(target, mmproj, language_only, scratch):
@@ -325,7 +317,7 @@ def _main(argv=None):
         models.take_stop_signals()
         with redirect_stdout(sys.stderr):
             prepared = _prepare_paths(
-                _path(args.target),
+                models.local_path(args.target),
                 args.draft_model,
                 args.mmproj,
                 args.language_only,
