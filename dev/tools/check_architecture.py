@@ -456,7 +456,12 @@ NOTE_ALLOWANCE: dict[str, int] = {
 # to unchanged (CacheSpill.cpp: Cache::spillingWrites to spillSnapshot): its
 # includes and its namespace, and the <algorithm> Cache.hpp includes for
 # completedExtents, which moves into Cache's class for both files to call.
-ENGINE_LINE_BUDGET = 35_228
+# 35,238 adds 10, with the same cleanup (2026-12-06), for the file of its own
+# the cache's disk tier moves to unchanged (CacheTier.cpp:
+# Cache::restoreRequest to persist, and copyBytes, pointParts and pointFits):
+# its includes and its namespace, less the two includes of Cache.cpp that only
+# the moved code used (StderrLine.hpp, for logLine, and <chrono>).
+ENGINE_LINE_BUDGET = 35_238
 C_LIKE_SUFFIXES = SOURCE_SUFFIXES | {".swift"}
 HASH_COMMENT_SUFFIXES = {"", ".sh", ".bash", ".fish", ".mk", ".yml", ".yaml", ".toml"}
 C_LIKE_COMMENT = re.compile(
