@@ -26,11 +26,11 @@ API reads alike, `chat_messages.py` normalizes the Chat messages every API's
 request reaches, and `frontend.py` prepares a Chat body or a text completion
 as a job. `connections.py` holds the HTTP ingress bounds and `errors.py` the
 error shape of OpenAI's APIs, which also answers on paths of no API;
-`backend.py` owns native request lifecycles. `output.py` parses
-generated text as it arrives, one parser serving streamed and complete
-responses alike, in the family's chat format (`chat_format.py`), and
-collects each generation into its answer; `constraints.py` compiles token
-constraints. Messages and
+`backend.py` owns native request lifecycles. `output.py` decodes the
+generated tokens and parses their text as it arrives, one parser serving
+streamed and complete responses alike, in the family's chat format
+(`chat_format.py`), and collects each generation into its answer;
+`constraints.py` compiles token constraints. Messages and
 Responses build streamed and complete responses from the same block sequence.
 Streamed and complete answers differ where a streamed call cannot be taken
 back ([Tool calls](api.md#tool-calls)): a call cut by the token limit or a
