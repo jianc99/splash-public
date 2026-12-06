@@ -250,29 +250,23 @@ def prometheus_metrics(status):
 
     family("splash_info", ['splash_info{runtime="native"} 1'])
     pressure = status.get("memory_pressure")
-    family(
-        "splash_memory_pressure",
-        [
-            f'splash_memory_pressure{{state="{state}"}} {1 if pressure == state else 0}'
-            for state in ("normal", "warning", "critical")
-        ],
-    )
     thermal = status.get("thermal_state")
-    family(
-        "splash_thermal_state",
-        [
-            f'splash_thermal_state{{state="{state}"}} {1 if thermal == state else 0}'
-            for state in ("nominal", "fair", "serious", "critical")
-        ],
-    )
     gated = status.get("disk", {}).get("writes_gated")
-    family(
-        "splash_disk_writes_gated",
-        [
-            f'splash_disk_writes_gated{{state="{state}"}} {1 if gated == state else 0}'
-            for state in ("no", "budget", "closed")
-        ],
-    )
+    # Each gauge has a sample per state, 1 for the current one. The states
+    # are the engine's spellings: memoryPressureName (MemoryGovernor.hpp),
+    # thermalStateName (ThermalState.hpp) and writesGatedName (Status.cpp).
+    for name, current, states in (
+        ("splash_memory_pressure", pressure, ("normal", "warning", "critical")),
+        ("splash_thermal_state", thermal, ("nominal", "fair", "serious", "critical")),
+        ("splash_disk_writes_gated", gated, ("no", "budget", "closed")),
+    ):
+        family(
+            name,
+            [
+                f'{name}{{state="{state}"}} {1 if current == state else 0}'
+                for state in states
+            ],
+        )
     accounts = status.get("memory_governor", {}).get("accounts", ())
     labels = [f'account="{label_value(account["name"])}"' for account in accounts]
     family(
