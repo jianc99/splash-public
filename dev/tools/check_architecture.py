@@ -448,7 +448,11 @@ NOTE_ALLOWANCE: dict[str, int] = {
 # inspection applies (model::withLoopAdapter); 1.7.7's raises of 5 for a lane
 # free to run (Engine::tick) and 6 for a window-part read whose block a
 # failed read poisoned (Cache::pollTierTransfers) are the 5 and 6 above.
-ENGINE_LINE_BUDGET = 35_206
+# 35,218 adds 12, with the 1.7.5 review's cleanup (2026-12-05), for the file
+# of its own the cache's history moves to unchanged (CacheHistory.cpp:
+# Cache::deepestTakenBack to supersededNow, and checkKept): its includes, its
+# namespace and the comment that heads it.
+ENGINE_LINE_BUDGET = 35_218
 C_LIKE_SUFFIXES = SOURCE_SUFFIXES | {".swift"}
 HASH_COMMENT_SUFFIXES = {"", ".sh", ".bash", ".fish", ".mk", ".yml", ".yaml", ".toml"}
 C_LIKE_COMMENT = re.compile(

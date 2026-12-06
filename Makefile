@@ -293,6 +293,7 @@ ENGINE_CPP_SOURCES := \
 	runtime/engine/AneFfnStartup.cpp \
 	runtime/engine/Scheduler.cpp \
 	runtime/engine/Cache.cpp \
+	runtime/engine/CacheHistory.cpp \
 	runtime/engine/WriteBehind.cpp \
 	runtime/engine/Engine.cpp \
 	runtime/engine/EngineMemory.cpp \
