@@ -29,6 +29,7 @@ CACHE_SOURCES := \
 	runtime/engine/KvCache.cpp \
 	runtime/engine/StateCache.cpp \
 	runtime/engine/Cache.cpp \
+	runtime/engine/CacheHistory.cpp \
 	runtime/engine/WriteBehind.cpp
 BACKEND_CONTROL_SOURCES := \
 	runtime/engine/Scheduler.cpp \
