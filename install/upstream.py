@@ -893,12 +893,7 @@ def _selections_of(selection):
     whose files nothing could delete once the model's row is gone. Its own
     comes last, so that a removal cut short can be asked for again."""
     links = []
-    if not (
-        selection.revision
-        or selection.language_only
-        or selection.draft_model
-        or selection.draft_revision
-    ):
+    if selection.link == models.selection_link(selection.models_root, selection.model):
         links = [
             link
             for link in models.selection_links(selection.models_root)
