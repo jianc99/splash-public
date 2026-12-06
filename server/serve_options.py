@@ -122,7 +122,8 @@ def parse_cache_history_spacing(value):
     tokens = _token_count(value.strip().upper())
     if not MIN_CACHE_HISTORY_SPACING <= tokens <= MAX_CONTEXT_TOKENS:
         raise argparse.ArgumentTypeError(
-            f"must be a token count from 4K up to {MAX_CONTEXT_TOKENS}, "
+            "must be a token count from "
+            f"{MIN_CACHE_HISTORY_SPACING // 1024}K up to {MAX_CONTEXT_TOKENS}, "
             "such as 8K or 16K (K = 1024 tokens)"
         )
     return tokens
@@ -140,14 +141,11 @@ def _token_count(text):
         return 0
 
 
-def parse_max_memory(value):
-    """'auto' (None), or a byte count with an optional K, M or G suffix; a
+def _byte_count(text):
+    """A byte count with an optional K, M or G suffix, from 1 to 2**63 - 1; a
     count with a suffix may have a fraction (2.5G), rounded down to whole
-    bytes."""
-    normalized = value.strip().upper()
-    if normalized == "AUTO":
-        return None
-    multiplier = 1
+    bytes. 0 for text that is none."""
+    normalized, multiplier = text.strip().upper(), 1
     for suffix in sorted(_SIZE_UNITS, key=len, reverse=True):
         if normalized.endswith(suffix):
             normalized, multiplier = normalized[: -len(suffix)], _SIZE_UNITS[suffix]
@@ -156,7 +154,14 @@ def parse_max_memory(value):
     size = 0
     if number and (multiplier > 1 or not number.group(1)):
         size = int(Decimal(normalized) * multiplier)
-    if not 1 <= size <= 2**63 - 1:
+    return size if size <= 2**63 - 1 else 0
+
+
+def parse_max_memory(value):
+    """'auto' (None), or a byte count with an optional K, M or G suffix."""
+    if value.strip().upper() == "AUTO":
+        return None
+    if not (size := _byte_count(value)):
         raise argparse.ArgumentTypeError(
             "must be 'auto' or a positive byte count such as 32G or 2.5G"
         )
@@ -168,12 +173,13 @@ def parse_max_cache_disk(value):
     or G suffix."""
     if value.strip() == "0":
         return 0
-    try:
-        return parse_max_memory(value)
-    except argparse.ArgumentTypeError:
+    if value.strip().upper() == "AUTO":
+        return None
+    if not (size := _byte_count(value)):
         raise argparse.ArgumentTypeError(
             "use auto, 0 to disable, or a size such as 16G"
-        ) from None
+        )
+    return size
 
 
 def parse_max_cache_disk_writes(value):
@@ -181,11 +187,7 @@ def parse_max_cache_disk_writes(value):
     suffix."""
     if value.strip() == "0":
         return 0
-    try:
-        size = parse_max_memory(value)
-    except argparse.ArgumentTypeError:
-        size = None
-    if size is None:
+    if not (size := _byte_count(value)):
         raise argparse.ArgumentTypeError("use 0 for no limit, or a size such as 200G")
     return size
 
@@ -199,13 +201,10 @@ def _memory_size(value, example, choices):
         return None
     if normalized in choices:
         return normalized
-    try:
-        return parse_max_memory(value)
-    except argparse.ArgumentTypeError:
+    if not (size := _byte_count(value)):
         options = ", ".join(("auto", *choices))
-        raise argparse.ArgumentTypeError(
-            f"use {options}, or a size such as {example}"
-        ) from None
+        raise argparse.ArgumentTypeError(f"use {options}, or a size such as {example}")
+    return size
 
 
 def parse_ple_memory(value):
@@ -242,11 +241,7 @@ def parse_chat_template_file(value):
 
 
 def parse_request_size(value):
-    try:
-        size = parse_max_memory(value)
-    except argparse.ArgumentTypeError:
-        size = None
-    if size is None:
+    if not (size := _byte_count(value)):
         raise argparse.ArgumentTypeError("must be a positive byte count such as 128M")
     return size
 
@@ -764,9 +759,11 @@ SERVE_OPTIONS = (
             default=DEFAULT_CACHE_HISTORY_SPACING,
             metavar="TOKENS",
             help="how far apart the SSD cache writes the points of a "
-            "conversation's earlier turns once it goes on, from 4K: a turn "
-            "regenerated or edited there recomputes from the nearest one, so a "
-            "smaller spacing recomputes less and writes more (default: 8K)",
+            "conversation's earlier turns once it goes on, from "
+            f"{MIN_CACHE_HISTORY_SPACING // 1024}K: a turn regenerated or edited "
+            "there recomputes from the nearest one, so a smaller spacing "
+            "recomputes less and writes more (default: "
+            f"{DEFAULT_CACHE_HISTORY_SPACING // 1024}K)",
         ),
         engine=EngineArgument("--cache-history-spacing"),
     ),
@@ -906,8 +903,9 @@ SERVE_OPTIONS = (
             type=parse_request_size,
             default=DEFAULT_MAX_REQUEST_BYTES,
             metavar="SIZE",
-            help="maximum HTTP request body size, e.g. 128M (default: 128M); "
-            "shared input budget is max(512M, twice this limit)",
+            help="maximum HTTP request body size, e.g. 128M (default: "
+            f"{DEFAULT_MAX_REQUEST_BYTES // (1024 * 1024)}M); shared input budget "
+            "is max(512M, twice this limit)",
         ),
     ),
     ServeOption(
