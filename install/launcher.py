@@ -653,15 +653,6 @@ def _version():
     )
 
 
-def _local_path(value):
-    # Absolute, its parent resolved, as the local helper takes it and as a
-    # refusal names it. The file's own name stays: resolving a GGUF's link
-    # in a Hub snapshot would replace its .gguf name with a cache blob's
-    # digest.
-    path = Path(os.path.abspath(Path(value).expanduser()))
-    return str(path.parent.resolve() / path.name)
-
-
 def parse_args(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     client_args = []
@@ -719,13 +710,13 @@ def parse_args(argv=None):
     )
     model.add_argument(
         "--model-dir",
-        type=_local_path,
+        type=model_artifacts.local_path,
         metavar="PATH",
         help="prepare a local GGUF file or GGUF/MLX model directory without Hub access",
     )
     model.add_argument(
         "--mmproj",
-        type=_local_path,
+        type=model_artifacts.local_path,
         metavar="FILE",
         help="local GGUF vision projector (requires --model-dir)",
     )
