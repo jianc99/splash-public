@@ -1,6 +1,5 @@
 """Native request submission, cancellation, recovery and completion ownership."""
 
-import collections
 import copy
 import functools
 import math
@@ -9,8 +8,6 @@ import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
-
-from tokenizers.decoders import DecodeStream
 
 from . import json_codec, supervision
 from . import protocol as wire
@@ -21,8 +18,8 @@ from .diagnostics import print_status
 from .errors import APIError, CapacityError, ConstraintError, ContextLengthError
 from .latency import RequestLatency
 from .metrics import metrics_dict
-from .output import StopSearch, mark_spelled_tags
-from .tool_schema import MAX_NAME_LENGTH, ToolPolicy
+from .output import CallbackStreamer
+from .tool_schema import ToolPolicy
 
 # Engine outcomes whose message the engine words from its own limits and
 # counts, never from a request: the console prints it beside the code, and
@@ -239,262 +236,6 @@ class Job:
             self.requested_max_new_tokens is not None
             and self.max_new_tokens < self.requested_max_new_tokens
         )
-
-
-class CallbackStreamer:
-    def __init__(
-        self,
-        tokenizer,
-        callback,
-        stop_sequences=(),
-        on_stop=None,
-        tags=(),
-    ):
-        self.tokenizer = tokenizer
-        self.callback = callback
-        self.stops = StopSearch(stop_sequences) if stop_sequences else None
-        self.on_stop = on_stop
-        self.backend = tokenizer.backend_tokenizer
-        # The tags the text holds as tags, by ID: each of the chat format's
-        # tags (ChatFormat.tags) that the tokenizer holds as one token, its
-        # visible tags among them, special tokens decoding would leave out;
-        # every other special token decodes to nothing. The text is each run
-        # of other tokens decoded on its own, then each tag's text
-        # (_decode): at a tag, the run before it is finished as that decode
-        # finishes it, an unfinished character's bytes as its replacement,
-        # and the next run starts a new stream.
-        self.visible = {}
-        for tag in tags:
-            if (token_id := self.backend.token_to_id(tag)) is not None:
-                self.visible[token_id] = tag
-        # The tags a run's text may spell, which the callback receives
-        # marked (mark_spelled_tags) so that the output's readers take them
-        # as text, with the end of the text sent that may begin one: the
-        # model wrote a tag where it wrote the tag's token, as quoting keeps
-        # a request's spelled tags text (tokenization.added_tokens).
-        self.spelled = tuple(tag for tag in tags if tag in self.visible.values())
-        self.unmarked = ""
-        # The tokens of the run since the last tag, and the pieces of text
-        # the stream decoded of them, joined at the run's end so that a token
-        # costs the same however long the run is: += on a string an
-        # attribute holds copies the string, and a 300,000-token run took
-        # about 5 s.
-        self.run = []
-        self.run_text = []
-        self.decode_stream = DecodeStream(skip_special_tokens=True)
-        self.token_ids = []
-        # The text sent, as the tokens decode, and the text a stop sequence
-        # may yet begin in, each piece whether it is a tag's.
-        self.emitted = []
-        self.pending = collections.deque()
-        self.pending_length = 0
-        self.stop_sequence = None
-
-    @property
-    def pending_text(self):
-        return "".join(text for text, _ in self.pending)
-
-    def _send(self, text, tag=False):
-        if not text:
-            return
-        self.emitted.append(text)
-        if tag or not self.spelled:
-            # A tag's token ends any spelling of one before it.
-            text, self.unmarked = self.unmarked + text, ""
-        else:
-            text, self.unmarked = mark_spelled_tags(self.unmarked + text, self.spelled)
-        if text:
-            self.callback(text)
-
-    def _flush(self):
-        """Send the end of the output held for a tag it might have begun."""
-        text, self.unmarked = self.unmarked, ""
-        if text:
-            self.callback(text)
-
-    def _send_pending(self, length):
-        """Send the first `length` characters of the text held for the stop
-        sequences, each piece as a tag's or not as it came."""
-        while length > 0 and self.pending:
-            text, tag = self.pending[0]
-            if len(text) > length:
-                self.pending[0] = (text[length:], tag)
-                text = text[:length]
-            else:
-                self.pending.popleft()
-            self.pending_length -= len(text)
-            self._send(text, tag)
-            length -= len(text)
-
-    def _emit(self, text, tag=False):
-        if not text or self.stop_sequence is not None:
-            return
-        if self.stops is None:
-            self._send(text, tag)
-            return
-        # A piece joins the one before it where both are tags or both text,
-        # so that text held for a long stop is one piece.
-        if self.pending and self.pending[-1][1] == tag:
-            self.pending[-1] = (self.pending[-1][0] + text, tag)
-        else:
-            self.pending.append((text, tag))
-        self.pending_length += len(text)
-        found = self.stops.search(text)
-        if found is not None:
-            self.stop_sequence, back = found
-            self._send_pending(self.pending_length - back)
-            self.pending.clear()
-            self.pending_length = 0
-            self._flush()
-            if self.on_stop is not None:
-                self.on_stop()
-            return
-        self._send_pending(self.pending_length - self.stops.held)
-
-    def put_tokens(self, token_ids):
-        if self.stop_sequence is not None:
-            return
-        for token_id in token_ids:
-            token_id = int(token_id)
-            self.token_ids.append(token_id)
-            if token_id in self.visible:
-                self._end_run()
-                self._emit(self.visible[token_id], tag=True)
-                if self.stop_sequence is not None:
-                    break
-                continue
-            if self.visible:
-                self.run.append(token_id)
-            if self.decode_stream is None:
-                continue
-            try:
-                text = self.decode_stream.step(self.backend, token_id)
-            except Exception as error:
-                # tokenizers raises a plain Exception with this message when an
-                # incremental decode cannot continue; fall back to decoding the
-                # whole sequence at the end.
-                if not str(error).startswith("Invalid prefix encountered"):
-                    raise
-                self.decode_stream = None
-                continue
-            if text:
-                if self.visible:
-                    self.run_text.append(text)
-                self._emit(text)
-                if self.stop_sequence is not None:
-                    break
-
-    def _end_run(self):
-        """Finish the run before a visible tag as _decode decodes it, and
-        start a new stream for the run after it."""
-        decoded = self._decode_run(self.run)
-        sent = "".join(self.run_text)
-        if not decoded.startswith(sent):
-            raise RuntimeError("incremental tokenizer output diverged")
-        self._emit(decoded[len(sent) :])
-        self.run, self.run_text = [], []
-        self.decode_stream = DecodeStream(skip_special_tokens=True)
-
-    def end(self):
-        if self.stop_sequence is not None:
-            return
-        decoded = self._decode(self.token_ids)
-        handled = "".join(self.emitted) + self.pending_text
-        if not decoded.startswith(handled):
-            raise RuntimeError("incremental tokenizer output diverged")
-        # Bytes of a multi-byte character the output ends inside decode to
-        # U+FFFD; DecodeStream held them back for the rest. Drop the trailing
-        # U+FFFD; one that text follows stays.
-        self._emit(decoded[len(handled) :].rstrip("\ufffd"))
-        if self.stop_sequence is None:
-            self._send_pending(self.pending_length)
-            self._flush()
-
-    def _decode(self, token_ids):
-        """The text of token_ids, each visible tag as its text between the
-        runs of other tokens, decoded without the other special tokens."""
-        if not self.visible:
-            return self._decode_run(token_ids)
-        text, run = [], []
-        for token_id in token_ids:
-            if token_id in self.visible:
-                text += [self._decode_run(run), self.visible[token_id]]
-                run = []
-            else:
-                run.append(token_id)
-        return "".join([*text, self._decode_run(run)])
-
-    def _decode_run(self, token_ids):
-        return self.tokenizer.decode(
-            token_ids, skip_special_tokens=True, clean_up_tokenization_spaces=False
-        )
-
-    def count_reasoning_tokens(self, chat_format, thinking, tool_calls=False):
-        """The reasoning's tokens, as ReasoningSplitter reads the text: from
-        the start of the output where the generation prompt opened the
-        reasoning (thinking), or after the model's own opening of it
-        (chat_format.think_start_ids), to its close or, where a call may
-        follow and a call's opening ends the reasoning, a call's opening;
-        where the format's reasoning returns after text, those inside each
-        of its reasoning blocks, whose opening the model may split with the
-        name of its message (Inkling 2's: its message token, a name, then
-        the thinking kind); none for a request without a chat format."""
-        if chat_format is None:
-            return 0
-        opening = chat_format.think_start_ids
-        if chat_format.reasoning_returns:
-            count, index, inside = 0, 0, thinking
-            while index < len(self.token_ids):
-                if inside:
-                    inside = self.token_ids[index] != chat_format.think_end_id
-                    count += inside
-                    index += 1
-                elif opening and self.token_ids[index] == opening[0]:
-                    index = self._name_end(index + 1)
-                    kind = opening[1:]
-                    if tuple(self.token_ids[index : index + len(kind)]) == kind:
-                        inside = True
-                        index += len(kind)
-                else:
-                    index += 1
-            return count
-        if thinking:
-            start = 0
-        elif opening and tuple(self.token_ids[: len(opening)]) == opening:
-            start = len(opening)
-        else:
-            return 0
-        calls_end = tool_calls and chat_format.calls_end_reasoning
-        for index in range(start, len(self.token_ids)):
-            token = self.token_ids[index]
-            if token == chat_format.think_end_id or (
-                calls_end
-                and token == chat_format.call_open_id
-                and self._opens_call(index, chat_format.call_syntax.call_open)
-            ):
-                return index - start
-        return len(self.token_ids) - start
-
-    def _name_end(self, index):
-        """Where the name of a message that may begin at `index` ends, as
-        ReasoningSplitter reads one: at the first token whose text takes it
-        to a "<" or past MAX_NAME_LENGTH characters, decoded from as few
-        tokens as decide it."""
-        for end in range(index, len(self.token_ids)):
-            text = self.tokenizer.decode(self.token_ids[index : end + 1])
-            if "<" in text or len(text) > MAX_NAME_LENGTH:
-                return end
-        return len(self.token_ids)
-
-    def _opens_call(self, index, call_open):
-        """Whether the text from the call-open token at `index` on begins
-        call_open, decoded from as few tokens as decide it."""
-        text = ""
-        for end in range(index + 1, len(self.token_ids) + 1):
-            text = self.tokenizer.decode(self.token_ids[index:end])
-            if len(text) >= len(call_open) or not call_open.startswith(text):
-                break
-        return text.startswith(call_open)
 
 
 @dataclass
