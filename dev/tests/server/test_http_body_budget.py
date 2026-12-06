@@ -365,9 +365,7 @@ class HttpBodyBudgetTests(fixtures.HarnessTestCase):
         admission = api.HttpAdmission(4096)
         job = SimpleJob()
         schema = {"type": "string", "description": "x" * 300}
-        job.tool_policy = SimpleNamespace(
-            schemas={"tool": schema}, namespaces={"tool": ("ns", "tool")}
-        )
+        job.tool_policy = SimpleNamespace(schemas={"tool": schema})
         job.response_format = {"type": "json_schema", "json_schema": {"schema": schema}}
         reservation = api.RequestBodyReservation(admission, 2048)
         reservation.retain_for(job)

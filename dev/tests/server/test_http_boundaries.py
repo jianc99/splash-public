@@ -388,7 +388,7 @@ class HttpBoundaryTests(HarnessTestCase):
             response = responses_dialect.response_object(
                 "test-model",
                 first_job,
-                responses_dialect.Conversation(None, True, []),
+                responses_dialect.Conversation(None, True, [], {}),
                 "in_progress",
                 [],
             )

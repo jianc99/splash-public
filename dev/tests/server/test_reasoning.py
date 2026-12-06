@@ -310,7 +310,6 @@ class ReasoningTests(HarnessTestCase):
         harness = self.harness(FakeRuntime())
         prompt = harness.app._prepare_prompt(
             chat_body(reasoning_effort="minimal"),
-            None,
             deadline=FOREVER,
             without_slot=nullcontext,
         )

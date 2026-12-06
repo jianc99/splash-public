@@ -519,15 +519,14 @@ class RequestBodyReservation:
         self.size += size
 
     def retain_for(self, job):
-        # Generation retains schemas and the input its API keeps for its
+        # Generation retains schemas and the inputs its API keeps for its
         # answer (Job.retained_input). Text/image prompts have otherwise
         # become tokens and prepared pixels.
         policy = job.tool_policy
         retained = (
-            job.retained_input,
+            *(job.retained_input or ()),
             job.response_format,
             policy.schemas if policy else None,
-            policy.namespaces if policy else None,
             job.stop_sequences,
         )
         retained = [value for value in retained if value]
