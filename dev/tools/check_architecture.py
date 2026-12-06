@@ -467,8 +467,14 @@ NOTE_ALLOWANCE: dict[str, int] = {
 # and what the plan holds one beside its images counted in its pool's extents
 # (EngineMemoryPlan::residentTokensBeside), with which an engine whose experts
 # stream refused image prompts it served without them; the figures above
-# leave out the 3 lines they took.
-ENGINE_LINE_BUDGET = 35_290
+# leave out the 3 lines they took. 35,301 adds 11, with the 1.7.5 review's
+# cleanup (2026-12-06), for the file of its own the cache's walk and reclaim
+# move to unchanged (CacheReclaim.cpp: Cache::returning to returningOf, and
+# freesOnLanding to copyAheadReturns): its includes, its namespace and the
+# comment that heads it, less the two includes of Cache.cpp that only the
+# moved code used (AwakeClock.hpp, for AwakeClock::now and millisecondsSince,
+# and <functional>).
+ENGINE_LINE_BUDGET = 35_301
 C_LIKE_SUFFIXES = SOURCE_SUFFIXES | {".swift"}
 HASH_COMMENT_SUFFIXES = {"", ".sh", ".bash", ".fish", ".mk", ".yml", ".yaml", ".toml"}
 C_LIKE_COMMENT = re.compile(
