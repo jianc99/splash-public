@@ -1123,11 +1123,12 @@ void ImageBuilder::copyAt(uint64_t destination, TensorRows source, Conversion co
 
 void ImageBuilder::gather(const std::vector<TensorRows> &sources, Conversion conversion) {
   uint64_t bytes = 0;
-  for (const TensorRows &source : sources) bytes += convertedBytes(source, conversion, source.rows * source.rowBytes);
+  for (const TensorRows &source : sources)
+    bytes += convertedBytes(source, conversion, source.rows * source.imageRowBytes());
   uint64_t destination = section(bytes);
   for (const TensorRows &source : sources) {
     copyAt(destination, source, conversion);
-    destination += convertedBytes(source, conversion, source.rows * source.rowBytes);
+    destination += convertedBytes(source, conversion, source.rows * source.imageRowBytes());
   }
 }
 
