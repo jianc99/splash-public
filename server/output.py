@@ -1,5 +1,5 @@
-"""Incremental model-output parsing, output blocks and final answer
-validation."""
+"""Incremental model-output parsing, output blocks, final answer
+validation, and the collection of a generation into its answer."""
 
 import functools
 import re
@@ -1192,3 +1192,153 @@ def validate_response_content(content, validator):
             f"model returned invalid structured output: {error}",
             "invalid_model_output",
         ) from error
+
+
+@dataclass(slots=True)
+class Collected:
+    """A generation as collect gathered it."""
+
+    reasoning: str
+    content: str
+    tool_calls: list
+    # Why each call the model wrote was not returned whole
+    # (REJECTED_CALL_REASONS).
+    rejections: list
+    # The backend's NativeResult (output may not import backend).
+    result: object
+    # The output ended inside its reasoning.
+    reasoning_open: bool
+    # The token limit or a stop sequence ended the output inside a call.
+    cut_in_call: bool
+    # The id of that call where it had started streaming, which then ends
+    # incomplete with the arguments it sent; None where the call was held,
+    # and is not returned (a call that did not close is not one).
+    cut_call: str | None = None
+
+    @property
+    def cut(self):
+        """Whether the output's end cut its last block short: the token limit
+        cuts any block, but a held call has none, so a call cut before it
+        streamed leaves the block before it whole; a stop sequence, which
+        text may end at where the client asks, cuts only a streamed call."""
+        if self.cut_call is not None:
+            return True
+        return self.result.reason == "length" and not self.cut_in_call
+
+    @property
+    def called(self):
+        """Whether the output's tool calls count as made: the token limit did
+        not end the output, and it cut none."""
+        return (
+            bool(self.tool_calls)
+            and not self.cut_in_call
+            and self.result.reason != "length"
+        )
+
+
+def finalize_content(content, job, result, projector, cut_in_call):
+    """The content and calls of the output, and the events the stream
+    still owes. The token limit cuts the output wherever it ends, and a
+    stop sequence the call it ends inside; text before a stop sequence is
+    the text the client asked for. An answer without calls is validated
+    against the response format only when the model ended it. `content`
+    is read only without a projector, which otherwise holds it."""
+    ended = result.reason != "length" and result.stop_sequence is None
+    if projector is None:
+        if ended:
+            validate_response_content(content, job.response_validator)
+        return content, [], []
+    content, tool_calls, events = projector.finish(
+        result.reason == "length" or cut_in_call
+    )
+    content, tool_calls = unmark(content), unmark(tool_calls)
+    if ended and not tool_calls:
+        validate_response_content(content, job.response_validator)
+    return content, tool_calls, events
+
+
+def collect(
+    job,
+    next_event,
+    *,
+    on_start=None,
+    on_text=None,
+    on_tool_delta=None,
+    on_progress=None,
+    streaming=False,
+):
+    """Gather a generation until it is done, each of its events, a kind and
+    a value, read from next_event(). The callbacks receive the start, each
+    piece of output and prompt progress: streams send them, and complete
+    Messages and Responses gather the output into blocks."""
+    splitter = ReasoningSplitter(job.thinking, job.may_call_tools, job.chat_format)
+    # A chat answer is parsed as it arrives whether it streams or not:
+    # its calls where tools may be called, and in any answer, a close of
+    # the reasoning the model writes after its reasoning ended is
+    # dropped. A text completion, without a chat template, is its text as
+    # written.
+    projector = (
+        StreamingToolCallProjector(
+            job.tool_policy,
+            job.public_id,
+            job.response_validator is not None,
+            job.chat_format.call_syntax,
+            job.chat_format.think_close,
+            streaming=streaming,
+        )
+        if job.tool_policy is not None or job.reasoning is not None
+        else None
+    )
+    reasoning, content, result = [], [], None
+
+    # The text the splitter and the projector read keeps the marks of the
+    # tags the model spelled (CallbackStreamer), and nothing they return
+    # does (unmark).
+    def publish(events):
+        if on_text is None:
+            return
+        for kind, value in events:
+            if kind == "tool":
+                on_tool_delta(unmark(value))
+            elif text := unmark(value):
+                on_text(kind, text)
+
+    def append(field, text):
+        if field == "content" and projector is not None:
+            publish(projector.put(text))
+        elif text := unmark(text):
+            (reasoning if field == "reasoning_content" else content).append(text)
+            publish([(field, text)])
+
+    while result is None:
+        kind, value = next_event()
+        if kind == "start" and on_start is not None:
+            on_start()
+        elif kind == "text":
+            for field, text in splitter.put(value):
+                append(field, text)
+        elif kind == "progress" and on_progress is not None:
+            on_progress(value)
+        elif kind == "done":
+            result = value
+    for field, text in splitter.finish():
+        append(field, text)
+    cut_in_call = (
+        projector is not None
+        and projector.in_call
+        and (result.reason == "length" or result.stop_sequence is not None)
+    )
+    content_text, tool_calls, events = finalize_content(
+        "".join(content), job, result, projector, cut_in_call
+    )
+    publish(events)
+    return Collected(
+        "".join(reasoning),
+        content_text,
+        tool_calls,
+        [] if projector is None else projector.rejections,
+        result,
+        splitter.reasoning,
+        cut_in_call,
+        None if projector is None else projector.cut_call,
+    )

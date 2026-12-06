@@ -856,8 +856,8 @@ class StructuredToolProjectionTest(unittest.TestCase):
             reason="length" if incomplete else "stop", stop_sequence=stop_sequence
         )
         cut_in_call = projector.in_call and (incomplete or stop_sequence is not None)
-        content, calls, owed = api.FrontendHandler._finalize_content(
-            None, "", job, result, projector, cut_in_call
+        content, calls, owed = model_output.finalize_content(
+            "", job, result, projector, cut_in_call
         )
         return content, calls, streamed_text(events + owed)
 
