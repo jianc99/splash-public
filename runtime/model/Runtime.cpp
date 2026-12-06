@@ -4296,12 +4296,17 @@ Runtime::decodeAsync(const BatchPlan &plan,
   std::shared_ptr<SpilledKvReads> reads = impl_->decodeReads(items);
   // The weights it reads on demand and the spilled K/V its reads bring.
   WorkCount count({}, impl_->model.expertStore(), reads);
+  // A cycle the costs chose, with no constrained lane, gives the cost of
+  // passes over history a sample, and one a streamed-expert target's line
+  // sized its line, constrained or not (finalizeDecode), timed from its
+  // plan's start.
+  std::optional<AwakeClock::time_point> sampled;
+  if (!impl_->forcedStep && (impl_->costLine || (impl_->stepCosts && !constrained)))
+    sampled = planned;
   if (constrained) {
-    // A constrained cycle a streamed-expert target's line sized gives its
-    // constrained line a sample (finalizeDecode).
     return std::make_unique<Impl::ConstrainedDecodeTicket>(
         *impl_, std::move(lanes), items, std::move(reads), draft, step, std::move(count),
-        impl_->costLine && !impl_->forcedStep ? std::optional(planned) : std::nullopt, std::move(completion));
+        sampled, std::move(completion));
   }
   // The cycle is one command in two parts (MetalBackend::submitCommandPartsAsync):
   // the draft's goes to the GPU as it is, and the target's, its forward and
@@ -4328,14 +4333,9 @@ Runtime::decodeAsync(const BatchPlan &plan,
 
   std::vector<ModelBatchItem> copiedItems(items.begin(), items.end());
   Impl *impl = impl_.get();
-  // A cycle the costs chose, with no constrained lane, gives the cost of
-  // passes over history a sample, and one a streamed-expert target's line
-  // sized its line, constrained or not (finalizeDecode).
-  const bool samples = !impl_->forcedStep && (impl_->costLine || (impl_->stepCosts && !constrained));
-  auto finish = [impl, lanes = std::move(lanes), reads, items = std::move(copiedItems), step,
-                 planned = samples ? std::optional(planned) : std::nullopt,
+  auto finish = [impl, lanes = std::move(lanes), reads, items = std::move(copiedItems), step, sampled,
                  constrained](CommandTiming timing) mutable {
-    return impl->finalizeDecode(lanes, items, timing, *reads, step, planned, constrained);
+    return impl->finalizeDecode(lanes, items, timing, *reads, step, sampled, constrained);
   };
 #ifdef SPLASH_RUNTIME_INSTRUMENTATION
   // A plain step has no draft part: its command is the target's alone.
