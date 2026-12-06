@@ -210,8 +210,7 @@ public:
     if (std::optional<TensorRows> source = quantized(module, allRows, columns)) {
       source->first = first;
       source->rows = rows;
-      image_.descriptor(source->type, rows, columns, {}, {rows * source->rowBytes, 0, 0}, module);
-      image_.copy(std::move(*source));
+      image_.copyTensor(source->type, rows, columns, *source);
       return;
     }
     const SourceTensor &weight = require(module + ".weight", {"BF16", "F32"}, {allRows, columns});
@@ -219,7 +218,7 @@ public:
         this->rows(module, weight, weight.dtype == "BF16" ? ggml::kBF16 : ggml::kF32, allRows, weight.bytes / allRows);
     part.first = first;
     part.rows = rows;
-    floatKernelRows(weight, part, rows, columns, module);
+    floatKernelRows(weight, part, rows, columns);
   }
 
   // The rows `part` of tensor `tensor`, F32 or BF16, of a [rows, columns]
@@ -230,12 +229,11 @@ public:
   // BF16 value (lossless, half the bytes, the same outputs bit for bit), else
   // as stored; `narrows` false keeps F32 as stored (a widened source).
   void floatKernelRows(const SourceTensor &tensor, const TensorRows &part, uint64_t rows, uint64_t columns,
-                       const std::string &name, bool narrows = true) {
+                       bool narrows = true) {
     const uint32_t type =
         narrows ? gguf::floatKernelType(part.type, options_, *tensor.file, tensor.offset, tensor.bytes / sizeof(float))
                 : part.type;
-    image_.descriptor(type, rows, columns, {}, {rows * columns * (type == ggml::kF32 ? 4 : 2), 0, 0}, name);
-    image_.copy(part, type != part.type ? Conversion::NarrowToBfloat16 : Conversion::None);
+    image_.copyTensor(type, rows, columns, part, type != part.type ? Conversion::NarrowToBfloat16 : Conversion::None);
   }
 
   // An F32 [rows, columns] tensor (the shared-expert scalar gate, which the
@@ -344,13 +342,12 @@ public:
   void embedding(const std::string &module) {
     const uint64_t vocabulary = geometry_.vocabularySize, hidden = geometry_.hiddenSize;
     if (const std::optional<TensorRows> source = quantized(module, vocabulary, hidden)) {
-      image_.descriptor(source->type, vocabulary, hidden, {}, {vocabulary * source->rowBytes, 0, 0}, module);
-      image_.copy(*source);
+      image_.copyTensor(source->type, vocabulary, hidden, *source);
       return;
     }
     const SourceTensor &table = require(module + ".weight", {"BF16"}, {vocabulary, hidden});
-    image_.descriptor(ggml::kBF16, vocabulary, hidden, {}, {table.bytes, 0, 0}, module);
-    image_.copy(rows(module + ".weight", table, ggml::kBF16, vocabulary, table.bytes / vocabulary));
+    image_.copyTensor(ggml::kBF16, vocabulary, hidden,
+                      rows(module + ".weight", table, ggml::kBF16, vocabulary, table.bytes / vocabulary));
   }
 
   // A section of a family's images from its sources (planTargetImages), in
@@ -428,9 +425,9 @@ private:
     if (source.transposed ? part.rows != columns || partColumns != rows : part.rows != rows || partColumns != columns)
       throw WeightStoreError("source tensor type or shape does not match: " + source.name);
     if (!source.transposed && !(source.widened && part.type == ggml::kBF16))
-      return floatKernelRows(checkpoint_.require(source.name), part, rows, columns, source.name, !source.widened);
-    image_.descriptor(ggml::kF32, rows, columns, {}, {rows * columns * 4, 0, 0}, source.name);
-    image_.copy(part, source.transposed ? Conversion::TransposeToFloat32 : Conversion::WidenToFloat32);
+      return floatKernelRows(checkpoint_.require(source.name), part, rows, columns, !source.widened);
+    image_.copyTensor(ggml::kF32, rows, columns, part,
+                      source.transposed ? Conversion::TransposeToFloat32 : Conversion::WidenToFloat32);
   }
 
   // A FloatTensor section [rows, columns] of its source's rows of a module
@@ -439,8 +436,8 @@ private:
   // (gguf::Builder::floatTensor).
   void moduleFloatTensor(const SectionSource &source, uint64_t rows, uint64_t columns) {
     if (const std::optional<TensorRows> quantizedRows = quantized(source.name, moduleRows(source), columns)) {
-      image_.descriptor(ggml::kF32, rows, columns, {}, {rows * columns * sizeof(float), 0, 0}, source.name);
-      image_.copy(moduleRows(source, rows, columns, *quantizedRows), Conversion::DequantizeToFloat32);
+      image_.copyTensor(ggml::kF32, rows, columns, moduleRows(source, rows, columns, *quantizedRows),
+                        Conversion::DequantizeToFloat32);
       return;
     }
     SectionSource weight = source;

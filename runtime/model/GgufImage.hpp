@@ -365,6 +365,11 @@ public:
   [[nodiscard]] uint64_t section(uint64_t bytes);
   // Rows copied into a section of their own, converted as `conversion` says.
   void copy(TensorRows source, Conversion conversion = Conversion::None);
+  // A [rows, columns] tensor of `type`, the type `conversion` writes: its
+  // descriptor, then its rows copied into a section of their own, the
+  // descriptor's bytes those the copy writes.
+  void copyTensor(uint32_t type, uint64_t rows, uint64_t columns, TensorRows source,
+                  Conversion conversion = Conversion::None);
   // Rows of several sources copied one after another into a section of their
   // own, converted as `conversion` says.
   void gather(const std::vector<TensorRows> &sources, Conversion conversion = Conversion::None);
