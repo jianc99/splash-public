@@ -424,13 +424,13 @@ inline float tree_draft_estimate(constant DraftTreeParams &params, uint lane,
 inline uint tree_agreement(threadgroup TreeLattice &lattice, uint token,
                            uint depth) {
   if (depth >= SPLASH_DRAFT_PROPOSAL_TOKENS)
-    return 3;
+    return SPLASH_AGREEMENT_UNKNOWN;
   if (token == lattice.ids[depth][0])
-    return 0;
+    return SPLASH_AGREEMENT_TOP;
   for (uint i = 1; i < SPLASH_DRAFT_CANDIDATES; ++i)
     if (token == lattice.ids[depth][i])
-      return 1;
-  return 2;
+      return SPLASH_AGREEMENT_CANDIDATE;
+  return SPLASH_AGREEMENT_ABSENT;
 }
 
 // The rate of a lane's host chain token at depth `depth` (0-based), by its
