@@ -229,7 +229,7 @@ def render_chat_template(tokenizer, messages, options):
     return rendered
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True, slots=True, kw_only=True)
 class ChatTemplate:
     source: str
     # NATIVE, PATCHED or UNSUPPORTED.
@@ -489,17 +489,20 @@ def _prepare(render, encode, source, opens_own_message):
 
         return memoized(probed, lock, key, generation_prompt)
 
+    generation_prompts = _generation_prompts(render, encode, source, opens_own_message)
+    reasoning, effort_names = _reasoning(render, source)
     return ChatTemplate(
-        source,
-        later_system,
-        original,
-        _generation_prompts(render, encode, source, opens_own_message),
-        probe,
-        *_reasoning(render, source),
-        _thinking_end(render, source),
-        _reads_effort(source),
-        _declaring(render, source),
-        _frames_text_parts(render, source),
+        source=source,
+        later_system=later_system,
+        original=original,
+        generation_prompts=generation_prompts,
+        probe=probe,
+        reasoning=reasoning,
+        effort_names=effort_names,
+        thinking_end=_thinking_end(render, source),
+        reads_effort=_reads_effort(source),
+        declaring_source=_declaring(render, source),
+        frames_text_parts=_frames_text_parts(render, source),
     )
 
 
