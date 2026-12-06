@@ -253,7 +253,7 @@ public:
   // GPU: one per kDecodeCorePages / cores pages, but at least one a page up
   // to (cores + 8) / 4, and at most decodeMostSplits, which the step's lanes
   // share; then as many as the runs of pages that many make
-  // (relative_attention_pages), so that each reads some. A page costs a split
+  // (splash_attention_split_pages), so each reads some. A page costs a split
   // about 4 us, each split more its combine's reads, and past the threadgroups
   // the GPU keeps resident a split waits for a second wave. Measured over a
   // stream of layers of distinct K/V (us a layer, forced splits): four lanes'

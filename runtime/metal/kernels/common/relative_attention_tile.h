@@ -227,32 +227,8 @@ inline void relative_attention_page(
         terms...);
 }
 
-// The pages a tile's history split `split` of `splits` reads, as the split,
-// the reduce and the single pass derive them: the balanced partition of the
-// pages from its window's first (splash_attention_first_page, from its first
-// row's position or a tree's anchor's) to its last row's, the split's run
-// [begin, end), empty past the pages, and the runs that hold pages
-// (`written`), whose partials a combine reads.
-struct RelativeAttentionPages {
-  uint begin;
-  uint end;
-  uint written;
-};
-
-template <uint Window>
-inline RelativeAttentionPages relative_attention_pages(uint first_position, uint active_rows, bool tree, uint anchor,
-                                                       uint splits, uint split) {
-  const uint pages = splash_attention_pages(first_position + active_rows);
-  uint first_page = 0;
-  if constexpr (Window != 0)
-    first_page = splash_attention_first_page<Window>(splash_attention_window_position(tree, anchor, first_position));
-  const uint per_split = splash_attention_pages_per_split(pages - first_page, splits);
-  const uint begin = first_page + split * per_split;
-  return {begin, min(pages, begin + per_split), (pages - first_page + per_split - 1) / per_split};
-}
-
 // splash_paged_attention_tile with the bias, over a split's nonempty run of
-// pages (relative_attention_pages): the tile's fused rows' relative states
+// pages (splash_attention_split_pages): the tile's fused rows' relative states
 // (`states`, staged as their queries) and the layer's bias table (`table`).
 // Its softmax lanes load their rows' states and positions once; the pages
 // from the first that holds a key within the extent of the tile's first row's
@@ -270,7 +246,7 @@ template <uint KVHeads, uint QueryHeadsPerKVHead, uint RowsPerTile, uint HeadDim
 inline void relative_attention_page_loop(
     device bfloat *tile_queries, device int8_t *query_codes, device const float *states,
     device const float *table, device const SplashKvPage *page_table,
-    SplashKvLayer kv, uint kv_head, uint committed_tokens, uint active_rows, RelativeAttentionPages run,
+    SplashKvLayer kv, uint kv_head, uint committed_tokens, uint active_rows, SplashAttentionSplitPages run,
     threadgroup float *scores, threadgroup bfloat *probabilities,
     threadgroup float *row_max, threadgroup float *row_sum,
     threadgroup float *previous_scale, threadgroup atomic_uint *rescale,

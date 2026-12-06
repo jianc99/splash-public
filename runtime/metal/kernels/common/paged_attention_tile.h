@@ -118,9 +118,8 @@ inline uint splash_attention_window_position(bool tree, uint anchor, uint first_
   return tree ? anchor : first_position;
 }
 
-// Split and reduce derive the same balanced partition of each query tile's
-// visible pages (splash_attention_first_page on). Causal and window masking
-// remain per query row inside each split.
+// A tile's pages, those holding its visible tokens, and the pages each of
+// `splits` splits takes of `pages` (splash_attention_split_pages).
 inline uint splash_attention_pages(uint visible_tokens) {
   return (visible_tokens + SplashKvPageTokens - 1) / SplashKvPageTokens;
 }
@@ -142,6 +141,31 @@ template <uint Window> inline uint splash_attention_window_start(uint position) 
 // window begin at page 0.
 template <uint Window> inline uint splash_attention_first_page(uint first_position) {
   return splash_attention_window_start<Window>(first_position) / SplashKvPageTokens;
+}
+
+// The pages a tile's history split `split` of `splits` reads, as every
+// kernel that splits a tile's pages or combines its splits derives them: the
+// balanced partition of the pages from its window's first
+// (splash_attention_first_page, from its first row's position or a tree's
+// anchor's) to its last row's, the split's run [begin, end), empty past the
+// pages, and the runs that hold pages (`written`), whose partials a combine
+// reads. Causal and window masking remain per query row inside each split.
+struct SplashAttentionSplitPages {
+  uint begin;
+  uint end;
+  uint written;
+};
+
+template <uint Window>
+inline SplashAttentionSplitPages splash_attention_split_pages(uint first_position, uint active_rows, bool tree,
+                                                              uint anchor, uint splits, uint split) {
+  const uint pages = splash_attention_pages(first_position + active_rows);
+  uint first_page = 0;
+  if constexpr (Window != 0)
+    first_page = splash_attention_first_page<Window>(splash_attention_window_position(tree, anchor, first_position));
+  const uint per_split = splash_attention_pages_per_split(pages - first_page, splits);
+  const uint begin = first_page + split * per_split;
+  return {begin, min(pages, begin + per_split), (pages - first_page + per_split - 1) / per_split};
 }
 
 // The scale of a head's scores, 1/sqrt(HeadDim), as the literal of each head
@@ -388,16 +412,10 @@ inline void splash_paged_attention_tile(
   constexpr ushort D = HeadDim;
   const bool in_tree = tree.rows != nullptr;
   uint visible_tokens = committed_tokens + active_rows;
-  uint pages = splash_attention_pages(visible_tokens);
-  uint first_page = 0;
-  if constexpr (Window != 0)
-    first_page = splash_attention_first_page<Window>(
-        splash_attention_window_position(in_tree, tree.anchor, committed_tokens));
-  uint per_split = splash_attention_pages_per_split(pages - first_page, splits);
-  uint page_begin = first_page + split * per_split;
-  if (page_begin >= pages)
+  const SplashAttentionSplitPages run =
+      splash_attention_split_pages<Window>(committed_tokens, active_rows, in_tree, tree.anchor, splits, split);
+  if (run.begin >= run.end)
     return;
-  uint page_end = min(pages, page_begin + per_split);
   static_assert(Quantized || !Int8Queries, "INT8 queries take INT8 keys");
   using QueryElement = conditional_t<Int8Queries, int8_t, bfloat>;
   using Score = conditional_t<Int8Queries, int, float>;
@@ -462,7 +480,7 @@ inline void splash_paged_attention_tile(
 
   const SplashAttentionWholePages whole =
       splash_attention_whole_pages<Window>(committed_tokens, active_rows, in_tree, tree.anchor);
-  for (uint page = page_begin; page < page_end; ++page) {
+  for (uint page = run.begin; page < run.end; ++page) {
     const SplashKvPageTensors<CacheElement> tensors =
         addressing.page(page_table[page]);
     uint token_start = page * N;
@@ -588,10 +606,10 @@ inline device const float *splash_group_sinks(uint kv_head, device const float *
 
 // Fused row `fused_row` of a tile run as Parts parts
 // (splash_attention_tile_part) combines the splits of its part's page loop:
-// those that own at least one page wrote their partials, and the partition
-// is recomputed here, of the same Window and, for a tree's tile, from the
-// same anchor. A part past the tile's active rows ran no split; its rows are
-// zero.
+// those that own at least one page wrote their partials, `written` of the
+// split's partition (splash_attention_split_pages), of the same Window and,
+// for a tree's tile, from the same anchor. A part past the tile's active rows
+// ran no split; its rows are zero.
 template <uint QueryHeadsPerKVHead, uint RowsPerTile, uint Parts, uint HeadDim,
           uint Window, class... GroupSinks>
 inline bfloat splash_attention_reduce_row(
@@ -605,11 +623,8 @@ inline bfloat splash_attention_reduce_row(
           whole, fused_row / PartM, slot_stride);
   if (!tile.active)
     return bfloat(0.0f);
-  uint pages = splash_attention_pages(tile.first_position + tile.active_rows);
-  if constexpr (Window != 0)
-    pages -= splash_attention_first_page<Window>(splash_attention_window_position(tree, anchor, tile.first_position));
-  const uint per_split = splash_attention_pages_per_split(pages, tile.splits);
-  const uint written = (pages + per_split - 1) / per_split;
+  const uint written = splash_attention_split_pages<Window>(
+      tile.first_position, tile.active_rows, tree, anchor, tile.splits, 0).written;
   return splash_attention_combine_splits<QueryHeadsPerKVHead, PartRows, HeadDim>(
       partials, statistics, tile.active_rows, written, tile.first_slot, fused_row % PartM, thread_index, weights,
       group_values, group_sinks...);

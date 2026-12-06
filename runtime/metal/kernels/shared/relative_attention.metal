@@ -91,7 +91,7 @@ inline void relative_attention_split_phase(
       params, sequence, rows, kv_head, group.y - sequence.first_tile);
   if (!tile.active || split >= tile.splits)
     return;
-  const RelativeAttentionPages run = relative_attention_pages<Window>(
+  const SplashAttentionSplitPages run = splash_attention_split_pages<Window>(
       tile.first_position, tile.active_rows, params.trees != 0, sequence.committed_tokens, tile.splits, split);
   if (run.begin >= run.end)
     return;
@@ -170,8 +170,8 @@ RELATIVE_ATTENTION_SPLITS(_w1023, 1023)
 // the dispatch's tile, as splash_attention_reduce_phase's: the row's splits
 // with its own sink, staged as its queries, then its gated output row
 // (relative_attention_output_row) at its output row. The splits that wrote
-// are those splash_attention_reduce_row recomputes: the partition of the same
-// Window from the same first page.
+// are those of the split's partition (splash_attention_split_pages), of the
+// same Window from the same first page.
 template <uint KVHeads, uint QueryHeadsPerKVHead, uint HeadDim, uint Window, bool Table>
 inline void relative_attention_reduce_phase(
     device const float *partials, device const float *statistics, device const bfloat *projection,
@@ -188,12 +188,8 @@ inline void relative_attention_reduce_phase(
       params, sequence, rows, group.x, group.z - sequence.first_tile);
   if (!tile.active || fused_row >= M || thread_index >= D)
     return;
-  uint pages = splash_attention_pages(tile.first_position + tile.active_rows);
-  if constexpr (Window != 0)
-    pages -= splash_attention_first_page<Window>(
-        splash_attention_window_position(params.trees != 0, sequence.committed_tokens, tile.first_position));
-  const uint per_split = splash_attention_pages_per_split(pages, tile.splits);
-  const uint written = (pages + per_split - 1) / per_split;
+  const uint written = splash_attention_split_pages<Window>(
+      tile.first_position, tile.active_rows, params.trees != 0, sequence.committed_tokens, tile.splits, 0).written;
   const bfloat value = relative_attention_combine_splits<QueryHeadsPerKVHead, SPLASH_ATTENTION_TILE_ROWS, HeadDim>(
       partials, statistics, tile.active_rows, written, tile.first_slot, fused_row, thread_index, weights,
       group_values, sinks[tile.offset / HeadDim + fused_row]);
@@ -284,8 +280,8 @@ inline void relative_attention_direct_phase(
   const uint first_position = sequence.committed_tokens + start, active_rows = min(Rows, rows.rows - start);
   const ulong offset =
       (ulong(sequence.stage_row) + ulong(kv_head) * sequence.chunk_stride + start) * QueryHeadsPerKVHead * HeadDim;
-  const RelativeAttentionPages run =
-      relative_attention_pages<Window>(first_position, active_rows, params.trees != 0, sequence.committed_tokens, 1, 0);
+  const SplashAttentionSplitPages run = splash_attention_split_pages<Window>(
+      first_position, active_rows, params.trees != 0, sequence.committed_tokens, 1, 0);
   device float *codes = partials + (ulong(sequence.first_slot) + ulong(tile) * KVHeads + kv_head) *
                                        (SPLASH_ATTENTION_TILE_ROWS * QueryHeadsPerKVHead) * HeadDim;
   static_assert(M * HeadDim <= SPLASH_ATTENTION_TILE_ROWS * QueryHeadsPerKVHead * HeadDim * sizeof(float),
@@ -448,8 +444,8 @@ inline void relative_attention_decode_phase(
     return;
   const uint first = sequence.committed_tokens, fused_rows = rows.rows * QueryHeadsPerKVHead;
   const bool in_tree = params.trees != 0;
-  const RelativeAttentionPages run =
-      relative_attention_pages<Window>(first, rows.rows, in_tree, first, sequence.split_count, split);
+  const SplashAttentionSplitPages run =
+      splash_attention_split_pages<Window>(first, rows.rows, in_tree, first, sequence.split_count, split);
   if (run.begin >= run.end)
     return;
   const ulong head_slot = ulong(sequence.first_slot) / Tiles + ulong(kv_head) * sequence.split_count;
