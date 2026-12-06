@@ -197,8 +197,8 @@ GDN_SCAN_PREFILL_ENTRY(prefill_gdn_scan_vh64, 16, 64, 128)
 #undef GDN_SCAN_PREFILL_KERNEL
 
 // Prepares one token of one key head: causal convolution, SiLU, q/k RMS
-// normalization, value-head gates and (from the first token) convolution carry.
-// Round q/k to bf16 before applying the 1/128 and 1/sqrt(128) scales.
+// normalization (gdn_query, gdn_key), value-head gates and (from the first
+// token) convolution carry.
 template <uint KeyHeads, uint ValueHeads, uint HeadDim, uint ConvDim,
           uint PackedWidth>
 inline void gdn_prepare_prefill_phase(
@@ -245,10 +245,8 @@ inline void gdn_prepare_prefill_phase(
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   const ulong key_row = ulong(token) * KeyWidth;
-  q[key_row + query_channel] =
-      bfloat(float(bfloat(query * reductions[0])) * 0.0078125f);
-  k[key_row + query_channel] =
-      bfloat(float(bfloat(key * reductions[4])) * 0.08838834765f);
+  q[key_row + query_channel] = gdn_query(query, reductions[0]);
+  k[key_row + query_channel] = gdn_key(key, reductions[4]);
   for (uint head = 0; head < HeadsPerKey; ++head) {
     const uint channel = value_channel + head * HeadDim;
     v[ulong(token) * ValueWidth + channel - 2 * KeyWidth] =

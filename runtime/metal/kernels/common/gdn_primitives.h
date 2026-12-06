@@ -105,6 +105,14 @@ inline uint gdn_output_head(uint head, bool tiled) {
   return tiled ? (head % HeadsPerKey) * KeyHeads + head / HeadsPerKey : head;
 }
 
+// A q or k element of a row of 128 channels (the callers assert HeadDim 128)
+// from its RMS norm, `inverse` the row's inverse RMS: the normalized value,
+// rounded to bf16, scaled to the L2-normalized row, which is the
+// RMS-normalized one over sqrt(128): a key by 1/sqrt(128), a query by 1/128,
+// which holds the queries' 1/sqrt(128) score scale too.
+inline bfloat gdn_query(float query, float inverse) { return bfloat(float(bfloat(query * inverse)) * 0.0078125f); }
+inline bfloat gdn_key(float key, float inverse) { return bfloat(float(bfloat(key * inverse)) * 0.08838834765f); }
+
 // One output of a gated RMSNorm: `value` times its row's inverse RMS and
 // its norm weight, rounded to bf16, then gated by its gate input z: by
 // silu(z) for Qwen3.5, by sigmoid(z) for the Qwen4 architecture, as the
