@@ -122,7 +122,7 @@ struct DraftCodebooks final {
 };
 
 // The DFlash draft's proposal policy (draft_select_* in
-// metal/kernels/decode/sampling.metal): each lane keeps the
+// metal/kernels/decode/draft_selector.metal): each lane keeps the
 // SPLASH_DRAFT_CANDIDATES most likely draft tokens of every proposal
 // position, scores each candidate with its edge from the previous position's
 // candidate, and grows its verify block's rows into a tree over them and its
