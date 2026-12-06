@@ -87,11 +87,12 @@ inspects the target, pairs the draft trained for it and decides when to follow
 the Hub. The result is an assembly, a local directory of links to the sources'
 Hub snapshots, published atomically. The other installer modules each own one
 part: `hub.py` the sources, the Hub cache and its pins; `assembly.py` the
-assembly layout, its build, verification and garbage collection, and the
-metadata derived from a GGUF; `families.py` each family's draft repository;
-`local.py` the assembly of local files ([Local model files](models.md#local-model-files)),
-which inspects them and publishes them as `upstream.py` does a repository's;
-and `models.py` model IDs, selections, the
+assembly layout and its record, its build, publication, verification and
+garbage collection, the metadata derived from a GGUF, and the records an
+earlier release wrote brought up to date; `families.py` each family's draft
+repository; `local.py` the assembly of local files ([Local model files](models.md#local-model-files)),
+which inspects them and publishes them through `assembly.py` as `upstream.py`
+does a repository's; and `models.py` model IDs, selections, the
 installation lock, the command line (`install/models.py --model ID
 prepare|verify|link|remove`, where `link` prints the selection link) and
 running the engine's checks. Since the installer checks a model with the engine, a source

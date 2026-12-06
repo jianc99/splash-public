@@ -6,7 +6,7 @@ installation pins every snapshot it links with a ref of its
 own, refs/splash/<installation>/<commit>, so neither pruning the cache nor
 another installation can remove its files; an assembly a server holds when
 another replaces it keeps its snapshots pinned in its own name until it goes
-(upstream.publish, assembly.collect_garbage). An installation also records
+(assembly.publish, assembly.collect_garbage). An installation also records
 whose its pins are (PIN_OWNERS), so that those of one whose models root went
 no longer keep its files. The commit the Hub names for a
 default branch is recorded as refs/main, as huggingface_hub records a branch
@@ -206,7 +206,7 @@ def snapshot_of(path) -> Path | None:
 def pin_owner(installation: Path) -> str:
     """The refs/splash folder holding an installation's pins, named by its
     selection link's path, or, for an assembly a server held when another
-    replaced it, by the assembly's own path (upstream.publish), its folders
+    replaced it, by the assembly's own path (assembly.publish), its folders
     resolved, with each part as its folder lists it (_listed): a
     case-insensitive volume (APFS) finds the link by its model's ID in any
     case, and the models root by any case of its path, and a start or a
@@ -306,7 +306,7 @@ def _went(owner: str) -> bool:
     its record (record_owner) names a selection link that is not there, on
     the volume recorded, which holds the nearest folder of the link's path
     that is there. One without a record, which an earlier release, another
-    account or a held assembly in its own name (upstream.publish) pinned
+    account or a held assembly in its own name (assembly.publish) pinned
     for, is there, and so is one whose volume is not mounted, and one whose
     link cannot be looked at, as in a folder the user has not let the app
     read (Documents, Desktop, Downloads)."""
