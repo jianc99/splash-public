@@ -906,11 +906,11 @@ template <class Make, class Done>
 void walkImages(const QwenTargetDimensions &g, ModuleNames names, const std::vector<std::string> &pleTable,
                 bool streamTable, Make make, Done done) {
   for (uint32_t index = 0; index < g.layers; ++index) {
-    auto b = make("layer-" + std::to_string(index) + ".bin", index, g.isFullAttentionLayer(index) ? 1u : 0u);
+    auto b = make("layer-" + std::to_string(index) + ".bin", index, gguf::layerImageType(g, index));
     layer(b, g, modelPrefix(names) + "layers." + std::to_string(index) + ".", index);
     done(b);
   }
-  auto head = make("head.bin", g.layers, 2u);
+  auto head = make("head.bin", g.layers, gguf::kHeadImageType);
   if (g.hyperConnected()) hyper(head, g, modelPrefix(names) + "hyper_connection_mixer.", false);
   else head.norm(modelPrefix(names) + "norm", g.hiddenSize);
   head.projection(headName(names), g.vocabularySize, g.hiddenSize);
@@ -1023,11 +1023,11 @@ std::vector<gguf::Image> planTargetImages(const SafetensorsCheckpoint &checkpoin
   };
   std::vector<gguf::Image> images;
   for (uint32_t index = 0; index < layerImages; ++index) {
-    Builder b = builder("layer-" + std::to_string(index) + ".bin", index, geometry.isFullAttentionLayer(index) ? 1u : 0u);
+    Builder b = builder("layer-" + std::to_string(index) + ".bin", index, gguf::layerImageType(geometry, index));
     plan(b, layer(index));
     images.push_back(b.finish());
   }
-  Builder headImage = builder("head.bin", layerImages, 2u);
+  Builder headImage = builder("head.bin", layerImages, gguf::kHeadImageType);
   plan(headImage, head);
   plan(headImage, {{Kind::Quantized, "output.weight", geometry.vocabularySize, geometry.hiddenSize}});
   images.push_back(headImage.finish());

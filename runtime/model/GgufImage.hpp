@@ -1,11 +1,24 @@
 #pragma once
 
-// Plans the images (model/GgufImageLayout.hpp) of a target read straight
-// from a GGUF of its family's architecture (each layout's ggufArchitecture:
-// qwen35, qwen35moe, qwen4exp or flint), from its metadata alone: section
-// offsets, the header and descriptor bytes, and the source rows each tensor
-// section is written from (model/GgufPreparation.hpp). A 3-D expert tensor
-// is one quantized tensor of experts * N rows.
+// The plan of an image in the layout of model/GgufImageLayout.hpp, whatever
+// its source, then the planner of a target read straight from a GGUF.
+//
+// The plan: the source rows each section is written from (RowOrder to
+// Image), how 16-bit and float weights load (Float16Weights to
+// floatKernelType), a target's images in their order with their header
+// values, and ImageBuilder, which lays an image out. The safetensors planner
+// (model/SafetensorsImage.hpp), the DFlash2 draft's
+// (model/DraftCheckpoint.hpp) and the loop adapter's (model/Qwen4Loop.hpp)
+// plan with it too, and writeGgufImage (model/GgufPreparation.hpp) writes
+// every such plan.
+//
+// The GGUF planner (planImages to tableRows) plans a target's images from
+// its GGUF's metadata alone: section offsets, the header and descriptor
+// bytes, and the source rows each tensor section is written from, for a
+// GGUF of its family's architecture (each layout's ggufArchitecture: qwen35,
+// qwen35moe, qwen4exp or flint) or of a family that lists its images'
+// tensors (planTargetImages). A 3-D expert tensor is one quantized tensor of
+// experts * N rows.
 
 #include <array>
 #include <cstdint>
@@ -321,10 +334,23 @@ enum class WeightForm : uint8_t { Stored, Mxfp8, Q8_0, Bfloat16 };
 // width.
 [[nodiscard]] uint64_t decodedColumns(const TensorRows &rows);
 
-// The header type of the image of a table a family adds (Qwen3.8-Flash-Next's
-// PLE table, ple.bin), beside the layers' 0 and 1 (GDN and full attention)
-// and the head's 2, which both planners give it.
-inline constexpr uint32_t kTableImageType = 3;
+// A target's images, in the order both planners plan them and TargetImages
+// (model/TargetImages.hpp) opens them by: each layer's, layer-N.bin, its
+// header's layer N and type layerImageType; the head's, head.bin, of the
+// layer images' count and kHeadImageType; the embedding's, embedding.bin,
+// whose header holds the vocabulary size as its layer and the hidden size as
+// its type; then a table a family adds (Qwen3.8-Flash-Next's PLE table,
+// ple.bin), of its layer and kTableImageType. The weight store reads a
+// header only to check it against the image's record (WeightFileRecord), but
+// the record names its layer and type, and so do the weights' manifest and
+// with it the persistent cache's namespace (weightManifestFingerprint): the
+// values must not change, the embedding's included.
+inline constexpr uint32_t kHeadImageType = 2, kTableImageType = 3;
+// The header type of layer `layer`'s image: 1 for an attention layer
+// (isFullAttentionLayer, every layer of Flint and Inkling 2), 0 for GDN.
+[[nodiscard]] constexpr uint32_t layerImageType(const QwenTargetDimensions &g, uint32_t layer) noexcept {
+  return g.isFullAttentionLayer(layer) ? 1 : 0;
+}
 
 // Lays out one image: its header block, then 16 KiB-aligned sections, each a
 // descriptor, copied rows or a quantized tensor's planes. The planners of a

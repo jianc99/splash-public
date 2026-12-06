@@ -47,8 +47,9 @@ void pipelineChunks(size_t count, Stage &&stage, Submit &&submit) {
 
 // Writes every byte of a planned image into its buffer: the header and
 // descriptors, the copied rows and the planes the GPU repacks into it, each
-// read from the source its rows name (a GGUF's, or an MLX checkpoint's
-// tensors).
+// read from the source its rows name (a GGUF's tensors, or a safetensors
+// checkpoint's: a target's of MLX, Model Optimizer or compressed-tensors, a
+// DFlash2 draft's or a loop adapter's).
 void writeGgufImage(metal::MetalBackend &backend, const metal::MetalBuffer &image, const gguf::Image &plan);
 
 // Loads planned image `plan` into `images` as component `prefix` + its name:

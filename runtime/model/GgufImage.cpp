@@ -878,12 +878,12 @@ std::vector<Image> targetImages(const GgufFile &file, const QwenTargetDimensions
   Problems problems;
   std::vector<Image> images;
   for (uint32_t index = 0; index < layerImages; ++index) {
-    Builder image(file, g, problems, "layer-" + std::to_string(index) + ".bin", index,
-                  g.isFullAttentionLayer(index) ? 1u : 0u, options);
+    Builder image(file, g, problems, "layer-" + std::to_string(index) + ".bin", index, layerImageType(g, index),
+                  options);
     layer(image, index);
     images.push_back(image.finish());
   }
-  Builder headImage(file, g, problems, "head.bin", layerImages, 2, options);
+  Builder headImage(file, g, problems, "head.bin", layerImages, kHeadImageType, options);
   head(headImage);
   headImage.quantized("output.weight", g.vocabularySize, g.hiddenSize);
   images.push_back(headImage.finish());
