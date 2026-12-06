@@ -1604,7 +1604,7 @@ class ChatTemplateFrontendTests(unittest.TestCase):
         chat, _ = responses_dialect.to_chat_body(body, body["input"])
         prompt = harness.app._render_prompt(
             harness.app._prepare_prompt(
-                chat, None, deadline=fixtures.FOREVER, without_slot=nullcontext
+                chat, deadline=fixtures.FOREVER, without_slot=nullcontext
             ),
             float("inf"),
             0,

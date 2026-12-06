@@ -54,12 +54,14 @@ def delete(exchange, response_id):
 class Conversation:
     """What a Responses request's answer needs of its conversation beside
     the job: the response it continues, whether the answer is stored (until
-    the store refuses it), and the items stored with the answer's output,
-    None when it is not stored."""
+    the store refuses it), the items stored with the answer's output, None
+    when it is not stored, and how the request names each tool the model
+    sees under another name or shape (to_chat_tools)."""
 
     previous_id: str | None
     store: bool
     items: list | None
+    tool_names: dict
 
 
 def prepare(app, body, *, deadline, reserve_input, flags=wire.RequestFlag(0)):
@@ -92,19 +94,22 @@ def prepare(app, body, *, deadline, reserve_input, flags=wire.RequestFlag(0)):
             reserve_input(len(previous.history_json))
             previous_items = json_codec.loads(previous.history_json)
         items = [*previous_items, *canonical_input(body.get("input"))]
-        chat, namespaces = to_chat_body(body, items)
+        chat, tool_names = to_chat_body(body, items)
         job = app.chat_job(
             chat,
             deadline=deadline,
             without_slot=without_slot,
             flags=flags,
             output_field="max_output_tokens",
-            tool_namespaces=namespaces,
         )
-        conversation = Conversation(previous_id, store, items if store else None)
-        # The items stay charged to the request body budget until the job is
-        # released.
-        job.retained_input = conversation.items
+        conversation = Conversation(
+            previous_id, store, items if store else None, tool_names
+        )
+        # The items and the tool names stay charged to the request body budget
+        # until the job is released.
+        job.retained_input = [
+            value for value in (conversation.items, tool_names) if value
+        ] or None
         return job, conversation
 
 
@@ -574,7 +579,9 @@ def complete(exchange, job, *, conversation):
     result = collected.result
     incomplete = result.reason == "length"
     output = output_items(
-        job, sequencer.finish(collected.cut, collected.reasoning_open)
+        job,
+        conversation.tool_names,
+        sequencer.finish(collected.cut, collected.reasoning_open),
     )
     response = response_object(
         app.response_model,
@@ -591,6 +598,7 @@ def complete(exchange, job, *, conversation):
 
 def stream(exchange, job, *, conversation):
     app = exchange.app
+    tool_names = conversation.tool_names
 
     def snapshot(status, items, **fields):
         """The response as it stands (response_object)."""
@@ -615,7 +623,7 @@ def stream(exchange, job, *, conversation):
         send("response.in_progress", response=snapshot("in_progress", []))
 
     def open_item(index, block):
-        item = output_item(job, block, index)
+        item = output_item(job, tool_names, block, index)
         send("response.output_item.added", output_index=index, item=item)
         if block.kind == "reasoning":
             send(
@@ -635,7 +643,7 @@ def stream(exchange, job, *, conversation):
             )
 
     def item_delta(index, block, text):
-        if is_custom_call(job, block):
+        if is_custom_call(tool_names, block):
             # A custom tool's input is the string inside the arguments;
             # it streams whole when the call closes.
             return
@@ -660,8 +668,8 @@ def stream(exchange, job, *, conversation):
         )
 
     def close_item(index, block):
-        item = output_item(job, block, index)
-        if is_custom_call(job, block):
+        item = output_item(job, tool_names, block, index)
+        if is_custom_call(tool_names, block):
             for event, field in (("delta", "delta"), ("done", "input")):
                 send(
                     f"response.custom_tool_call_input.{event}",
@@ -826,13 +834,11 @@ def output_item_id(job, kind, index):
     return f"{_ITEM_PREFIXES[kind]}_{job.public_id}_{index}"
 
 
-def is_custom_call(job, block):
+def is_custom_call(tool_names, block):
     """Whether `block` calls one of the request's custom tools."""
-    policy = job.tool_policy
-    return (
-        block.kind == "tool"
-        and policy is not None
-        and policy.namespaces.get(block.name) == (CUSTOM_TOOL, block.name)
+    return block.kind == "tool" and tool_names.get(block.name) == (
+        CUSTOM_TOOL,
+        block.name,
     )
 
 
@@ -849,12 +855,12 @@ def custom_input(arguments):
     return arguments
 
 
-def output_item(job, block, index):
+def output_item(job, tool_names, block, index):
     """The Responses output item of `block` at `index`. An item in progress
     carries no text or arguments yet."""
     status = block.status
     text = "" if status == "in_progress" else block.text
-    if is_custom_call(job, block):
+    if is_custom_call(tool_names, block):
         return {
             "id": output_item_id(job, "custom", index),
             "type": "custom_tool_call",
@@ -885,7 +891,7 @@ def output_item(job, block, index):
                 else [{"type": "output_text", "text": text, "annotations": []}]
             ),
         }
-    namespaced = job.tool_policy.namespaces.get(block.name) if job.tool_policy else None
+    namespaced = tool_names.get(block.name)
     item = {
         "id": item_id,
         "type": "function_call",
@@ -899,5 +905,7 @@ def output_item(job, block, index):
     return item
 
 
-def output_items(job, blocks):
-    return [output_item(job, block, index) for index, block in enumerate(blocks)]
+def output_items(job, tool_names, blocks):
+    return [
+        output_item(job, tool_names, block, index) for index, block in enumerate(blocks)
+    ]

@@ -7,7 +7,7 @@ import json
 import re
 import threading
 import unicodedata
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from functools import cached_property
 from urllib.parse import unquote
 
@@ -81,7 +81,6 @@ class ToolPolicy:
     # choice, with parallel_tool_calls false, beside a strict tool, and under
     # tool_choice none, whose grammar lets no call start.
     constrained: bool
-    namespaces: dict = field(default_factory=dict)
     # The name of every tool the request declares, whatever its choice lets
     # a call name, under which the output's calls of one are returned
     # (declared_name). None for those of schemas.
@@ -1359,7 +1358,7 @@ def _check_tool_schema(name, schema):
         ) from error
 
 
-def normalize_tools(tools, tool_choice, parallel, namespaces=None, system_tools=()):
+def normalize_tools(tools, tool_choice, parallel, system_tools=()):
     """The tools of a request and its ToolPolicy: its top-level `tools`, then
     those its system messages declare, `system_tools`."""
     if parallel is None:
@@ -1431,7 +1430,6 @@ def normalize_tools(tools, tool_choice, parallel, namespaces=None, system_tools=
             parallel=parallel,
             strict=frozenset(),
             constrained=True,
-            namespaces=namespaces or {},
             declared=frozenset(schemas),
         )
     declared = frozenset(schemas)
@@ -1466,7 +1464,6 @@ def normalize_tools(tools, tool_choice, parallel, namespaces=None, system_tools=
         parallel=parallel,
         strict=strict,
         constrained=choice != "auto" or not parallel or bool(strict),
-        namespaces=namespaces or {},
         declared=declared,
     )
     return offered, policy

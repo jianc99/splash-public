@@ -187,7 +187,7 @@ class StreamKeepaliveTests(HarnessTestCase):
             responses_dialect.stream(
                 handler,
                 job,
-                conversation=responses_dialect.Conversation(None, False, None),
+                conversation=responses_dialect.Conversation(None, False, None, {}),
             )
 
         raw = handler.wfile.getvalue()
