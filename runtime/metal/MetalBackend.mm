@@ -1961,6 +1961,62 @@ struct MetalBackend::Impl {
             hostStepRunner = std::make_unique<HostStepRunner>();
     }
 
+    // Encodes dispatch `item`, which indexes `tables`, into `encoder`: its
+    // pipeline, buffers, bytes, address table and grid. The encoder's
+    // `encoderResidency` declares the buffers the table lists and what the
+    // views the dispatch binds or lists reach. The caller holds the encoder.
+    static void encodeDispatch(__unsafe_unretained id<MTLComputeCommandEncoder> encoder,
+                               const PreparedDispatch &item, std::span<const PreparedTable> tables,
+                               EncoderResidency &encoderResidency) {
+        const ComputeDispatch &dispatch = *item.source;
+        // Indexed by argument table entry. The ticket and the dispatches
+        // keep the buffers alive.
+        __unsafe_unretained id<MTLBuffer> buffers[kBufferArgumentEntries];
+        NSUInteger offsets[kBufferArgumentEntries];
+        [encoder setComputePipelineState:item.pipeline];
+        for (const BufferBinding &binding : dispatch.buffers) {
+            const MetalBuffer::Impl &buffer = *binding.buffer.impl_;
+            buffers[binding.index] = buffer.allocation->buffer;
+            offsets[binding.index] = buffer.offsetBytes;
+            encoderResidency.reach(*buffer.allocation, buffer.offsetBytes, buffer.lengthBytes);
+        }
+        // One call per run of consecutive entries: a command graph's
+        // dispatch binds a single run.
+        for (uint32_t unbound = item.bufferIndices; unbound;) {
+            const uint32_t first = std::countr_zero(unbound);
+            const uint32_t count = std::countr_one(unbound >> first);
+            [encoder setBuffers:buffers + first
+                        offsets:offsets + first
+                      withRange:NSMakeRange(first, count)];
+            unbound &= ~(((uint32_t{1} << count) - 1) << first);
+        }
+        for (const BytesBinding &binding : dispatch.bytes) {
+            [encoder setBytes:binding.data
+                       length:binding.sizeBytes
+                      atIndex:binding.index];
+        }
+        if (item.table != PreparedDispatch::kNoTable) {
+            encoderResidency.listed(item.table, dispatch.addresses.writes);
+            const PreparedTable &table = tables[item.table];
+            [encoder setBytes:table.addresses.data()
+                       length:table.addresses.size() * sizeof(uint64_t)
+                      atIndex:dispatch.addresses.index];
+        }
+        const IndirectGrid &grid = dispatch.indirectThreadgroups;
+        if (grid.buffer) {
+            const MetalBuffer::Impl &arguments = *grid.buffer.impl_;
+            [encoder
+                dispatchThreadgroupsWithIndirectBuffer:
+                    arguments.allocation->buffer
+                                  indirectBufferOffset:
+                    arguments.offsetBytes + grid.offsetBytes
+                                 threadsPerThreadgroup:item.threads];
+        } else {
+            [encoder dispatchThreadgroups:item.groups
+                     threadsPerThreadgroup:item.threads];
+        }
+    }
+
     // Encodes and commits prepared dispatches, which index `tables`, and the
     // event steps between them; the ticket retains `retained` until it is
     // consumed. With `rest` they are a command's first part, in one buffer
@@ -2078,15 +2134,9 @@ struct MetalBackend::Impl {
                             }
                         }
                     };
-                    // Indexed by argument table entry. The ticket and the dispatches
-                    // keep the buffers alive.
-                    __unsafe_unretained id<MTLBuffer> buffers[kBufferArgumentEntries];
-                    NSUInteger offsets[kBufferArgumentEntries];
                     EncoderResidency encoderResidency(encoderStamps, tables);
                     for (size_t index = 0; index < dispatches.size(); ++index) {
                         encodeSteps(index);
-                        const PreparedDispatch &item = dispatches[index];
-                        const ComputeDispatch &dispatch = *item.source;
                         if (!encoder) {
                             encoder = [command computeCommandEncoder];
                             if (!encoder) {
@@ -2094,48 +2144,7 @@ struct MetalBackend::Impl {
                             }
                             encoderResidency.begin(encoder);
                         }
-                        [encoder setComputePipelineState:item.pipeline];
-                        for (const BufferBinding &binding : dispatch.buffers) {
-                            const MetalBuffer::Impl &buffer = *binding.buffer.impl_;
-                            buffers[binding.index] = buffer.allocation->buffer;
-                            offsets[binding.index] = buffer.offsetBytes;
-                            encoderResidency.reach(*buffer.allocation, buffer.offsetBytes, buffer.lengthBytes);
-                        }
-                        // One call per run of consecutive entries: a command graph's
-                        // dispatch binds a single run.
-                        for (uint32_t unbound = item.bufferIndices; unbound;) {
-                            const uint32_t first = std::countr_zero(unbound);
-                            const uint32_t count = std::countr_one(unbound >> first);
-                            [encoder setBuffers:buffers + first
-                                        offsets:offsets + first
-                                      withRange:NSMakeRange(first, count)];
-                            unbound &= ~(((uint32_t{1} << count) - 1) << first);
-                        }
-                        for (const BytesBinding &binding : dispatch.bytes) {
-                            [encoder setBytes:binding.data
-                                       length:binding.sizeBytes
-                                      atIndex:binding.index];
-                        }
-                        if (item.table != PreparedDispatch::kNoTable) {
-                            encoderResidency.listed(item.table, dispatch.addresses.writes);
-                            const PreparedTable &table = tables[item.table];
-                            [encoder setBytes:table.addresses.data()
-                                       length:table.addresses.size() * sizeof(uint64_t)
-                                      atIndex:dispatch.addresses.index];
-                        }
-                        const IndirectGrid &grid = dispatch.indirectThreadgroups;
-                        if (grid.buffer) {
-                            const MetalBuffer::Impl &arguments = *grid.buffer.impl_;
-                            [encoder
-                                dispatchThreadgroupsWithIndirectBuffer:
-                                    arguments.allocation->buffer
-                                                  indirectBufferOffset:
-                                    arguments.offsetBytes + grid.offsetBytes
-                                                 threadsPerThreadgroup:item.threads];
-                        } else {
-                            [encoder dispatchThreadgroups:item.groups
-                                     threadsPerThreadgroup:item.threads];
-                        }
+                        encodeDispatch(encoder, dispatches[index], tables, encoderResidency);
                     }
                     encodeSteps(dispatches.size());
                     if (encoder) [encoder endEncoding];
