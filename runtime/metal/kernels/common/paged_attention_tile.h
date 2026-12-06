@@ -201,7 +201,10 @@ constant uint SplashAttentionLanesPerRow = 4;
 // holds rows of the block tests them.
 // Masked false is a page every row of the tile sees wholly
 // (splash_attention_whole_pages): its tokens are all seen, untested.
-template <uint QueryHeadsPerKVHead, uint RowsPerTile, uint Window, bool Quantized, bool Masked, typename Score>
+// A score term (relative attention's bias, RelativeAttentionLane) adds to a
+// lane's eight scaled scores before they are masked.
+template <uint QueryHeadsPerKVHead, uint RowsPerTile, uint Window, bool Quantized, bool Masked, typename Score,
+          class... ScoreTerms>
 inline void splash_attention_page_softmax(
     threadgroup const Score *scores, float score_scale, threadgroup bfloat *probabilities,
     threadgroup float *row_max, threadgroup float *row_sum,
@@ -210,7 +213,7 @@ inline void splash_attention_page_softmax(
     uint token_start,
     uint visible_tokens, uint committed_tokens, uint active_rows,
     bool tree, uint anchor, uint ancestors, uint depth,
-    uint thread_index) {
+    uint thread_index, ScoreTerms... terms) {
   constexpr uint N = SplashKvPageTokens;
   constexpr uint FusedRows = RowsPerTile * QueryHeadsPerKVHead;
   constexpr uint TokensPerLane = 8;
@@ -267,6 +270,7 @@ inline void splash_attention_page_softmax(
     score[0] = low.x, score[1] = low.y, score[2] = low.z, score[3] = low.w;
     score[4] = high.x, score[5] = high.y, score[6] = high.z, score[7] = high.w;
   }
+  (terms.add(score, token_start + column), ...);
   float local_max = -INFINITY;
 #pragma unroll
   for (uint j = 0; j < TokensPerLane; ++j) {
