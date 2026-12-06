@@ -2,7 +2,7 @@
 that Splash serves: what other tools, or another Splash such as a source
 checkout, downloaded there. First it gives the installations an earlier
 release made the record the app offers their options by
-(upstream.bring_records_current). The desktop app runs it as it launches, so
+(assembly.bring_records_current). The desktop app runs it as it launches, so
 that it offers those models beside the ones it downloaded, each with the
 options it has:
 
@@ -132,10 +132,10 @@ def main(argv=None):
     args = parser.parse_args(argv)
     # Only what the cache holds: the Hub is never asked.
     os.environ["HF_HUB_OFFLINE"] = "1"
-    from . import upstream
+    from . import assembly
 
     with contextlib.redirect_stdout(io.StringIO()):
-        upstream.bring_records_current(args.models, args.first)
+        assembly.bring_records_current(args.models, args.first)
     if not args.records:
         from . import hub
 

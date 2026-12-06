@@ -112,7 +112,7 @@ class UpstreamTest(unittest.TestCase):
             return '{"family": "Qwen3.8-27B", "quantizable_weights": true}'
 
         with mock.patch.object(models, "run_engine", engine):
-            self.assertIs(upstream._weights_auto_changes("mlx-affine", files), True)
+            self.assertIs(assembly._weights_auto_changes("mlx-affine", files), True)
         self.assertEqual(
             seen,
             {
@@ -127,7 +127,7 @@ class UpstreamTest(unittest.TestCase):
         )
         for said in ('{"family": "Qwen3.8-27B"}', models.ModelError("refused")):
             with mock.patch.object(models, "run_engine", side_effect=[said]):
-                self.assertIsNone(upstream._weights_auto_changes("mlx-affine", files))
+                self.assertIsNone(assembly._weights_auto_changes("mlx-affine", files))
 
     def test_an_assembly_records_what_its_template_makes_of_reasoning(self):
         # The server's own report (chat_templates.tokenizer_reasoning), asked
@@ -152,7 +152,7 @@ class UpstreamTest(unittest.TestCase):
 
         with mock.patch.object(chat_templates, "tokenizer_reasoning", reasoning):
             self.assertEqual(
-                upstream._reasoning(MOE.name, files),
+                assembly._reasoning(MOE.name, files),
                 {"thinks": True, "efforts": [], "default": None},
             )
         self.assertEqual(
@@ -163,7 +163,7 @@ class UpstreamTest(unittest.TestCase):
             },
         )
         # A tokenizer.json that is none.
-        self.assertIsNone(upstream._reasoning(MOE.name, files))
+        self.assertIsNone(assembly._reasoning(MOE.name, files))
 
     def test_family_is_identified_by_architecture_not_name(self):
         # The engine's check (its model-check command), with and without the

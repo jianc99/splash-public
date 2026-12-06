@@ -37,7 +37,7 @@ import tempfile
 from contextlib import redirect_stdout
 from pathlib import Path
 
-from . import hub, models, paths, upstream
+from . import assembly, hub, models, paths, upstream
 from .models import ModelError
 
 __all__ = ["ModelError", "prepare_local_model"]
@@ -129,8 +129,8 @@ def _prepare(target, draft, mmproj, language_only, models_root):
         repo = _draft(inspected.family, draft)
         files = upstream.draft_files(repo, inspected)
     files |= {path: source.paths[name] for path, name in inspected.files.items()}
-    record = upstream.assembly_record(str(target), inspected, source, repo)
-    return upstream.publish(models_root, link, record, files)
+    record = assembly.record_of(str(target), inspected, source, repo)
+    return assembly.publish(models_root, link, record, files)
 
 
 def _prepared_tower(target, mmproj, source, inspected, scratch):

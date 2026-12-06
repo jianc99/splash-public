@@ -1002,8 +1002,8 @@ def _reassemble(selection, installed, draft):
     """Assemble installed again from the snapshots it links (assembly.source),
     to serve what it serves: one that serves text only stays so, whatever its
     snapshots hold, its record keeping what the Hub's listing said of its
-    tower (assembly_record), and it replaces no assembly of its commit that
-    another start gave its tower since (publish); return the draft it
+    tower (assembly.record_of), and it replaces no assembly of its commit that
+    another start gave its tower since (assembly.publish); return the draft it
     assembled (_install)."""
     text_only = installed["vision_format"] == "none"
     return _install(
@@ -1100,7 +1100,7 @@ def _install(
     here, asking the Hub only when it answered for repo. language_only, when
     given, takes the selection's place, and keep_tower publishes nothing
     over an assembly another start gave its tower since (_reassemble,
-    publish)."""
+    assembly.publish)."""
     # Every Hub request (header reads, downloads) happens here.
     with (
         hub.as_model_errors(f"cannot install {selection.model}"),
@@ -1144,220 +1144,14 @@ def _install(
             )
             target = checked
     files |= {path: downloaded[name] for path, name in target.files.items()}
-    publish(
+    assembly.publish(
         selection.models_root,
         selection.link,
-        assembly_record(selection.model, target, repo, draft, installed),
+        assembly.record_of(selection.model, target, repo, draft, installed),
         files,
         keep_tower=keep_tower,
     )
     return draft
-
-
-def assembly_record(model, target, repo, draft, installed=None):
-    """The record of model's assembly of target, inspected in repo, and the
-    draft repository draft, but for the files it links (publish). A text
-    target records why it serves no images where the Hub's listing of its
-    commit said so: now (listed: not the Hub cache's), or as installed, the
-    assembly of the same commit it replaces, records it."""
-    record = {
-        "version": 1,
-        "model": model,
-        "family": target.family.name,
-        "target_format": target.format,
-        "vision_format": target.vision_format,
-        "sources": {"target": repo.identity(), "draft": draft.identity()},
-    }
-    if target.vision_note and repo.listed:
-        record["vision_unavailable"] = target.vision_note
-    elif (
-        installed
-        and "vision_unavailable" in installed
-        and target.vision_format == "none"
-        and installed["sources"]["target"] == record["sources"]["target"]
-    ):
-        record["vision_unavailable"] = installed["vision_unavailable"]
-    return record
-
-
-def _weights_auto_changes(target_format, files):
-    """Whether --weights auto loads any weight of an assembly's target in
-    another format than the default does, as the engine plans the target's
-    files under each (its model check, given them): what the app offers the
-    option by. files maps each assembly path to its file. None where the
-    engine does not say, of a target it refuses when it loads it."""
-    with tempfile.TemporaryDirectory(prefix="splash-weights-") as scratch:
-        try:
-            for name, path in files.items():
-                if name.startswith("target/"):
-                    link = Path(scratch) / name
-                    link.parent.mkdir(parents=True, exist_ok=True)
-                    link.symlink_to(Path(path).absolute())
-            arguments = ["model-check", target_format, "none"]
-            arguments += [str(Path(files["config.json"]).absolute())]
-            arguments += [str(Path(scratch) / "target")]
-            checked = json.loads(models.run_engine(arguments, "model check"))
-        except (models.ModelError, OSError, KeyError):
-            return None
-    return checked.get("quantizable_weights")
-
-
-def _reasoning(family, files):
-    """What the model's own chat template makes of the reasoning efforts, as
-    its server reports it at /v1/models before any option changes it
-    (chat_templates.tokenizer_reasoning): whether it thinks unasked, the
-    efforts it renders differently, and the one it renders unasked. The app
-    offers Thinking's choices by it. files maps each assembly path to its
-    file; family names the model's. None where its tokenizer does not load
-    or its template does not render, which a start refuses."""
-    # Imported here: it takes Jinja, and transformers once it is asked, whose
-    # warnings a start silences too (launcher.py).
-    os.environ.setdefault("TRANSFORMERS_VERBOSITY", "error")
-    from server import chat_templates
-
-    with tempfile.TemporaryDirectory(prefix="splash-tokenizer-") as scratch:
-        try:
-            for name, path in files.items():
-                if name.startswith("tokenizer/"):
-                    link = Path(scratch) / name
-                    link.parent.mkdir(parents=True, exist_ok=True)
-                    link.symlink_to(Path(path).absolute())
-            return chat_templates.tokenizer_reasoning(
-                Path(scratch) / "tokenizer", families.named(family).chat_format
-            )
-        except Exception:  # a tokenizer's parsers raise what they like
-            return None
-
-
-# What the app offers a model's options by, which publish records.
-OPTION_KEYS = {"quantizable_weights", "reasoning"}
-
-
-def bring_records_current(models_root, first=None):
-    """Give each installation under models_root whose record lacks what the
-    app offers its options by (OPTION_KEYS: one made before 1.7.4) that
-    record, without the Hub or a start: its assembly published again as it
-    is, its record saying besides what the engine and the tokenizer say
-    (_weights_auto_changes, _reasoning). The installations of the model
-    first, if any, come first; each answer is asked for outside the
-    installation lock, and its record is written under it. One whose
-    record has them, or whose files are gone or changed, is left as it is,
-    and so is one another installation replaced meanwhile. The desktop app
-    runs it as it launches (cached.py); a start does as much for the model
-    it starts (_changes)."""
-    models_root = Path(models_root).resolve()
-    stale = []
-    for link in models.selection_links(models_root):
-        with suppress(models.ModelError, OSError):
-            installed = assembly.verify(link)
-            if not OPTION_KEYS <= installed.keys():
-                stale.append((link, installed))
-    stale.sort(key=lambda found: found[1]["model"] != first)
-
-    def options(installed):
-        files = {name: Path(e["path"]) for name, e in installed["files"].items()}
-        return {
-            "quantizable_weights": _weights_auto_changes(
-                installed["target_format"], files
-            ),
-            "reasoning": _reasoning(installed["family"], files),
-        }
-
-    for link, installed in stale:
-        with suppress(models.ModelError, OSError):
-            said = options(installed)
-            with models.installation_lock(models_root):
-                # Read again under the lock: another installation may have
-                # replaced it, and its files are checked as it is built.
-                if assembly.verify(link) != installed:
-                    continue
-                files = {n: Path(e["path"]) for n, e in installed["files"].items()}
-                published = assembly.build(models_root, installed | said, files)
-                models.link_selection(link, published)
-                assembly.collect_garbage(models_root)
-
-
-def publish(models_root, link, record, files, *, keep_tower=False):
-    """Publish the assembly of record and files (assembly path -> source
-    file) at link, a selection link under models_root, and return it, or
-    with keep_tower the assembly link names where that has the commit's
-    tower. A file the assembly it replaces records, unchanged since, is not
-    read again for its digest (assembly.file_record); any other is read
-    before the installation lock is taken, which other installations and
-    starting servers wait for, and its record is taken again under the lock."""
-    models_root.mkdir(parents=True, exist_ok=True)
-    # One record per linked file, however many assembly paths link it.
-    records = _file_records(assembly.recorded(link), set(files.values()))
-    # Everything written under the models root is written under the lock.
-    with models.installation_lock(models_root):
-        # The record of the assembly the link names, which this one replaces.
-        previous = assembly.recorded(link)
-        # A text-only assembly of the commit another start gave its tower
-        # since this one read it replaces nothing (keep_tower).
-        if (
-            keep_tower
-            and previous
-            and previous["vision_format"] != "none"
-            and previous["sources"]["target"] == record["sources"]["target"]
-        ):
-            return link.resolve()
-        # A file changed since its record was taken is read again.
-        records = {
-            path: assembly.file_record(path, entry) for path, entry in records.items()
-        }
-        if record["target_format"] == "gguf":
-            record["metadata"], derived = assembly.derived_metadata(
-                models_root, files, records
-            )
-            files = files | derived
-            records |= _file_records(previous, derived.values())
-        record["quantizable_weights"] = _weights_auto_changes(
-            record["target_format"], files
-        )
-        record["reasoning"] = _reasoning(record["family"], files)
-        record["files"] = {name: records[path] for name, path in sorted(files.items())}
-        # A new installation requires its pins before it is published; once
-        # it is, whose they are is recorded (hub.record_owner), and its older
-        # pins are retired, in the repositories the assembly it replaces
-        # linked too. Until then the record is the link's as it stands: none
-        # for a link not there yet, not one a link removed earlier left. A
-        # server that holds the assembly replaced keeps it
-        # (assembly.collect_garbage) and opens its files again to relaunch
-        # its engine: its snapshots are pinned in its own name until it goes.
-        snapshots = assembly.pins(record)
-        if snapshots:
-            hub.record_owner(link)
-        pins = [hub.pin(snapshot, repo_id, link) for snapshot, repo_id in snapshots]
-        replaced = assembly.pins(previous) if previous else []
-        if replaced and assembly.is_held(link.resolve()):
-            for snapshot, repo_id in replaced:
-                hub.pin(snapshot, repo_id, link.resolve())
-        published = assembly.build(models_root, record, files)
-        models.link_selection(link, published)
-        if pins:
-            hub.record_owner(link)
-        # Published: what follows only frees space; its failures are
-        # warnings. The assembly replaced goes once no server holds it, with
-        # the files of its snapshots the new one does not link, where nothing
-        # says another tool shares them.
-        hub.retire_other_pins(
-            pins, [hub.pinned(snapshot, link) for snapshot, _ in replaced]
-        )
-        assembly.collect_garbage(models_root)
-    return published
-
-
-def _file_records(previous, paths):
-    """The record of each of paths (assembly.file_record), keeping the
-    digest previous, an assembly's record or None, holds of one unchanged
-    since."""
-    recorded = {}
-    for entry in previous["files"].values() if previous else ():
-        recorded[entry["path"]] = entry
-    return {
-        path: assembly.file_record(path, recorded.get(str(path.absolute())))
-        for path in paths
-    }
 
 
 def _changes(installed, family, draft):
@@ -1380,7 +1174,7 @@ def _changes(installed, family, draft):
         "metadata"
     ] != assembly.metadata_key(installed["files"]):
         changes.append("the GGUF metadata adapter changed")
-    if not OPTION_KEYS <= installed.keys():
+    if not assembly.OPTION_KEYS <= installed.keys():
         # An assembly made before 1.7.4: assembled again from its snapshots,
         # its record says what the app offers of --weights and of Thinking.
         changes.append("its record gains what the app offers its options by")
