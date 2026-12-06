@@ -2915,10 +2915,7 @@ struct Runtime::Impl {
 
     DFlashDecodeBuffers buffers;
     buffers.linearScratch = decodeArena->linearScratch();
-    for (uint32_t hidden = 0; hidden < buffers.hidden.size(); ++hidden) {
-      buffers.hidden[hidden] = d(static_cast<DecodeTensor>(
-          static_cast<uint32_t>(DecodeTensor::DraftHidden0) + hidden));
-    }
+    buffers.hidden = {d(DecodeTensor::DraftHidden0), d(DecodeTensor::DraftHidden1)};
     buffers.normalized = d(DecodeTensor::DraftNormalized);
     buffers.dynamic = d(DecodeTensor::DraftDynamic);
     buffers.convolved = d(DecodeTensor::DraftConvolved);

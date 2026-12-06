@@ -258,11 +258,10 @@ decodeTensorBytes(const RuntimeGeometry &geometry,
   // The draft's own rows: its block's, kDraftRows a lane.
   const uint64_t d = kDraftRows;
   put(DecodeTensor::DraftInputTokens, bytesFor<uint32_t>(d));
-  for (uint32_t index = 0; index < 2; ++index) {
-    put(static_cast<DecodeTensor>(
-            static_cast<uint32_t>(DecodeTensor::DraftHidden0) + index),
-        bytesFor<uint16_t>(d * geometry.draft.hiddenSize));
-  }
+  put(DecodeTensor::DraftHidden0,
+      bytesFor<uint16_t>(d * geometry.draft.hiddenSize));
+  put(DecodeTensor::DraftHidden1,
+      bytesFor<uint16_t>(d * geometry.draft.hiddenSize));
   put(DecodeTensor::DraftNormalized,
       bytesFor<uint16_t>(d * geometry.draft.hiddenSize));
   put(DecodeTensor::DraftDynamic,
