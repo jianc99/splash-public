@@ -288,7 +288,7 @@ class ChatFormat:
         tokens (call_syntax.tags_are_tokens) and the visible tags. Where the
         tokenizer holds one as a token, the server takes it only where the
         model wrote that token, and text that spells it is text
-        (backend.CallbackStreamer), as a request's text that spells one is
+        (output.CallbackStreamer), as a request's text that spells one is
         (tokenization.added_tokens)."""
         syntax = self.call_syntax
         tags = [
