@@ -193,6 +193,16 @@ def parse_draft_model(value: str) -> str:
         ) from None
 
 
+def local_path(value) -> Path:
+    """value as an absolute path whose parent is resolved: how the launcher
+    passes a local file to local.py, which takes it so again, and how a
+    refusal names it. The file's own name stays, as a Hub cache file's link
+    to its blob does: resolved, a GGUF's link in a Hub snapshot would name
+    the blob by its digest, not a .gguf file."""
+    path = Path(os.path.abspath(Path(value).expanduser()))
+    return path.parent.resolve() / path.name
+
+
 def hash_file(path: Path, digest) -> str:
     """The hex digest of path's content fed to digest, a hashlib object."""
     with path.open("rb") as file:
