@@ -848,7 +848,7 @@ struct ModelTelemetry final {
   uint64_t constrainedMaskOverlapBatches = 0;
   uint64_t constrainedMaskOverlapRequests = 0;
   // Prefill chunks the GPU ran again alone once the Neural Engine split's
-  // work for them failed (Runtime::prefillAsync).
+  // work for them failed (Runtime::Impl::finalizePrefill).
   uint64_t aneFfnReruns = 0;
   // Whether decode cycles' rows follow the step costs and the verify
   // budget's acceptance (--verify-rows auto): the rows of the steps they

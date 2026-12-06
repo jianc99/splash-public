@@ -2066,7 +2066,7 @@ struct Runtime::Impl {
         chunk.capturedRows += captureRows(sequence.captures);
         offset += part.tokenCount;
         // A next part starts from the lengths a commit of this part's rows
-        // would leave; the completion folds the last part's (prefillAsync).
+        // would leave; the completion folds the last part's (finalizePrefill).
         if (offset < item.tokenCount) {
           lengths.targetTokens = partEnd;
           for (const DispatchDraftCaptureSpan &span : sequence.captures)
@@ -2531,6 +2531,220 @@ struct Runtime::Impl {
     }
     if (selectionCount) encodeInitialSelections(graph, std::span(selections).first(selectionCount), lanes);
     return outputs;
+  }
+
+  // A prefill command's results, by lane, once the command completed,
+  // which ends its reads of spilled K/V; `outputs` what encodePrefillGraph
+  // left it, and `draws` its requests' draws before it, which a rerun
+  // restores. A pass before the last commits nothing.
+  std::vector<ModelStepResult> finalizePrefill(
+      std::array<Request *, kLaneCount> &entries, const PrefillOutputs &outputs,
+      std::span<const uint64_t> draws, SpilledKvReads &reads, QwenPrefillLayers layers,
+      std::span<const ModelBatchItem> items, CommandTiming &timing) {
+    const bool ends = layers.end == geometry.target.layers;
+    // A chunk whose Neural Engine work failed holds no usable outputs, and
+    // the split has stopped: the GPU runs the chunk again alone, which
+    // computes what it would have the first time. Nothing of the chunk is
+    // committed before the code below: state parity, lengths, the selected
+    // token, the states it captures and the image rows' state. The rerun
+    // writes the same KV and draft rows, and the same cells and window rows of
+    // the states it captures, whose older window rows were copied before the
+    // first run; a restored lane's rebuild may read window slots the failed
+    // run filled with its own rows, but each belongs to a position the rerun
+    // captures again, and that capture overwrites the ring slot after the
+    // rebuild; clearForColdStart clears the current state again, which
+    // neither command writes; synchronizedTables writes nothing at the
+    // same revision; image rows encoded ahead of the first run are still
+    // `encoding` and are copied, not encoded again; the requests' draws
+    // restored, a sampled first token draws the same uniform; and the reads
+    // of spilled history end before the rerun reads it again, keeping what
+    // the first run could not read. The first ticket was released before
+    // this completion runs (DeferredMetalTicket::wait), so the backend takes
+    // the rerun's command, whose time counts in the chunk's.
+    if (aneFfn && !aneFfn->finish(timing)) {
+      for (uint32_t lane = 0; lane < items.size(); ++lane)
+        entries[lane]->rngCounter = draws[lane];
+      reads.end();
+      CommandGraph again, encodes;
+      static_cast<void>(
+          encodePrefillGraph(again, encodes, items, entries, reads, layers));
+      const CommandTiming rerun = backend.submitCommandAsync(again.command()).wait();
+      timing.gpuSeconds += rerun.gpuSeconds;
+      timing.wallSeconds += rerun.wallSeconds;
+      ++counters.aneFfnReruns;
+    }
+    reads.end();
+    std::array<std::vector<uint64_t>, kLaneCount> unreadable = unreadableBlocks(reads);
+    // A pass before the last commits nothing: the rows go on in the next,
+    // and the blocks its reads could not read fail them at the last.
+    if (!ends) {
+      counters.totalPrefillWallSeconds += timing.wallSeconds;
+      counters.totalPrefillGpuSeconds += timing.gpuSeconds;
+      std::vector<ModelStepResult> results(items.size());
+      for (uint32_t lane = 0; lane < items.size(); ++lane) {
+        results[lane].requestId = entries[lane]->id;
+        std::ranges::copy(unreadable[lane], std::back_inserter(entries[lane]->unreadableBlocks));
+      }
+      return results;
+    }
+    for (uint32_t lane = 0; lane < items.size(); ++lane) {
+      std::vector<uint64_t> &blocks = unreadable[lane];
+      std::ranges::copy(std::exchange(entries[lane]->unreadableBlocks, {}), std::back_inserter(blocks));
+      std::ranges::sort(blocks);
+      blocks.erase(std::ranges::unique(blocks).begin(), blocks.end());
+    }
+    // A row that is not finite, of the chunk or of the state it computed
+    // from, reaches the lane's last row through the recurrent state, and
+    // through attention on a GPU whose tile weighs non-finite keys and values
+    // (some families' tiles give them zero weight, for every reader). Such a
+    // lane commits nothing of the chunk.
+    std::array<bool, kLaneCount> finite{};
+    for (uint32_t lane = 0; lane < items.size(); ++lane)
+      finite[lane] = finiteRow(outputs.lastRows[lane]);
+
+    std::vector<ModelStepResult> results;
+    results.reserve(items.size());
+    for (uint32_t lane = 0; lane < items.size(); ++lane) {
+      Request &entry = *entries[lane];
+      const ModelBatchItem &item = items[lane];
+      const uint64_t nextLength = item.logicalPosition + item.tokenCount;
+      if (!unreadable[lane].empty()) {
+        // The chunk attended history whose K/V could not be read: nothing
+        // of it is committed, and the engine ends the request, which may run
+        // again.
+        results.push_back({.requestId = entry.id,
+                           .consumedPromptTokens = item.tokenCount,
+                           .unreadableKvBlocks = std::move(unreadable[lane])});
+        continue;
+      }
+      if (!finite[lane]) {
+        // The chunk's state is not committed; the engine ends the request.
+        entry.resultInvalid = true;
+        results.push_back({.requestId = entry.id,
+                           .consumedPromptTokens = item.tokenCount,
+                           .failure = "target prefill row is not finite"});
+        continue;
+      }
+      // The anchor this chunk selects when it completes a generation prompt.
+      std::optional<uint32_t> selected;
+      if (nextLength == entry.promptTokens && !entry.replayingGeneration &&
+          entry.scoreTokens.empty() && entry.constraint == ConstraintMode::None) {
+        selected = initialToken(lane);
+        if (std::string failure = invalidSelection({&*selected, 1}, lane, 1);
+            !failure.empty()) {
+          // The chunk's state is not committed; the engine ends the
+          // request.
+          entry.resultInvalid = true;
+          results.push_back({.requestId = entry.id,
+                             .consumedPromptTokens = item.tokenCount,
+                             .failure = std::move(failure)});
+          continue;
+        }
+      }
+      states.swapParity(entry.stateLane);
+      entry.draftRebuild.reset();
+      QwenLogicalLengths lengths = states.metadata(entry.stateLane).lengths;
+      lengths.targetTokens = nextLength;
+      for (const DispatchDraftCaptureSpan &capture : outputs.captures[lane]) {
+        lengths = advanceDraftContext(lengths, nextLength,
+                                      capture.absoluteBegin,
+                                      capture.absoluteEnd,
+                                      capture.resetDraftState, true);
+        counters.draftContextRowsActive += capture.activeRows;
+        counters.draftContextRowsMaterialization +=
+            capture.materializationRows;
+        if (capture.resetDraftState)
+          ++counters.draftStateResets;
+      }
+      counters.targetPrefillRows += item.tokenCount;
+      counters.draftContextRowsAvoided +=
+          item.tokenCount - captureRows(outputs.captures[lane]);
+      states.updateLengths(entry.stateLane, lengths);
+      entry.promptComplete = nextLength == entry.promptTokens;
+      ModelStepResult result{entry.id, item.tokenCount, {}, false,
+                             DecodeStage::Regular, 0, 0};
+      if (entry.promptComplete && !entry.replayingGeneration) {
+        entry.pendingToken.reset();
+        if (!entry.scoreTokens.empty()) {
+          // Score-only: read the raw fp32 logits at the final prompt position
+          // (the lane's row) in requested order.
+          const float *row =
+              contents<float>(decodeArena->rows(DecodeTensor::Logits, {lane, 1}), "score logits");
+          result.scoreLogits.reserve(entry.scoreTokens.size());
+          for (uint32_t token : entry.scoreTokens) {
+            const float logit = row[token];
+            if (!std::isfinite(logit)) {
+              // A numerical outcome for this request, not a broken invariant:
+              // report it as a lane failure so the engine drops this request
+              // before cache publication or output and the batch survives.
+              result.scoreLogits.clear();
+              result.failure = "score logit is not finite";
+              entry.resultInvalid = true;
+              break;
+            }
+            result.scoreLogits.push_back(logit);
+          }
+          result.finished = true;
+        } else if (selected) {
+          commitSelected(entry, {&*selected, 1});
+          // Unless it ends the request, the first token waits for the first
+          // decode cycle; the engine sends it to the client now.
+          if (!emitTerminalAnchor(entry, result))
+            result.firstToken = entry.pendingToken;
+        } else {
+          // The first token waits for the request's first mask. A replay
+          // never gets here: it keeps its stage, and a request that holds
+          // its mask asks for none.
+          captureFinalHidden(entry, lane);
+          entry.decodeStage = DecodeStage::ApplyInitialMask;
+          result.nextDecodeStage = DecodeStage::ApplyInitialMask;
+        }
+      }
+      if (entry.promptComplete)
+        entry.replayingGeneration = false;
+      if (result.failure.empty())
+        result.capturedStates = sealStates(entry, outputs.stateCaptures[lane]);
+      results.push_back(std::move(result));
+    }
+
+    // The images of the lanes whose rows are finite are encoded, and an
+    // image whose last row is injected goes to the cache, after the states
+    // above took the rows they hold.
+    for (uint32_t lane = 0; lane < items.size(); ++lane) {
+      if (!finite[lane])
+        continue;
+      const uint64_t chunkEnd = items[lane].logicalPosition + items[lane].tokenCount;
+      for (ImageState &image : entries[lane]->images) {
+        if (!image.rows)
+          continue;
+        ImageRows &rows = *image.rows;
+        if (rows.encoding) {
+          rows.encoding = false;
+          rows.encoded = true;
+          rows.pixels = MetalBuffer{};
+        }
+        // Its last row is injected: the cache owns the rows from now on, so
+        // reclaim can free them while the request decodes.
+        if (image.span.end() <= chunkEnd) {
+          retain(image.rows);
+          image.rows.reset();
+        }
+      }
+    }
+    // The images the command encoded for those lanes alone stay to be
+    // encoded again by their next use.
+    for (uint32_t lane = 0; lane < items.size(); ++lane) {
+      if (finite[lane])
+        continue;
+      for (ImageState &image : entries[lane]->images)
+        if (image.rows && image.rows->encoding)
+          image.rows->encoding = false;
+    }
+    counters.lastPrefillWallSeconds = timing.wallSeconds;
+    counters.totalPrefillWallSeconds += timing.wallSeconds;
+    counters.lastPrefillGpuSeconds = timing.gpuSeconds;
+    counters.totalPrefillGpuSeconds += timing.gpuSeconds;
+    return results;
   }
 
   // Writes a lane's inputs that the CPU makes: the anchor at row 0 of the
@@ -3874,7 +4088,7 @@ Runtime::prefillAsync(const BatchPlan &plan,
     throw std::invalid_argument("Qwen prefill cannot resume a mask plan");
   }
   const QwenPrefillLayers layers = impl_->passLayers(plan);
-  const bool begins = !layers.first, ends = layers.end == impl_->geometry.target.layers;
+  const bool begins = !layers.first;
 
   std::array<Impl::Request *, kLaneCount> entries{};
   // Each request's draws before the chunk, which a rerun of it restores.
@@ -3898,7 +4112,7 @@ Runtime::prefillAsync(const BatchPlan &plan,
   // A state captured inside the command starts from the lane's context
   // window as the command finds it, whose older rows the command's own rows
   // overwrite. It is copied once, before the command's first pass runs: a
-  // rerun (below) would find the window the failed run wrote.
+  // rerun (finalizePrefill) would find the window the failed run wrote.
   for (uint32_t lane = 0; begins && lane < items.size(); ++lane)
     for (const Impl::PrefillStateCapture &capture : outputs.stateCaptures[lane])
       if (!capture.atEnd)
@@ -3907,211 +4121,9 @@ Runtime::prefillAsync(const BatchPlan &plan,
   // has waited for every run of the command.
   std::vector<ModelBatchItem> copiedItems(items.begin(), items.end());
   Impl *impl = impl_.get();
-  auto finish = [impl, entries, outputs, draws, reads, layers, ends,
+  auto finish = [impl, entries, outputs, draws, reads, layers,
                  items = std::move(copiedItems)](CommandTiming &timing) mutable {
-    // A chunk whose Neural Engine work failed holds no usable outputs, and
-    // the split has stopped: the GPU runs the chunk again alone, which
-    // computes what it would have the first time. Nothing of the chunk is
-    // committed before the code below: state parity, lengths, the selected
-    // token, the states it captures and the image rows' state. The rerun
-    // writes the same KV and draft rows, and the same cells and window rows of
-    // the states it captures, whose older window rows were copied before the
-    // first run; a restored lane's rebuild may read window slots the failed
-    // run filled with its own rows, but each belongs to a position the rerun
-    // captures again, and that capture overwrites the ring slot after the
-    // rebuild; clearForColdStart clears the current state again, which
-    // neither command writes; synchronizedTables writes nothing at the
-    // same revision; image rows encoded ahead of the first run are still
-    // `encoding` and are copied, not encoded again; the requests' draws
-    // restored, a sampled first token draws the same uniform; and the reads
-    // of spilled history end before the rerun reads it again, keeping what
-    // the first run could not read. The first ticket was released before
-    // this completion runs (DeferredMetalTicket::wait), so the backend takes
-    // the rerun's command, whose time counts in the chunk's.
-    if (impl->aneFfn && !impl->aneFfn->finish(timing)) {
-      for (uint32_t lane = 0; lane < items.size(); ++lane)
-        entries[lane]->rngCounter = draws[lane];
-      reads->end();
-      CommandGraph again, encodes;
-      static_cast<void>(
-          impl->encodePrefillGraph(again, encodes, items, entries, *reads, layers));
-      const CommandTiming rerun = impl->backend.submitCommandAsync(again.command()).wait();
-      timing.gpuSeconds += rerun.gpuSeconds;
-      timing.wallSeconds += rerun.wallSeconds;
-      ++impl->counters.aneFfnReruns;
-    }
-    reads->end();
-    std::array<std::vector<uint64_t>, kLaneCount> unreadable = Impl::unreadableBlocks(*reads);
-    // A pass before the last commits nothing: the rows go on in the next,
-    // and the blocks its reads could not read fail them at the last.
-    if (!ends) {
-      impl->counters.totalPrefillWallSeconds += timing.wallSeconds;
-      impl->counters.totalPrefillGpuSeconds += timing.gpuSeconds;
-      std::vector<ModelStepResult> results(items.size());
-      for (uint32_t lane = 0; lane < items.size(); ++lane) {
-        results[lane].requestId = entries[lane]->id;
-        std::ranges::copy(unreadable[lane], std::back_inserter(entries[lane]->unreadableBlocks));
-      }
-      return results;
-    }
-    for (uint32_t lane = 0; lane < items.size(); ++lane) {
-      std::vector<uint64_t> &blocks = unreadable[lane];
-      std::ranges::copy(std::exchange(entries[lane]->unreadableBlocks, {}), std::back_inserter(blocks));
-      std::ranges::sort(blocks);
-      blocks.erase(std::ranges::unique(blocks).begin(), blocks.end());
-    }
-    // A row that is not finite, of the chunk or of the state it computed
-    // from, reaches the lane's last row through the recurrent state, and
-    // through attention on a GPU whose tile weighs non-finite keys and values
-    // (some families' tiles give them zero weight, for every reader). Such a
-    // lane commits nothing of the chunk.
-    std::array<bool, kLaneCount> finite{};
-    for (uint32_t lane = 0; lane < items.size(); ++lane)
-      finite[lane] = Impl::finiteRow(outputs.lastRows[lane]);
-
-    std::vector<ModelStepResult> results;
-    results.reserve(items.size());
-    for (uint32_t lane = 0; lane < items.size(); ++lane) {
-      Impl::Request &entry = *entries[lane];
-      const ModelBatchItem &item = items[lane];
-      const uint64_t nextLength = item.logicalPosition + item.tokenCount;
-      if (!unreadable[lane].empty()) {
-        // The chunk attended history whose K/V could not be read: nothing
-        // of it is committed, and the engine ends the request, which may run
-        // again.
-        results.push_back({.requestId = entry.id,
-                           .consumedPromptTokens = item.tokenCount,
-                           .unreadableKvBlocks = std::move(unreadable[lane])});
-        continue;
-      }
-      if (!finite[lane]) {
-        // The chunk's state is not committed; the engine ends the request.
-        entry.resultInvalid = true;
-        results.push_back({.requestId = entry.id,
-                           .consumedPromptTokens = item.tokenCount,
-                           .failure = "target prefill row is not finite"});
-        continue;
-      }
-      // The anchor this chunk selects when it completes a generation prompt.
-      std::optional<uint32_t> selected;
-      if (nextLength == entry.promptTokens && !entry.replayingGeneration &&
-          entry.scoreTokens.empty() && entry.constraint == ConstraintMode::None) {
-        selected = impl->initialToken(lane);
-        if (std::string failure = impl->invalidSelection({&*selected, 1}, lane, 1);
-            !failure.empty()) {
-          // The chunk's state is not committed; the engine ends the
-          // request.
-          entry.resultInvalid = true;
-          results.push_back({.requestId = entry.id,
-                             .consumedPromptTokens = item.tokenCount,
-                             .failure = std::move(failure)});
-          continue;
-        }
-      }
-      impl->states.swapParity(entry.stateLane);
-      entry.draftRebuild.reset();
-      QwenLogicalLengths lengths = impl->states.metadata(entry.stateLane).lengths;
-      lengths.targetTokens = nextLength;
-      for (const DispatchDraftCaptureSpan &capture : outputs.captures[lane]) {
-        lengths = Impl::advanceDraftContext(lengths, nextLength,
-                                            capture.absoluteBegin,
-                                            capture.absoluteEnd,
-                                            capture.resetDraftState, true);
-        impl->counters.draftContextRowsActive += capture.activeRows;
-        impl->counters.draftContextRowsMaterialization +=
-            capture.materializationRows;
-        if (capture.resetDraftState)
-          ++impl->counters.draftStateResets;
-      }
-      impl->counters.targetPrefillRows += item.tokenCount;
-      impl->counters.draftContextRowsAvoided +=
-          item.tokenCount - Impl::captureRows(outputs.captures[lane]);
-      impl->states.updateLengths(entry.stateLane, lengths);
-      entry.promptComplete = nextLength == entry.promptTokens;
-      ModelStepResult result{entry.id, item.tokenCount, {}, false,
-                             DecodeStage::Regular, 0, 0};
-      if (entry.promptComplete && !entry.replayingGeneration) {
-        entry.pendingToken.reset();
-        if (!entry.scoreTokens.empty()) {
-          // Score-only: read the raw fp32 logits at the final prompt position
-          // (the lane's row) in requested order.
-          const float *row =
-              contents<float>(impl->decodeArena->rows(DecodeTensor::Logits, {lane, 1}), "score logits");
-          result.scoreLogits.reserve(entry.scoreTokens.size());
-          for (uint32_t token : entry.scoreTokens) {
-            const float logit = row[token];
-            if (!std::isfinite(logit)) {
-              // A numerical outcome for this request, not a broken invariant:
-              // report it as a lane failure so the engine drops this request
-              // before cache publication or output and the batch survives.
-              result.scoreLogits.clear();
-              result.failure = "score logit is not finite";
-              entry.resultInvalid = true;
-              break;
-            }
-            result.scoreLogits.push_back(logit);
-          }
-          result.finished = true;
-        } else if (selected) {
-          impl->commitSelected(entry, {&*selected, 1});
-          // Unless it ends the request, the first token waits for the first
-          // decode cycle; the engine sends it to the client now.
-          if (!impl->emitTerminalAnchor(entry, result))
-            result.firstToken = entry.pendingToken;
-        } else {
-          // The first token waits for the request's first mask. A replay
-          // never gets here: it keeps its stage, and a request that holds
-          // its mask asks for none.
-          impl->captureFinalHidden(entry, lane);
-          entry.decodeStage = DecodeStage::ApplyInitialMask;
-          result.nextDecodeStage = DecodeStage::ApplyInitialMask;
-        }
-      }
-      if (entry.promptComplete)
-        entry.replayingGeneration = false;
-      if (result.failure.empty())
-        result.capturedStates = impl->sealStates(entry, outputs.stateCaptures[lane]);
-      results.push_back(std::move(result));
-    }
-
-    // The images of the lanes whose rows are finite are encoded, and an
-    // image whose last row is injected goes to the cache, after the states
-    // above took the rows they hold.
-    for (uint32_t lane = 0; lane < items.size(); ++lane) {
-      if (!finite[lane])
-        continue;
-      const uint64_t chunkEnd = items[lane].logicalPosition + items[lane].tokenCount;
-      for (Impl::ImageState &image : entries[lane]->images) {
-        if (!image.rows)
-          continue;
-        Impl::ImageRows &rows = *image.rows;
-        if (rows.encoding) {
-          rows.encoding = false;
-          rows.encoded = true;
-          rows.pixels = MetalBuffer{};
-        }
-        // Its last row is injected: the cache owns the rows from now on, so
-        // reclaim can free them while the request decodes.
-        if (image.span.end() <= chunkEnd) {
-          impl->retain(image.rows);
-          image.rows.reset();
-        }
-      }
-    }
-    // The images the command encoded for those lanes alone stay to be
-    // encoded again by their next use.
-    for (uint32_t lane = 0; lane < items.size(); ++lane) {
-      if (finite[lane])
-        continue;
-      for (Impl::ImageState &image : entries[lane]->images)
-        if (image.rows && image.rows->encoding)
-          image.rows->encoding = false;
-    }
-    impl->counters.lastPrefillWallSeconds = timing.wallSeconds;
-    impl->counters.totalPrefillWallSeconds += timing.wallSeconds;
-    impl->counters.lastPrefillGpuSeconds = timing.gpuSeconds;
-    impl->counters.totalPrefillGpuSeconds += timing.gpuSeconds;
-    return results;
+    return impl->finalizePrefill(entries, outputs, draws, *reads, layers, items, timing);
   };
   const auto submit = [impl, graph = std::make_shared<CommandGraph>(std::move(graph)),
                        completion](const CommandTiming &) {

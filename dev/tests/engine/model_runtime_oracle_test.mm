@@ -6643,13 +6643,14 @@ public:
   // The results of the last command, which a check that fails reads may read.
   [[nodiscard]] const std::vector<ModelStepResult> &lastResults() const noexcept { return lastResults_; }
 
-  // The Neural Engine's rerun of a prefill command (Runtime::prefillAsync)
-  // ends the command's reads of spilled K/V and encodes the command again
-  // through them: the request's history up to token `end` streamed twice by
-  // one model::SpilledKvReads, each attention layer staged with the
-  // command's pages and handed off, the copy of its last spilled page
-  // unreadable in the first run alone. The reads stream it again once they
-  // ended, and keep what the first run could not read.
+  // The Neural Engine's rerun of a prefill command
+  // (Runtime::Impl::finalizePrefill) ends the command's reads of spilled
+  // K/V and encodes the command again through them: the request's history
+  // up to token `end` streamed twice by one model::SpilledKvReads, each
+  // attention layer staged with the command's pages and handed off, the
+  // copy of its last spilled page unreadable in the first run alone. The
+  // reads stream it again once they ended, and keep what the first run
+  // could not read.
   void requireReadsRunAgain(SpillRequest &request, uint32_t end) {
     ensure(request, end);
     const model::ModelMemoryAdmission staging =
