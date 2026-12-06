@@ -439,9 +439,8 @@ public:
       throw GgufError("expected a [" + std::to_string(rows) + ", " + std::to_string(columns) + "] tensor: " + name);
     const bool widen = widened && tensor->type == ggml::kBF16;
     if (floatProjectionType(tensor->type) && !widen) return floatKernelRows(*tensor, !widened);
-    image_.descriptor(ggml::kF32, rows, columns, {}, {rows * columns * sizeof(float), 0, 0}, name);
-    image_.copy(tensorRows(*tensor, rows, storedRowBytes(*tensor)),
-                widen ? Conversion::WidenToFloat32 : Conversion::DequantizeToFloat32);
+    image_.copyTensor(ggml::kF32, rows, columns, tensorRows(*tensor, rows, storedRowBytes(*tensor)),
+                      widen ? Conversion::WidenToFloat32 : Conversion::DequantizeToFloat32);
   }
 
   // A projection [rows, columns] of fewer rows than a plane tile holds: F32
@@ -487,12 +486,12 @@ public:
     if (!holds(*tensor, source, rows) || tensor->columns() != columns)
       throw GgufError("expected a [" + std::to_string(rows) + ", " + std::to_string(columns) + "] tensor: " +
                       source.name);
-    if (withDescriptor)
-      image_.descriptor(ggml::kF32, rows, columns, {}, {rows * columns * sizeof(float), 0, 0}, source.name);
-    image_.copy(sliced(tensorRows(*tensor, tensor->rows(), storedRowBytes(*tensor)), source, rows),
-                floatType(tensor->type)       ? Conversion::None
-                : tensor->type == ggml::kBF16 ? Conversion::WidenToFloat32
-                                              : Conversion::DequantizeToFloat32);
+    TensorRows part = sliced(tensorRows(*tensor, tensor->rows(), storedRowBytes(*tensor)), source, rows);
+    const Conversion conversion = floatType(tensor->type)       ? Conversion::None
+                                  : tensor->type == ggml::kBF16 ? Conversion::WidenToFloat32
+                                                                : Conversion::DequantizeToFloat32;
+    if (withDescriptor) image_.copyTensor(ggml::kF32, rows, columns, std::move(part), conversion);
+    else image_.copy(std::move(part), conversion);
   }
 
   // A table's rows [rows, columns] in a GGUF format, after their descriptor
@@ -608,8 +607,7 @@ private:
   // after their descriptor.
   void copiedRows(const GgufTensor &tensor, uint64_t rowBytes) {
     const TensorRows rows = tensorRows(tensor, tensor.rows(), rowBytes);
-    image_.descriptor(rows.type, tensor.rows(), tensor.columns(), {}, {rows.rows * rows.rowBytes, 0, 0}, tensor.name);
-    image_.copy(rows);
+    image_.copyTensor(rows.type, tensor.rows(), tensor.columns(), rows);
   }
 
   // The type a float kernel reads `tensor`'s rows in (floatKernelType): BF16
@@ -628,9 +626,8 @@ private:
   // stored (a call of message gates that mixes formats).
   void floatKernelRows(const GgufTensor &tensor, bool narrows = true) {
     if (!narrows || floatRowsType(tensor) == tensor.type) return copiedRows(tensor, storedRowBytes(tensor));
-    image_.descriptor(ggml::kBF16, tensor.rows(), tensor.columns(), {},
-                      {tensor.rows() * tensor.columns() * sizeof(uint16_t), 0, 0}, tensor.name);
-    image_.copy(tensorRows(tensor, tensor.rows(), storedRowBytes(tensor)), Conversion::NarrowToBfloat16);
+    image_.copyTensor(ggml::kBF16, tensor.rows(), tensor.columns(),
+                      tensorRows(tensor, tensor.rows(), storedRowBytes(tensor)), Conversion::NarrowToBfloat16);
   }
 
   const GgufFile &file_;
@@ -1110,6 +1107,13 @@ uint64_t ImageBuilder::section(uint64_t bytes) {
 
 void ImageBuilder::copy(TensorRows source, Conversion conversion) {
   const uint64_t bytes = convertedBytes(source, conversion, source.rows * source.imageRowBytes());
+  copyAt(section(bytes), std::move(source), conversion);
+}
+
+void ImageBuilder::copyTensor(uint32_t type, uint64_t rows, uint64_t columns, TensorRows source,
+                              Conversion conversion) {
+  const uint64_t bytes = convertedBytes(source, conversion, source.rows * source.imageRowBytes());
+  descriptor(type, rows, columns, {}, {bytes, 0, 0}, source.name);
   copyAt(section(bytes), std::move(source), conversion);
 }
 

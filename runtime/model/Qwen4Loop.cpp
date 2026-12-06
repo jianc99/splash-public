@@ -41,8 +41,7 @@ public:
   // transposed, [inputs][outputs]: the F32 rows the float kernel reads.
   void projection(const std::string &name, uint64_t outputs, uint64_t inputs) {
     const SourceTensor &tensor = require(name, {inputs, outputs});
-    image_.descriptor(ggml::kF32, outputs, inputs, {}, {outputs * inputs * 4, 0, 0}, name);
-    image_.copy(rows(name, tensor, inputs), gguf::Conversion::TransposeToFloat32);
+    image_.copyTensor(ggml::kF32, outputs, inputs, rows(name, tensor, inputs), gguf::Conversion::TransposeToFloat32);
   }
 
   // Throws on a tensor of the release it did not read, but those `unread`
