@@ -600,6 +600,16 @@ def _reasoning(family, files):
             return None
 
 
+def _options(target_format, family, files):
+    """The record's OPTION_KEYS, what the app offers an assembly's options
+    by: _weights_auto_changes and _reasoning of files, which maps each
+    assembly path to its file."""
+    return {
+        "quantizable_weights": _weights_auto_changes(target_format, files),
+        "reasoning": _reasoning(family, files),
+    }
+
+
 def bring_records_current(models_root, first=None):
     """Give each installation under models_root whose record lacks what the
     app offers its options by (OPTION_KEYS: one made before 1.7.4) that
@@ -621,24 +631,15 @@ def bring_records_current(models_root, first=None):
                 stale.append((link, installed))
     stale.sort(key=lambda found: found[1]["model"] != first)
 
-    def options(installed):
-        files = {name: Path(e["path"]) for name, e in installed["files"].items()}
-        return {
-            "quantizable_weights": _weights_auto_changes(
-                installed["target_format"], files
-            ),
-            "reasoning": _reasoning(installed["family"], files),
-        }
-
     for link, installed in stale:
         with suppress(models.ModelError, OSError):
-            said = options(installed)
+            files = {n: Path(e["path"]) for n, e in installed["files"].items()}
+            said = _options(installed["target_format"], installed["family"], files)
             with models.installation_lock(models_root):
                 # Read again under the lock: another installation may have
                 # replaced it, and its files are checked as it is built.
                 if verify(link) != installed:
                     continue
-                files = {n: Path(e["path"]) for n, e in installed["files"].items()}
                 published = build(models_root, installed | said, files)
                 models.link_selection(link, published)
                 collect_garbage(models_root)
@@ -674,10 +675,7 @@ def publish(models_root, link, record, files, *, keep_tower=False):
             record["metadata"], derived = derived_metadata(models_root, files, records)
             files = files | derived
             records |= _file_records(previous, derived.values())
-        record["quantizable_weights"] = _weights_auto_changes(
-            record["target_format"], files
-        )
-        record["reasoning"] = _reasoning(record["family"], files)
+        record |= _options(record["target_format"], record["family"], files)
         record["files"] = {name: records[path] for name, path in sorted(files.items())}
         # A new installation requires its pins before it is published; once
         # it is, whose they are is recorded (hub.record_owner), and its older
