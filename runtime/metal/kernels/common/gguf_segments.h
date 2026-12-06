@@ -2,10 +2,12 @@
 #include "metal/kernels/common/quant_formats.h"
 
 // Fused projections (qkv|z|ab, q|k|v; ops::Linear): up to three column segments of any formats in one dispatch, so
-// the small segments do not run as dispatches of their own, on the staged and prefill tiles
-// (kernels/shared/gguf_linear.metal) and the column tile (kernels/decode/linear_gguf_column.metal). The segments'
-// planes bind from buffer 1, three each (GGUF_SEGMENTS); the dispatch's threadgroups cover their columns in order,
-// `width` columns a threadgroup, and each threadgroup decodes its segment's planes and format.
+// the small segments do not run as dispatches of their own, on the staged tile (bf16 and int8 activations) and the
+// prefill tile (kernels/shared/gguf_linear.metal), and on the column, matrix and register tiles
+// (kernels/decode/linear_gguf_column.metal, linear_gguf_matrix.metal and linear_gguf_sgmatrix.metal). The segments'
+// planes bind three each, from buffer 1 (GGUF_SEGMENTS) or, past the register tile's activation table and row sums,
+// from buffer 2 (GGUF_SEGMENT); the dispatch's threadgroups cover their columns in order, `width` columns a
+// threadgroup, and each threadgroup decodes its segment's planes and format.
 #define GGUF_SEGMENT(i, w0, w1, m) device uchar *w0 [[buffer(i)]], device uchar *w1 [[buffer(i + 1)]], device uchar *m [[buffer(i + 2)]]
 #define GGUF_SEGMENTS GGUF_SEGMENT(1, w0a, w1a, ma), GGUF_SEGMENT(4, w0b, w1b, mb), GGUF_SEGMENT(7, w0c, w1c, mc)
 // The segment s of threadgroup `tile` among the segments' threadgroups of `width` columns (cols, 0 past the last) and
