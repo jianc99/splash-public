@@ -294,6 +294,7 @@ ENGINE_CPP_SOURCES := \
 	runtime/engine/Scheduler.cpp \
 	runtime/engine/Cache.cpp \
 	runtime/engine/CacheHistory.cpp \
+	runtime/engine/CacheReclaim.cpp \
 	runtime/engine/CacheSpill.cpp \
 	runtime/engine/CacheTier.cpp \
 	runtime/engine/WriteBehind.cpp \
