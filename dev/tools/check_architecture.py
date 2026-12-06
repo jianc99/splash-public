@@ -427,8 +427,10 @@ NOTE_ALLOWANCE: dict[str, int] = {
 # with its KV on the SSD cache, as the engine runs it
 # (EngineMemoryPlan::noteConcurrentRequests). 35,271 adds 2 for what the plan
 # holds a lone request beside its images, counted in the extents its pool
-# allocates (EngineMemoryPlan::residentTokensBeside).
-ENGINE_LINE_BUDGET = 35_271
+# allocates (EngineMemoryPlan::residentTokensBeside). 35,275 adds 4 for the
+# Neural Engine's refusals counted in a row: a start whose split serves keeps
+# its record with none (engine::finishAneFfn).
+ENGINE_LINE_BUDGET = 35_275
 C_LIKE_SUFFIXES = SOURCE_SUFFIXES | {".swift"}
 HASH_COMMENT_SUFFIXES = {"", ".sh", ".bash", ".fish", ".mk", ".yml", ".yaml", ".toml"}
 C_LIKE_COMMENT = re.compile(
