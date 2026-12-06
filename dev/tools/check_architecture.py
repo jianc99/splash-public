@@ -429,8 +429,11 @@ NOTE_ALLOWANCE: dict[str, int] = {
 # holds a lone request beside its images, counted in the extents its pool
 # allocates (EngineMemoryPlan::residentTokensBeside). 35,275 adds 4 for the
 # Neural Engine's refusals counted in a row: a start whose split serves keeps
-# its record with none (engine::finishAneFfn).
-ENGINE_LINE_BUDGET = 35_275
+# its record with none (engine::finishAneFfn). 35,324 adds 49 for a state's
+# tail held through its publication, which its lane's retired checkpoint and
+# the room made for it left without units of blocks another writer took over
+# (Cache::TailHold).
+ENGINE_LINE_BUDGET = 35_324
 C_LIKE_SUFFIXES = SOURCE_SUFFIXES | {".swift"}
 HASH_COMMENT_SUFFIXES = {"", ".sh", ".bash", ".fish", ".mk", ".yml", ".yaml", ".toml"}
 C_LIKE_COMMENT = re.compile(
