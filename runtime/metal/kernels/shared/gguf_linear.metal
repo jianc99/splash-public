@@ -508,10 +508,9 @@ kernel void gguf_decode_int8(device char *input [[buffer(0)]], device uchar *w0 
     output[o] = gguf_epilogue<Ep, Out>(v, aux, o);
   });
 }
-// The int8 fused tile's row groups (ops::int8RowGroups), function constant 3, which the host sets on every dispatch: a
-// pipeline of one group takes no group offsets (on a 20-core M5 Pro they took the tile 6.50 ms of a Ternary-Bonsai
-// 16-row cycle against 1.7.0's 6.11).
-constant uint kInt8RowGroups [[function_constant(3)]];
+// The int8 fused tile's row groups (ops::int8RowGroups, metal/abi/Gguf.h): a pipeline of one group takes no group
+// offsets (on a 20-core M5 Pro they took the tile 6.50 ms of a Ternary-Bonsai 16-row cycle against 1.7.0's 6.11).
+constant uint kInt8RowGroups [[function_constant(GGUF_INT8_ROW_GROUPS_CONSTANT)]];
 // A fused projection's segments in one dispatch, as gguf_decode_fused_m<rows> runs them, each of the kernel's format:
 // the threadgroup's tile picks its segment, whose tiles walk as its projection alone would.
 template <class F, ushort Rows>
