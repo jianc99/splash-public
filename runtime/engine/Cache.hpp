@@ -12,6 +12,7 @@
 #include "model/Model.hpp"
 #include "model/SlotFile.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -2022,6 +2023,14 @@ private:
   [[nodiscard]] std::unordered_set<uint64_t> freeingDemotions() const;
   // The pages the demotions in flight hold, by form.
   [[nodiscard]] std::array<uint32_t, kv::kPageForms> demotionPages() const noexcept;
+  // The whole extents `pages` more free pages of a form complete beside
+  // `free` ones, which compaction gathers, past the empty one a runway keeps.
+  [[nodiscard]] static uint32_t completedExtents(uint32_t free, uint32_t pages, uint32_t extentPages,
+                                                 bool keepRunway) noexcept {
+    const uint32_t kept = keepRunway ? 1 : 0;
+    const auto beyond = [&](uint32_t count) { return std::max(count / extentPages, kept) - kept; };
+    return beyond(free + pages) - beyond(free);
+  }
   // The bytes of the whole extents `pages` pages add to the free pages of
   // their form and `beside` more pages that free before them (Returning),
   // past the empty one a runway keeps with keepRunway.
