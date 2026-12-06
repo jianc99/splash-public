@@ -4,7 +4,6 @@
 #include "QwenTarget.hpp"
 #include "QwenTargetFiles.hpp"
 #include "metal/abi/RoPE.h"
-#include "ops/Linear.hpp"
 #include "ops/Normalization.hpp"
 #include "ops/Vision.hpp"
 
@@ -53,14 +52,8 @@ struct Qwen3_8LayerWeights final {
   ops::NormWeights inputNorm;
   QwenMixerWeights mixer;
   ops::NormWeights postAttentionNorm;
-  ops::Projection gateProjection;
-  ops::Projection upProjection;
-  ops::Projection downProjection;
+  DenseFfnWeights ffn;
 };
-
-// Its every layer's FFN is dense (QwenTarget.hpp's qwenMoeBlock).
-[[nodiscard]] const ops::BlockMoeWeights *qwenMoeBlock(const Qwen3_8LayerWeights &layer) noexcept;
-[[nodiscard]] std::optional<ops::SwiGluProjections> denseFfn(const Qwen3_8LayerWeights &layer) noexcept;
 
 using Qwen3_8Weights = QwenTargetWeights<Qwen3_8Layout, Qwen3_8LayerWeights>;
 

@@ -23,13 +23,11 @@
 #include "QwenHybridLayout.hpp"
 #include "QwenTarget.hpp"
 #include "QwenTargetFiles.hpp"
-#include "ops/Linear.hpp"
 #include "ops/MoE.hpp"
 #include "ops/Normalization.hpp"
 
 #include <cstdint>
 #include <memory>
-#include <optional>
 #include <string_view>
 #include <variant>
 
@@ -90,15 +88,6 @@ struct FlintLayout final : QwenHybridLayout {
   bool operator==(const FlintLayout &) const = default;
 };
 
-// A leading layer's dense SwiGLU.
-struct FlintDenseFfnWeights final {
-  ops::Projection gate;
-  ops::Projection up;
-  ops::Projection down;
-
-  [[nodiscard]] ops::SwiGluProjections projections() const noexcept { return {&gate, &up, &down}; }
-};
-
 // A layer: its mixer, an attention with its sinks, the norms before it and
 // before the FFN, and the FFN, dense on the leading layers and a MoE block on
 // the others (QwenTargetDimensions::isMoeLayer).
@@ -106,17 +95,12 @@ struct FlintLayerWeights final {
   ops::NormWeights inputNorm;
   QwenMixerWeights mixer;
   ops::NormWeights postAttentionNorm;
-  std::variant<FlintDenseFfnWeights, ops::BlockMoeWeights> ffn;
+  std::variant<DenseFfnWeights, ops::BlockMoeWeights> ffn;
 };
 
 using FlintWeights = QwenTargetWeights<FlintLayout, FlintLayerWeights>;
 
 [[nodiscard]] FlintWeights loadFlintWeights(metal::MetalBackend &backend, FlintLayout layout,
                                             const QwenTargetFiles &files);
-
-// A layer's FFN: its MoE block, null for a leading layer's, and a leading
-// layer's dense SwiGLU, empty for the others.
-[[nodiscard]] const ops::BlockMoeWeights *qwenMoeBlock(const FlintLayerWeights &layer) noexcept;
-[[nodiscard]] std::optional<ops::SwiGluProjections> denseFfn(const FlintLayerWeights &layer) noexcept;
 
 } // namespace splash::model

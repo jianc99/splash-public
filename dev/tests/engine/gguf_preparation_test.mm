@@ -907,13 +907,13 @@ void checkDenseTarget(MetalBackend &backend, const std::filesystem::path &direct
     const auto &layer = weights.layers[index];
     const std::string at = "GGUF target layer " + std::to_string(index) + ": ";
     check(layer.inputNorm.float32 && layer.postAttentionNorm.float32, at + "F32 input and post-attention norms");
-    check(blockProjection(layer.gateProjection, layout.intermediateSize, hidden, {layout.intermediateSize}) &&
-              layer.gateProjection.blocks().segments.front().formatId == GGUF_FMT_F16,
+    check(blockProjection(layer.ffn.gate, layout.intermediateSize, hidden, {layout.intermediateSize}) &&
+              layer.ffn.gate.blocks().segments.front().formatId == GGUF_FMT_F16,
           at + "gate F16 block projection");
-    check(blockProjection(layer.upProjection, layout.intermediateSize, hidden, {layout.intermediateSize}) &&
-              layer.upProjection.blocks().segments.front().formatId == GGUF_FMT_Q4K,
+    check(blockProjection(layer.ffn.up, layout.intermediateSize, hidden, {layout.intermediateSize}) &&
+              layer.ffn.up.blocks().segments.front().formatId == GGUF_FMT_Q4K,
           at + "up Q4_K block projection");
-    check(blockProjection(layer.downProjection, hidden, layout.intermediateSize, {hidden}),
+    check(blockProjection(layer.ffn.down, hidden, layout.intermediateSize, {hidden}),
           at + "down block projection");
     if (const auto *gdn = std::get_if<model::QwenGdnWeights>(&layer.mixer)) {
       check(blockProjection(gdn->inputProjection, layout.packedGdnWidth, hidden,

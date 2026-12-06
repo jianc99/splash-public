@@ -22,6 +22,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <type_traits>
 #include <variant>
 #include <vector>
 
@@ -434,14 +435,37 @@ struct QwenTargetScratchBytes final {
   uint64_t decode = 0;
 };
 
+// A dense SwiGLU: the FFN of every layer of a dense target (Qwen3_8.hpp) and
+// of the leading layers of a MoE target that has dense ones (Flint.hpp).
+struct DenseFfnWeights final {
+  ops::Projection gate;
+  ops::Projection up;
+  ops::Projection down;
+
+  [[nodiscard]] ops::SwiGluProjections projections() const noexcept { return {&gate, &up, &down}; }
+};
+
 // A layer's FFN, of one kind: its MoE block, null for a dense FFN, and its
-// dense SwiGLU, empty for a MoE block. A family with dense layers declares
-// its own pair beside its layer type (Qwen3_8.hpp, Flint.hpp).
+// dense SwiGLU, empty for a MoE block. A layer's ffn is one of the two, or a
+// variant of both (Flint.hpp).
 template <class Layer> [[nodiscard]] const ops::BlockMoeWeights *qwenMoeBlock(const Layer &layer) noexcept {
-  return &layer.ffn;
+  if constexpr (std::is_same_v<decltype(layer.ffn), ops::BlockMoeWeights>) {
+    return &layer.ffn;
+  } else if constexpr (std::is_same_v<decltype(layer.ffn), DenseFfnWeights>) {
+    return nullptr;
+  } else {
+    return std::get_if<ops::BlockMoeWeights>(&layer.ffn);
+  }
 }
-template <class Layer> [[nodiscard]] std::optional<ops::SwiGluProjections> denseFfn(const Layer &) noexcept {
-  return std::nullopt;
+template <class Layer> [[nodiscard]] std::optional<ops::SwiGluProjections> denseFfn(const Layer &layer) noexcept {
+  if constexpr (std::is_same_v<decltype(layer.ffn), DenseFfnWeights>) {
+    return layer.ffn.projections();
+  } else if constexpr (std::is_same_v<decltype(layer.ffn), ops::BlockMoeWeights>) {
+    return std::nullopt;
+  } else {
+    if (const auto *dense = std::get_if<DenseFfnWeights>(&layer.ffn)) return dense->projections();
+    return std::nullopt;
+  }
 }
 
 // The projections of a layer's mixer, of either kind (QwenMixerWeights) or
