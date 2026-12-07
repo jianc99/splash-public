@@ -413,27 +413,23 @@ NOTE_ALLOWANCE: dict[str, int] = {
 # a lane's window-part read that has not started when a failed read poisons
 # its block, which fails with it (Cache::pollTierTransfers). 35,218 adds 6 for
 # the native protocol's check of a strictly thinking request, which needs an
-# unconstrained one with a thinking budget (RequestStrictThinking). 35,219 adds
-# 1 for the cached states' room counted beside a lone request in what the plan
-# holds it (EngineMemoryPlan::residentTokensBeside), as its context counts it.
-# 35,230 adds 11 for admission that plans, while every lane is resident, only
-# the starts with a lane below their own priority to take, so that a promoted
-# start with none no longer leads them (Engine::admitQueued). 35,241 adds 11
-# for an image start that spills where its images cannot fit beside its KV in
-# memory, short of the SSD cache's quota too, and is refused at once where it
-# starts in memory, however placed (Engine::placement, Engine::admitSpill,
-# Engine::admit). 35,269 adds 28 for the requests a spilling target's plan runs
+# unconstrained one with a thinking budget (RequestStrictThinking). 35,229 adds
+# 11 for admission that plans, while every lane is resident, only the starts
+# with a lane below their own priority to take, so that a promoted start with
+# none no longer leads them (Engine::admitQueued). 35,240 adds 11 for an image
+# start that spills where its images cannot fit beside its KV in memory, short
+# of the SSD cache's quota too, and is refused at once where it starts in
+# memory, however placed (Engine::placement, Engine::admitSpill,
+# Engine::admit). 35,268 adds 28 for the requests a spilling target's plan runs
 # at once, counted beside a request of a served context past its resident one
 # with its KV on the SSD cache, as the engine runs it
-# (EngineMemoryPlan::noteConcurrentRequests). 35,271 adds 2 for what the plan
-# holds a lone request beside its images, counted in the extents its pool
-# allocates (EngineMemoryPlan::residentTokensBeside). 35,275 adds 4 for the
-# Neural Engine's refusals counted in a row: a start whose split serves keeps
-# its record with none (engine::finishAneFfn). 35,324 adds 49 for a state's
-# tail held through its publication, which its lane's retired checkpoint and
-# the room made for it left without units of blocks another writer took over
+# (EngineMemoryPlan::noteConcurrentRequests). 35,272 adds 4 for the Neural
+# Engine's refusals counted in a row: a start whose split serves keeps its
+# record with none (engine::finishAneFfn). 35,321 adds 49 for a state's tail
+# held through its publication, which its lane's retired checkpoint and the
+# room made for it left without units of blocks another writer took over
 # (Cache::TailHold).
-ENGINE_LINE_BUDGET = 35_324
+ENGINE_LINE_BUDGET = 35_321
 C_LIKE_SUFFIXES = SOURCE_SUFFIXES | {".swift"}
 HASH_COMMENT_SUFFIXES = {"", ".sh", ".bash", ".fish", ".mk", ".yml", ".yaml", ".toml"}
 C_LIKE_COMMENT = re.compile(
