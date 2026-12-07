@@ -950,7 +950,7 @@ def remove(selection):
             # owner (hub.pin_owner).
             record = assembly.recorded(link)
             pins = assembly.pins(record) if record else ()
-            refs = [hub.pinned(path, link) for path, _ in pins]
+            refs = [ref for path, _ in pins for ref in hub.pins_of(path, link)]
             link.unlink()
             for ref in refs:
                 with models.freeing():
@@ -1413,7 +1413,8 @@ def publish(models_root, link, record, files, *, keep_tower=False):
         # the files of its snapshots the new one does not link, where nothing
         # says another tool shares them.
         hub.retire_other_pins(
-            pins, [hub.pinned(snapshot, link) for snapshot, _ in replaced]
+            pins,
+            [ref for snapshot, _ in replaced for ref in hub.pins_of(snapshot, link)],
         )
         assembly.collect_garbage(models_root)
     return published

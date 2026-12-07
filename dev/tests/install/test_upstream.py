@@ -2,8 +2,10 @@ import contextlib
 import dataclasses
 import errno
 import fcntl
+import hashlib
 import io
 import json
+import os
 import re
 import shutil
 import stat
@@ -2523,6 +2525,44 @@ class UpstreamTest(unittest.TestCase):
         self.prepare(other)
         self.assertEqual(self.remove(chosen), freed)
         self.assertEqual(pins(self.cache), [])
+
+    def test_a_models_root_s_pins_by_its_given_spelling_stay_its_own(self):
+        """An earlier release named the pins of a models root given in a case
+        its folders do not list by that spelling: a removal through it frees
+        what the installation links, as by the root's own spelling."""
+        fake = fake_hub(self, self.cache)
+        fake.publish(MODEL, "d" * 40, vision_target)
+        chosen = selection(self.root, language_only=False)
+        self.prepare(chosen)
+        freed = self.remove(chosen)
+        given = selection(
+            self.root.with_name(self.root.name.upper()), language_only=False
+        )
+        self.prepare(given)
+        if not chosen.link.is_symlink():
+            self.skipTest("the file system tells these spellings apart")
+        owner = hub.pin_owner(given.link)
+        earlier = hashlib.sha256(
+            os.fsencode(given.link.parent.resolve() / given.link.name)
+        ).hexdigest()
+        self.assertNotEqual(owner, earlier)
+
+        def named_as_earlier():
+            for folder in self.cache.glob(f"*/refs/splash/{owner}"):
+                folder.rename(folder.with_name(earlier))
+
+        named_as_earlier()
+        self.assertEqual(self.remove(given), freed)
+        self.assertEqual(pins(self.cache), [])
+        # An update through it retires the pins of the commit before as its
+        # own, and they keep its files no longer.
+        self.prepare(given)
+        named_as_earlier()
+        fake.publish(MODEL, "e" * 40, vision_target)
+        self.prepare(given)
+        model = "models--" + MODEL.replace("/", "--")
+        self.assertEqual(list(self.cache.glob(f"{model}/refs/splash/*/{'d' * 40}")), [])
+        self.assertEqual(list(fake.snapshot(MODEL, "d" * 40).glob("*.safetensors")), [])
 
     def test_removing_a_model_takes_its_other_selections(self):
         # A start with Text only has a selection of its own, which the app's

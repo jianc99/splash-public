@@ -266,6 +266,17 @@ def _owner_link(installation: Path) -> Path:
     return owner
 
 
+def pin_owners(installation: Path) -> set[str]:
+    """The owners whose pins are installation's own: pin_owner's, and the
+    one an earlier release named them by, its path with the models root
+    resolved as given and the link's own name, as it named every pin of a
+    models root given in a case its folders do not list (SPLASH_DATA_DIR or
+    --models). Where the two differ a case-insensitive volume finds both as
+    the one link, so the earlier owner is no other installation's."""
+    earlier = installation.parent.resolve() / installation.name
+    return {pin_owner(installation), hashlib.sha256(os.fsencode(earlier)).hexdigest()}
+
+
 def _listed(folder: Path, name: str) -> str:
     """name as folder lists it: itself, or the name of the entry a case- or
     normalization-insensitive volume finds by it (_file); name itself where
@@ -293,6 +304,13 @@ def pinned(path: Path, installation: Path) -> Path:
     """installation's pin of the snapshot at path, the reference pin writes:
     refs/splash/<installation>/<commit> in its repository's folder."""
     return path.parent.parent / "refs" / "splash" / pin_owner(installation) / path.name
+
+
+def pins_of(path: Path, installation: Path) -> list[Path]:
+    """installation's pins of the snapshot at path by each of its owners
+    (pin_owners): the one pin writes, and one an earlier release wrote."""
+    folder = path.parent.parent / "refs" / "splash"
+    return [folder / owner / path.name for owner in sorted(pin_owners(installation))]
 
 
 def pin(path: Path, repo_id: str, installation: Path) -> Path:
@@ -897,14 +915,14 @@ def _cached_commits(name, revision, installation):
                 for source in sources.values()
                 if isinstance(source, dict) and source.get("repo") == name
             ]
-        pins = folder(name) / "refs" / "splash" / pin_owner(installation)
-        if pins.is_dir():
-            commits += [
-                ref.name
-                for ref in sorted(
-                    pins.iterdir(), key=lambda ref: ref.stat().st_mtime_ns, reverse=True
-                )
-            ]
+        refs = [
+            ref
+            for owner in pin_owners(installation)
+            if (pins := folder(name) / "refs" / "splash" / owner).is_dir()
+            for ref in pins.iterdir()
+        ]
+        refs.sort(key=lambda ref: ref.stat().st_mtime_ns, reverse=True)
+        commits += [ref.name for ref in refs]
     try:
         commits.append(
             (folder(name) / "refs" / (revision or "main")).read_text().strip()
