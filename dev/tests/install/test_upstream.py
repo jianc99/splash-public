@@ -1868,8 +1868,10 @@ class UpstreamTest(unittest.TestCase):
         """An integer of more digits than Python's JSON reader converts, or
         arrays nested deeper than it recurses, cannot be read, as a syntax
         error cannot: a new commit whose shard index holds one keeps the
-        installed commit, and a single checkpoint's header is no header."""
-        unreadable = ("1" * 5000, "[" * 100_000 + "]" * 100_000)
+        installed commit, and a single checkpoint's header is no header.
+        Python 3.14 recurses as deep as its stack holds, which a build of it
+        takes past 100,000 arrays: a million is past its default stack."""
+        unreadable = ("1" * 5000, "[" * 1_000_000 + "]" * 1_000_000)
         fake = fake_hub(self, self.cache)
         chosen = selection(self.root)
         self.prepare(chosen)
