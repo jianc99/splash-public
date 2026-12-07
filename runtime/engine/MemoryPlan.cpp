@@ -376,15 +376,13 @@ SpillGeometry EngineMemoryPlan::spillGeometry() const noexcept {
 
 uint64_t EngineMemoryPlan::residentTokensBeside(uint64_t besideBytes) const noexcept {
   const kv::Layout &layout = model_.targetKvLayout;
-  const uint64_t beside = breakdown_.laneStateBytes + breakdown_.cachedStatesBytes +
-                          (model_.spill.enabled ? model_.spill.heldBytes() : 0);
+  const uint64_t beside = breakdown_.laneStateBytes + (model_.spill.enabled ? model_.spill.heldBytes() : 0);
   const uint32_t floorBlocks = kvWindowFloorBlocks(layout, model_.commandPages);
   const uint64_t pages = std::min<uint64_t>(
       kvPagesWithin(layout, saturatingSubtract(breakdown_.dynamicBudgetBytes, beside + besideBytes), floorBlocks, 1),
       std::numeric_limits<uint32_t>::max());
-  return saturatingSubtract(
-      uint64_t{kv::kPageTokens} * kvPageBlocks(layout, pages - pages % breakdown_.kvExtentPages, floorBlocks),
-      model::ExecutionLimits::speculativeScratchTokens);
+  return saturatingSubtract(uint64_t{kv::kPageTokens} * kvPageBlocks(layout, kvCapacityPagesFor(layout, pages), floorBlocks),
+                            model::ExecutionLimits::speculativeScratchTokens);
 }
 
 uint32_t EngineMemoryPlan::noteConcurrentRequests(uint32_t servedTokens) noexcept {

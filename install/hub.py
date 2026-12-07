@@ -39,6 +39,47 @@ from .paths import PIN_OWNERS
 # Seconds the Hub may take to resolve a revision before the installed
 # assembly starts without it.
 HUB_TIMEOUT = 5
+# The variables that name a proxy, in either case (clients.PROXY_VARIABLES),
+# and the hosts a proxy taken from the system never receives.
+PROXY_VARIABLES = ("http_proxy", "https_proxy", "all_proxy")
+DIRECT_HOSTS = ("127.0.0.1", "localhost", "::1")
+
+
+def take_system_proxy(environment=os.environ):
+    """Name the macOS system proxy, as System Settings and the proxy apps set
+    it, in an environment that names none: the Hub's clients, httpx and
+    hf-xet, take their proxy from the environment alone, so without it a Mac
+    that reaches the Hub only through that proxy cannot download. Loopback and
+    the hosts the system exempts stay direct (no_proxy). An environment that
+    names a proxy, or a Mac without one, is left as it is."""
+    if any(
+        value and name.lower() in PROXY_VARIABLES for name, value in environment.items()
+    ):
+        return
+    try:
+        import _scproxy
+        import urllib.request
+
+        proxies = urllib.request.getproxies_macosx_sysconf()
+        exceptions = _scproxy._get_proxy_settings().get("exceptions", [])
+    except (ImportError, AttributeError, OSError):
+        return
+    named = {s: proxies[s] for s in ("http", "https") if proxies.get(s)}
+    if not named:
+        return
+    for scheme, url in named.items():
+        environment[f"{scheme}_proxy"] = url
+    exempt = [
+        h
+        for h in (
+            environment.get("no_proxy") or environment.get("NO_PROXY") or ""
+        ).split(",")
+        if h
+    ]
+    exempt += [h for h in (*DIRECT_HOSTS, *exceptions) if h not in exempt]
+    environment["no_proxy"] = ",".join(exempt)
+
+
 # Seconds between two measurements of a download's progress.
 PROGRESS_INTERVAL = 0.25
 # Seconds after which a log gets a download's progress line even short of
@@ -225,6 +266,17 @@ def _owner_link(installation: Path) -> Path:
     return owner
 
 
+def pin_owners(installation: Path) -> set[str]:
+    """The owners whose pins are installation's own: pin_owner's, and the
+    one an earlier release named them by, its path with the models root
+    resolved as given and the link's own name, as it named every pin of a
+    models root given in a case its folders do not list (SPLASH_DATA_DIR or
+    --models). Where the two differ a case-insensitive volume finds both as
+    the one link, so the earlier owner is no other installation's."""
+    earlier = installation.parent.resolve() / installation.name
+    return {pin_owner(installation), hashlib.sha256(os.fsencode(earlier)).hexdigest()}
+
+
 def _listed(folder: Path, name: str) -> str:
     """name as folder lists it: itself, or the name of the entry a case- or
     normalization-insensitive volume finds by it (_file); name itself where
@@ -252,6 +304,13 @@ def pinned(path: Path, installation: Path) -> Path:
     """installation's pin of the snapshot at path, the reference pin writes:
     refs/splash/<installation>/<commit> in its repository's folder."""
     return path.parent.parent / "refs" / "splash" / pin_owner(installation) / path.name
+
+
+def pins_of(path: Path, installation: Path) -> list[Path]:
+    """installation's pins of the snapshot at path by each of its owners
+    (pin_owners): the one pin writes, and one an earlier release wrote."""
+    folder = path.parent.parent / "refs" / "splash"
+    return [folder / owner / path.name for owner in sorted(pin_owners(installation))]
 
 
 def pin(path: Path, repo_id: str, installation: Path) -> Path:
@@ -683,7 +742,9 @@ class Repository:
         else:
             # Only a request needs the client and the Hub's API: an offline
             # or pinned start of an installed model imports neither (httpx
-            # alone took 67 ms of that start's 0.14 s).
+            # alone took 67 ms of that start's 0.14 s). The clients take the
+            # system's proxy from the environment (take_system_proxy).
+            take_system_proxy()
             import httpx
             from huggingface_hub import HfApi
 
@@ -854,14 +915,14 @@ def _cached_commits(name, revision, installation):
                 for source in sources.values()
                 if isinstance(source, dict) and source.get("repo") == name
             ]
-        pins = folder(name) / "refs" / "splash" / pin_owner(installation)
-        if pins.is_dir():
-            commits += [
-                ref.name
-                for ref in sorted(
-                    pins.iterdir(), key=lambda ref: ref.stat().st_mtime_ns, reverse=True
-                )
-            ]
+        refs = [
+            ref
+            for owner in pin_owners(installation)
+            if (pins := folder(name) / "refs" / "splash" / owner).is_dir()
+            for ref in pins.iterdir()
+        ]
+        refs.sort(key=lambda ref: ref.stat().st_mtime_ns, reverse=True)
+        commits += [ref.name for ref in refs]
     try:
         commits.append(
             (folder(name) / "refs" / (revision or "main")).read_text().strip()

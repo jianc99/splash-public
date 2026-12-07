@@ -405,63 +405,70 @@ NOTE_ALLOWANCE: dict[str, int] = {
 # (Scheduler::promoteStarved), admission that seeks lanes and holds refused
 # starts' followers back by each start's own priority, and the priority a
 # request is scheduled at in its snapshot, which engine-sim's release guard
-# reads. 35,176 adds 1, with the 1.7.5 review's cleanup (2026-12-01), for the
-# cached states' room counted beside a lone request in what the plan holds it
-# (EngineMemoryPlan::residentTokensBeside), as its context counts it. 35,180
-# adds 4, with the review of the areas the 1.7.5 review left out (2026-12-02),
-# for the Neural Engine's refusals counted in a row: a start whose split
-# serves keeps its record with none (engine::finishAneFfn). 35,186 adds 6,
-# with the gap round over the core review (2026-12-02), for a lane's read of a
-# window part that has not started when a failed read poisons its block,
-# which fails with it rather than read the copy that went
-# (Cache::pollTierTransfers), comments included. 35,197 adds 11, with the
-# review of the core engine and server paths (2026-12-02), for admission that
-# plans, while every lane is resident, only the starts with a lane below their
-# own priority to take, so that a promoted start with none no longer leads them
-# (Engine::admitQueued). 35,238 adds 41, with the same review, for an image
-# start that spills where its images cannot fit beside its KV in memory, short
-# of the SSD cache's quota too, and is refused at once where it starts in
-# memory, however placed (Engine::placement, Engine::admitSpill, Engine::admit);
-# the requests a spilling target's plan runs at once counted beside a request
-# of a served context past its resident one with its KV on the SSD cache, as
-# the engine runs it (EngineMemoryPlan::noteConcurrentRequests); and what the
-# plan holds a lone request beside its images counted in the extents its pool
-# allocates (EngineMemoryPlan::residentTokensBeside). 35,243 adds 5, with the
-# concurrency review (2026-12-02), for a lane free to run, which keeps no retry
-# time: one already past made a tick that planned nothing ask to be woken at
-# once (Engine::tick). 35,264 adds 21, raised by the owner on 2026-12-03 with
-# Splash 1.7.6, for the hot block cache's automatic target, which grows into
-# the readers' memory the history staging already sets aside (planParts'
-# growHotTarget). 35,202 takes 62 back, with the 1.7.5 review's cleanup
+# reads. 35,179 adds 4, with the review of the areas the 1.7.5 review left
+# out (2026-12-02), for the Neural Engine's refusals counted in a row: a start
+# whose split serves keeps its record with none (engine::finishAneFfn).
+# 35,185 adds 6, with the gap round over the core review (2026-12-02), for a
+# lane's window-part read that has not started when a failed read poisons its
+# block, which fails with it (Cache::pollTierTransfers). 35,196 adds 11, with
+# the review of the core engine and server paths (2026-12-02), for admission
+# that plans, while every lane is resident, only the starts with a lane below
+# their own priority to take, so that a promoted start with none no longer
+# leads them (Engine::admitQueued). 35,207 adds 11, with the same review, for
+# an image start that spills where its images cannot fit beside its KV in
+# memory, short of the SSD cache's quota too, and is refused at once where it
+# starts in memory, however placed (Engine::placement, Engine::admitSpill,
+# Engine::admit). 35,235 adds 28, with the same review, for the requests a
+# spilling target's plan runs at once, counted beside a request of a served
+# context past its resident one with its KV on the SSD cache, as the engine
+# runs it (EngineMemoryPlan::noteConcurrentRequests). 35,240 adds 5, with the
+# concurrency review (2026-12-02), for a lane free to run, which keeps no
+# retry time (Engine::tick). 35,261 adds 21, raised by the owner on 2026-12-03
+# with Splash 1.7.6, for the hot block cache's automatic target, which grows
+# into the readers' memory the history staging already sets aside (planParts'
+# growHotTarget). 35,199 takes 62 back, with the 1.7.5 review's cleanup
 # (2026-12-03), for what nothing read: the kept answers of whether a state's
 # tail holds a unit, asked nowhere since 1.7.4, with the events of a unit
 # taken or given up that only their drop read (Cache::dropKept, checkKept,
 # KvCache::historyChanged); the page an upgrade leaves, reported to no caller
 # (KvCache::BlockMatch); and a constant and a getter nothing named
-# (Cache::anyPoint, Cache::sparseHistoryTokens). 35,201 takes 1 back, with the
+# (Cache::anyPoint, Cache::sparseHistoryTokens). 35,198 takes 1 back, with the
 # same cleanup (2026-12-04), for the GPU alone's line, which a start's log of
 # its split's timing restated and now reads where the split is judged
 # (ane_ffn::gpuAlone), less one for a failed step's reason and refusal returned
 # together, where a flag set beside the reason carried the refusal
-# (engine::finishAneFfn). 35,206 adds 5, raised by the owner on 2026-12-05
+# (engine::finishAneFfn). 35,203 adds 5, raised by the owner on 2026-12-05
 # with Splash 1.7.7, for serve-native's --loop-adapter, which the model's
 # inspection applies (model::withLoopAdapter); 1.7.7's raises of 5 for a lane
 # free to run (Engine::tick) and 6 for a window-part read whose block a
 # failed read poisoned (Cache::pollTierTransfers) are the 5 and 6 above.
-# 35,218 adds 12, with the 1.7.5 review's cleanup (2026-12-05), for the file
+# 35,215 adds 12, with the 1.7.5 review's cleanup (2026-12-05), for the file
 # of its own the cache's history moves to unchanged (CacheHistory.cpp:
 # Cache::deepestTakenBack to supersededNow, and checkKept): its includes, its
-# namespace and the comment that heads it. 35,228 adds 10, with the same
+# namespace and the comment that heads it. 35,225 adds 10, with the same
 # cleanup (2026-12-05), for the file of its own the cache's spilling moves
 # to unchanged (CacheSpill.cpp: Cache::spillingWrites to spillSnapshot): its
 # includes and its namespace, and the <algorithm> Cache.hpp includes for
 # completedExtents, which moves into Cache's class for both files to call.
-# 35,238 adds 10, with the same cleanup (2026-12-06), for the file of its own
+# 35,235 adds 10, with the same cleanup (2026-12-06), for the file of its own
 # the cache's disk tier moves to unchanged (CacheTier.cpp:
 # Cache::restoreRequest to persist, and copyBytes, pointParts and pointFits):
 # its includes and its namespace, less the two includes of Cache.cpp that only
-# the moved code used (StderrLine.hpp, for logLine, and <chrono>).
-ENGINE_LINE_BUDGET = 35_238
+# the moved code used (StderrLine.hpp, for logLine, and <chrono>). 35,241 adds
+# 6, with Splash 1.7.8 (2026-12-07), for the native protocol's check of a
+# strictly thinking request, which needs an unconstrained one with a thinking
+# budget (RequestStrictThinking). 35,290 adds 49, with the same release, for a
+# state's tail held through its publication, which its lane's retired
+# checkpoint and the room made for it left without units of blocks another
+# writer took over (Cache::TailHold); 1.7.8's raises of 11 and 11 for
+# admission and an image start, 28 for a spilling plan's requests and 4 for
+# the Neural Engine's refusals are the ones above. The merge of 1.7.8 takes
+# out, as 1.7.8 did, the cached states' room counted beside a lone request,
+# and what the plan holds one beside its images counted in its pool's extents
+# (EngineMemoryPlan::residentTokensBeside), with which an engine whose experts
+# stream refused image prompts it served without them; the figures above
+# leave out the 3 lines they took.
+ENGINE_LINE_BUDGET = 35_290
 C_LIKE_SUFFIXES = SOURCE_SUFFIXES | {".swift"}
 HASH_COMMENT_SUFFIXES = {"", ".sh", ".bash", ".fish", ".mk", ".yml", ".yaml", ".toml"}
 C_LIKE_COMMENT = re.compile(

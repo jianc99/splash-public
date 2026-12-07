@@ -2,8 +2,10 @@ import contextlib
 import dataclasses
 import errno
 import fcntl
+import hashlib
 import io
 import json
+import os
 import re
 import shutil
 import stat
@@ -649,6 +651,65 @@ class UpstreamTest(unittest.TestCase):
                 ),
             ):
                 upstream.select_gguf(folders, variant)
+
+    def test_a_shared_ngram_table_is_each_root_split_gguf_s_last_part(self):
+        # ISTA-DASLab's Qwen4-35B-A3B GSQ-RCO repository: each build's first
+        # part at the root, the n-gram table, its last part, once in ngram/.
+        builds = ("IQ2_S", "IQ3_S", "IQ3_XXS", "Q2_K_XL")
+        first = {b: f"Qwen4-35B-A3B-GSQ-RCO-{b}-00001-of-00002.gguf" for b in builds}
+        q8_0, bf16 = (f"ngram/Qwen4-35B-A3B-ngram-{t}.gguf" for t in ("Q8_0", "BF16"))
+        files = {
+            *first.values(),
+            q8_0,
+            bf16,
+            "mmproj-Qwen4-35B-A3B-BF16.gguf",
+            "README.md",
+        }
+        for build in builds:
+            with self.subTest(build=build):
+                self.assertEqual(
+                    upstream.select_gguf(files, build), ([first[build], q8_0], False)
+                )
+        # Only one table, whatever its type, serves every build; several
+        # without a Q8_0 one name none.
+        self.assertEqual(
+            upstream.select_gguf(files - {q8_0}, "IQ3_XXS"),
+            ([first["IQ3_XXS"], bf16], False),
+        )
+        f16 = "ngram/Qwen4-35B-A3B-ngram-F16.gguf"
+        with self.assertRaisesRegex(
+            models.ModelError,
+            "the split GGUF Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS is incomplete",
+        ):
+            upstream.select_gguf(files - {q8_0} | {f16}, "IQ3_XXS")
+        # A prefix of several builds names none of them, and the listing
+        # counts each build's table among its parts.
+        with self.assertRaisesRegex(
+            models.ModelError,
+            r"^no single GGUF matches :IQ3 \(GGUF targets: "
+            r"Qwen4-35B-A3B-GSQ-RCO-IQ2_S \(split, 2 parts\), ",
+        ):
+            upstream.select_gguf(files, "IQ3")
+        # A build whose own parts are whole, or that lacks another part than
+        # its last, takes no table.
+        whole = {
+            "Qwen4-35B-A3B-GSQ-RCO-Q4_K-00001-of-00002.gguf",
+            "Qwen4-35B-A3B-GSQ-RCO-Q4_K-00002-of-00002.gguf",
+        }
+        self.assertEqual(
+            upstream.select_gguf(files | whole, "Q4_K"), (sorted(whole), False)
+        )
+        with self.assertRaisesRegex(models.ModelError, "incomplete"):
+            upstream.select_gguf(
+                {"M-Q4_K-00002-of-00003.gguf", "M-Q4_K-00003-of-00003.gguf", q8_0},
+                "Q4_K",
+            )
+        # The native loader finds the table under its build's last part's name.
+        self.assertEqual(
+            upstream.part_names([first["IQ3_XXS"], q8_0]),
+            [first["IQ3_XXS"], "Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00002-of-00002.gguf"],
+        )
+        self.assertEqual(upstream.part_names(sorted(whole)), sorted(whole))
 
     def test_bonsai_25_pq2_0_is_its_plain_file(self):
         files = {
@@ -1808,8 +1869,10 @@ class UpstreamTest(unittest.TestCase):
         """An integer of more digits than Python's JSON reader converts, or
         arrays nested deeper than it recurses, cannot be read, as a syntax
         error cannot: a new commit whose shard index holds one keeps the
-        installed commit, and a single checkpoint's header is no header."""
-        unreadable = ("1" * 5000, "[" * 100_000 + "]" * 100_000)
+        installed commit, and a single checkpoint's header is no header.
+        Python 3.14 recurses as deep as its stack holds, which a build of it
+        takes past 100,000 arrays: a million is past its default stack."""
+        unreadable = ("1" * 5000, "[" * 1_000_000 + "]" * 1_000_000)
         fake = fake_hub(self, self.cache)
         chosen = selection(self.root)
         self.prepare(chosen)
@@ -2461,6 +2524,44 @@ class UpstreamTest(unittest.TestCase):
         self.prepare(other)
         self.assertEqual(self.remove(chosen), freed)
         self.assertEqual(pins(self.cache), [])
+
+    def test_a_models_root_s_pins_by_its_given_spelling_stay_its_own(self):
+        """An earlier release named the pins of a models root given in a case
+        its folders do not list by that spelling: a removal through it frees
+        what the installation links, as by the root's own spelling."""
+        fake = fake_hub(self, self.cache)
+        fake.publish(MODEL, "d" * 40, vision_target)
+        chosen = selection(self.root, language_only=False)
+        self.prepare(chosen)
+        freed = self.remove(chosen)
+        given = selection(
+            self.root.with_name(self.root.name.upper()), language_only=False
+        )
+        self.prepare(given)
+        if not chosen.link.is_symlink():
+            self.skipTest("the file system tells these spellings apart")
+        owner = hub.pin_owner(given.link)
+        earlier = hashlib.sha256(
+            os.fsencode(given.link.parent.resolve() / given.link.name)
+        ).hexdigest()
+        self.assertNotEqual(owner, earlier)
+
+        def named_as_earlier():
+            for folder in self.cache.glob(f"*/refs/splash/{owner}"):
+                folder.rename(folder.with_name(earlier))
+
+        named_as_earlier()
+        self.assertEqual(self.remove(given), freed)
+        self.assertEqual(pins(self.cache), [])
+        # An update through it retires the pins of the commit before as its
+        # own, and they keep its files no longer.
+        self.prepare(given)
+        named_as_earlier()
+        fake.publish(MODEL, "e" * 40, vision_target)
+        self.prepare(given)
+        model = "models--" + MODEL.replace("/", "--")
+        self.assertEqual(list(self.cache.glob(f"{model}/refs/splash/*/{'d' * 40}")), [])
+        self.assertEqual(list(fake.snapshot(MODEL, "d" * 40).glob("*.safetensors")), [])
 
     def test_removing_a_model_takes_its_other_selections(self):
         # A start with Text only has a selection of its own, which the app's
