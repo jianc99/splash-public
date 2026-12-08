@@ -1172,7 +1172,13 @@ class ServerMainTests(unittest.TestCase):
         self.assertEqual(relaunch(runtime.capabilities)[2], str(served))
         self.assertEqual(
             frontend.call_args.kwargs["sampling_defaults"],
-            {"temperature": 0.7, "top_p": 0.8, "top_k": 40},
+            {"temperature": 0.7, "top_p": 0.8, "top_k": 40, "presence_penalty": 0.0},
+        )
+        # A request that turns its thinking off gets the family's
+        # non-thinking sampling.
+        self.assertEqual(
+            frontend.call_args.kwargs["non_thinking_sampling_defaults"],
+            {"temperature": 0.7, "top_p": 0.8, "top_k": 20, "presence_penalty": 1.5},
         )
 
     def test_main_refuses_a_directory_that_names_no_prepared_model(self):

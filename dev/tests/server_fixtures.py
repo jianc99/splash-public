@@ -1043,9 +1043,15 @@ def make_frontend(
     elif not isinstance(runtime, engine_runtime.MultiplexedRuntime):
         # A runtime that runs engines serves what they announce.
         runtime.capabilities = capabilities
-    # Unless a test passes its own, requests get the sampling the Qwen
-    # families publish, as the server serving one does.
-    options.setdefault("sampling_defaults", dataclasses.asdict(families.QWEN_SAMPLING))
+    # Unless a test passes its own, requests get the sampling Qwen publishes
+    # for Qwen4-35B-A3B and Qwen3.8, as the server serving one does: its
+    # non-thinking sampling where a request turns its thinking off.
+    if "sampling_defaults" not in options:
+        options["sampling_defaults"] = dataclasses.asdict(families.QWEN_SAMPLING)
+        options.setdefault(
+            "non_thinking_sampling_defaults",
+            dataclasses.asdict(families.QWEN_NON_THINKING_SAMPLING),
+        )
     if chat_templates is None:
         chat_templates = ChatTemplates(tokenizer)
     return request_frontend.Frontend(

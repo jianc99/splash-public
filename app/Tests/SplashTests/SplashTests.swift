@@ -331,7 +331,8 @@ struct ServeSettingsTests {
 
     /// The sampling fields keep their settings as the option keeps them, so that what 1.7.3's one
     /// field kept reads into them and a start passes each; an empty field passes nothing. Each
-    /// takes the server's forms and ranges, and shows what the model picked's requests get.
+    /// takes the server's forms and ranges, and shows what the model picked's requests get, with
+    /// thinking and without.
     @Test func theSamplingFieldsKeepTheOptionsPairs() throws {
         let old = "temperature=0.6, top_k=20"
         #expect(Sampling.values(old) == ["temperature": "0.6", "top_k": "20"])
@@ -351,15 +352,26 @@ struct ServeSettingsTests {
         #expect(Sampling.parse(topP, "0") == nil && Sampling.parse(topP, "1") == "1")
         #expect(Sampling.parse(topK, "20") == "20" && Sampling.parse(topK, "0.5") == nil)
         #expect(Sampling.parse(repetition, "0") == nil && Sampling.parse(minP, "x") == nil)
+        // A Qwen family's requests without thinking get its model card's other sampling, which the
+        // fields show beside the one; Inkling-2-Mini's get its one.
         var qwen = Self.moe, inkling = Self.moe
-        qwen.sampling = ["temperature": 1.0, "top_p": 0.95, "top_k": 20]
-        inkling.sampling = ["temperature": 1.0, "top_p": 1.0, "top_k": 0]
-        #expect(Sampling.main.map { Sampling.placeholder($0, qwen) } == ["1", "0.95", "20"])
+        qwen.sampling = ["temperature": 1.0, "top_p": 0.95, "top_k": 20, "presence_penalty": 0]
+        qwen.nonThinkingSampling = ["temperature": 0.7, "top_p": 0.8, "top_k": 20, "presence_penalty": 1.5]
+        inkling.sampling = ["temperature": 1.0, "top_p": 1.0, "top_k": 0, "presence_penalty": 0]
+        inkling.nonThinkingSampling = inkling.sampling
+        #expect(Sampling.main.map { Sampling.placeholder($0, qwen) } == ["1 (0.7 without thinking)", "0.95 (0.8 without thinking)", "20"])
+        #expect(Sampling.more.map { Sampling.placeholder($0, qwen) } == ["0 (1.5 without thinking)", "0", "1", "0"])
+        // Qwen3.6-35B-A3B's card gives its thinking the presence penalty it gives its non-thinking.
+        var general = qwen
+        general.sampling?["presence_penalty"] = 1.5
+        #expect(Sampling.main.map { Sampling.placeholder($0, general) } == ["1 (0.7 without thinking)", "0.95 (0.8 without thinking)", "20"])
+        #expect(Sampling.more.map { Sampling.placeholder($0, general) } == ["1.5", "0", "1", "0"])
         #expect(Sampling.main.map { Sampling.placeholder($0, inkling) } == ["1", "1", "Off"])
+        #expect(Sampling.more.map { Sampling.placeholder($0, inkling) } == ["0", "0", "1", "0"])
         #expect(Sampling.placeholder(topK, .unknown) == "Model’s Default")
-        #expect(Sampling.more.map { Sampling.placeholder($0, qwen) } == ["0", "0", "1", "0"])
-        let family = try JSONDecoder().decode(ModelFamily.self, from: Data(#"{"unusable": [], "sampling": {"temperature": 1.0, "top_p": 0.95, "top_k": 20}}"#.utf8))
-        #expect(family.sampling?["top_k"] == 20)
+        #expect(Sampling.more.map { Sampling.placeholder($0, .unknown) } == ["0", "0", "1", "0"])
+        let family = try JSONDecoder().decode(ModelFamily.self, from: Data(#"{"unusable": [], "sampling": {"temperature": 1.0, "top_p": 0.95, "top_k": 20, "presence_penalty": 0.0}, "non_thinking_sampling": {"temperature": 0.7, "top_p": 0.8, "top_k": 20, "presence_penalty": 1.5}}"#.utf8))
+        #expect(family.sampling?["top_k"] == 20 && family.nonThinkingSampling?["presence_penalty"] == 1.5)
     }
 
     /// The context menu offers the lengths the model picked serves, 1M tokens where YaRN stretches

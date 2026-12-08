@@ -340,7 +340,15 @@ class SamplingTests(HarnessTestCase):
         family = mock.Mock(sampling=families.SamplingDefaults(1.0, 0.95, 20))
         for pairs, expected in (
             # None given: the family's alone.
-            ([], {"temperature": 1.0, "top_p": 0.95, "top_k": 20}),
+            (
+                [],
+                {
+                    "temperature": 1.0,
+                    "top_p": 0.95,
+                    "top_k": 20,
+                    "presence_penalty": 0.0,
+                },
+            ),
             # A field the family sets is replaced, one it leaves out is
             # added, and of two pairs for one name the last wins.
             (
@@ -384,6 +392,189 @@ class SamplingTests(HarnessTestCase):
         # A request's own value wins over the default.
         sampling = app.prepare(chat_body(temperature=0.2), deadline=FOREVER).sampling
         self.assertEqual(sampling.temperature, 0.2)
+
+    def family_frontend(self, family, pairs=(), **options):
+        """A frontend serving `family` as the server does, with
+        --sampling-default's `pairs`."""
+        args = mock.Mock(sampling_default=list(pairs))
+        tokenizer = FakeTokenizer()
+        backend = backend_api.NativeBackend(
+            FakeRuntime(), tokenizer, lambda _record: None
+        )
+        self.addCleanup(backend.close)
+        return make_frontend(
+            tokenizer,
+            backend,
+            "test-model",
+            128,
+            1,
+            2,
+            vision=True,
+            sampling_defaults=serve_main._sampling_defaults(family, args),
+            non_thinking_sampling_defaults=serve_main._sampling_defaults(
+                family, args, thinking=False
+            ),
+            **options,
+        )
+
+    def test_a_request_that_turns_thinking_off_gets_the_familys_non_thinking_sampling(
+        self,
+    ):
+        """Each Qwen family's model card recommends sampling of its own where
+        thinking is off, which a request gets for each field it leaves out,
+        whichever switch turned it off; a thinking request gets the thinking
+        sampling."""
+        for name, non_thinking in OFFICIAL_NON_THINKING_SAMPLING.items():
+            family = families.named(name)
+            thinking = OFFICIAL_THINKING_SAMPLING[name]
+            for body_fields, options, sampling in (
+                ({}, {}, thinking),
+                ({"reasoning_effort": "high"}, {}, thinking),
+                ({"enable_thinking": True}, {}, thinking),
+                ({"reasoning_effort": "none"}, {}, non_thinking),
+                ({"enable_thinking": False}, {}, non_thinking),
+                (
+                    {"chat_template_kwargs": {"enable_thinking": False}},
+                    {},
+                    non_thinking,
+                ),
+                # The server's effort and its default decide as the
+                # request's own does.
+                ({}, {"reasoning_effort": "none"}, non_thinking),
+                (
+                    {"reasoning_effort": "high"},
+                    {"reasoning_effort": "none"},
+                    non_thinking,
+                ),
+                ({}, {"default_reasoning_effort": "none"}, non_thinking),
+                (
+                    {"reasoning_effort": "high"},
+                    {"default_reasoning_effort": "none"},
+                    thinking,
+                ),
+            ):
+                with self.subTest(family=name, body=body_fields, options=options):
+                    app = self.family_frontend(family, **options)
+                    body = chat_body(**body_fields)
+                    body.pop("temperature")
+                    job = app.prepare(body, deadline=FOREVER)
+                    self.assertEqual(job.sampling, sampling)
+
+    def test_a_thinking_request_gets_its_model_cards_thinking_sampling(self):
+        """Qwen3.6-35B-A3B's and Qwen3.5-122B-A10B's model cards recommend
+        presence_penalty 1.5 for thinking in general tasks, the other Qwen
+        families' cards none: a thinking chat request and a text completion
+        that leave the sampling out get their family's."""
+        for name, thinking in OFFICIAL_THINKING_SAMPLING.items():
+            with self.subTest(family=name):
+                app = self.family_frontend(families.named(name))
+                body = chat_body()
+                body.pop("temperature")
+                self.assertEqual(app.prepare(body, deadline=FOREVER).sampling, thinking)
+                completion = app.prepare_completion(
+                    {"model": "test-model", "prompt": "hello"}, deadline=FOREVER
+                )
+                self.assertEqual(completion.sampling, thinking)
+
+    def test_every_api_that_turns_thinking_off_gets_the_non_thinking_sampling(self):
+        runtime = FakeRuntime()
+        harness = self.harness(runtime)
+        expected = OFFICIAL_NON_THINKING_SAMPLING["Qwen3.8-27B"]
+        for api, path, body in (
+            ("chat", "/v1/chat/completions", chat_body(reasoning_effort="none")),
+            (
+                "responses",
+                "/v1/responses",
+                responses_body(store=False, reasoning={"effort": "none"}),
+            ),
+            ("messages", "/v1/messages", anthropic_body(thinking={"type": "disabled"})),
+        ):
+            with self.subTest(api=api):
+                body.pop("temperature")
+                runtime.requests.clear()
+                status, _, payload = harness.request("POST", path, body)
+                self.assertEqual(status, 200, payload)
+                self.assertEqual(runtime.requests[0].frame.sampling, expected)
+
+    def test_request_values_and_sampling_defaults_win_over_non_thinking_sampling(
+        self,
+    ):
+        family = families.named("Qwen4-35B-A3B")
+        app = self.family_frontend(family)
+        # A request's own value wins, and the fields it leaves out are the
+        # non-thinking sampling's.
+        job = app.prepare(
+            chat_body(temperature=0.3, presence_penalty=0.0, enable_thinking=False),
+            deadline=FOREVER,
+        )
+        self.assertEqual(
+            job.sampling,
+            native_wire.SamplingParameters(temperature=0.3, top_p=0.8, top_k=20),
+        )
+        # --sampling-default's values win over the family's in either mode.
+        app = self.family_frontend(
+            family, [("temperature", 0.6), ("presence_penalty", 0.5)]
+        )
+        for fields, top_p in (({}, 0.95), ({"enable_thinking": False}, 0.8)):
+            with self.subTest(fields=fields):
+                body = chat_body(**fields)
+                body.pop("temperature")
+                self.assertEqual(
+                    app.prepare(body, deadline=FOREVER).sampling,
+                    native_wire.SamplingParameters(
+                        temperature=0.6, top_p=top_p, top_k=20, presence_penalty=0.5
+                    ),
+                )
+
+    def test_a_family_that_publishes_one_sampling_keeps_it_with_thinking_off(self):
+        # Flint's model decides its reasoning itself, and Inkling 2's still
+        # reasons at none: neither publisher recommends a second sampling.
+        args = mock.Mock(sampling_default=[("top_k", 40)])
+        for family in families.FAMILIES:
+            with self.subTest(family=family.name):
+                if family.name in OFFICIAL_NON_THINKING_SAMPLING:
+                    self.assertTrue(family.chat_format.prompt_switches_reasoning)
+                    continue
+                self.assertIsNone(family.non_thinking_sampling)
+                self.assertEqual(
+                    serve_main._sampling_defaults(family, args, thinking=False),
+                    serve_main._sampling_defaults(family, args),
+                )
+
+
+# The sampling each Qwen family's model card recommends where thinking is off
+# ("Instruct (or non-thinking) mode"; Qwen4's "Non-thinking Mode";
+# Qwen3.5-122B-A10B's for general tasks, which Ornith-1.5-122B, whose card
+# states none, shares): min_p 0 and repetition_penalty 1.0, which leave the
+# logits as they are, with these.
+OFFICIAL_NON_THINKING_SAMPLING = dict.fromkeys(
+    (
+        "Qwen3.8-27B",
+        "Qwen3.6-35B-A3B",
+        "Qwen3.5-122B-A10B",
+        "Qwen3.8-Flash-Next",
+        "Qwen4-35B-A3B",
+    ),
+    native_wire.SamplingParameters(
+        temperature=0.7, top_p=0.8, top_k=20, presence_penalty=1.5
+    ),
+)
+# The sampling each Qwen family's model card recommends for thinking, with
+# min_p 0 and repetition_penalty 1.0: Qwen3.6-35B-A3B's and
+# Qwen3.5-122B-A10B's for general tasks (Ornith-1.5-122B's too) add
+# presence_penalty 1.5 to the others'.
+OFFICIAL_THINKING_SAMPLING = {
+    name: native_wire.SamplingParameters(
+        temperature=1.0, top_p=0.95, top_k=20, presence_penalty=presence_penalty
+    )
+    for name, presence_penalty in (
+        ("Qwen3.8-27B", 0.0),
+        ("Qwen3.6-35B-A3B", 1.5),
+        ("Qwen3.5-122B-A10B", 1.5),
+        ("Qwen3.8-Flash-Next", 0.0),
+        ("Qwen4-35B-A3B", 0.0),
+    )
+}
 
 
 if __name__ == "__main__":

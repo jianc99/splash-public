@@ -328,13 +328,17 @@ struct ModelFamily: Decodable, Equatable, Sendable {
     /// Its models' default `--activations`; nil for a family not known, whose is the engine's, Auto.
     var activations: String?
     /// The sampling a request of its models gets where it names none, by setting (`temperature`,
-    /// `top_p`, `top_k`): its publisher's; nil for a family not known.
+    /// `top_p`, `top_k`, `presence_penalty`): its publisher's; nil for a family not known.
     var sampling: [String: Double]?
+    /// The sampling such a request that turns its thinking off gets: its publisher's for that where
+    /// it names one (Qwen's), else the same; nil for a family not known.
+    var nonThinkingSampling: [String: Double]?
 
     static let unknown = ModelFamily()
 
     enum CodingKeys: String, CodingKey {
         case unusable, contextTokens = "context_tokens", maxContextTokens = "max_context_tokens", activations, sampling
+        case nonThinkingSampling = "non_thinking_sampling"
     }
 
     /// The model picked's reasoning, where its record says it (`thinking`); nil for a family alone.
@@ -782,11 +786,21 @@ enum Sampling {
     }
 
     /// What `setting`'s empty field shows for a model of `family`: the value its requests get, its
-    /// family's published one or the neutral one; Off for no top_k limit; for a family not known,
-    /// that the model's default applies.
+    /// family's published one or the neutral one, and the one a request without thinking gets
+    /// where that differs; for a family not known, that the model's default applies.
     static func placeholder(_ setting: Setting, _ family: ModelFamily) -> String {
-        guard main.contains(where: { $0.name == setting.name }) else { return setting.neutral }
-        guard let value = family.sampling?[setting.name] else { return "Model’s Default" }
+        guard let sampling = family.sampling else {
+            return main.contains { $0.name == setting.name } ? "Model’s Default" : setting.neutral
+        }
+        let value = text(setting, sampling[setting.name])
+        let off = family.nonThinkingSampling.map { text(setting, $0[setting.name]) } ?? value
+        return off == value ? value : "\(value) (\(off) without thinking)"
+    }
+
+    /// `value` as a field shows it: a whole number without a point, Off for no top_k limit; the
+    /// neutral value for none.
+    private static func text(_ setting: Setting, _ value: Double?) -> String {
+        guard let value else { return setting.neutral }
         if setting.name == "top_k" { return value <= 0 ? "Off" : String(Int(value)) }
         return value == value.rounded() ? String(Int(value)) : String(value)
     }

@@ -176,7 +176,8 @@ private struct OptionLabeled<Content: View>: View {
 }
 
 /// The sampling settings, a field each for what requests that set none get: temperature, top P and
-/// top K, whose empty fields show what the model picked uses, and the others under More sampling.
+/// top K, whose empty fields show what the model picked uses, with thinking and without where that
+/// differs, and the others under More sampling.
 private struct SamplingRows: View {
     let family: ModelFamily
     @State private var more = false

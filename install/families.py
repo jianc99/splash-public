@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import json
 import sys
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
 
 if __name__ == "__main__" and not __package__:
@@ -40,10 +40,29 @@ class SamplingDefaults:
     temperature: float
     top_p: float
     top_k: int
+    # The value that leaves the logits unchanged unless the publisher names
+    # another.
+    presence_penalty: float = 0.0
 
 
-# What Qwen publishes with its models: temperature 1.0, top_p 0.95, top_k 20.
+# What Qwen4-35B-A3B's, Qwen3.8-27B's and Qwen3.8-Flash-Next's model cards
+# recommend for thinking: temperature 1.0, top_p 0.95, top_k 20.
 QWEN_SAMPLING = SamplingDefaults(temperature=1.0, top_p=0.95, top_k=20)
+# What Qwen3.6-35B-A3B's and Qwen3.5-122B-A10B's model cards recommend for
+# thinking in general tasks ("Thinking mode for general tasks"): Qwen's with
+# presence_penalty 1.5; min_p and repetition_penalty the logits' neutral
+# values. Their set for precise coding (temperature 0.6, no penalty) is for
+# a client to send.
+QWEN_GENERAL_SAMPLING = SamplingDefaults(
+    temperature=1.0, top_p=0.95, top_k=20, presence_penalty=1.5
+)
+# What each Qwen model card recommends where thinking is off ("Instruct (or
+# non-thinking) mode", Qwen4's "Non-thinking Mode"; Qwen3.5-122B-A10B's for
+# general tasks): temperature 0.7, top_p 0.8, top_k 20, presence_penalty
+# 1.5; min_p and repetition_penalty the logits' neutral values.
+QWEN_NON_THINKING_SAMPLING = SamplingDefaults(
+    temperature=0.7, top_p=0.8, top_k=20, presence_penalty=1.5
+)
 # What Flint's GGUF release states (general.sampling.temp, top_p, top_k),
 # which are Qwen's numbers.
 FLINT_SAMPLING = SamplingDefaults(temperature=1.0, top_p=0.95, top_k=20)
@@ -67,6 +86,10 @@ class ModelFamily:
     chat_format: ChatFormat
     # The sampling a request gets unless it names its own.
     sampling: SamplingDefaults
+    # The sampling a request that turns its thinking off gets instead, where
+    # the publisher recommends one for that; a family without one, or whose
+    # model decides its reasoning itself, gets `sampling` either way.
+    non_thinking_sampling: SamplingDefaults | None = None
     # Whether the family's models have a vision tower, which an installation
     # loads from the target repository unless --language-only. The models of
     # a family without one serve text only, whatever their repository holds.
@@ -89,20 +112,40 @@ class ModelFamily:
 
 
 FAMILIES = (
-    ModelFamily("Qwen3.8-27B", "incoai/Qwen3.8-27B-DFlash2", QWEN, QWEN_SAMPLING),
     ModelFamily(
-        "Qwen3.6-35B-A3B", "incoai/Qwen3.6-35B-A3B-DFlash2", QWEN, QWEN_SAMPLING
+        "Qwen3.8-27B",
+        "incoai/Qwen3.8-27B-DFlash2",
+        QWEN,
+        QWEN_SAMPLING,
+        QWEN_NON_THINKING_SAMPLING,
+    ),
+    # Its fine-tune Ornith-1.5-35B-A3B is the family too, whose card states
+    # temperature 0.6 for general tasks and nothing for thinking off: the
+    # family's sampling is Qwen3.6's.
+    ModelFamily(
+        "Qwen3.6-35B-A3B",
+        "incoai/Qwen3.6-35B-A3B-DFlash2",
+        QWEN,
+        QWEN_GENERAL_SAMPLING,
+        QWEN_NON_THINKING_SAMPLING,
     ),
     # Its fine-tune Ornith-1.5-122B is the family too, and the draft
-    # released for it the family's.
+    # released for it the family's. Ornith's card recommends Qwen3.5's
+    # thinking sampling and none for thinking off, which its template still
+    # takes: the family's is Qwen3.5's.
     ModelFamily(
-        "Qwen3.5-122B-A10B", "incoai/Ornith-1.5-122B-DFlash2", QWEN, QWEN_SAMPLING
+        "Qwen3.5-122B-A10B",
+        "incoai/Ornith-1.5-122B-DFlash2",
+        QWEN,
+        QWEN_GENERAL_SAMPLING,
+        QWEN_NON_THINKING_SAMPLING,
     ),
     ModelFamily(
         "Qwen3.8-Flash-Next",
         "incoai/Qwen3.8-Flash-Next-DFlash2",
         QWEN,
         QWEN_SAMPLING,
+        QWEN_NON_THINKING_SAMPLING,
     ),
     # Flash-Next's architecture at Qwen3.6-35B-A3B's sizes. Its DFlash2
     # draft is RadixArk's, whose attention is causal over 16 query heads.
@@ -111,6 +154,7 @@ FAMILIES = (
         "RadixArk/Qwen4-35B-A3B-Dflash2",
         QWEN,
         QWEN_SAMPLING,
+        QWEN_NON_THINKING_SAMPLING,
         loops=True,
     ),
     # It has no vision tower.
@@ -151,7 +195,9 @@ def option_report(engine_facts):
     (ServeOption.needs, LAUNCHER_NEEDS), which act on none of its models,
     the context its models serve: their native window, and the most past
     it, with YaRN; its models' default --activations; and the sampling a
-    request of them gets where it names none."""
+    request of them gets where it names none, and the one a chat request
+    that turns its thinking off gets (the same where the family publishes
+    no other)."""
     needs = {
         option.flag: option.needs
         for option in serve_options.SERVE_OPTIONS
@@ -175,11 +221,10 @@ def option_report(engine_facts):
             "context_tokens": engine["context_tokens"],
             "max_context_tokens": engine["max_context_tokens"],
             "activations": engine["activations"],
-            "sampling": {
-                "temperature": family.sampling.temperature,
-                "top_p": family.sampling.top_p,
-                "top_k": family.sampling.top_k,
-            },
+            "sampling": asdict(family.sampling),
+            "non_thinking_sampling": asdict(
+                family.non_thinking_sampling or family.sampling
+            ),
         }
     return report
 

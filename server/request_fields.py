@@ -37,9 +37,10 @@ FLOAT32_MAX = float.fromhex("0x1.fffffep127")
 # The sampling numbers a request may set: each with its default, the value
 # that leaves the logits unchanged, the values the engine accepts and how a
 # 400 names them. The served family's published defaults
-# (Frontend.sampling_defaults) take the place of these. A nonzero top_p or
-# repetition_penalty must not round to zero in the engine's float32, which
-# would make the value invalid.
+# (Frontend.sampling_defaults, or Frontend.non_thinking_sampling_defaults for
+# a chat request whose generation prompt turns its thinking off) take the
+# place of these. A nonzero top_p or repetition_penalty must not round to zero
+# in the engine's float32, which would make the value invalid.
 SAMPLING_NUMBERS = {
     "temperature": (
         1.0,

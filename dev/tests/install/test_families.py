@@ -101,15 +101,27 @@ class OptionReportTests(unittest.TestCase):
                 for name in UNUSABLE
             },
         )
-        # The sampling a request gets unless it names its own, which the
-        # app's sampling fields show.
+        # The sampling a request gets unless it names its own, and the one a
+        # chat request that turns thinking off gets, which the app's sampling
+        # fields show: a Qwen family's model card gives one for each (for
+        # general tasks, where it gives another for coding), Flint's and
+        # Inkling-2-Mini's publishers one for both.
+        qwen = {"temperature": 1.0, "top_p": 0.95, "top_k": 20, "presence_penalty": 0.0}
+        general = qwen | {"presence_penalty": 1.5}
+        off = {"temperature": 0.7, "top_p": 0.8, "top_k": 20, "presence_penalty": 1.5}
+        inkling = qwen | {"top_p": 1.0, "top_k": 0}
+        samplings = {
+            "Qwen3.6-35B-A3B": (general, off),
+            "Qwen3.5-122B-A10B": (general, off),
+            "Flint": (qwen, qwen),
+            "Inkling-2-Mini": (inkling, inkling),
+        }
         self.assertEqual(
-            report["Inkling-2-Mini"]["sampling"],
-            {"temperature": 1.0, "top_p": 1.0, "top_k": 0},
-        )
-        self.assertEqual(
-            report["Qwen3.6-35B-A3B"]["sampling"],
-            {"temperature": 1.0, "top_p": 0.95, "top_k": 20},
+            {
+                name: (family["sampling"], family["non_thinking_sampling"])
+                for name, family in report.items()
+            },
+            {name: samplings.get(name, (qwen, off)) for name in UNUSABLE},
         )
         # --max-context takes at most the most context any family serves.
         self.assertEqual(
