@@ -96,6 +96,7 @@ ENGINE_MODEL_BOUNDARY = frozenset(
         "model/ElasticPool.hpp",
         "model/LatencyHistogram.hpp",
         "model/SlotFile.hpp",
+        "model/CompressedKvStore.hpp",
         "model/SsdReaders.hpp",
         "model/KvCopyRead.hpp",
         "model/StateTransfer.hpp",
@@ -455,8 +456,10 @@ NOTE_ALLOWANCE: dict[str, int] = {
 # (model::ModelMemoryPlan::holdShardedSelection). 35,611 adds 11 for
 # --ple-file-cache, off unless given, which lets a streamed MLX table read its
 # scales and biases through the file cache while the host has room for them
-# (RuntimeResourcesConfig::pleFileCache).
-ENGINE_LINE_BUDGET = 35_611
+# (RuntimeResourcesConfig::pleFileCache). 35,921 adds 310 for the optional
+# VideoToolbox 10-bit HEVC cold KV tier (--kv-cold-codec hevc10) and its
+# persistent CacheDirectory adoption (BasicCompressedKvTier, RuntimeResources).
+ENGINE_LINE_BUDGET = 35_921
 C_LIKE_SUFFIXES = SOURCE_SUFFIXES | {".swift"}
 HASH_COMMENT_SUFFIXES = {"", ".sh", ".bash", ".fish", ".mk", ".yml", ".yaml", ".toml"}
 C_LIKE_COMMENT = re.compile(
