@@ -456,10 +456,10 @@ NOTE_ALLOWANCE: dict[str, int] = {
 # (model::ModelMemoryPlan::holdShardedSelection). 35,611 adds 11 for
 # --ple-file-cache, off unless given, which lets a streamed MLX table read its
 # scales and biases through the file cache while the host has room for them
-# (RuntimeResourcesConfig::pleFileCache). 35,921 adds 310 for the optional
-# VideoToolbox 10-bit HEVC cold KV tier (--kv-cold-codec hevc10) and its
-# persistent CacheDirectory adoption (BasicCompressedKvTier, RuntimeResources).
-ENGINE_LINE_BUDGET = 35_921
+# (RuntimeResourcesConfig::pleFileCache). 35,926 adds 315 for the optional
+# cold KV codecs (--kv-cold-codec q4|hevc10) and their persistent
+# CacheDirectory adoption (BasicCompressedKvTier, RuntimeResources).
+ENGINE_LINE_BUDGET = 35_926
 C_LIKE_SUFFIXES = SOURCE_SUFFIXES | {".swift"}
 HASH_COMMENT_SUFFIXES = {"", ".sh", ".bash", ".fish", ".mk", ".yml", ".yaml", ".toml"}
 C_LIKE_COMMENT = re.compile(
