@@ -325,6 +325,9 @@ struct ModelFamily: Decodable, Equatable, Sendable {
     var unusable: Set<String> = []
     var contextTokens: Int?
     var maxContextTokens: Int?
+    /// The repositories of the drafts the family named before its own, as `former_drafts`: an
+    /// installation of one awaits the family's (`AppState.awaitingDraft`); nil for a family not known.
+    var formerDrafts: [String]?
     /// Its models' default `--activations`; nil for a family not known, whose is the engine's, Auto.
     var activations: String?
     /// The sampling a request of its models gets where it names none, by setting (`temperature`,
@@ -340,6 +343,7 @@ struct ModelFamily: Decodable, Equatable, Sendable {
     static let unknown = ModelFamily()
 
     enum CodingKeys: String, CodingKey {
+        case formerDrafts = "former_drafts"
         case unusable, contextTokens = "context_tokens", maxContextTokens = "max_context_tokens", activations, sampling
         case nonThinkingSampling = "non_thinking_sampling"
         case kvFormats = "kv_formats"
