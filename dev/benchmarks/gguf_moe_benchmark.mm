@@ -247,9 +247,9 @@ int timing(MetalBackend &backend, const MoeShape &shape, uint32_t rounds, bool i
     struct MoePassProbeParams {
       MoeGgufGateUpParams gate_up;
       MoeGgufExpertParams down;
-      uint32_t gate_up_columns, x_offset, reverse, chained;
+      uint32_t gate_up_columns, x_offset, reverse, chained, stats, unused;
     };
-    static_assert(sizeof(MoePassProbeParams) == 96);
+    static_assert(sizeof(MoePassProbeParams) == 104);
     const auto m8k2 = [&](uint32_t rows) {
       splash::ops::MoeConfig config = plans.moe(shape, routerFormat, rows, splash::ops::StepKind::Decode).configuration();
       config.expertTile = splash::ops::MoeExpertTile::M8;
@@ -269,7 +269,8 @@ int timing(MetalBackend &backend, const MoeShape &shape, uint32_t rounds, bool i
     // Probe commands of a command's layers: serial (two dispatches a layer) or fused (one), in tile order or reversed.
     // The chained variant's counters: a tile's arrivals, then 32 words a tile, zero before and after a dispatch.
     const MetalBuffer counters = zeros(backend, 4096 * sizeof(uint32_t), "probe-counters");
-    const auto probeGraph = [&](const Layers &l, const MoePlan &plan, bool fused, bool reverse, bool chained = false) {
+    const auto probeGraph = [&](const Layers &l, const MoePlan &plan, bool fused, bool reverse, uint32_t chained = 0,
+                                bool stats = false) {
       CommandGraph g;
       for (const MoeBuffers &b : l.buffers) {
         const uint32_t live = *static_cast<const uint32_t *>(b.scratch.tileCount.contents());
@@ -278,7 +279,7 @@ int timing(MetalBackend &backend, const MoeShape &shape, uint32_t rounds, bool i
                               plan.narrow() ? plan.rows() : 0, shape.routesPerToken()},
                              {I, H, E, gguf.down.routed.formatId, gguf.down.shared.formatId, gguf.chunks.floorSlots(),
                               gguf.chunks.chunkSlots(), MOE_TILES_ALL},
-                             gateUpColumns, 0, reverse ? 1u : 0u, chained ? 1u : 0u};
+                             gateUpColumns, 0, reverse ? 1u : 0u, chained, stats ? 1u : 0u, 0};
         const auto add = [&](uint32_t columns, uint32_t offset) {
           p.x_offset = offset;
           g.add("moe_expert_gguf_m8k2_pass_probe",
@@ -291,7 +292,18 @@ int timing(MetalBackend &backend, const MoeShape &shape, uint32_t rounds, bool i
           g.specialize(formats);
           g.addresses(gguf.chunks.planes());
         };
-        if (fused) {
+        if (chained >= 2) {
+          p.x_offset = 0;
+          g.add("moe_expert_gguf_m8k2_pass_probe",
+                {plan.narrow() ? b.input : b.scratch.groupedInput, b.scratch.tileDescriptors, b.scratch.tileCount,
+                 gguf.gate.shared.plane0, gguf.gate.shared.plane1Slot(), gguf.gate.shared.meta, gguf.up.shared.plane0,
+                 gguf.up.shared.plane1Slot(), gguf.up.shared.meta, b.scratch.expertIntermediate, gguf.slotTable,
+                 gguf.expertScales, b.scratch.groupedRoutes, gguf.down.shared.plane0, gguf.down.shared.plane1Slot(),
+                 gguf.down.shared.meta, b.scratch.expertOutput, counters},
+                p, {(gateUpColumns + downColumns) * live, 1, 1}, {GGUF_STAGED_THREADS * 2, 1, 1});
+          g.specialize(formats);
+          g.addresses(gguf.chunks.planes());
+        } else if (fused) {
           add(gateUpColumns + downColumns, 0);
         } else {
           add(gateUpColumns, 0);
@@ -308,8 +320,8 @@ int timing(MetalBackend &backend, const MoeShape &shape, uint32_t rounds, bool i
     };
     static_cast<void>(time(layers(plans.moe(shape, routerFormat, 2048, splash::ops::StepKind::Prefill), Routing::Random)));
     printf("passes probe: median GPU us per layer of %u interleaved rounds (variants rotate each round)\n", rounds);
-    printf("  rows | pool | live tiles | column tiles | production | serial | fused | serial rev | fused rev | chained | "
-           "serial-fused | serial-chained | serial-serial rev | production-serial\n");
+    printf("  rows | pool | live tiles | column tiles | production | serial | fused | serial rev | fused rev | chained 2D | "
+           "chained 1D | chained ticket | serial-fused | serial-ticket | serial-serial rev | production-serial\n");
     // SPLASH_PROBE_ROUTES: a decode's recorded routings, a line a layer visit (cycle, layer, rows, top-k, then each
     // row's top-k experts and its shared slice, id E, in the routing's order); its first visits of `rows` rows, 16
     // a command, in groups of kDecodeLayers (pool "real").
@@ -322,13 +334,23 @@ int timing(MetalBackend &backend, const MoeShape &shape, uint32_t rounds, bool i
       }
       unsigned cycle, layer, rows, k;
       while (fscanf(file, "%u %u %u %u", &cycle, &layer, &rows, &k) == 4) {
-        std::vector<uint32_t> selected;
+        // The recordings hold the first rows * top-k entries of the rows' routes, the shared slice's among them, so
+        // the last row's are cut short: it takes the row before it's routed experts after its own.
+        std::vector<std::vector<uint32_t>> perRow(1);
         bool valid = k == topK && (!realRows || rows == realRows);
-        for (uint32_t i = 0; i < rows * (k + shape.sharedSlices); ++i) {
+        for (uint32_t i = 0; i < rows * k; ++i) {
           unsigned expert;
           if (fscanf(file, "%u", &expert) != 1) valid = false;
-          else if (expert < E) selected.push_back(expert);
+          else if (expert >= E) perRow.emplace_back();
+          else perRow.back().push_back(expert);
         }
+        perRow.resize(rows);
+        for (uint32_t r = 1; r < rows && valid; ++r)
+          for (const uint32_t e : perRow[r - 1])
+            if (perRow[r].size() < topK && std::find(perRow[r].begin(), perRow[r].end(), e) == perRow[r].end())
+              perRow[r].push_back(e);
+        std::vector<uint32_t> selected;
+        for (const std::vector<uint32_t> &row : perRow) selected.insert(selected.end(), row.begin(), row.end());
         if (valid && selected.size() == size_t{rows} * topK) {
           realRows = rows;
           realLayers.push_back(std::move(selected));
@@ -355,10 +377,11 @@ int timing(MetalBackend &backend, const MoeShape &shape, uint32_t rounds, bool i
       const std::vector<splash::metal::ComputeDispatch> production = productionPasses(l);
       const CommandGraph serial = probeGraph(l, plan, false, false), fused = probeGraph(l, plan, true, false),
                          serialRev = probeGraph(l, plan, false, true), fusedRev = probeGraph(l, plan, true, true),
-                         chained = probeGraph(l, plan, true, false, true);
-      const std::array<std::span<const splash::metal::ComputeDispatch>, 6> variants{
+                         chained = probeGraph(l, plan, true, false, 1), chained1d = probeGraph(l, plan, true, false, 2),
+                         ticket = probeGraph(l, plan, true, false, 3);
+      const std::array<std::span<const splash::metal::ComputeDispatch>, 8> variants{
           production, serial.dispatches(), fused.dispatches(), serialRev.dispatches(), fusedRev.dispatches(),
-          chained.dispatches()};
+          chained.dispatches(), chained1d.dispatches(), ticket.dispatches()};
       // The serial probe, in either order, writes production's intermediates and outputs bit for bit.
       const auto outputs = [&](std::span<const splash::metal::ComputeDispatch> dispatches) {
         for (const MoeBuffers &b : l.buffers) {
@@ -377,25 +400,42 @@ int timing(MetalBackend &backend, const MoeShape &shape, uint32_t rounds, bool i
       const std::vector<uint8_t> expected = outputs(production);
       const bool same = outputs(serial.dispatches()) == expected && outputs(serialRev.dispatches()) == expected;
       if (!same) printf("  rows %u pool %u: the serial probe's outputs DIFFER from production's\n", c.rows, c.pool);
-      uint32_t chainedSame = 0;
-      for (uint32_t check = 0; check < 20; ++check) chainedSame += outputs(chained.dispatches()) == expected;
-      std::array<std::vector<double>, 6> samples;
+      // Each chained form's outputs over 20 commands, and where its down column tiles ran: by their own threadgroup
+      // or by the tile's last gate/up arrival.
+      std::array<uint32_t, 3> chainedSame{};
+      std::array<std::pair<uint32_t, uint32_t>, 3> ranBy{};
+      for (uint32_t form = 0; form < 3; ++form) {
+        for (uint32_t check = 0; check < 20; ++check)
+          chainedSame[form] += outputs(variants[5 + form]) == expected;
+        uint32_t *count = static_cast<uint32_t *>(counters.contents());
+        count[4000] = count[4001] = 0;
+        const CommandGraph counted = probeGraph(l, plan, true, false, form + 1, true);
+        static_cast<void>(backend.submitCommandAsync(counted.dispatches()).wait());
+        ranBy[form] = {count[4001], count[4000]};
+        uint32_t stale = 0;
+        for (uint32_t w = 0; w < 4000; ++w) stale += count[w] != 0;
+        if (stale || count[4095]) printf("  chained %u left %u counters nonzero\n", form + 1, stale + (count[4095] != 0));
+      }
+      std::array<std::vector<double>, 8> samples;
       for (uint32_t round = 0; round < rounds + 1; ++round)
         for (size_t k = 0; k < variants.size(); ++k) {
           const size_t v = (round + k) % variants.size();
           const double seconds = backend.submitCommandAsync(variants[v]).wait().gpuSeconds;
           if (round) samples[v].push_back(seconds * 1e6 / l.buffers.size());
         }
-      std::array<double, 6> us{};
-      for (size_t v = 0; v < 6; ++v) {
+      std::array<double, 8> us{};
+      for (size_t v = 0; v < 8; ++v) {
         std::sort(samples[v].begin(), samples[v].end());
         us[v] = samples[v][samples[v].size() / 2];
       }
-      printf("  %4u | %4s | %5.1f | %3.0f%% | %7.2f | %7.2f | %7.2f | %7.2f | %7.2f | %7.2f | %6.2f | %6.2f | %6.2f | %6.2f "
-             "| %s, chained %u/20 bit-identical\n",
+      printf("  %4u | %4s | %5.1f | %3.0f%% | %7.2f | %7.2f | %7.2f | %7.2f | %7.2f | %7.2f | %7.2f | %7.2f | %6.2f | %6.2f | "
+             "%6.2f | %6.2f | %s; chained 2D/1D/ticket bit-identical %u/%u/%u of 20, down tiles by own/by last arrival "
+             "%u/%u, %u/%u, %u/%u\n",
              c.rows, c.pool == ~0u ? "real" : c.pool ? std::to_string(c.pool * topK).c_str() : "all", live, columnShare(l), us[0], us[1], us[2],
-             us[3], us[4], us[5], us[1] - us[2], us[1] - us[5], us[1] - us[3], us[0] - us[1],
-             same ? "serial outputs bit-identical" : "SERIAL OUTPUTS DIFFER", chainedSame);
+             us[3], us[4], us[5], us[6], us[7], us[1] - us[2], us[1] - us[7], us[1] - us[3], us[0] - us[1],
+             same ? "serial outputs bit-identical" : "SERIAL OUTPUTS DIFFER", chainedSame[0], chainedSame[1],
+             chainedSame[2], ranBy[0].first, ranBy[0].second, ranBy[1].first, ranBy[1].second, ranBy[2].first,
+             ranBy[2].second);
     }
     return 0;
   }

@@ -334,6 +334,8 @@ struct MoePassProbeParams {
   uint x_offset;
   uint reverse;
   uint chained;
+  uint stats;
+  uint unused;
 };
 template <ushort Rows, ushort Tables, uint Shared, class Activation, ushort Partitions>
 inline void moe_gate_up_probe_body(device bfloat *input, device const MoeTileDescriptor *tiles,
@@ -457,10 +459,23 @@ kernel void moe_expert_gguf_m8k2_pass_probe(
                                      kMoeColumnTiles);
   };
   if (p.chained) {
-    // Phase order: threadgroup i of the grid (x fastest) runs gate/up column tile i % G of tile i / G below G * T,
-    // then down column tile j % D of tile j / D, j = i - G * T.
-    const uint G = p.gate_up_columns, live = grid_size.y, D = grid_size.x - G;
-    const uint i = grid_group.y * grid_size.x + grid_group.x;
+    // Phase order: work item i runs gate/up column tile i % G of tile i / G below G * T, then down column tile
+    // j % D of tile j / D, j = i - G * T. Item i is threadgroup i of the grid, x fastest, on a (G + D, T) grid
+    // (chained 1) or a (T * (G + D), 1) one (chained 2), or the threadgroup's ticket, the order the threadgroups
+    // start in (chained 3), the last ticket returning the count to zero.
+    const uint G = p.gate_up_columns, D = p.down.output_size / GGUF_TILE_COLUMNS;
+    const uint items = grid_size.x * grid_size.y, live = items / (G + D);
+    uint i = grid_group.y * grid_size.x + grid_group.x;
+    if (p.chained == 3) {
+      if (thread_index == 0) {
+        const uint ticket = atomic_fetch_add_explicit(counters + 4095, 1u, memory_order_relaxed);
+        if (ticket == items - 1) atomic_store_explicit(counters + 4095, 0u, memory_order_relaxed);
+        pending[0] = ticket;
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      i = pending[0];
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
     device atomic_uint *done = counters, *words = counters + 128;
     if (i < G * live) {
       const uint y = i / G;
@@ -475,11 +490,14 @@ kernel void moe_expert_gguf_m8k2_pass_probe(
       }
       threadgroup_barrier(mem_flags::mem_threadgroup);
       atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+      uint ran = 0;
       for (uint x = 0; x < D; ++x) {
         if (pending[x] != 2u) continue;
         threadgroup_barrier(mem_flags::mem_threadgroup);
         down(uint2(x, y));
+        ++ran;
       }
+      if (p.stats && thread_index == 0) atomic_fetch_add_explicit(counters + 4000, ran, memory_order_relaxed);
       return;
     }
     const uint j = i - G * live, y = j / D, x = j % D;
@@ -492,6 +510,7 @@ kernel void moe_expert_gguf_m8k2_pass_probe(
     if (arrival[0] != 1u) return;
     atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
     down(uint2(x, y));
+    if (p.stats && thread_index == 0) atomic_fetch_add_explicit(counters + 4001, 1u, memory_order_relaxed);
     return;
   }
   const uint x = grid_group.x + p.x_offset;
