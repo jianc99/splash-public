@@ -1200,23 +1200,35 @@ int main(int argc, char **argv) {
       }
 
       // A streamed table's stages and reads over the whole run (--ple-memory),
-      // which tell what reading its rows from its source costs.
+      // which tell what reading its rows from its source costs, and how many
+      // of the stages that read rows read them through the file cache
+      // (--ple-file-cache on).
       if (const model::SparseRowStore *store = model.streamedTable()) {
         const model::SparseRowStats stats = store->stats();
         for (uint32_t use = 0; use < model::kSparseRowUses; ++use) {
           const model::SparseRowStats::Use &u = stats.uses[use];
           std::printf("table %s %s: %llu stages, %llu ids, %llu distinct, %llu hit, %llu read; stage mean %.3f "
-                      "p50 %.3f p95 %.3f p99 %.3f max %.3f ms\n",
+                      "p50 %.3f p95 %.3f p99 %.3f max %.3f ms; %llu of %llu reading stages (%.1f%%) and %llu rows "
+                      "read through the file cache\n",
                       stats.table.c_str(), use == 0 ? "prefill" : "decode", (unsigned long long)u.stages,
                       (unsigned long long)u.requestedRows, (unsigned long long)u.uniqueRows,
                       (unsigned long long)u.hitRows, (unsigned long long)u.readRows,
                       u.stage.count ? u.stage.totalMilliseconds / u.stage.count : 0.0, u.stage.p50Milliseconds,
-                      u.stage.p95Milliseconds, u.stage.p99Milliseconds, u.stage.maximumMilliseconds);
+                      u.stage.p95Milliseconds, u.stage.p99Milliseconds, u.stage.maximumMilliseconds,
+                      (unsigned long long)u.cachedStages, (unsigned long long)u.readStages,
+                      u.readStages ? 100.0 * double(u.cachedStages) / double(u.readStages) : 0.0,
+                      (unsigned long long)u.cachedReadRows);
         }
         std::printf("table %s reads: %llu bytes, %llu prefetched rows; a row's read p50 %.3f p95 %.3f p99 %.3f ms\n",
                     stats.table.c_str(), (unsigned long long)stats.readBytes,
                     (unsigned long long)stats.prefetchReadRows, stats.read.p50Milliseconds, stats.read.p95Milliseconds,
                     stats.read.p99Milliseconds);
+        if (const std::optional<model::CachedSpansStats> &spans = stats.fileCache)
+          std::printf("table %s file cache: %.1f MiB of scales and biases, %s now; %llu samples of the host, "
+                      "%llu drops\n",
+                      stats.table.c_str(), double(spans->bytes) / double(1 << 20),
+                      spans->cached ? "cached" : "uncached", (unsigned long long)spans->samples,
+                      (unsigned long long)spans->drops);
       }
       for (uint32_t index = 0; index < widths; ++index)
         executor.end(lanes[index].id);

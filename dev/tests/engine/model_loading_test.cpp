@@ -1587,6 +1587,20 @@ void testSyntheticFlashNext(MetalBackend &backend, const std::filesystem::path &
                         " is not its shard's group scales, biases and codes, with --ple-file-cache " +
                         (fileCache ? "on" : "off"));
         }
+        // Off, no row reads through the file cache and nothing is sampled;
+        // on, the first read sampled the host for the planes' pages, and the
+        // rows read through the file cache are those read once the sample
+        // found room (rows read beside the sample read uncached), so the
+        // stage read through it if any did.
+        const splash::model::SparseRowStats stats = streamed.streamedTable->stats();
+        const splash::model::SparseRowStats::Use &decode = stats.uses[1];
+        require(decode.readStages == 1 && stats.fileCache.has_value() == fileCache &&
+                    (fileCache ? stats.fileCache->bytes && stats.fileCache->samples >= 1 &&
+                                     decode.cachedReadRows <= decode.readRows &&
+                                     decode.cachedStages == (decode.cachedReadRows != 0)
+                               : !decode.cachedReadRows && !decode.cachedStages),
+                "an MLX Flash-Next's streamed table miscounted its reads through the file cache, with "
+                "--ple-file-cache " + std::string(fileCache ? "on" : "off"));
         return openDescriptors();
     };
     const uint32_t before = openDescriptors();
