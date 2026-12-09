@@ -563,12 +563,14 @@ MoeConfig selectMoe(const KernelCalibration &calibration, Int8Activations int8Ac
   // less wall time on the M5 Max at 8 and 16 rows a lane, 4K and 32K tokens
   // of context, and on the 16-core M5 Pro 3.2% and 2.7% at 16 rows, 1.4% and
   // about 1% at 8 (decode-profile, one lane, ABBA, the same output digests).
-  config.chainedPasses =
-      step == StepKind::Decode && rows <= MOE_NARROW_ROWS && !config.int8Passes &&
-      config.gateUpPartitions == config.downPartitions &&
-      (config.expertTile == MoeExpertTile::M8 ||
-       (config.expertTile == MoeExpertTile::M16 && config.gateUpPartitions == 1)) &&
-      shape.hiddenSize / GGUF_TILE_COLUMNS <= MOE_CHAINED_MAX_DOWN_COLUMNS;
+  // Where the partition law splits the two passes differently, they take the
+  // down pass's partitions both and chain where the law says so
+  // (MoePartitionLaw::chained), and run apart in their own otherwise.
+  const bool chainable = step == StepKind::Decode && rows <= MOE_NARROW_ROWS && !config.int8Passes &&
+                         (config.expertTile == MoeExpertTile::M8 || config.expertTile == MoeExpertTile::M16) &&
+                         shape.hiddenSize / GGUF_TILE_COLUMNS <= MOE_CHAINED_MAX_DOWN_COLUMNS;
+  if (chainable && law.chained) config.gateUpPartitions = config.downPartitions;
+  config.chainedPasses = chainable && config.gateUpPartitions == config.downPartitions;
   return config;
 }
 

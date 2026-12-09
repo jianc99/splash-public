@@ -236,11 +236,14 @@ struct AttentionCalibration final {
 // waves of its `resident`, up to `waves` waves; between the first two, at
 // most `fromWaves` waves at DRAM's rate, and past the last, where its last
 // wave is a small share of the pass, it does not. A law of no waves splits no
-// pass.
+// pass. Where it splits a step's two passes differently, `chained` says
+// whether they take the down pass's partitions both, to run chained in one
+// dispatch (MoeConfig::chainedPasses), or keep their own and run apart.
 struct MoePartitionLaw final {
   StagedOccupancy occupancy;
   uint32_t fromWaves;
   uint32_t waves;
+  bool chained = false;
 };
 
 // The MoE expert passes' tiles (selectMoe).
@@ -737,7 +740,14 @@ inline constexpr MoePartitionLaw kApple10MoePartitions{kApple10StagedLaw.tile, 1
 // assumed, not measured, for the 10-core base M5 and for the 64- and 80-core
 // M5 Ultra, whose 15 GB/s a core (1.2 TB/s over 80 cores) is the Pros' rather
 // than the Max's. 1.7.5: derive the edge per core.
-inline constexpr MoePartitionLaw kApple10ProMoePartitions{kApple10StagedLaw.tile, 2, 12};
+// Where the law splits a step's passes differently (the Pros' gate/up in one
+// partition and down in two at 2 rows, and in two and one at 17 to 27 rows on
+// 20 cores and 17 on 16), the passes chained in the down pass's partitions
+// beat them apart: on the 35B UD-Q4_K_M's 40 layers, verify routes in lanes of
+// 8 rows (gguf-moe-benchmark chainstream, paired rounds), a 20-core M5 Pro's
+// steps took 0.40 ms less a cycle at 2 rows (chained in two partitions; 0.32
+// in one) and 0.47 at 24 (in one; 0.02 in two).
+inline constexpr MoePartitionLaw kApple10ProMoePartitions{kApple10StagedLaw.tile, 2, 12, true};
 
 // A step of at most MoeCalibration::narrowRows rows reads its rows in place,
 // each staged expert tile multiplying all of them (16 at 9 to 16 rows) however
