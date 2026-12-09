@@ -677,6 +677,8 @@ class LauncherTests(unittest.TestCase):
             "--chat-template-file",
             "--reasoning-effort",
             "--ple-file-cache",
+            "--kv-cold-codec",
+            "--kv-cold-quality",
         }
         self.assertIn("--max-memory", flags)
         table = Path(launcher.__file__).resolve().parents[1] / (

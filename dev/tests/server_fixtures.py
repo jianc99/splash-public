@@ -972,6 +972,8 @@ def main_args(**overrides):
             "cache_history_spacing": serve_options.DEFAULT_CACHE_HISTORY_SPACING,
             "persistent_cache": False,
             "cache_dir": None,
+            "kv_cold_codec": "none",
+            "kv_cold_quality": 0.75,
             "decode_share": None,
             "max_concurrent_requests": serve_options.DEFAULT_CONCURRENT_REQUESTS,
             "disable_ane": False,
