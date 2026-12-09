@@ -384,7 +384,8 @@ inline constexpr double kCommandTimeoutSeconds =
 inline constexpr double kResidencyKeepAliveSeconds = 600.0;
 static_assert(kCommandTimeoutSeconds > 0.0 && kResidencyKeepAliveSeconds > 0.0);
 
-// Permits exactly one submitted-but-not-applied command on its command queue.
+// Permits exactly one submitted-but-not-applied command on its command queue,
+// and behind it at most one command's tail (submitCommandPartsAsync).
 // One thread submits, allocates, names tables' reach (setTableReach) and
 // looks up pipelines; checkHealth(), healthy(), unhealthyReason(),
 // memoryStats() and commandInFlight() may be called from any thread.
@@ -515,9 +516,30 @@ public:
   // mistake in the second part costs the backend no more than in a command
   // built whole. An encoding that fails later is any command's (the backend
   // is then unhealthy).
+  //
+  // `tail`, where given, runs once after `rest`, on the submitting thread
+  // like it, and gives the command's tail: dispatches without event steps
+  // that the backend encodes into a buffer of their own and commits after
+  // the command's last one, outside the command: the ticket completes before
+  // the tail, which the GPU runs while the host takes the command's results.
+  // The next command continues it (`continuesTail`), taking the tail's buffer
+  // as its first, whose time and failure count as the command's, or the
+  // backend waits for the tail before that command, as before releasing
+  // memory (settleTail). So the tail may read and write what the command
+  // after it would, but nothing the host writes or reads between the two:
+  // whoever writes a buffer the tail uses between them settles it first. A
+  // tail that cannot be built or encoded is left out (tailFollows).
   [[nodiscard]] CommandTicket
   submitCommandPartsAsync(const Command &first, const std::function<Command()> &rest,
-                          CommandCompletion completion = {});
+                          CommandCompletion completion = {}, const std::function<Command()> &tail = {},
+                          bool continuesTail = false);
+  // The submission the tail in flight follows, which a command may continue
+  // while no other was submitted since, or 0 without one.
+  [[nodiscard]] uint64_t tailFollows() const noexcept;
+  // Waits for the tail in flight, if any (submitCommandPartsAsync), as long
+  // as the watchdog lets a command go without progress. A tail that failed
+  // or never ended leaves the backend unhealthy, and this throws.
+  void settleTail();
 
   // Startup: compiles now the pipelines a later submission of these
   // dispatches would compile. Validates them as submission does and throws
