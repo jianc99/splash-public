@@ -550,6 +550,25 @@ MoeConfig selectMoe(const KernelCalibration &calibration, Int8Activations int8Ac
     config.gateUpPartitions = partitions(shape.expertIntermediateSize / GGUF_STAGED_COLUMNS);
     config.downPartitions = partitions(shape.hiddenSize / GGUF_TILE_COLUMNS);
   }
+  // A decode step of at most a verify block's rows chains its passes in one
+  // dispatch where a kernel runs its tiles: 8 rows in one or two K partitions,
+  // both passes alike, or 16 in one (MoeConfig::chainedPasses). The down
+  // pass's threadgroups then start beside the gate/up pass's tail. On the 35B
+  // UD-Q4_K_M's shape and formats, rows routed as a verify block's (pooled;
+  // gguf-moe-benchmark chained), 40 layers took 0.54, 0.87 and 1.48 ms less a
+  // cycle at 8, 12 and 16 rows on a 16-core M5 Pro, 0.58, 0.87 and 0.86 on a
+  // 20-core M5 Pro, 0.68, 0.69 and 1.00 on a 32-core M5 Max, 0.50, 0.51 and
+  // 0.69 on a 12-core M6 and 0.68, 0.50 and 0.24 on a 10-core M4 (whose steps
+  // past 8 rows gather onto 8-row tiles). Its decode cycles took 2.9-3.1%
+  // less wall time on the M5 Max at 8 and 16 rows a lane, 4K and 32K tokens
+  // of context, and on the 16-core M5 Pro 3.2% and 2.7% at 16 rows, 1.4% and
+  // about 1% at 8 (decode-profile, one lane, ABBA, the same output digests).
+  config.chainedPasses =
+      step == StepKind::Decode && rows <= MOE_NARROW_ROWS && !config.int8Passes &&
+      config.gateUpPartitions == config.downPartitions &&
+      (config.expertTile == MoeExpertTile::M8 ||
+       (config.expertTile == MoeExpertTile::M16 && config.gateUpPartitions == 1)) &&
+      shape.hiddenSize / GGUF_TILE_COLUMNS <= MOE_CHAINED_MAX_DOWN_COLUMNS;
   return config;
 }
 
