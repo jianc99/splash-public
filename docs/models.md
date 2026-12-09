@@ -690,7 +690,7 @@ configuration with the target's (its `model-check`), so a draft of another
 architecture never replaces one that loads.
 
 A family also names the drafts it named before (`former_drafts`):
-Qwen4-35B-A3B's was RadixArk's `RadixArk/Qwen4-35B-A3B-Dflash2` until 1.7.9.
+Qwen4-35B-A3B's was RadixArk's `RadixArk/Qwen4-35B-A3B-Dflash2` until 1.8.0.
 Where the family's draft can come only from the Hub cache and the cache lacks
 it, or holds only the part of it a download stopped before its weights left,
 the first former draft the cache holds whole stands in: a new installation

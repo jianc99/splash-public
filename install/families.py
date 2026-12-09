@@ -122,7 +122,7 @@ FAMILIES = (
     # Flash-Next's architecture at Qwen3.6-35B-A3B's sizes. Its DFlash2
     # draft, incoai's fine-tune of RadixArk's, keeps RadixArk's layout:
     # attention causal over 16 query heads. RadixArk's was its draft until
-    # 1.7.9.
+    # 1.8.0.
     ModelFamily(
         "Qwen4-35B-A3B",
         "incoai/Qwen4-35B-A3B-DFlash2",

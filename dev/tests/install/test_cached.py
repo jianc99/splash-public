@@ -249,7 +249,7 @@ class CachedTest(unittest.TestCase):
 
     def test_a_model_with_its_familys_former_draft_alone_installs_with_it(self):
         """A Qwen4-35B-A3B GGUF the cache holds beside RadixArk's draft, the
-        family's before 1.7.9, and not incoai's, its draft now, or only the
+        family's before 1.8.0, and not incoai's, its draft now, or only the
         part of it a download stopped before its weights left, installs with
         RadixArk's, as 1.7.8 installed it, for the app to offer its update
         (AppState.awaitingDraft); with both whole in the cache, the family's

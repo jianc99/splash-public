@@ -102,7 +102,7 @@ class UpstreamTest(unittest.TestCase):
 
     def test_a_former_draft_stands_in_until_a_start_reaches_the_hub(self):
         """Without the Hub, a Qwen4-35B-A3B model installs from a Hub cache
-        that holds RadixArk's draft, the family's before 1.7.9, and not
+        that holds RadixArk's draft, the family's before 1.8.0, and not
         incoai's, its draft now, with RadixArk's, in a line that names it
         and says how incoai's is had: a start pinned to a target commit
         never asks for the draft again, and is told only which it takes; a

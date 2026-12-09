@@ -250,7 +250,7 @@ class LocalModelTest(unittest.TestCase):
     def test_a_draft_the_family_named_before_stands_in_for_its_own(self):
         """Qwen4-35B-A3B's draft is incoai's; where the Hub cache lacks it,
         or holds only part of it, and holds RadixArk's, the family's draft
-        before 1.7.9, RadixArk's is taken, as 1.7.8 took it, in one line
+        before 1.8.0, RadixArk's is taken, as 1.7.8 took it, in one line
         naming it and how the family's own is had; once the cache holds both
         whole, the family's own is."""
         target = self.root / "model" / "model-Q2_0.gguf"

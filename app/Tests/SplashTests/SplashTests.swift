@@ -1535,7 +1535,7 @@ struct ModelFamilyTests {
         #expect(state.awaitingVision.isEmpty)
     }
 
-    /// An installation of a draft its family named before its own, as Splash before 1.7.9 installed
+    /// An installation of a draft its family named before its own, as Splash before 1.8.0 installed
     /// Qwen4-35B-A3B's, awaits the family's, which an update installs: the record's draft of the
     /// installation a start serves, by Text only as set, is one of the family's `former_drafts`.
     /// One of the family's own draft and one of a family that named none before do not.

@@ -1389,7 +1389,7 @@ tower or the listing has none Splash serves ([Vision](models.md#vision)).
 A 40-hex `--draft-revision` pins the draft as a 40-hex `--revision` pins the
 target: its first installation takes that commit, and no start asks for the
 draft again. Without `--draft-model`, the commit may be one of a draft the
-family named before, as RadixArk's for Qwen4-35B-A3B until 1.7.9
+family named before, as RadixArk's for Qwen4-35B-A3B until 1.8.0
 ([Drafts](models.md#drafts)). Each `--draft-revision` is an installation of
 its own, beside the model's without one; it cannot be combined with
 `--model-dir` or a local `--draft-model` directory, which name files, not a
