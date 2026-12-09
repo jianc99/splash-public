@@ -550,10 +550,11 @@ MoeConfig selectMoe(const KernelCalibration &calibration, Int8Activations int8Ac
     config.gateUpPartitions = partitions(shape.expertIntermediateSize / GGUF_STAGED_COLUMNS);
     config.downPartitions = partitions(shape.hiddenSize / GGUF_TILE_COLUMNS);
   }
-  // A decode step of at most a verify block's rows chains its passes in one
-  // dispatch where a kernel runs its tiles: 8 rows in one or two K partitions,
-  // both passes alike, or 16 in one (MoeConfig::chainedPasses). The down
-  // pass's threadgroups then start beside the gate/up pass's tail. On the 35B
+  // A decode step of at most the device's chained rows (MoeCalibration, a
+  // verify block's) chains its passes in one dispatch where a kernel runs its
+  // tiles: 8 rows in one or two K partitions, both passes alike, or 16 in one
+  // (MoeConfig::chainedPasses). The down pass's threadgroups then start
+  // beside the gate/up pass's tail. On the 35B
   // UD-Q4_K_M's shape and formats, rows routed as a verify block's (pooled;
   // gguf-moe-benchmark chained), 40 layers took 0.54, 0.87 and 1.48 ms less a
   // cycle at 8, 12 and 16 rows on a 16-core M5 Pro, 0.58, 0.87 and 0.86 on a
@@ -563,14 +564,22 @@ MoeConfig selectMoe(const KernelCalibration &calibration, Int8Activations int8Ac
   // less wall time on the M5 Max at 8 and 16 rows a lane, 4K and 32K tokens
   // of context, and on the 16-core M5 Pro 3.2% and 2.7% at 16 rows, 1.4% and
   // about 1% at 8 (decode-profile, one lane, ABBA, the same output digests).
-  // Where the partition law splits the two passes differently, they take the
-  // down pass's partitions both and chain where the law says so
-  // (MoePartitionLaw::chained), and run apart in their own otherwise.
-  const bool chainable = step == StepKind::Decode && rows <= MOE_NARROW_ROWS && !config.int8Passes &&
+  // Where the partition law splits the two passes differently (on Apple10:
+  // the 35B's gate/up in one partition and down in two at 2 rows, Flash-Next's
+  // and the 122B's in two and one at 8 rows on the M5 Pros), both take the
+  // down pass's partitions and chain, which beat the passes apart in their
+  // own: on the 35B UD-Q4_K_M's 40 layers, verify routes in lanes of 8 rows
+  // (gguf-moe-benchmark chainstream), a step of 2 rows took 0.19 ms less a
+  // cycle on a 32-core M5 Max (0.07 in one partition) and 0.40 on a 20-core
+  // M5 Pro (0.32 in one); the Max's step of one row, gate/up in two and down
+  // in one, 0.08 less (0.10 in two). gguf-moe-benchmark chained, the passes
+  // chained against the law's apart, Flash-Next's 8-row step on a 16-core M5
+  // Pro: 0.67 and 0.80 ms less (pooled and random routes).
+  const bool chainable = step == StepKind::Decode && rows <= calibration.moe.chainedRows && !config.int8Passes &&
                          (config.expertTile == MoeExpertTile::M8 || config.expertTile == MoeExpertTile::M16) &&
                          shape.hiddenSize / GGUF_TILE_COLUMNS <= MOE_CHAINED_MAX_DOWN_COLUMNS;
-  if (chainable && law.chained) config.gateUpPartitions = config.downPartitions;
-  config.chainedPasses = chainable && config.gateUpPartitions == config.downPartitions;
+  if (chainable) config.gateUpPartitions = config.downPartitions;
+  config.chainedPasses = chainable;
   return config;
 }
 

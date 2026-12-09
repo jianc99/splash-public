@@ -705,21 +705,17 @@ void narrowMoeSteps() {
 }
 
 // A MoE decode step of up to a verify block's rows chains its expert passes in
-// one dispatch (MoeConfig::chainedPasses) where both take one K partition
-// count: on the M5 Pros (Apple10, 16 to 31 cores) every step does, one whose
-// passes the partition law splits differently in the down pass's partitions
-// (MoePartitionLaw::chained); on other GPUs such a step runs them apart.
+// one dispatch (MoeConfig::chainedPasses), both in one K partition count: the
+// down pass's where the partition law splits them differently.
 void chainedMoeSteps() {
   for (const auto [family, cores] : kDevices) {
     const ExecutionPlans plans(device(family, cores), Int8Activations::On);
-    const bool pro = family == 10 && cores >= 16 && cores < 32;
     model::forEachFamily([&](const auto &f) {
       if (f.ffnKind != model::QwenFfnKind::SparseMoe) return;
       const MoeShape shape = f.moeBlockShape();
       for (uint32_t rows = 1; rows <= SPLASH_TARGET_VERIFY_ROWS; ++rows) {
         const MoeConfig c = plans.moe(shape, QuantizedSegment::kFloat32, rows, StepKind::Decode).configuration();
-        const bool alike = c.gateUpPartitions == c.downPartitions;
-        test::require(c.chainedPasses == alike && (alike || !pro),
+        test::require(c.chainedPasses && c.gateUpPartitions == c.downPartitions,
                       std::to_string(family) + "," + std::to_string(cores) + " " + std::string(f.family) +
                           ": a decode step of " + std::to_string(rows) + " rows in " +
                           std::to_string(c.gateUpPartitions) + "/" + std::to_string(c.downPartitions) +
@@ -1664,8 +1660,8 @@ int main(int argc, char **argv) {
                  "Apple10 and Apple11 and gathers them onto 8-row tiles on Apple9, on "
               << std::size(kDevices) << " devices\n";
     chainedMoeSteps();
-    std::cout << "PASS kernel selection: a MoE decode step of up to 16 rows chains its passes where they take one K "
-                 "partition count, on the M5 Pros in the down pass's where the law splits them differently, on "
+    std::cout << "PASS kernel selection: a MoE decode step of up to 16 rows chains its passes in one K partition "
+                 "count, the down pass's where the law splits them differently, on "
               << std::size(kDevices) << " devices\n";
     std::vector<std::string> misses;
     for (const auto [family, cores] : kDevices)

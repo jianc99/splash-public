@@ -194,9 +194,10 @@ int timing(MetalBackend &backend, const MoeShape &shape, uint32_t rounds, bool i
          shape.router == splash::ops::MoeRouter::Softmax ? "softmax" : "sigmoid", shape.sharedSlices,
          shape.sharedGate ? " gated" : "", fmtName(gateUpFormat), fmtName(downFormat), fmtName(sharedFormat), rounds);
   if (chained) {
-    // The law's passes apart in their own partitions (MoePartitionLaw::chained off), and chained in the down pass's.
+    // The law's passes apart in their own partitions (a calibration that chains no rows), and chained in the down
+    // pass's.
     splash::ops::KernelCalibration apartLaw = splash::ops::KernelCalibration::of(backend.capabilities());
-    apartLaw.moe.partitions.chained = false;
+    apartLaw.moe.chainedRows = 0;
     const auto planOf = [&](uint32_t rows, bool chain) {
       splash::ops::MoeConfig config = splash::ops::selectMoe(apartLaw, splash::ops::Int8Activations::On,
                                                              splash::ops::StepKind::Decode, shape, routerFormat, rows);
