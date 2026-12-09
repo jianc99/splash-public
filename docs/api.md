@@ -265,51 +265,37 @@ the connections it holds cannot exhaust it.
 
 ## Sampling
 
-Chat, text completions, Responses and Messages sample with `temperature` (in
-[0, 2]), `top_p` (in (0, 1]), `top_k` (a positive integer, 0 or -1), `min_p` (0,
-in [0, 1]), `presence_penalty` and `frequency_penalty` (0, in [-2, 2]) and
-`repetition_penalty` (1, positive). The defaults of `temperature`, `top_p` and
-`top_k` are the ones the served model's family publishes: 1.0, 0.95 and 20 for
-the Qwen families and Flint (Qwen's, and the same numbers in Flint's GGUF
-release), 1.0, 1.0 and 0 for Inkling-2-Mini, which samples over every token.
-Qwen3.6-35B-A3B and Qwen3.5-122B-A10B also default `presence_penalty` to 1.5, as
-their model cards' thinking sampling for general tasks says (their set for
-precise coding, `temperature` 0.6 and no penalty, is for a client to send).
-Ornith-1.5-122B's card states the same; Ornith-1.5-35B-A3B's states
-`temperature` 0.6 for general tasks, but it samples as its family does, by
-Qwen3.6-35B-A3B's card. A request that turns thinking off on a Qwen family
-(`reasoning_effort` `none`, `enable_thinking` false at the top level or in
-`chat_template_kwargs`, Messages' `thinking` disabled or left out, or the
-server's `--reasoning-effort` or `--default-reasoning-effort` none), whose
-generation prompt then closes the think block, gets the sampling each Qwen model
-card recommends for that instead: `temperature` 0.7, `top_p` 0.8, `top_k` 20 and
-`presence_penalty` 1.5 (Qwen3.5-122B-A10B's for general tasks; the Ornith cards
-state none, and each takes its family's). Flint's model decides its reasoning
-itself and Inkling-2-Mini's still reasons at `none`, and their publishers state
-one sampling, which they keep. The rest default to the values that leave the
-logits unchanged, which are Qwen's recommended `min_p` and `repetition_penalty`
-in either mode. Each field that is out of range returns 400 naming it, on every
-route. A nonzero temperature below 0.01 samples at 0.01, and the penalties
-rewrite the raw logits before temperature, for greedy requests too: repetition
-divides a positive logit and multiplies a negative one for every token of the
-prompt or of the output so far, and presence and frequency lower the logit of
-every output token by `presence_penalty` plus `frequency_penalty` times its
-count. Speculative decoding stays exact: each verified draft position counts the
-draft tokens before it, so a penalized request samples as it would without a
-draft. Splash does not implement `logit_bias`: a non-empty one returns 400;
-`null` and `{}` are accepted. Like HF, repetition counts every prompt token:
-with the Qwen templates that includes the tool-call syntax every tool-enabled
-system prompt carries, earlier tool calls and reasoning, and the `<think>`
-markers of the generation prompt, so a `repetition_penalty` above 1 can delay
-tool calls and the end of reasoning and change names copied from the context.
-Anthropic defines no penalties and no `min_p` for Messages; Splash's Messages
-takes them and `logit_bias` as Chat does, with the same 400 for a bad value, so
-that a client whose requests go only to Messages can set them too.
+Chat, text completions, Responses and Messages sample with `temperature`
+(in [0, 2]), `top_p` (in (0, 1]), `top_k` (a positive integer, 0 or
+-1), `min_p` (0, in [0, 1]), `presence_penalty` and `frequency_penalty` (0, in
+[-2, 2]) and `repetition_penalty` (1, positive). The defaults of `temperature`,
+`top_p` and `top_k` are the ones the served model's family publishes: 1.0, 0.95
+and 20 for the Qwen families and Flint (Qwen's, and the same numbers in Flint's
+GGUF release), 1.0, 1.0 and 0 for Inkling-2-Mini, which samples over every
+token; the publishers set no
+penalties, so Qwen's recommended `presence_penalty` of 1.5 for non-thinking use
+must be sent explicitly. Each field that is out of range returns 400 naming it,
+on every route. A
+nonzero temperature below 0.01 samples at 0.01, and the penalties rewrite the
+raw logits before temperature, for greedy requests too: repetition divides a
+positive logit and multiplies a negative one for every token of the prompt or of
+the output so far, and presence and frequency lower the logit of every output
+token by `presence_penalty` plus `frequency_penalty` times its count.
+Speculative decoding stays exact: each verified draft position counts the draft
+tokens before it, so a penalized request samples as it would without a draft.
+Splash does not implement `logit_bias`: a non-empty one returns 400; `null` and
+`{}` are accepted. Like HF, repetition counts every prompt token: with
+the Qwen templates that includes the tool-call syntax every tool-enabled system
+prompt carries, earlier tool calls and reasoning, and the `<think>` markers of
+the generation prompt, so a `repetition_penalty` above 1 can delay tool calls
+and the end of reasoning and change names copied from the context. Anthropic
+defines no penalties and no `min_p` for Messages; Splash's Messages takes
+them and `logit_bias` as Chat does, with the same 400 for a bad value, so that
+a client whose requests go only to Messages can set them too.
 
 `--sampling-default NAME=VALUE` (repeatable) sets the value a sampling field
-takes when a request leaves it out, in place of the defaults above, with
-thinking on or off. A value the request sends still wins, and of two pairs for
-one name the last wins.
+takes when a request leaves it out, in place of the default above. A value
+the request sends still wins, and of two pairs for one name the last wins.
 `splash serve` refuses a value a request may not set before it downloads
 anything, with the words of the request's 400.
 

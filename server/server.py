@@ -1298,15 +1298,11 @@ def _loop_adapter_folder(adapter):
     return hub.Repository.resolve(adapter.repo).download(names)[names[0]].parent
 
 
-def _sampling_defaults(family, args, *, thinking=True):
+def _sampling_defaults(family, args):
     """What a request gets for each sampling field it leaves out: the
-    family's published sampling, its non-thinking sampling where the request
-    turns its thinking off and the family has one, with --sampling-default's
-    values over it, the last of a name winning."""
-    sampling = family.sampling
-    if not thinking and family.non_thinking_sampling is not None:
-        sampling = family.non_thinking_sampling
-    return {**asdict(sampling), **dict(args.sampling_default)}
+    family's published sampling, with --sampling-default's values over it,
+    the last of a name winning."""
+    return {**asdict(family.sampling), **dict(args.sampling_default)}
 
 
 def _native_command(args, model_root, relaunch_context=None):
@@ -1625,9 +1621,6 @@ def main():
             chat_templates=chat_templates,
             chat_format=family.chat_format,
             sampling_defaults=_sampling_defaults(family, args),
-            non_thinking_sampling_defaults=_sampling_defaults(
-                family, args, thinking=False
-            ),
             max_image_pixels=args.max_image_pixels,
             image_format=family.image_format,
             thinking_codec=thinking_codec,

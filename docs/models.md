@@ -27,20 +27,13 @@ tower's weights, which must not be quantized (`VisionLoader.cpp`), once its
 files have downloaded ([Vision](#vision)) and at every load.
 `families.FAMILIES` names the draft trained for each family (incoai's;
 `incoai/Qwen4-35B-A3B-DFlash2` is a fine-tune of RadixArk's
-`RadixArk/Qwen4-35B-A3B-Dflash2`) and the sampling its requests get where they
-name none, with thinking and without ([sampling](api.md#sampling)); repository
-names and model-card `base_model` fields play no part. Families of one model
-type, Qwen3.6-35B-A3B and Qwen3.5-122B-A10B (`qwen3_5_moe_text`, GGUF
-`qwen35moe`), are told apart by their sizes, and a fine-tune of either, such as
-Ornith-1.5-35B-A3B or Ornith-1.5-122B, is its family; so are Qwen3.8-Flash-Next
-and Qwen4-35B-A3B, of one architecture (GGUF `qwen4exp`; `qwen4_exp_text` and
-`qwen4_moe_text` checkpoints). A fine-tune samples as its family does, by the
-family's model card: a request to Ornith-1.5-35B-A3B, whose card gives
-`temperature` 0.6 for general tasks and nothing for thinking off, gets
-Qwen3.6-35B-A3B's sampling (`temperature` 1.0 when it thinks, and the
-non-thinking sampling when it does not), and one to Ornith-1.5-122B, whose card
-gives Qwen3.5-122B-A10B's thinking sampling and nothing for thinking off, gets
-Qwen3.5-122B-A10B's. A layout type
+`RadixArk/Qwen4-35B-A3B-Dflash2`); repository names and model-card `base_model`
+fields play no part. Families of one model type, Qwen3.6-35B-A3B and
+Qwen3.5-122B-A10B (`qwen3_5_moe_text`, GGUF `qwen35moe`), are told apart by
+their sizes, and a fine-tune of either, such as Ornith-1.5-35B-A3B or
+Ornith-1.5-122B, is its family; so are Qwen3.8-Flash-Next and Qwen4-35B-A3B, of
+one architecture (GGUF `qwen4exp`; `qwen4_exp_text` and `qwen4_moe_text`
+checkpoints). A layout type
 (`Qwen3_8.hpp`, `Qwen3_6Moe.hpp`, `Qwen4Exp.hpp`, `Flint.hpp`,
 `Inkling2Loop.hpp` in `runtime/model/`) is an architecture, whose code its
 families share, and each family is a value of it in one list,

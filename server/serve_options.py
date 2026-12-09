@@ -877,10 +877,8 @@ SERVE_OPTIONS = (
             "none (repeatable): "
             + ", ".join(SAMPLING_FIELDS)
             + " (default: the served family's published sampling for "
-            "temperature, top_p and top_k, and presence_penalty where it names "
-            "one, its non-thinking sampling for a request that turns thinking "
-            "off where it publishes one, else the value that leaves the logits "
-            "unchanged)",
+            "temperature, top_p and top_k, else the value that leaves the "
+            "logits unchanged)",
         ),
         text=lambda item: f"{item[0]}={item[1]}",
     ),

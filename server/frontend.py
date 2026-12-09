@@ -5,7 +5,7 @@ import json
 import secrets
 import threading
 from contextlib import contextmanager
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from itertools import count
 from pathlib import Path
 
@@ -205,7 +205,6 @@ class Frontend:
         default_reasoning_effort=None,
         default_thinking_token_budget=None,
         sampling_defaults=None,
-        non_thinking_sampling_defaults=None,
         strict_thinking=False,
     ):
         # What the engine serves, from its Ready (backend.runtime.capabilities):
@@ -266,21 +265,12 @@ class Frontend:
         # at a stop token (--strict-thinking).
         self.strict_thinking = strict_thinking
         # The served family's published sampling, by field: what a request
-        # gets for each of these it leaves out, and in place of them what a
-        # chat request whose generation prompt turns its thinking off gets
-        # (non_thinking_sampling_defaults; the same where none is given).
-        # Each is a value a request may send, so a request that leaves it out
-        # is never refused for it.
+        # gets for each of these it leaves out. Each is a value a request may
+        # send, so a request that leaves it out is never refused for it.
         self.sampling_defaults = dict(sampling_defaults or {})
-        self.non_thinking_sampling_defaults = (
-            self.sampling_defaults
-            if non_thinking_sampling_defaults is None
-            else dict(non_thinking_sampling_defaults)
-        )
-        for defaults in (self.sampling_defaults, self.non_thinking_sampling_defaults):
-            for name, value in defaults.items():
-                if request_fields.sampling_refusal(name, value) is not None:
-                    raise ValueError(f"invalid sampling default {name}={value!r}")
+        for name, value in self.sampling_defaults.items():
+            if request_fields.sampling_refusal(name, value) is not None:
+                raise ValueError(f"invalid sampling default {name}={value!r}")
         self.request_timeout = request_timeout
         self.constraint_factory = constraint_factory
         self.max_image_pixels = max_image_pixels
@@ -1003,13 +993,6 @@ class Frontend:
         rendered = self._render_prompt(prompt, deadline, options.cache_salt)
         prompt_tokens, prepared_images = rendered.tokens, rendered.images
         image_positions, thinking = rendered.image_positions, rendered.thinking
-        if self.chat_format.prompt_switches_reasoning and not thinking:
-            # The generation prompt turned the thinking off, so the fields the
-            # request leaves out take the family's non-thinking sampling.
-            options = replace(
-                options,
-                sampling=self._sampling(body, self.non_thinking_sampling_defaults),
-            )
         constraint = None
         remaining_request_time(deadline)
         if constrained:
@@ -1118,12 +1101,10 @@ class Frontend:
             if name in policy.strict
         ]
 
-    def _sampling(self, body, defaults):
-        """The request's sampling, with `defaults` for each field it leaves
-        out."""
+    def _generation_options(self, body, stop_field="stop"):
         numbers = {}
         for name, (default, _, _) in request_fields.SAMPLING_NUMBERS.items():
-            value = body.get(name, defaults.get(name, default))
+            value = body.get(name, self.sampling_defaults.get(name, default))
             if (refusal := request_fields.sampling_refusal(name, value)) is not None:
                 raise APIError(400, refusal)
             numbers[name] = float(value)
@@ -1132,13 +1113,10 @@ class Frontend:
         # A top_k of 0 or -1 keeps every token, which the frame says with 0. A
         # top_k past the vocabulary keeps every token too, so one past the
         # frame's u32 is sent as its largest value.
-        top_k = body.get("top_k", defaults.get("top_k", 0))
+        top_k = body.get("top_k", self.sampling_defaults.get("top_k", 0))
         if (refusal := request_fields.sampling_refusal("top_k", top_k)) is not None:
             raise APIError(400, refusal)
-        return wire.SamplingParameters(top_k=min(max(top_k, 0), 0xFFFFFFFF), **numbers)
-
-    def _generation_options(self, body, stop_field="stop"):
-        sampling = self._sampling(body, self.sampling_defaults)
+        top_k = min(max(top_k, 0), 0xFFFFFFFF)
         # Chat's stop, which another API's dialect converts its own field to.
         stop = body.get("stop")
         if stop is None:
@@ -1190,7 +1168,7 @@ class Frontend:
         elif budget == -1:
             budget = None
         return GenerationOptions(
-            sampling,
+            wire.SamplingParameters(top_k=top_k, **numbers),
             stop_sequences,
             ignore_eos,
             seed,
