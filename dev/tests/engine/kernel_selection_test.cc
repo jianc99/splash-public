@@ -704,20 +704,24 @@ void narrowMoeSteps() {
   }
 }
 
-// A MoE decode step of up to a verify block's rows chains its expert passes in
-// one dispatch (MoeConfig::chainedPasses), both in one K partition count: the
-// down pass's where the partition law splits them differently.
+// A MoE decode step of up to the decode tiles' 64 rows chains its expert
+// passes in one dispatch (MoeConfig::chainedPasses), both in one K partition
+// count, the down pass's where the partition law splits them differently: on
+// 16- and 32-row tiles, and on 8-row ones up to 32 rows. Other steps run them
+// apart.
 void chainedMoeSteps() {
   for (const auto [family, cores] : kDevices) {
     const ExecutionPlans plans(device(family, cores), Int8Activations::On);
     model::forEachFamily([&](const auto &f) {
       if (f.ffnKind != model::QwenFfnKind::SparseMoe) return;
       const MoeShape shape = f.moeBlockShape();
-      for (uint32_t rows = 1; rows <= SPLASH_TARGET_VERIFY_ROWS; ++rows) {
+      for (uint32_t rows = 1; rows <= 2 * kMaximumDecodeTileRows; ++rows) {
         const MoeConfig c = plans.moe(shape, QuantizedSegment::kFloat32, rows, StepKind::Decode).configuration();
-        test::require(c.chainedPasses && c.gateUpPartitions == c.downPartitions,
+        const bool chains = rows <= kMaximumDecodeTileRows && (c.expertTile != MoeExpertTile::M8 || rows <= 32);
+        test::require(c.chainedPasses == chains && (!chains || c.gateUpPartitions == c.downPartitions),
                       std::to_string(family) + "," + std::to_string(cores) + " " + std::string(f.family) +
-                          ": a decode step of " + std::to_string(rows) + " rows in " +
+                          ": a decode step of " + std::to_string(rows) + " rows on " +
+                          std::to_string(unsigned(c.expertTile)) + "-row tiles in " +
                           std::to_string(c.gateUpPartitions) + "/" + std::to_string(c.downPartitions) +
                           " K partitions runs its passes " + (c.chainedPasses ? "chained" : "apart"));
       }
@@ -1660,8 +1664,8 @@ int main(int argc, char **argv) {
                  "Apple10 and Apple11 and gathers them onto 8-row tiles on Apple9, on "
               << std::size(kDevices) << " devices\n";
     chainedMoeSteps();
-    std::cout << "PASS kernel selection: a MoE decode step of up to 16 rows chains its passes in one K partition "
-                 "count, the down pass's where the law splits them differently, on "
+    std::cout << "PASS kernel selection: a MoE decode step of up to 64 rows chains its passes in one K partition "
+                 "count, the down pass's where the law splits them differently, on 8-row tiles up to 32 rows, on "
               << std::size(kDevices) << " devices\n";
     std::vector<std::string> misses;
     for (const auto [family, cores] : kDevices)

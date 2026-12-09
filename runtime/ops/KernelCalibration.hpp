@@ -256,8 +256,9 @@ struct MoeCalibration final {
   uint32_t narrowRows = MOE_NARROW_ROWS;
   // A decode step of at most this many rows chains its expert passes in one
   // dispatch where a kernel runs its tiles (MoeConfig::chainedPasses,
-  // selectMoe); 0 chains none.
-  uint32_t chainedRows = MOE_NARROW_ROWS;
+  // selectMoe), by default up to the decode tiles' GGUF_ROW_GROUP_ROWS; 0
+  // chains none.
+  uint32_t chainedRows = GGUF_ROW_GROUP_ROWS;
   // A prefill chunk on the staged expert passes whose routes average at least
   // this many an expert runs 64-row expert tiles (MoeExpertTile::M64); kNever
   // never.

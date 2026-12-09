@@ -420,8 +420,8 @@ using MoeExpertGgufChainedKernel = void(device bfloat *, device const MoeTileDes
                                         device const uint *, device uchar *, device uchar *, device uchar *,
                                         device bfloat *, constant MoeGgufChainedParams &, constant ulong *, uint, uint,
                                         uint, uint);
-// A decode step's tiles (ops::selectMoe): 8 rows in one or two K partitions, 16 rows in one; each routing's shared
-// slices and activation (ops::kCompiledMoeRoutings), one pair table or two (_mixed) as the gate/up pass's.
+// A decode step's tiles (ops::selectMoe): 8 rows in one or two K partitions, 16 and 32 rows in one; each routing's
+// shared slices and activation (ops::kCompiledMoeRoutings), one pair table or two (_mixed) as the gate/up pass's.
 #define MOE_CHAINED_INSTANCES(Name, Rows, Partitions)                                                                \
   template [[host_name(Name "_chained")]] kernel MoeExpertGgufChainedKernel                                         \
       moe_expert_gguf_chained<Rows, 1, 1, MoeSiluGate, Partitions>;                                                  \
@@ -438,4 +438,5 @@ using MoeExpertGgufChainedKernel = void(device bfloat *, device const MoeTileDes
 MOE_CHAINED_INSTANCES("moe_expert_gguf_m8", 8, 1)
 MOE_CHAINED_INSTANCES("moe_expert_gguf_m8k2", 8, 2)
 MOE_CHAINED_INSTANCES("moe_expert_gguf_m16", 16, 1)
+MOE_CHAINED_INSTANCES("moe_expert_gguf_m32", 32, 1)
 #undef MOE_CHAINED_INSTANCES
