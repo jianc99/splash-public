@@ -2,6 +2,7 @@
 #pragma clang fp reassociate(off)
 #include "metal/kernels/common/moe_gguf_expert_tile.h"
 #include "metal/kernels/common/softcapped_swiglu.h"
+#include "metal/kernels/common/split_reduce.h"
 
 // An expert pass decodes its tensors' formats alone, function constants 0 and 1 for the down pass (routed, shared) and
 // 0-3 for the gate/up pass (ops/MoE.cpp: each once in ascending order, the last repeated past them): the GPU compiler
@@ -313,3 +314,193 @@ template [[host_name("moe_expert_gguf_m8k2_gate_up_s0_softcap4_25")]] kernel Moe
     moe_expert_gguf_gate_up<8, 1, 0, SoftcappedSwiglu<4, 25>, 2>;
 template [[host_name("moe_expert_gguf_m8k2_gate_up_mixed_s0_softcap4_25")]] kernel MoeExpertGgufGateUpKernel
     moe_expert_gguf_gate_up<8, 2, 0, SoftcappedSwiglu<4, 25>, 2>;
+
+// Measurement only (gguf-moe-benchmark passes), not for merge: the 8-row two-partition gate/up and down passes of a
+// layer of one gated shared slice in one kernel, so that a benchmark can launch them as the two dependent dispatches
+// production launches (x_offset 0 on gate_up_columns column tiles, then x_offset gate_up_columns on the down's) or as
+// one dispatch of both grids, which ignores the dependency (its down reads whatever intermediate is there) and so
+// bounds what any fusion of the two passes saves. Both bodies are the production passes' (moe_expert_gguf_gate_up
+// and moe_gguf_expert_tile), decoding the formats of function constants 0-3; `reverse` runs the live tiles in the
+// opposite order, the shared slice's first. `chained` runs one dispatch of both grids in phase order (every gate/up
+// threadgroup, then every down one) with the dependency kept and no threadgroup waiting for another: the gate/up
+// threadgroup of a tile that arrives last (split_arrive_last) marks each of the tile's down column tiles taken (1)
+// and runs those whose own threadgroup came first and found the tile unmarked (2); a down threadgroup that finds its
+// column tile marked runs it. Whoever comes second returns the word to 0, and the last arrival the tile's counter, so
+// both are zero before and after a dispatch.
+struct MoePassProbeParams {
+  MoeGgufGateUpParams gate_up;
+  MoeGgufExpertParams down;
+  uint gate_up_columns;
+  uint x_offset;
+  uint reverse;
+  uint chained;
+};
+template <ushort Rows, ushort Tables, uint Shared, class Activation, ushort Partitions>
+inline void moe_gate_up_probe_body(device bfloat *input, device const MoeTileDescriptor *tiles,
+                                   device const uint *tile_count, device uchar *gsw0, device uchar *gsw1,
+                                   device uchar *gsmeta, device uchar *usw0, device uchar *usw1, device uchar *usmeta,
+                                   device bfloat *output, device const uint *slots, device const float *expert_scales,
+                                   device const uint *grouped_routes, constant MoeGgufGateUpParams &p,
+                                   constant ulong *chunks, uint2 group, uint simd_lane, uint simd_group,
+                                   threadgroup half *stage, threadgroup half2 *tl) {
+  const uint t = moe_first_tile(tile_count, p.tiles) + group.y;
+  if (t >= moe_end_tile(tile_count, p.tiles)) return;
+  const MoeTileDescriptor tile = tiles[t];
+  const bool up = simd_group % 2 == 1;
+  const uint partition = simd_group / 2;
+  const MoeGgufSegment gs = moe_gguf_segment<Shared>(tile.expert, p.experts, p.input_size, p.output_size,
+                                                     p.gate_routed_format, p.gate_shared_format, slots, chunks,
+                                                     p.floor_slots, p.chunk_slots, 0, gsw0, gsw1, gsmeta);
+  const MoeGgufSegment us = moe_gguf_segment<Shared>(tile.expert, p.experts, p.input_size, p.output_size,
+                                                     p.up_routed_format, p.up_shared_format, slots, chunks,
+                                                     p.floor_slots, p.chunk_slots, 1, usw0, usw1, usmeta);
+  const uint thread_index = simd_group * 32 + simd_lane;
+  bool tables = false;
+  moe_formats<4>()(gs.format, [&](auto f) {
+    tables |= quant_pair_entries<decltype(f)>(tl, thread_index, Partitions * GGUF_STAGED_THREADS);
+  });
+  if constexpr (Tables == 2)
+    moe_formats<4>()(us.format, [&](auto f) {
+      tables |= quant_pair_entries<decltype(f)>(tl + kQuantPairTableEntries, thread_index,
+                                                Partitions * GGUF_STAGED_THREADS);
+    });
+  if (tables) threadgroup_barrier(mem_flags::mem_threadgroup);
+  const MoeGgufSegment s = up ? us : gs;
+  const float scale = moe_expert_scale(expert_scales, tile.expert, p.experts, up ? 1 : 0);
+  threadgroup half2 *table = tl + (Tables == 2 && up ? kQuantPairTableEntries : 0);
+  const uint K = p.input_size, N = p.output_size;
+  const uint steps = K / GGUF_STAGED_STEP, first = moe_partition_first(steps, partition, Partitions),
+             last = moe_partition_first(steps, partition + 1, Partitions);
+  const auto input_row = [&](uint row) -> uint {
+    return p.input_rows ? grouped_routes[tile.first_row + row] / p.routes_per_row : tile.first_row + row;
+  };
+  const ulong out = ulong(tile.first_row) * N;
+  const uint origin = group.x * GGUF_STAGED_COLUMNS;
+  threadgroup half *my = stage + simd_group * kStagedSimdgroupStage;
+  threadgroup bfloat *gate =
+      reinterpret_cast<threadgroup bfloat *>(stage + (Partitions > 1 ? kStagedSimdgroupStage / 2 : 0));
+  const auto finish = [&](uint rows, auto sum, auto at) {
+    if (partition == 0 && !up)
+      for (uint row = 0; row < rows; ++row)
+        gate[at(row) * GGUF_STAGED_COLUMNS + simd_lane] = bfloat(sum(at(row)) * scale);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (partition == 0 && up)
+      for (uint row = 0; row < rows; ++row)
+        output[out + ulong(row) * N + origin + simd_lane] = bfloat(Activation::value(
+            float(bfloat(sum(at(row)) * scale)), float(gate[at(row) * GGUF_STAGED_COLUMNS + simd_lane])));
+  };
+  const auto parked = [&](uint row) { return moe_partition_total<Partitions>(stage, up ? 1 : 0, row, simd_lane); };
+  if (kMoeColumnTiles && moe_column_tile(tiles, t)) {
+    MoeColumnRows x;
+    for (uint row = 0; row < GGUF_COLUMN_ROWS; ++row)
+      x.row[row] = input + ulong(input_row(min(row, tile.rows - 1))) * K;
+    float sums[GGUF_COLUMN_ROWS];
+    moe_gate_up_column(x, tile.rows, K, s, origin + simd_lane, first, last, table, sums);
+    if constexpr (Partitions > 1) {
+      for (uint row = 0; row < tile.rows; ++row)
+        reinterpret_cast<threadgroup float *>(my)[row * GGUF_STAGED_COLUMNS + simd_lane] = sums[row];
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      finish(tile.rows, parked, [](uint row) { return row; });
+    } else {
+      finish(tile.rows, [&](uint row) { return sums[row]; }, [](uint row) { return row; });
+    }
+    return;
+  }
+  device bfloat *x = input + (p.input_rows ? 0 : ulong(tile.first_row) * K);
+  const auto at = [&](uint row) { return p.input_rows ? input_row(row) : row; };
+  const auto run = [&](auto rows) {
+    constexpr ushort R = decltype(rows)::value;
+    moe_formats<4>()(s.format, [&](auto f) {
+      moe_gate_up_staged<decltype(f), R, (Partitions > 1)>(x, s, scale, K, origin, my, table, simd_lane, first,
+                                                          last);
+    });
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if constexpr (Partitions > 1) {
+      finish(tile.rows, parked, at);
+    } else if (up) {
+      threadgroup bfloat *park = reinterpret_cast<threadgroup bfloat *>(my);
+      for (uint row = 0; row < tile.rows; ++row)
+        output[out + ulong(row) * N + origin + simd_lane] = bfloat(Activation::value(
+            float(park[at(row) * GGUF_STAGED_COLUMNS + simd_lane]),
+            float(gate[at(row) * GGUF_STAGED_COLUMNS + simd_lane])));
+    }
+  };
+  if (p.input_rows)
+    moe_live_rows<(Rows > MOE_NARROW_ROWS ? Rows : MOE_NARROW_ROWS)>(p.input_rows, run);
+  else
+    moe_live_rows<Rows>(tile.rows, run);
+}
+kernel void moe_expert_gguf_m8k2_pass_probe(
+    device bfloat *input [[buffer(0)]], device const MoeTileDescriptor *tiles [[buffer(1)]],
+    device const uint *tile_count [[buffer(2)]], device uchar *gsw0 [[buffer(3)]], device uchar *gsw1 [[buffer(4)]],
+    device uchar *gsmeta [[buffer(5)]], device uchar *usw0 [[buffer(6)]], device uchar *usw1 [[buffer(7)]],
+    device uchar *usmeta [[buffer(8)]], device bfloat *intermediate [[buffer(9)]],
+    device const uint *slots [[buffer(10)]], device const float *expert_scales [[buffer(11)]],
+    device const uint *grouped_routes [[buffer(12)]], device uchar *dsw0 [[buffer(13)]],
+    device uchar *dsw1 [[buffer(14)]], device uchar *dsmeta [[buffer(15)]], device bfloat *output [[buffer(16)]],
+    device atomic_uint *counters [[buffer(17)]], constant MoePassProbeParams &p [[buffer(18)]],
+    constant ulong *chunks [[buffer(19)]], uint2 grid_group [[threadgroup_position_in_grid]],
+    uint2 grid_size [[threadgroups_per_grid]], uint thread_index [[thread_index_in_threadgroup]],
+    uint simd_lane [[thread_index_in_simdgroup]], uint simd_group [[simdgroup_index_in_threadgroup]]) {
+  threadgroup half stage[2 * kStagedStages]; threadgroup half2 tl[kQuantPairTableEntries];
+  threadgroup uint arrival[1];
+  threadgroup uint pending[32];
+  const auto gate_up = [&](uint2 g) {
+    moe_gate_up_probe_body<8, 1, 1, MoeSiluGate, 2>(input, tiles, tile_count, gsw0, gsw1, gsmeta, usw0, usw1, usmeta,
+                                                    intermediate, slots, expert_scales, grouped_routes, p.gate_up,
+                                                    chunks, g, simd_lane, simd_group, stage, tl);
+  };
+  const auto down = [&](uint2 g) {
+    moe_gguf_expert_tile<8, 1, 2, 2>(intermediate, tiles, tile_count, dsw0, dsw1, dsmeta, slots, expert_scales,
+                                     p.down, chunks, g, simd_lane, simd_group, stage, tl,
+                                     [&](ulong o, float v) { output[o] = bfloat(v); }, moe_formats<4>(),
+                                     kMoeColumnTiles);
+  };
+  if (p.chained) {
+    // Phase order: threadgroup i of the grid (x fastest) runs gate/up column tile i % G of tile i / G below G * T,
+    // then down column tile j % D of tile j / D, j = i - G * T.
+    const uint G = p.gate_up_columns, live = grid_size.y, D = grid_size.x - G;
+    const uint i = grid_group.y * grid_size.x + grid_group.x;
+    device atomic_uint *done = counters, *words = counters + 128;
+    if (i < G * live) {
+      const uint y = i / G;
+      gate_up(uint2(i % G, y));
+      if (!split_arrive_last(done + y, G, thread_index, arrival)) return;
+      split_release(done + y, thread_index);
+      // Mark the tile's down column tiles; run those whose threadgroup came first.
+      if (thread_index < D) {
+        const uint old = atomic_exchange_explicit(words + y * 32 + thread_index, 1u, memory_order_relaxed);
+        pending[thread_index] = old;
+        if (old) atomic_store_explicit(words + y * 32 + thread_index, 0u, memory_order_relaxed);
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+      for (uint x = 0; x < D; ++x) {
+        if (pending[x] != 2u) continue;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        down(uint2(x, y));
+      }
+      return;
+    }
+    const uint j = i - G * live, y = j / D, x = j % D;
+    if (thread_index == 0) {
+      const uint old = atomic_exchange_explicit(words + y * 32 + x, 2u, memory_order_relaxed);
+      if (old) atomic_store_explicit(words + y * 32 + x, 0u, memory_order_relaxed);
+      arrival[0] = old;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (arrival[0] != 1u) return;
+    atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+    down(uint2(x, y));
+    return;
+  }
+  const uint x = grid_group.x + p.x_offset;
+  uint y = grid_group.y;
+  if (p.reverse) {
+    const uint end = moe_end_tile(tile_count, p.down.tiles) - moe_first_tile(tile_count, p.down.tiles);
+    if (y >= end) return;
+    y = end - 1 - y;
+  }
+  if (x < p.gate_up_columns) gate_up(uint2(x, y));
+  else down(uint2(x - p.gate_up_columns, y));
+}

@@ -98,10 +98,17 @@ void allocate(MetalBackend &backend, MoeBuffers &m, const MoePlan &plan) {
 enum class Routing { Random, Pooled };
 
 int timing(MetalBackend &backend, const MoeShape &shape, uint32_t rounds, bool int8, Fmt gateUpFormat, Fmt downFormat,
-           Fmt sharedFormat, bool tiles, bool partitions) {
+           Fmt sharedFormat, bool tiles, bool partitions, bool probe) {
   const uint32_t H = shape.hiddenSize, I = shape.expertIntermediateSize, E = shape.experts,
                  topK = shape.expertsPerToken;
   std::mt19937 local(9);
+  // The pool of a pooled lane's experts, in multiples of top-k (passes sets it).
+  uint32_t poolTopK = kPoolTopK;
+  // Recorded routings (passes, SPLASH_PROBE_ROUTES): each a layer's rows' top-k experts in rank order, which the
+  // layers built while realRows is their rows take in turn from realNext.
+  std::vector<std::vector<uint32_t>> realLayers;
+  uint32_t realRows = 0;
+  size_t realNext = 0;
   // The routing fixture's F32 router, and weights at a model's magnitudes in
   // every format as the tests draw them (scaleRange; an MLX affine format
   // takes bf16 scales and a bias).
@@ -132,7 +139,16 @@ int timing(MetalBackend &backend, const MoeShape &shape, uint32_t rounds, bool i
     std::vector<float> x(uint64_t{rows} * H);
     std::vector<uint32_t> experts(E);
     std::iota(experts.begin(), experts.end(), 0u);
-    const uint32_t pool = routing == Routing::Pooled ? kPoolTopK * topK : E;
+    const uint32_t pool = routing == Routing::Pooled ? std::min(poolTopK * topK, E) : E;
+    if (!realLayers.empty() && rows == realRows) {
+      const std::vector<uint32_t> &selected = realLayers[realNext++ % realLayers.size()];
+      for (uint32_t r = 0; r < rows; ++r) {
+        for (uint32_t k = 0; k < H; ++k) x[uint64_t{r} * H + k] = bf16(k < E ? 0.05f * unit(local) : unit(local));
+        for (uint32_t rank = 0; rank < topK; ++rank)
+          x[uint64_t{r} * H + selected[r * topK + rank]] = bf16(1.0f - 0.05f * rank);
+      }
+      return x;
+    }
     for (uint32_t r = 0; r < rows; ++r) {
       if (routing == Routing::Random || r % laneRows == 0) std::shuffle(experts.begin(), experts.end(), local);
       std::vector<uint32_t> candidates(experts.begin(), experts.begin() + pool);
@@ -220,6 +236,167 @@ int timing(MetalBackend &backend, const MoeShape &shape, uint32_t rounds, bool i
                H / GGUF_TILE_COLUMNS * live / cores, columnShare(one), ms[0], ms[1], ms[2], ms[3], ms[1] / ms[0],
                ms[2] / ms[0], ms[3] / ms[0], unsigned(plan.gateUpPartitions), unsigned(plan.downPartitions));
       }
+    return 0;
+  }
+
+  if (probe) {
+    // Measurement only: the gate/up and down passes of 8-row tiles of two K partitions (the Studio's decode plan) on
+    // the probe kernel (moe_expert_gguf_m8k2_pass_probe), timed as production's two dependent dispatches and as one
+    // dispatch of both grids (which ignores the dependency, so bounds what fusing the two passes can save), each in
+    // the grouping's tile order and reversed (the shared slice's tile first), beside production's passes.
+    struct MoePassProbeParams {
+      MoeGgufGateUpParams gate_up;
+      MoeGgufExpertParams down;
+      uint32_t gate_up_columns, x_offset, reverse, chained;
+    };
+    static_assert(sizeof(MoePassProbeParams) == 96);
+    const auto m8k2 = [&](uint32_t rows) {
+      splash::ops::MoeConfig config = plans.moe(shape, routerFormat, rows, splash::ops::StepKind::Decode).configuration();
+      config.expertTile = splash::ops::MoeExpertTile::M8;
+      config.gateUpPartitions = 2;
+      config.downPartitions = 2;
+      return MoE::plan(shape, rows, config);
+    };
+    std::array<uint32_t, 4> formats{gguf.gate.routed.formatId, gguf.gate.shared.formatId, gguf.down.routed.formatId,
+                                    gguf.down.shared.formatId};
+    if (gguf.up.routed.formatId != gguf.gate.routed.formatId || gguf.up.shared.formatId != gguf.gate.shared.formatId) {
+      fprintf(stderr, "passes: gate and up must share their formats\n");
+      return 2;
+    }
+    std::sort(formats.begin(), formats.end());
+    std::fill(std::unique(formats.begin(), formats.end()), formats.end(), *std::max_element(formats.begin(), formats.end()));
+    const uint32_t gateUpColumns = I / GGUF_STAGED_COLUMNS, downColumns = H / GGUF_TILE_COLUMNS;
+    // Probe commands of a command's layers: serial (two dispatches a layer) or fused (one), in tile order or reversed.
+    // The chained variant's counters: a tile's arrivals, then 32 words a tile, zero before and after a dispatch.
+    const MetalBuffer counters = zeros(backend, 4096 * sizeof(uint32_t), "probe-counters");
+    const auto probeGraph = [&](const Layers &l, const MoePlan &plan, bool fused, bool reverse, bool chained = false) {
+      CommandGraph g;
+      for (const MoeBuffers &b : l.buffers) {
+        const uint32_t live = *static_cast<const uint32_t *>(b.scratch.tileCount.contents());
+        MoePassProbeParams p{{H, I, E, gguf.gate.routed.formatId, gguf.gate.shared.formatId, gguf.up.routed.formatId,
+                              gguf.up.shared.formatId, gguf.chunks.floorSlots(), gguf.chunks.chunkSlots(), MOE_TILES_ALL,
+                              plan.narrow() ? plan.rows() : 0, shape.routesPerToken()},
+                             {I, H, E, gguf.down.routed.formatId, gguf.down.shared.formatId, gguf.chunks.floorSlots(),
+                              gguf.chunks.chunkSlots(), MOE_TILES_ALL},
+                             gateUpColumns, 0, reverse ? 1u : 0u, chained ? 1u : 0u};
+        const auto add = [&](uint32_t columns, uint32_t offset) {
+          p.x_offset = offset;
+          g.add("moe_expert_gguf_m8k2_pass_probe",
+                {plan.narrow() ? b.input : b.scratch.groupedInput, b.scratch.tileDescriptors, b.scratch.tileCount,
+                 gguf.gate.shared.plane0, gguf.gate.shared.plane1Slot(), gguf.gate.shared.meta, gguf.up.shared.plane0,
+                 gguf.up.shared.plane1Slot(), gguf.up.shared.meta, b.scratch.expertIntermediate, gguf.slotTable,
+                 gguf.expertScales, b.scratch.groupedRoutes, gguf.down.shared.plane0, gguf.down.shared.plane1Slot(),
+                 gguf.down.shared.meta, b.scratch.expertOutput, counters},
+                p, {columns, live, 1}, {GGUF_STAGED_THREADS * 2, 1, 1});
+          g.specialize(formats);
+          g.addresses(gguf.chunks.planes());
+        };
+        if (fused) {
+          add(gateUpColumns + downColumns, 0);
+        } else {
+          add(gateUpColumns, 0);
+          add(downColumns, gateUpColumns);
+        }
+      }
+      return g;
+    };
+    const auto productionPasses = [&](const Layers &l) {
+      std::vector<splash::metal::ComputeDispatch> passes;
+      for (const splash::metal::ComputeDispatch &dispatch : l.graph.dispatches())
+        if (dispatch.pipelineName.rfind("moe_expert_", 0) == 0) passes.push_back(dispatch);
+      return passes;
+    };
+    static_cast<void>(time(layers(plans.moe(shape, routerFormat, 2048, splash::ops::StepKind::Prefill), Routing::Random)));
+    printf("passes probe: median GPU us per layer of %u interleaved rounds (variants rotate each round)\n", rounds);
+    printf("  rows | pool | live tiles | column tiles | production | serial | fused | serial rev | fused rev | chained | "
+           "serial-fused | serial-chained | serial-serial rev | production-serial\n");
+    // SPLASH_PROBE_ROUTES: a decode's recorded routings, a line a layer visit (cycle, layer, rows, top-k, then each
+    // row's top-k experts and its shared slice, id E, in the routing's order); its first visits of `rows` rows, 16
+    // a command, in groups of kDecodeLayers (pool "real").
+    std::vector<std::pair<uint32_t, uint32_t>> cases{{8, 4}, {8, 3}, {8, 0}, {8, 6}, {4, 4}, {1, 0}};
+    if (const char *path = getenv("SPLASH_PROBE_ROUTES"); path && *path) {
+      FILE *file = fopen(path, "r");
+      if (!file) {
+        fprintf(stderr, "passes: cannot read %s\n", path);
+        return 2;
+      }
+      unsigned cycle, layer, rows, k;
+      while (fscanf(file, "%u %u %u %u", &cycle, &layer, &rows, &k) == 4) {
+        std::vector<uint32_t> selected;
+        bool valid = k == topK && (!realRows || rows == realRows);
+        for (uint32_t i = 0; i < rows * (k + shape.sharedSlices); ++i) {
+          unsigned expert;
+          if (fscanf(file, "%u", &expert) != 1) valid = false;
+          else if (expert < E) selected.push_back(expert);
+        }
+        if (valid && selected.size() == size_t{rows} * topK) {
+          realRows = rows;
+          realLayers.push_back(std::move(selected));
+        }
+      }
+      fclose(file);
+      printf("recorded routings: %zu layer visits of %u rows from %s\n", realLayers.size(), realRows, path);
+      // Groups of kDecodeLayers consecutive visits spread evenly over the recording.
+      const uint32_t groups = std::min<uint32_t>(12, uint32_t(realLayers.size() / kDecodeLayers));
+      cases.clear();
+      for (uint32_t g = 0; g < groups; ++g) cases.push_back({realRows, ~0u});
+    }
+    size_t realCase = 0;
+    for (const auto &[rows, pool] : cases) {
+      const struct { uint32_t rows, pool; } c{rows, pool};
+      poolTopK = c.pool && c.pool != ~0u ? c.pool : E;
+      if (c.pool == ~0u) realNext = realCase++ * (realLayers.size() / cases.size());
+      const MoePlan plan = m8k2(c.rows);
+      const Layers l = layers(plan, c.pool ? Routing::Pooled : Routing::Random, kLaneRows);
+      static_cast<void>(time(l));   // groups the layers' tiles, which the passes then read
+      double live = 0.0;
+      for (const MoeBuffers &b : l.buffers) live += *static_cast<const uint32_t *>(b.scratch.tileCount.contents());
+      live /= l.buffers.size();
+      const std::vector<splash::metal::ComputeDispatch> production = productionPasses(l);
+      const CommandGraph serial = probeGraph(l, plan, false, false), fused = probeGraph(l, plan, true, false),
+                         serialRev = probeGraph(l, plan, false, true), fusedRev = probeGraph(l, plan, true, true),
+                         chained = probeGraph(l, plan, true, false, true);
+      const std::array<std::span<const splash::metal::ComputeDispatch>, 6> variants{
+          production, serial.dispatches(), fused.dispatches(), serialRev.dispatches(), fusedRev.dispatches(),
+          chained.dispatches()};
+      // The serial probe, in either order, writes production's intermediates and outputs bit for bit.
+      const auto outputs = [&](std::span<const splash::metal::ComputeDispatch> dispatches) {
+        for (const MoeBuffers &b : l.buffers) {
+          std::memset(b.scratch.expertIntermediate.contents(), 0xff, b.scratch.expertIntermediate.sizeBytes());
+          std::memset(b.scratch.expertOutput.contents(), 0xff, b.scratch.expertOutput.sizeBytes());
+        }
+        static_cast<void>(backend.submitCommandAsync(dispatches).wait());
+        std::vector<uint8_t> bytes;
+        for (const MoeBuffers &b : l.buffers)
+          for (const MetalBuffer *buffer : {&b.scratch.expertIntermediate, &b.scratch.expertOutput}) {
+            const auto *data = static_cast<const uint8_t *>(buffer->contents());
+            bytes.insert(bytes.end(), data, data + buffer->sizeBytes());
+          }
+        return bytes;
+      };
+      const std::vector<uint8_t> expected = outputs(production);
+      const bool same = outputs(serial.dispatches()) == expected && outputs(serialRev.dispatches()) == expected;
+      if (!same) printf("  rows %u pool %u: the serial probe's outputs DIFFER from production's\n", c.rows, c.pool);
+      uint32_t chainedSame = 0;
+      for (uint32_t check = 0; check < 20; ++check) chainedSame += outputs(chained.dispatches()) == expected;
+      std::array<std::vector<double>, 6> samples;
+      for (uint32_t round = 0; round < rounds + 1; ++round)
+        for (size_t k = 0; k < variants.size(); ++k) {
+          const size_t v = (round + k) % variants.size();
+          const double seconds = backend.submitCommandAsync(variants[v]).wait().gpuSeconds;
+          if (round) samples[v].push_back(seconds * 1e6 / l.buffers.size());
+        }
+      std::array<double, 6> us{};
+      for (size_t v = 0; v < 6; ++v) {
+        std::sort(samples[v].begin(), samples[v].end());
+        us[v] = samples[v][samples[v].size() / 2];
+      }
+      printf("  %4u | %4s | %5.1f | %3.0f%% | %7.2f | %7.2f | %7.2f | %7.2f | %7.2f | %7.2f | %6.2f | %6.2f | %6.2f | %6.2f "
+             "| %s, chained %u/20 bit-identical\n",
+             c.rows, c.pool == ~0u ? "real" : c.pool ? std::to_string(c.pool * topK).c_str() : "all", live, columnShare(l), us[0], us[1], us[2],
+             us[3], us[4], us[5], us[1] - us[2], us[1] - us[5], us[1] - us[3], us[0] - us[1],
+             same ? "serial outputs bit-identical" : "SERIAL OUTPUTS DIFFER", chainedSame);
+    }
     return 0;
   }
   if (tiles) {
@@ -542,7 +719,8 @@ int main(int argc, const char *argv[]) {
     const bool tiles = args.size() > 2 && std::string(args[2]) == "tiles";
     const bool int8 = args.size() > 2 && std::string(args[2]) == "int8";
     const bool partitions = args.size() > 2 && std::string(args[2]) == "partitions";
-    if (tiles || int8 || partitions) args.erase(args.begin() + 2);
+    const bool probe = args.size() > 2 && std::string(args[2]) == "passes";
+    if (tiles || int8 || partitions || probe) args.erase(args.begin() + 2);
     const size_t count = args.size();
     const std::string shapeName = count > 2 ? args[2] : "35b";
     // The int8 passes take MLX affine 4- and 5-bit experts alone (quant_moe_int8_format): int8 runs af4g64
@@ -580,7 +758,7 @@ int main(int argc, const char *argv[]) {
     try {
       MetalBackend backend(args[1]);
       return timing(backend, shape, count > 3 ? std::stoul(args[3]) : 20, int8, gateUp, down, shared, tiles,
-                    partitions);
+                    partitions, probe);
     } catch (const std::exception &error) {
       std::cerr << "gguf-moe-benchmark: " << error.what() << '\n';
       return 1;
