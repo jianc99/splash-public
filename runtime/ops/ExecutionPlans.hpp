@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ops/DraftAttention.hpp"
+#include "ops/GDN.hpp"
 #include "ops/KernelSelection.hpp"
 #include "ops/Linear.hpp"
 #include "ops/MoE.hpp"
@@ -111,6 +112,9 @@ public:
   // The shards of each proposal row's top-16 in a draft step of `lanes`
   // lanes (DraftSelector::shards).
   [[nodiscard]] uint32_t draftSelectorShards(uint32_t lanes) const;
+  // The simdgroups of each threadgroup of a decode step's GDN over `lanes`
+  // lanes (GDN::decodeSimdgroups).
+  [[nodiscard]] uint32_t gdnDecodeSimdgroups(const GdnShape &shape, uint32_t lanes) const;
   // The plan of `rows` rows of `step`'s work through a MoE target's blocks,
   // whose routers are in `routerFormat` (moeRouterFormat).
   [[nodiscard]] MoePlan moe(MoeShape shape, uint32_t routerFormat, uint32_t rows,
