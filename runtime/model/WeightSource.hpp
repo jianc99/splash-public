@@ -112,6 +112,16 @@ struct FileCacheSample final {
 // soon as the other file pages could fall short of the floor.
 [[nodiscard]] bool fileCacheRoom(const FileCacheSample &sample, uint64_t bytes) noexcept;
 
+// What a CachedSpans found and did: its spans' bytes, whether they read
+// through the file cache as last sampled, its samples of the host, and the
+// times it dropped their pages for want of room.
+struct CachedSpansStats final {
+  uint64_t bytes = 0;
+  bool cached = false;
+  uint64_t samples = 0;
+  uint64_t drops = 0;
+};
+
 // Spans of open files that read through the file cache while the host has
 // room for their pages (fileCacheRoom), sampled at most once an interval by
 // whichever reader asks first. Once it has not, they read uncached and the
@@ -134,6 +144,7 @@ public:
   // Whether the spans read through the file cache now, from threads at once.
   [[nodiscard]] bool cached();
   [[nodiscard]] uint64_t bytes() const noexcept { return bytes_; }
+  [[nodiscard]] CachedSpansStats stats() const noexcept;
 
 private:
   void drop() const noexcept;
@@ -145,6 +156,7 @@ private:
   std::mutex sampling_;
   std::atomic<int64_t> nextSample_{std::numeric_limits<int64_t>::min()};
   std::atomic<bool> cached_{false};
+  std::atomic<uint64_t> samples_{0}, drops_{0};
 };
 
 // A tensor of a source file: dtype and shape as the file names them, and
