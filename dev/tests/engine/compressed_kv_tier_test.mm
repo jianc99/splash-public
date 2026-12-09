@@ -21,6 +21,7 @@
 #include <iostream>
 #include <numeric>
 #include <random>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -269,7 +270,11 @@ void fillHostPages(test::HostKvPages &pages, const kv::Layout &layout, const KvB
   }
 }
 
-void testPersistentAdoptionAndContract(const kv::Layout &layout) {
+const char *codecName(CompressedKvStore::Codec codec) {
+  return codec == CompressedKvStore::Codec::Q4 ? "q4" : "hevc10";
+}
+
+void testPersistentAdoptionAndContract(const kv::Layout &layout, CompressedKvStore::Codec codec) {
   const auto readers = std::make_shared<model::SsdReaders>(4);
   const kv::SlotFormat format(layout);
   const uint64_t slotSz = SlotFile::slotBytesFor(format.payloadBytes(kv::Component::Base));
@@ -296,7 +301,7 @@ void testPersistentAdoptionAndContract(const kv::Layout &layout) {
     BasicKvPageTier<test::HostKvPages> rawTier(pages, format, files, readers);
     auto store = std::make_shared<CompressedKvStore>(
         layout, VideoToolboxKvConfig{.quality = 0.75f}, coldQuota, budget,
-        CompressedKvStore::Persistence{dir / "kv-cold.blob", dir / "kv-cold.records", tag, kLabelBytes});
+        CompressedKvStore::Persistence{dir / "kv-cold.blob", dir / "kv-cold.records", tag, kLabelBytes}, codec);
     BasicCompressedKvTier<test::HostKvPages> tier(pages, rawTier, store);
     require(tier.persistent(), "persistent store must report persistent()=true");
 
@@ -341,7 +346,7 @@ void testPersistentAdoptionAndContract(const kv::Layout &layout) {
     BasicKvPageTier<test::HostKvPages> rawTier(pages, format, files, readers);
     auto store = std::make_shared<CompressedKvStore>(
         layout, VideoToolboxKvConfig{.quality = 0.75f}, coldQuota, budget,
-        CompressedKvStore::Persistence{dir / "kv-cold.blob", dir / "kv-cold.records", tag, kLabelBytes});
+        CompressedKvStore::Persistence{dir / "kv-cold.blob", dir / "kv-cold.records", tag, kLabelBytes}, codec);
     BasicCompressedKvTier<test::HostKvPages> tier(pages, rawTier, store);
 
     const auto recs = store->records();
@@ -385,22 +390,32 @@ void testPersistentAdoptionAndContract(const kv::Layout &layout) {
   }
 
   std::filesystem::remove_all(dir);
-  std::cout << "Persistent CompressedKvTier contract PASS (" << kv::formatName(layout.format)
+  std::cout << "Persistent CompressedKvTier contract PASS (" << codecName(codec) << ", " << kv::formatName(layout.format)
             << ", spillable=" << layout.spillable() << ")\n";
 }
 
 } // namespace
 
-int main() {
+int main(int argc, char **argv) {
+  // --cpu: the q4 codec alone, which needs no Media Engine.
+  const bool cpuOnly = argc > 1 && std::string_view(argv[1]) == "--cpu";
   try {
     constexpr kv::Layout kQwen4Bf16{10, 2, 256, kv::Format::BFloat16, 128, true, 0, 0, kv::Reads::SelectedBlocks};
     constexpr kv::Layout kQwen4Int8{10, 2, 256, kv::Format::Int8, 128, true, 0, 0, kv::Reads::SelectedBlocks};
     constexpr kv::Layout kDenseBf16{32, 8, 128, kv::Format::BFloat16, 0, false, 0, 0, kv::Reads::EveryPage};
 
     std::cout << "=== 1. Persistent CompressedKvTier Contract & Cross-Restart Adoption Tests ===\n";
-    testPersistentAdoptionAndContract(kQwen4Bf16);
-    testPersistentAdoptionAndContract(kQwen4Int8);
-    testPersistentAdoptionAndContract(kDenseBf16);
+    for (const CompressedKvStore::Codec codec : {CompressedKvStore::Codec::Q4, CompressedKvStore::Codec::Hevc10}) {
+      if (cpuOnly && codec != CompressedKvStore::Codec::Q4)
+        continue;
+      testPersistentAdoptionAndContract(kQwen4Bf16, codec);
+      testPersistentAdoptionAndContract(kQwen4Int8, codec);
+      testPersistentAdoptionAndContract(kDenseBf16, codec);
+    }
+    if (cpuOnly) {
+      std::cout << "\nPERSISTENT COMPRESSED KV TIER TESTS PASSED (q4)\n";
+      return 0;
+    }
 
     std::cout << "\n=== 2. Reusable-Session Single-Frame VideoToolbox Benchmarks ===\n";
     testCodecBench("Qwen4 INT8 1-page (32 tok)", kQwen4Int8, 1, 0.75f);
