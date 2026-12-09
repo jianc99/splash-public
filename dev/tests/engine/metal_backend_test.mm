@@ -2534,6 +2534,94 @@ void commandInTwoParts(const std::string &metallibPath) {
     std::cout << "PASS a command in two parts runs its first while its second is built\n";
 }
 
+// A command's tail (submitCommandPartsAsync) runs after the command's last
+// buffer, also one a host step held, outside the command: its ticket
+// completes first, nothing of the tail in flight to the gate. The next
+// command continues it, its time from the tail's start, only where no other
+// command came between; any other command, or a release of memory, waits for
+// it first. A tail that cannot be built is left out.
+void commandTails(const std::string &metallibPath) {
+    constexpr auto kHeld = std::chrono::milliseconds(20);
+    constexpr uint32_t kTailDispatches = 256;
+    MetalBackend backend(metallibPath);
+    MetalBuffer buffer = sharedBuffer(backend, sizeof(uint32_t));
+    auto *value = static_cast<volatile uint32_t *>(buffer.contents());
+    *value = 0;
+    const uint32_t count = 1, one = 1;
+    const std::vector<ComputeDispatch> part(1, addition(buffer, count, one)),
+        tail(kTailDispatches, addition(buffer, count, one));
+    // The command's last buffer follows a host step that returns after
+    // kHeld, and the tail follows that buffer: at the step the tail has not
+    // run.
+    std::atomic<uint32_t> atStep{0};
+    const std::vector<EventStep> steps{{1, {}, 0, EventStep::Kind::Host, [&] {
+                                           std::this_thread::sleep_for(kHeld);
+                                           atStep = *value;
+                                       }}};
+    const auto tailPart = [&] { return Command{tail, {}}; };
+    CommandTicket ticket =
+        backend.submitCommandPartsAsync(Command{part, {}}, [&] { return Command{part, steps}; }, {}, tailPart);
+    const uint64_t follows = backend.tailFollows();
+    (void)ticket.wait();
+    require(follows != 0 && atStep == 2 && !backend.commandInFlight(),
+            "a command's tail ran before the command's held buffer, or held the gate");
+    backend.settleTail();
+    require(*value == 2 + kTailDispatches && backend.tailFollows() == 0,
+            "a settled tail did not run whole after its command");
+
+    // Continued: the next command's parts follow the tail, and its time runs
+    // from the tail's start; one submission each.
+    uint32_t expected = 2 + kTailDispatches;
+    const uint64_t submitted = BackendInstrumentation::submittedCommands(backend);
+    (void)backend.submitCommandPartsAsync(Command{part, {}}, [&] { return Command{part, {}}; }, {}, tailPart).wait();
+    expected += 2 + kTailDispatches;
+    const std::vector<ComputeDispatch> two(2, addition(buffer, count, one));
+    std::atomic<uint32_t> atContinuation{0};
+    const std::vector<EventStep> check{{1, {}, 0, EventStep::Kind::Host, [&] { atContinuation = *value; }}};
+    const CommandTiming continued =
+        backend.submitCommandPartsAsync(Command{part, {}}, [&] { return Command{two, check}; }, {}, {}, true).wait();
+    require(atContinuation == expected + 2 && *value == expected + 3 && backend.tailFollows() == 0 &&
+                BackendInstrumentation::submittedCommands(backend) == submitted + 2,
+            "a command that continues a tail did not follow it in order, as one submission");
+    expected += 3;
+    const CommandTiming alone =
+        backend.submitCommandPartsAsync(Command{part, {}}, [&] { return Command{part, {}}; }).wait();
+    expected += 2;
+    require(continued.gpuSeconds > alone.gpuSeconds, "a command that continues a tail does not time from its start");
+
+    // A tail no command continues: the next command waits for it.
+    (void)backend.submitCommandPartsAsync(Command{part, {}}, [&] { return Command{part, {}}; }, {}, tailPart).wait();
+    (void)backend.submitCommandAsync(part).wait();
+    expected += 2 + kTailDispatches + 1;
+    require(*value == expected && backend.tailFollows() == 0,
+            "a command after a tail it does not continue did not wait for it");
+    // Only the command right after a tail continues it.
+    rejects([&] { (void)backend.submitCommandPartsAsync(Command{part, {}}, [&] { return Command{part, {}}; }, {}, {}, true); },
+            "a command continues no tail of the command before it", "a command continued a tail it did not follow");
+    (void)backend.submitCommandPartsAsync(Command{part, {}}, [&] { return Command{part, {}}; }, {}, tailPart).wait();
+    (void)backend.submitCommandAsync(part).wait();
+    expected += 2 + kTailDispatches + 1;
+    rejects([&] { (void)backend.submitCommandPartsAsync(Command{part, {}}, [&] { return Command{part, {}}; }, {}, {}, true); },
+            "a command continues no tail of the command before it", "a command continued a tail another followed");
+    require(*value == expected && backend.healthy() && !backend.commandInFlight(),
+            "a refused continuation ran or held the backend");
+    // Memory goes once the tail ends.
+    MetalBuffer released = sharedBuffer(backend, sizeof(uint32_t));
+    (void)backend.submitCommandPartsAsync(Command{part, {}}, [&] { return Command{part, {}}; }, {}, tailPart).wait();
+    expected += 2 + kTailDispatches;
+    backend.releaseMemory(released);
+    require(backend.tailFollows() == 0 && *value == expected, "memory was released before the tail ended");
+    // A tail that cannot be built is left out; the command runs.
+    const uint32_t beforeUnbuilt = *value;
+    (void)backend
+        .submitCommandPartsAsync(Command{part, {}}, [&] { return Command{part, {}}; }, {},
+                                 [&]() -> Command { throw std::runtime_error("no tail"); })
+        .wait();
+    require(backend.tailFollows() == 0 && *value == beforeUnbuilt + 2 && backend.healthy(),
+            "a tail that could not be built was kept, or failed its command");
+    std::cout << "PASS a command's tail runs after it, continued or waited for\n";
+}
+
 // A second part that throws while it is built, or that the backend refuses
 // before it encodes any of it, leaves the command its first part alone: the
 // submission waits for that part, then throws the reason, with no completion
@@ -3618,6 +3706,7 @@ std::span<const splash::test::TestCase> behaviourTests() {
         {"hostStepCheckSpinsOutlastTheirRelease", [] { hostStepCheckSpinsOutlastTheirRelease(metallib); }},
         {"earlyBuffersRunWhileTheRestEncodes", [] { earlyBuffersRunWhileTheRestEncodes(metallib); }},
         {"commandInTwoParts", [] { commandInTwoParts(metallib); }},
+        {"commandTails", [] { commandTails(metallib); }},
         {"unbuiltSecondPartLeavesTheFirstAlone", [] { unbuiltSecondPartLeavesTheFirstAlone(metallib); }},
         {"encodingFailureAfterACommit", [] { encodingFailureAfterACommit(metallib); }},
         {"throwingHostStepFailsItsCommand", [] { throwingHostStepFailsItsCommand(metallib); }},
