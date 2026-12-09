@@ -251,6 +251,18 @@ void CompressedKvStore::loadPersistentRecords() {
     resetEmpty();
     return;
   }
+  // From now on this process frees and writes the blob's ranges again, and it
+  // writes records only as it closes cleanly (synchronize). The records read
+  // here go first, so that a start after an unclean end finds none and begins
+  // cold rather than read another block's bytes under a label; a store that
+  // cannot let them go writes nothing.
+  if (::unlink(persistence_->recordsPath.c_str()) != 0) {
+    writable_.store(false, std::memory_order_release);
+  } else if (const int directory = ::open(persistence_->recordsPath.parent_path().c_str(), O_RDONLY | O_CLOEXEC);
+             directory >= 0) {
+    ::fsync(directory);
+    ::close(directory);
+  }
   struct stat rst {};
   if (::fstat(rfd, &rst) != 0 || rst.st_size < static_cast<off_t>(sizeof(RecordsHeader))) {
     ::close(rfd);

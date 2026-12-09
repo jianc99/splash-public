@@ -25,6 +25,8 @@
 #include <thread>
 #include <vector>
 
+#include <signal.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 using namespace splash;
@@ -394,6 +396,113 @@ void testPersistentAdoptionAndContract(const kv::Layout &layout, CompressedKvSto
             << ", spillable=" << layout.spillable() << ")\n";
 }
 
+// A persistent q4 tier over host pages, as one process opens it.
+struct ColdSession final {
+  static constexpr uint32_t kLabelBytes = 16;
+  ColdSession(const kv::Layout &layout, const std::filesystem::path &dir)
+      : pages(layout, 8), format(layout), readers(std::make_shared<model::SsdReaders>(2)) {
+    const uint64_t slot = SlotFile::slotBytesFor(format.payloadBytes(kv::Component::Base));
+    budget = std::make_shared<DiskBudget>(16 * slot);
+    files = {std::make_shared<SlotFile>(slot, budget, SlotFile::Options{.segments = format.segments(kv::Component::Base)})};
+    raw = std::make_unique<BasicKvPageTier<test::HostKvPages>>(pages, format, files, readers);
+    store = std::make_shared<CompressedKvStore>(
+        layout, VideoToolboxKvConfig{}, std::max<uint64_t>(4096, ((slot / 3) + 4095) & ~uint64_t{4095}), budget,
+        CompressedKvStore::Persistence{dir / "kv-cold.blob", dir / "kv-cold.records", {std::byte{'q'}}, kLabelBytes},
+        CompressedKvStore::Codec::Q4);
+    tier = std::make_unique<BasicCompressedKvTier<test::HostKvPages>>(pages, *raw, store);
+  }
+  std::shared_ptr<engine::KvDiskSlot> write(uint32_t page, std::byte label) {
+    const kv::Components all = pages.layout().components();
+    auto slot = tier->acquireSlot(all, DiskBudget::Draw::Cache, nullptr);
+    require(slot != nullptr, "cold slot");
+    std::vector<std::unique_ptr<KvTransfer>> writes;
+    writes.push_back(tier->demote(std::span(&page, 1), slot, all, WriteClass::Persist, {}));
+    tier->label(slot, all, std::vector<std::byte>(kLabelBytes, label));
+    runUntilReady(*tier, writes);
+    require(writes[0]->finish(), "cold write");
+    return slot;
+  }
+  // Whether the slot's copy restores into page `into`.
+  bool read(const std::shared_ptr<engine::KvDiskSlot> &slot, uint32_t into) {
+    std::vector<std::unique_ptr<KvTransfer>> reads;
+    reads.push_back(tier->restore(slot, pages.layout().components(), std::span(&into, 1), {}));
+    runUntilReady(*tier, reads);
+    return reads[0]->finish();
+  }
+  std::vector<std::byte> page(uint32_t index) const { return {pages.page(index).begin(), pages.page(index).end()}; }
+
+  test::HostKvPages pages;
+  kv::SlotFormat format;
+  std::shared_ptr<model::SsdReaders> readers;
+  std::shared_ptr<DiskBudget> budget;
+  std::vector<std::shared_ptr<SlotFile>> files;
+  std::unique_ptr<BasicKvPageTier<test::HostKvPages>> raw;
+  std::shared_ptr<CompressedKvStore> store;
+  std::unique_ptr<BasicCompressedKvTier<test::HostKvPages>> tier;
+};
+
+// A start frees and writes the blob's ranges again from the moment it reads
+// the records the last clean close wrote. Here a second process adopts block
+// A, lets it go, writes block B where A was and is killed: the next start
+// must restore A's bytes under A's label or none, never B's.
+void testUncleanEndRestoresNoOtherBlock(const kv::Layout &layout) {
+  std::string dirTpl = (std::filesystem::temp_directory_path() / "splash-cold-unclean-XXXXXX").string();
+  require(::mkdtemp(dirTpl.data()) != nullptr, "mkdtemp failed");
+  const std::filesystem::path dir = dirTpl;
+  const KvBatchInput sample = makeRealisticBatch(layout, 2, false, 7);
+  const std::byte labelA{0xA1}, labelB{0xB2};
+  std::vector<std::byte> blockA, blockB;
+  {
+    ColdSession first(layout, dir);
+    fillHostPages(first.pages, layout, sample, 2);
+    // What q4 makes of each block: what a restore of it gives.
+    for (const uint32_t page : {0u, 1u}) {
+      auto copy = first.write(page, std::byte{0});
+      require(first.read(copy, 4 + page), "q4 round trip");
+      first.tier->giveUp(copy, layout.components());
+    }
+    blockA = first.page(4);
+    blockB = first.page(5);
+    require(blockA != blockB, "the two blocks differ");
+    auto kept = first.write(0, labelA);
+    first.tier->seal();
+    require(first.tier->synchronize(), "clean close");
+  }
+  const pid_t child = ::fork();
+  require(child >= 0, "fork failed");
+  if (child == 0) {
+    ColdSession second(layout, dir);
+    const auto records = second.store->records();
+    if (records.size() != 1)
+      ::_exit(3);
+    auto adopted = second.tier->adopt(records[0], kv::Component::Base, nullptr);
+    second.store->finishAdoption();
+    second.tier->giveUp(adopted, layout.components());
+    adopted.reset();
+    fillHostPages(second.pages, layout, sample, 2);
+    auto written = second.write(1, labelB);
+    ::kill(::getpid(), SIGKILL);
+    ::_exit(4);
+  }
+  int status = 0;
+  require(::waitpid(child, &status, 0) == child && WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL,
+          "the second process must end killed");
+  {
+    ColdSession third(layout, dir);
+    for (const auto &record : third.store->records()) {
+      auto adopted = third.tier->adopt(record, kv::Component::Base, nullptr);
+      require(adopted != nullptr, "adoption");
+      if (!third.read(adopted, 6))
+        continue;
+      require(record.label != std::vector<std::byte>(ColdSession::kLabelBytes, labelA) || third.page(6) == blockA,
+              "an unclean end restored another block's KV under A's label");
+    }
+    third.store->finishAdoption();
+  }
+  std::filesystem::remove_all(dir);
+  std::cout << "Unclean end restores no other block PASS (" << kv::formatName(layout.format) << ")\n";
+}
+
 // The codecs read int8 and bf16 pages alone: a store for another format, such
 // as nvfp4's packed codes, would read past each plane it was given.
 void testFormatsTheCodecsDoNotRead() {
@@ -428,6 +537,8 @@ int main(int argc, char **argv) {
       testPersistentAdoptionAndContract(kQwen4Int8, codec);
       testPersistentAdoptionAndContract(kDenseBf16, codec);
     }
+    testUncleanEndRestoresNoOtherBlock(kQwen4Int8);
+    testUncleanEndRestoresNoOtherBlock(kQwen4Bf16);
     testFormatsTheCodecsDoNotRead();
     if (cpuOnly) {
       std::cout << "\nPERSISTENT COMPRESSED KV TIER TESTS PASSED (q4)\n";
