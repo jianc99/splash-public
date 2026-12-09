@@ -239,6 +239,58 @@ void DraftAttention::addDecode(
             {groups, lanes, 1});
 }
 
+void DraftAttention::addDecode(metal::CommandGraph &graph, DraftDecodeAttentionBuffers buffers,
+                               const metal::MetalBuffer &lengths, const DraftAttentionPlan &plan) {
+  const auto shape = plan.shape();
+  const auto workspace = plan.workspace();
+  const uint32_t lanes = plan.lanes();
+  if (buffers.persistentKeys.size() != kMaximumLanes || buffers.persistentValues.size() != kMaximumLanes)
+    throw std::invalid_argument("invalid draft attention geometry");
+  requireBytes(buffers.groupedQueries, workspace.groupedQueriesBytes, "draft grouped queries");
+  requireBytes(buffers.queryKeys, workspace.queryKeysBytes, "draft query keys");
+  requireBytes(buffers.queryValues, workspace.queryValuesBytes, "draft query values");
+  requireBytes(lengths, sizeof(DraftAttentionBatchParams), "draft attention lengths");
+  for (uint32_t lane = 0; lane < lanes; ++lane) {
+    requireBytes(buffers.persistentKeys[lane], ringBytes(shape), "draft key ring");
+    requireBytes(buffers.persistentValues[lane], ringBytes(shape), "draft value ring");
+  }
+  // The parameters bind where the other form's bytes do.
+  metal::BufferList bindings{buffers.groupedQueries};
+  appendLaneBindings(bindings, buffers.persistentKeys, buffers.persistentValues);
+  bindings.push_back(buffers.queryKeys);
+  bindings.push_back(buffers.queryValues);
+  bindings.push_back(lengths);
+  const uint32_t groups = draft_query_groups(shape.queryHeads);
+  graph.add(kernelName("draft_attention_bf16_split", shape) + (shape.causal ? "_causal" : ""), std::move(bindings),
+            {groups, lanes, plan.splits()});
+  graph.add(kernelName("draft_attention_bf16_reduce", shape), {buffers.groupedQueries, lengths}, {groups, lanes, 1});
+}
+
+void DraftAttention::addAhead(metal::CommandGraph &graph, metal::MetalBuffer retained, metal::MetalBuffer laneRows,
+                              metal::MetalBuffer outputTokens, metal::MetalBuffer tokens, metal::MetalBuffer positions,
+                              metal::MetalBuffer lengths, std::span<const uint32_t> starts, uint32_t maskToken,
+                              const DraftAttentionPlan &plan) {
+  const uint32_t lanes = plan.lanes();
+  if (starts.size() != lanes)
+    throw std::invalid_argument("a draft's step ahead takes a start position a lane");
+  requireBytes(retained, uint64_t{lanes} * sizeof(uint32_t), "draft ahead retained counts");
+  requireBytes(laneRows, uint64_t{lanes} * sizeof(SplashLaneRows), "draft ahead lane rows");
+  requireBytes(tokens, uint64_t{lanes} * kRows * sizeof(uint32_t), "draft ahead tokens");
+  requireBytes(positions, uint64_t{lanes} * kRopeRows * sizeof(uint32_t), "draft ahead positions");
+  requireBytes(lengths, sizeof(DraftAttentionBatchParams), "draft attention lengths");
+  DraftAheadParams params{lanes, maskToken, kWindow, plan.splits(),
+                          static_cast<uint32_t>(outputTokens.sizeBytes() / sizeof(uint32_t)), {}};
+  for (uint32_t lane = 0; lane < lanes; ++lane) {
+    if (starts[lane] > SPLASH_MAXIMUM_CONTEXT_TOKENS)
+      throw std::invalid_argument("draft attention cache length exceeds limit");
+    params.position[lane] = starts[lane];
+  }
+  graph.add("draft_ahead",
+            {std::move(retained), std::move(laneRows), std::move(outputTokens), std::move(tokens),
+             std::move(positions), std::move(lengths)},
+            params, {1, 1, 1}, {kMaximumLanes * kRopeRows, 1, 1});
+}
+
 void DraftAttention::addContextPrefill(
     metal::CommandGraph &graph, metal::MetalBuffer contextKv,
     metal::MetalBuffer keyNorm, metal::MetalBuffer ropeCos,
