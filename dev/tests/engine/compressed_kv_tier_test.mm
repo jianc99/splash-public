@@ -9,6 +9,7 @@
 #include "model/CompressedKvStore.hpp"
 #include "model/SlotFile.hpp"
 #include "model/SsdReaders.hpp"
+#include "ops/Q4KvCodec.hpp"
 #include "ops/VideoToolboxKvCodec.hpp"
 
 #include <bit>
@@ -280,7 +281,7 @@ void testPersistentAdoptionAndContract(const kv::Layout &layout, CompressedKvSto
   const auto readers = std::make_shared<model::SsdReaders>(4);
   const kv::SlotFormat format(layout);
   const uint64_t slotSz = SlotFile::slotBytesFor(format.payloadBytes(kv::Component::Base));
-  const uint64_t coldQuota = std::max<uint64_t>(4096, ((slotSz / 3) + 4095) & ~uint64_t{4095});
+  const uint64_t coldQuota = CompressedKvStore::slotQuotaFor(layout, codec, slotSz);
   const kv::Components all = layout.components();
 
   std::string dirTpl = (std::filesystem::temp_directory_path() / "splash-vt-persist-XXXXXX").string();
@@ -353,6 +354,11 @@ void testPersistentAdoptionAndContract(const kv::Layout &layout, CompressedKvSto
 
     const auto recs = store->records();
     require(recs.size() == 2, "expected 2 persisted HEVC records across restart");
+    // A q4 slot counts what its extent stores, so that --max-cache-disk holds.
+    for (const auto &r : recs)
+      require(codec != CompressedKvStore::Codec::Q4 ||
+                  (r.compressedBytes == kv::Q4KvCodec::pageWireBytes(layout) && r.alignedBytes == coldQuota),
+              "a q4 slot must count the extent it stores");
     std::shared_ptr<engine::KvDiskSlot> a1, a2;
     for (const auto &r : recs) {
       if (r.label == label1)
@@ -406,7 +412,7 @@ struct ColdSession final {
     files = {std::make_shared<SlotFile>(slot, budget, SlotFile::Options{.segments = format.segments(kv::Component::Base)})};
     raw = std::make_unique<BasicKvPageTier<test::HostKvPages>>(pages, format, files, readers);
     store = std::make_shared<CompressedKvStore>(
-        layout, VideoToolboxKvConfig{}, std::max<uint64_t>(4096, ((slot / 3) + 4095) & ~uint64_t{4095}), budget,
+        layout, VideoToolboxKvConfig{}, CompressedKvStore::slotQuotaFor(layout, CompressedKvStore::Codec::Q4, slot), budget,
         CompressedKvStore::Persistence{dir / "kv-cold.blob", dir / "kv-cold.records", {std::byte{'q'}}, kLabelBytes},
         CompressedKvStore::Codec::Q4);
     tier = std::make_unique<BasicCompressedKvTier<test::HostKvPages>>(pages, *raw, store);

@@ -128,6 +128,11 @@ void failOpNow(const std::shared_ptr<CompressedKvStore::Operation> &op) {
 
 } // namespace
 
+uint64_t CompressedKvStore::slotQuotaFor(const kv::Layout &layout, Codec codec, uint64_t rawSlotBytes) noexcept {
+  const uint64_t bytes = codec == Codec::Q4 ? kv::Q4KvCodec::pageWireBytes(layout) : rawSlotBytes / 3;
+  return std::max<uint64_t>(kBlockAlign, (bytes + kBlockAlign - 1) & ~uint64_t{kBlockAlign - 1});
+}
+
 CompressedKvStore::Extent::~Extent() {
   if (owner)
     owner->releaseExtentInternal(*this);

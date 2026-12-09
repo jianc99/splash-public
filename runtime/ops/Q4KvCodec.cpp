@@ -168,6 +168,18 @@ void dequantizeInt8Plane(const uint8_t *src, size_t elems, int8_t *dst) noexcept
 
 } // namespace
 
+uint64_t Q4KvCodec::pageWireBytes(const Layout &layout) noexcept {
+  const uint64_t layers = layout.attentionLayers;
+  const uint64_t groups = uint64_t{kPageTokens} * layout.kvHeads * layout.headDimension / kGroupSize;
+  const uint64_t groupBytes = layout.format == Format::BFloat16 ? 2 + kGroupSize / 2 : 1 + kGroupSize / 2;
+  uint64_t bytes = sizeof(Q4Header) + layers * 2 * groups * groupBytes;
+  if (layout.indexDimension)
+    bytes += layers * (sizeof(uint32_t) + layout.indexBytesPerLayerPage());
+  if (layout.format != Format::BFloat16)
+    bytes += layers * 2 * (sizeof(uint32_t) + layout.scaleBytesPerLayerPage());
+  return bytes;
+}
+
 std::vector<std::byte> Q4KvCodec::encodeToWire(const KvBatchInput &input, uint64_t &rawBytesOut) const {
   const uint32_t layers = layout_.attentionLayers;
   if (input.keys.size() != layers || input.values.size() != layers)

@@ -21,6 +21,10 @@ public:
 
   explicit Q4KvCodec(Layout layout) noexcept : layout_(layout) {}
 
+  // The bytes encodeToWire stores for one page of `layout` as a cold store
+  // takes it (engine::BasicCompressedKvTier): the same for every page.
+  [[nodiscard]] static uint64_t pageWireBytes(const Layout &layout) noexcept;
+
   [[nodiscard]] std::vector<std::byte> encodeToWire(const KvBatchInput &input, uint64_t &rawBytesOut) const;
   [[nodiscard]] KvBatchInput decodeFromWire(std::span<const std::byte> wire) const;
   [[nodiscard]] static std::vector<std::vector<std::byte>>

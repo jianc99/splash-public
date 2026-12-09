@@ -1380,8 +1380,8 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
               .tag = std::move(tag),
               .labelBytes = kvSlotLabelBytes(kvFiles.size() > 1)};
         }
-        const uint64_t rawSlotBytes = kvTier->slotBytes(kv::componentBit(kv::Component::Base));
-        const uint64_t coldQuotaBytes = std::max<uint64_t>(4096, ((rawSlotBytes / 3) + 4095) & ~uint64_t{4095});
+        const uint64_t coldQuotaBytes = model::CompressedKvStore::slotQuotaFor(
+            kvLayout, *config.kvColdCodec, kvTier->slotBytes(kv::componentBit(kv::Component::Base)));
         auto coldStore = std::make_shared<model::CompressedKvStore>(
             kvLayout, kv::VideoToolboxKvConfig{.quality = config.kvColdQuality}, coldQuotaBytes, disk.budget,
             std::move(coldPersistence), *config.kvColdCodec);

@@ -117,6 +117,12 @@ public:
     return format == kv::Format::Int8 || format == kv::Format::BFloat16;
   }
 
+  // What each slot counts against the disk budget, which its bytes() keeps
+  // from acquire to release (engine::KvDiskSlot): for q4 the extent a page
+  // stores, the same for every page; for HEVC, whose extents vary, a third of
+  // a raw slot.
+  [[nodiscard]] static uint64_t slotQuotaFor(const kv::Layout &layout, Codec codec, uint64_t rawSlotBytes) noexcept;
+
   CompressedKvStore(kv::Layout layout, kv::VideoToolboxKvConfig codecConfig, uint64_t slotQuotaBytes,
                     std::shared_ptr<DiskBudget> budget, std::optional<Persistence> persistence = std::nullopt,
                     Codec codec = Codec::Hevc10);
