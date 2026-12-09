@@ -462,7 +462,8 @@ kernel void moe_expert_gguf_m8k2_pass_probe(
     // Phase order: work item i runs gate/up column tile i % G of tile i / G below G * T, then down column tile
     // j % D of tile j / D, j = i - G * T. Item i is threadgroup i of the grid, x fastest, on a (G + D, T) grid
     // (chained 1) or a (T * (G + D), 1) one (chained 2), or the threadgroup's ticket, the order the threadgroups
-    // start in (chained 3), the last ticket returning the count to zero.
+    // start in (chained 3), the last ticket returning the count to zero; chained 4 is chained 2 whose down
+    // threadgroup polls its word, at most 4096 times, for the tile's last arrival's mark before it gives up.
     const uint G = p.gate_up_columns, D = p.down.output_size / GGUF_TILE_COLUMNS;
     const uint items = grid_size.x * grid_size.y, live = items / (G + D);
     uint i = grid_group.y * grid_size.x + grid_group.x;
@@ -502,6 +503,9 @@ kernel void moe_expert_gguf_m8k2_pass_probe(
     }
     const uint j = i - G * live, y = j / D, x = j % D;
     if (thread_index == 0) {
+      if (p.chained == 4)
+        for (uint poll = 0; poll < 4096; ++poll)
+          if (atomic_load_explicit(words + y * 32 + x, memory_order_relaxed) == 1u) break;
       const uint old = atomic_exchange_explicit(words + y * 32 + x, 2u, memory_order_relaxed);
       if (old) atomic_store_explicit(words + y * 32 + x, 0u, memory_order_relaxed);
       arrival[0] = old;

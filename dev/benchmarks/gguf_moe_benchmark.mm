@@ -320,8 +320,8 @@ int timing(MetalBackend &backend, const MoeShape &shape, uint32_t rounds, bool i
     };
     static_cast<void>(time(layers(plans.moe(shape, routerFormat, 2048, splash::ops::StepKind::Prefill), Routing::Random)));
     printf("passes probe: median GPU us per layer of %u interleaved rounds (variants rotate each round)\n", rounds);
-    printf("  rows | pool | live tiles | column tiles | production | serial | fused | serial rev | fused rev | chained 2D | "
-           "chained 1D | chained ticket | serial-fused | serial-ticket | serial-serial rev | production-serial\n");
+    printf("  rows | pool | live tiles | column tiles | production | serial | fused | serial rev | fused rev | chained 1D | "
+           "chained ticket | chained polled | serial-fused | serial-chained 1D | serial-polled | production-serial\n");
     // SPLASH_PROBE_ROUTES: a decode's recorded routings, a line a layer visit (cycle, layer, rows, top-k, then each
     // row's top-k experts and its shared slice, id E, in the routing's order); its first visits of `rows` rows, 16
     // a command, in groups of kDecodeLayers (pool "real").
@@ -377,11 +377,11 @@ int timing(MetalBackend &backend, const MoeShape &shape, uint32_t rounds, bool i
       const std::vector<splash::metal::ComputeDispatch> production = productionPasses(l);
       const CommandGraph serial = probeGraph(l, plan, false, false), fused = probeGraph(l, plan, true, false),
                          serialRev = probeGraph(l, plan, false, true), fusedRev = probeGraph(l, plan, true, true),
-                         chained = probeGraph(l, plan, true, false, 1), chained1d = probeGraph(l, plan, true, false, 2),
-                         ticket = probeGraph(l, plan, true, false, 3);
+                         chained1d = probeGraph(l, plan, true, false, 2), ticket = probeGraph(l, plan, true, false, 3),
+                         polled = probeGraph(l, plan, true, false, 4);
       const std::array<std::span<const splash::metal::ComputeDispatch>, 8> variants{
           production, serial.dispatches(), fused.dispatches(), serialRev.dispatches(), fusedRev.dispatches(),
-          chained.dispatches(), chained1d.dispatches(), ticket.dispatches()};
+          chained1d.dispatches(), ticket.dispatches(), polled.dispatches()};
       // The serial probe, in either order, writes production's intermediates and outputs bit for bit.
       const auto outputs = [&](std::span<const splash::metal::ComputeDispatch> dispatches) {
         for (const MoeBuffers &b : l.buffers) {
@@ -409,12 +409,12 @@ int timing(MetalBackend &backend, const MoeShape &shape, uint32_t rounds, bool i
           chainedSame[form] += outputs(variants[5 + form]) == expected;
         uint32_t *count = static_cast<uint32_t *>(counters.contents());
         count[4000] = count[4001] = 0;
-        const CommandGraph counted = probeGraph(l, plan, true, false, form + 1, true);
+        const CommandGraph counted = probeGraph(l, plan, true, false, form + 2, true);
         static_cast<void>(backend.submitCommandAsync(counted.dispatches()).wait());
         ranBy[form] = {count[4001], count[4000]};
         uint32_t stale = 0;
         for (uint32_t w = 0; w < 4000; ++w) stale += count[w] != 0;
-        if (stale || count[4095]) printf("  chained %u left %u counters nonzero\n", form + 1, stale + (count[4095] != 0));
+        if (stale || count[4095]) printf("  chained %u left %u counters nonzero\n", form + 2, stale + (count[4095] != 0));
       }
       std::array<std::vector<double>, 8> samples;
       for (uint32_t round = 0; round < rounds + 1; ++round)
@@ -429,10 +429,10 @@ int timing(MetalBackend &backend, const MoeShape &shape, uint32_t rounds, bool i
         us[v] = samples[v][samples[v].size() / 2];
       }
       printf("  %4u | %4s | %5.1f | %3.0f%% | %7.2f | %7.2f | %7.2f | %7.2f | %7.2f | %7.2f | %7.2f | %7.2f | %6.2f | %6.2f | "
-             "%6.2f | %6.2f | %s; chained 2D/1D/ticket bit-identical %u/%u/%u of 20, down tiles by own/by last arrival "
+             "%6.2f | %6.2f | %s; chained 1D/ticket/polled bit-identical %u/%u/%u of 20, down tiles by own/by last arrival "
              "%u/%u, %u/%u, %u/%u\n",
              c.rows, c.pool == ~0u ? "real" : c.pool ? std::to_string(c.pool * topK).c_str() : "all", live, columnShare(l), us[0], us[1], us[2],
-             us[3], us[4], us[5], us[6], us[7], us[1] - us[2], us[1] - us[7], us[1] - us[3], us[0] - us[1],
+             us[3], us[4], us[5], us[6], us[7], us[1] - us[2], us[1] - us[5], us[1] - us[7], us[0] - us[1],
              same ? "serial outputs bit-identical" : "SERIAL OUTPUTS DIFFER", chainedSame[0], chainedSame[1],
              chainedSame[2], ranBy[0].first, ranBy[0].second, ranBy[1].first, ranBy[1].second, ranBy[2].first,
              ranBy[2].second);
