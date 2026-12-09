@@ -618,6 +618,12 @@ struct BackendAsyncState {
         std::lock_guard lock(gateMutex);
         return activeSequence != 0;
     }
+
+    // The last submission begun.
+    [[nodiscard]] uint64_t lastSequence() const noexcept {
+        std::lock_guard lock(gateMutex);
+        return nextSequence;
+    }
 };
 
 // The host steps of one command (EventStep::Kind::Host). The GPU raises
@@ -1082,6 +1088,43 @@ struct CommandTicket::State {
     void abandon() noexcept {
         if (awaitCompletion(false)) release();
     }
+};
+
+// A command's tail (MetalBackend::submitCommandPartsAsync): one buffer the
+// GPU runs right after the command, outside its ticket. It holds what it
+// binds until it ends, and the next command either continues it, taking its
+// buffer as its own first (its time and its failure the next command's), or
+// waits for it first (Impl::settleTail).
+struct CommandTail {
+    // What the buffer's completion handler holds, and nothing that holds the
+    // buffer: whether it ended, and what it binds until then.
+    struct End {
+        std::mutex mutex;
+        std::condition_variable condition;
+        std::vector<std::shared_ptr<MetalAllocation>> retainedAllocations;
+        std::shared_ptr<BackendAsyncState> backend;
+        bool ended = false;
+
+        // A tail that failed leaves the backend unhealthy at once, as a
+        // command's failed buffer does: no command may follow soon to report
+        // it.
+        void finish(id<MTLCommandBuffer> buffer) {
+            if (buffer.status == MTLCommandBufferStatusError)
+                backend->markUnhealthy("Metal command tail failed" +
+                                       (buffer.error ? ": " + errorDescription(buffer.error) : std::string()));
+            std::vector<std::shared_ptr<MetalAllocation>> released;
+            {
+                std::lock_guard lock(mutex);
+                ended = true;
+                released.swap(retainedAllocations);
+            }
+            condition.notify_all();
+        }
+    };
+    __strong id<MTLCommandBuffer> buffer = nil;
+    std::shared_ptr<End> end = std::make_shared<End>();
+    // The submission of the command it follows.
+    uint64_t after = 0;
 };
 
 struct MetalBackend::Impl {
@@ -1972,7 +2015,19 @@ struct MetalBackend::Impl {
                          std::span<const EventStep> events,
                          std::vector<std::shared_ptr<MetalAllocation>> retained,
                          CommandCompletion completion,
-                         const std::function<Command()> &rest = {}) {
+                         const std::function<Command()> &rest = {},
+                         const std::function<Command()> &tailPart = {},
+                         bool continuesTail = false) {
+        // A command that does not continue the tail in flight waits for it
+        // first; one that does takes its buffer (CommandTail).
+        std::shared_ptr<CommandTail> continued;
+        if (continuesTail) {
+            if (!tail || tail->after != asyncState->lastSequence())
+                throw MetalBackendError("a command continues no tail of the command before it");
+            continued = std::move(tail);
+        } else {
+            settleTail();
+        }
         // Before the submission: a runner that cannot start leaves nothing
         // held.
         prepareSteps(events);
@@ -2187,6 +2242,8 @@ struct MetalBackend::Impl {
                     }
                 }
                 ticketState->leadingCommands = leading;
+                if (continued)
+                    ticketState->leadingCommands.insert(ticketState->leadingCommands.begin(), continued->buffer);
 
                 // Driver callbacks only complete the ticket. Device-wide memory
                 // telemetry is sampled on the host when consuming the result. The
@@ -2202,6 +2259,33 @@ struct MetalBackend::Impl {
                         if (auto ticket = weakTicket.lock())
                             ticket->finishCommand(completed);
                     }, commitEncoded);
+                // The tail, if any, after the command's last buffer, which
+                // the GPU then runs while the host takes the command's
+                // results. A tail that cannot be built or encoded is left
+                // out: the next command finds none to continue.
+                if (tailPart && !unbuilt) {
+                    try {
+                        const Command built = tailPart();
+                        if (!built.events.empty()) throw MetalBackendError("a command's tail has no event steps");
+                        PreparedCommand prepared = prepare(built.dispatches);
+                        command = [queue commandBuffer];
+                        if (!command) failEncoding("unable to create Metal command buffer");
+                        encode(prepared.dispatches, prepared.tables, {});
+                        auto made = std::make_shared<CommandTail>();
+                        made->buffer = command;
+                        made->after = ticketState->sequence;
+                        made->end->backend = asyncState;
+                        made->end->retainedAllocations = std::move(prepared.retainedAllocations);
+                        const std::shared_ptr<CommandTail::End> end = made->end;
+                        [command addCompletedHandler:^(id<MTLCommandBuffer> ended) {
+                            end->finish(ended);
+                        }];
+                        commitEncoded(command);
+                        tail = std::move(made);
+                    } catch (...) {
+                        tail.reset();
+                    }
+                }
             } catch (...) {
                 std::string reason = "Metal command encoding failed";
                 try {
@@ -2287,6 +2371,38 @@ struct MetalBackend::Impl {
     // commands' allocations, with the host steps after them, and each keeps
     // its submission, as a command the watchdog gave up does.
     std::vector<std::shared_ptr<CommandTicket::State>> abandonedCommands;
+    // The tail the last command left that no command continued or waited
+    // for yet (CommandTail); the submitting thread's.
+    std::shared_ptr<CommandTail> tail;
+
+    // Waits for the tail in flight, if any, as long as the watchdog lets a
+    // command go without progress; a tail that failed or never ended leaves
+    // the backend unhealthy.
+    void settleTail() {
+        const std::shared_ptr<CommandTail> pending = std::move(tail);
+        if (!pending) return;
+        const auto deadline =
+            AwakeClock::now() + std::chrono::duration_cast<AwakeClock::duration>(
+                                    std::chrono::duration<double>(asyncState->commandWatchdog.timeoutSeconds()));
+        {
+            CommandTail::End &end = *pending->end;
+            std::unique_lock lock(end.mutex);
+            while (!end.ended) {
+                if (AwakeClock::now() >= deadline) {
+                    lock.unlock();
+                    markUnhealthy("Metal command tail did not end within the command timeout");
+                    asyncState->throwUnhealthy();
+                }
+                end.condition.wait_until(lock, std::min(deadline, AwakeClock::now() + kTicketWaitSlice));
+            }
+        }
+        if (pending->buffer.status != MTLCommandBufferStatusCompleted) {
+            std::string reason = "Metal command tail failed";
+            if (pending->buffer.error) reason += ": " + errorDescription(pending->buffer.error);
+            markUnhealthy(std::move(reason));
+            asyncState->throwUnhealthy();
+        }
+    }
     // Last, so that it stops first, raising the steps it holds.
     std::unique_ptr<HostStepRunner> hostStepRunner;
 };
@@ -2581,6 +2697,7 @@ void MetalBackend::releaseMemory(const MetalBuffer &buffer) {
     if (commandInFlight())
         throw MetalBackendError(
             "Metal buffer memory is released while a command is in flight");
+    impl_->settleTail();
     allocation.detach();
     impl_->sampleDeviceMemory();
 }
@@ -2711,14 +2828,16 @@ CommandTicket MetalBackend::submitCommandAsync(const Command &command,
 }
 
 CommandTicket MetalBackend::submitCommandPartsAsync(const Command &first, const std::function<Command()> &rest,
-                                                    CommandCompletion completion) {
+                                                    CommandCompletion completion,
+                                                    const std::function<Command()> &tail, bool continuesTail) {
     checkOperation();
     if (!rest) throw MetalBackendError("a command in two parts needs its second");
     if (!first.events.empty()) throw MetalBackendError("a command's first part has no event steps");
 #ifdef SPLASH_BACKEND_INSTRUMENTATION
     // Profiled, captured or snapshotted, the parts are one command: the
-    // first part's dispatches, then the second's.
+    // first part's dispatches, then the second's, and no tail.
     if (impl_->dispatchProfiling || impl_->capturing || !impl_->everyPrefix.empty()) {
+        if (continuesTail) throw MetalBackendError("a profiled command continues no tail");
         const Command second = rest();
         std::vector<ComputeDispatch> dispatches(first.dispatches.begin(), first.dispatches.end());
         dispatches.insert(dispatches.end(), second.dispatches.begin(), second.dispatches.end());
@@ -2729,8 +2848,12 @@ CommandTicket MetalBackend::submitCommandPartsAsync(const Command &first, const 
 #endif
     Impl::PreparedCommand prepared = impl_->prepare(first.dispatches);
     return impl_->commit(prepared.dispatches, prepared.tables, {}, std::move(prepared.retainedAllocations),
-                         std::move(completion), rest);
+                         std::move(completion), rest, tail, continuesTail);
 }
+
+uint64_t MetalBackend::tailFollows() const noexcept { return impl_->tail ? impl_->tail->after : 0; }
+
+void MetalBackend::settleTail() { impl_->settleTail(); }
 
 void MetalBackend::preparePipelines(
     std::span<const ComputeDispatch> dispatches) {
@@ -2804,6 +2927,8 @@ size_t BackendInstrumentation::cachedPipelines(const MetalBackend &backend) {
 
 void BackendInstrumentation::snapshotAfter(MetalBackend &backend, std::string pipeline,
                                            std::vector<uint32_t> bindings) {
+    // A command no command after continues: it is replayed as one.
+    backend.impl_->settleTail();
     backend.impl_->snapshotPipeline = std::move(pipeline);
     backend.impl_->snapshotBindings = std::move(bindings);
     backend.impl_->snapshot.clear();
@@ -2830,6 +2955,7 @@ uint64_t BackendInstrumentation::lastCommandBuffers(const MetalBackend &backend)
 
 void BackendInstrumentation::setDispatchProfiling(MetalBackend &backend,
                                                   bool enabled) {
+    backend.impl_->settleTail();
     backend.impl_->dispatchProfiling = enabled;
 }
 
@@ -2843,6 +2969,7 @@ void BackendInstrumentation::submitPartsWhole(MetalBackend &backend, bool enable
 }
 
 void BackendInstrumentation::snapshotEvery(MetalBackend &backend, std::string prefix, uint32_t fromLast) {
+    backend.impl_->settleTail();
     backend.impl_->everyPrefix = std::move(prefix);
     backend.impl_->everyFromLast = fromLast;
 }
@@ -2852,6 +2979,7 @@ std::vector<DispatchSnapshot> BackendInstrumentation::takeSnapshots(MetalBackend
 }
 
 void BackendInstrumentation::captureCommands(MetalBackend &backend, bool enabled) {
+    backend.impl_->settleTail();
     backend.impl_->capturing = enabled;
 }
 
