@@ -1362,7 +1362,12 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
     std::unique_ptr<BasicCompressedKvTier<kv::PageStorage>> compressedKvTier;
     if (!disk.kv.empty()) {
       kvTier = std::make_unique<KvPageTier>(*kvPages, kvFormat, disk.kv, readers);
-      if (config.kvColdCodec && !kvLayout.windowedLayers) {
+      // Windowed layouts, and KV formats the cold codecs do not read, keep
+      // raw copies.
+      if (config.kvColdCodec && (kvLayout.windowedLayers || !model::CompressedKvStore::reads(kvLayout.format)))
+        logLine("KV cold codec: off for ", kvLayout.windowedLayers ? "a windowed layout" : kv::formatName(kvLayout.format),
+                "; cold KV blocks keep raw copies.");
+      else if (config.kvColdCodec) {
         const bool isQ4 = *config.kvColdCodec == model::CompressedKvStore::Codec::Q4;
         std::optional<model::CompressedKvStore::Persistence> coldPersistence;
         if (disk.persistent.directory) {

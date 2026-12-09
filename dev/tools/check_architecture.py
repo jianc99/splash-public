@@ -458,8 +458,10 @@ NOTE_ALLOWANCE: dict[str, int] = {
 # scales and biases through the file cache while the host has room for them
 # (RuntimeResourcesConfig::pleFileCache). 35,926 adds 315 for the optional
 # cold KV codecs (--kv-cold-codec q4|hevc10) and their persistent
-# CacheDirectory adoption (BasicCompressedKvTier, RuntimeResources).
-ENGINE_LINE_BUDGET = 35_926
+# CacheDirectory adoption (BasicCompressedKvTier, RuntimeResources). 35,929
+# adds 3 for the start's word that a windowed layout, or a KV format no cold
+# codec reads, keeps raw copies (model::CompressedKvStore::reads).
+ENGINE_LINE_BUDGET = 35_929
 C_LIKE_SUFFIXES = SOURCE_SUFFIXES | {".swift"}
 HASH_COMMENT_SUFFIXES = {"", ".sh", ".bash", ".fish", ".mk", ".yml", ".yaml", ".toml"}
 C_LIKE_COMMENT = re.compile(

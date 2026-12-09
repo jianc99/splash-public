@@ -147,6 +147,9 @@ CompressedKvStore::CompressedKvStore(kv::Layout layout, kv::VideoToolboxKvConfig
       slotQuotaBytes_(slotQuotaBytes),
       budget_(std::move(budget)),
       persistence_(std::move(persistence)) {
+  if (!reads(layout_.format))
+    throw std::invalid_argument("CompressedKvStore: no cold codec reads " + std::string(kv::formatName(layout_.format)) +
+                                " KV");
   if (persistence_) {
     blobFd_ = ::open(persistence_->blobPath.c_str(), O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
     if (blobFd_ < 0)

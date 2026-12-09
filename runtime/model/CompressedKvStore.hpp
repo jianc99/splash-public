@@ -111,6 +111,12 @@ public:
     std::shared_ptr<Operation> op;
   };
 
+  // The KV formats the codecs read: int8 and bf16 pages. A store for any
+  // other is refused (std::invalid_argument).
+  [[nodiscard]] static constexpr bool reads(kv::Format format) noexcept {
+    return format == kv::Format::Int8 || format == kv::Format::BFloat16;
+  }
+
   CompressedKvStore(kv::Layout layout, kv::VideoToolboxKvConfig codecConfig, uint64_t slotQuotaBytes,
                     std::shared_ptr<DiskBudget> budget, std::optional<Persistence> persistence = std::nullopt,
                     Codec codec = Codec::Hevc10);

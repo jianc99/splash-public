@@ -394,6 +394,22 @@ void testPersistentAdoptionAndContract(const kv::Layout &layout, CompressedKvSto
             << ", spillable=" << layout.spillable() << ")\n";
 }
 
+// The codecs read int8 and bf16 pages alone: a store for another format, such
+// as nvfp4's packed codes, would read past each plane it was given.
+void testFormatsTheCodecsDoNotRead() {
+  constexpr kv::Layout kNvfp4{10, 2, 256, kv::Format::Nvfp4, 128, true, 0, 0, kv::Reads::SelectedBlocks};
+  static_assert(kNvfp4.valid());
+  require(!CompressedKvStore::reads(kv::Format::Nvfp4), "no cold codec reads nvfp4");
+  bool refused = false;
+  try {
+    CompressedKvStore store(kNvfp4, VideoToolboxKvConfig{}, 4096, nullptr, std::nullopt, CompressedKvStore::Codec::Q4);
+  } catch (const std::invalid_argument &) {
+    refused = true;
+  }
+  require(refused, "a cold store for nvfp4 KV must be refused");
+  std::cout << "Cold store refuses nvfp4 KV PASS\n";
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -412,6 +428,7 @@ int main(int argc, char **argv) {
       testPersistentAdoptionAndContract(kQwen4Int8, codec);
       testPersistentAdoptionAndContract(kDenseBf16, codec);
     }
+    testFormatsTheCodecsDoNotRead();
     if (cpuOnly) {
       std::cout << "\nPERSISTENT COMPRESSED KV TIER TESTS PASSED (q4)\n";
       return 0;
