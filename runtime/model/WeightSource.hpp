@@ -124,10 +124,15 @@ struct CachedSpansStats final {
 
 // Spans of open files that read through the file cache while the host has
 // room for their pages (fileCacheRoom), sampled at most once an interval by
-// whichever reader asks first. Once it has not, they read uncached and the
-// pages they kept are dropped from the cache (msync MS_INVALIDATE), so that
-// the file cache macOS keeps however short memory is holds nothing more for
-// them and they cost no memory the engine's plan has.
+// whichever caller asks first: a reader, or the engine between reads, which
+// asks while it serves and while it idles (SparseRowStore::keepFileCache).
+// Once the host has no room, they read uncached and the pages they may have
+// kept are dropped from the cache (msync MS_INVALIDATE), so that the file
+// cache macOS keeps however short memory is holds nothing more for them and
+// they cost no memory the engine's plan has. Pages an earlier process kept
+// may be there from the start, so the first sample without room drops them
+// too; and as the spans go, at the model's unload, a last sample drops the
+// pages kept if the host has no room, or leaves them for the next process.
 class CachedSpans final {
 public:
   // Bytes [offset, offset + bytes) of the file open in `file`, from its start.
@@ -136,17 +141,21 @@ public:
     uint64_t offset = 0;
     uint64_t bytes = 0;
   };
+  // Never throws.
   using Sampler = std::function<std::optional<FileCacheSample>()>;
   static constexpr std::chrono::milliseconds kInterval{100};
 
   explicit CachedSpans(std::vector<Span> spans, Sampler sampler = sampleFileCache,
                        std::chrono::nanoseconds interval = kInterval);
+  ~CachedSpans();
   // Whether the spans read through the file cache now, from threads at once.
   [[nodiscard]] bool cached();
   [[nodiscard]] uint64_t bytes() const noexcept { return bytes_; }
   [[nodiscard]] CachedSpansStats stats() const noexcept;
 
 private:
+  // Under sampling_.
+  void sample();
   void drop() const noexcept;
 
   std::vector<Span> spans_;
@@ -154,6 +163,9 @@ private:
   std::chrono::nanoseconds interval_;
   uint64_t bytes_ = 0;
   std::mutex sampling_;
+  // Under sampling_: their pages may be in the file cache, an earlier
+  // process's before the first sample.
+  bool kept_ = true;
   std::atomic<int64_t> nextSample_{std::numeric_limits<int64_t>::min()};
   std::atomic<bool> cached_{false};
   std::atomic<uint64_t> samples_{0}, drops_{0};

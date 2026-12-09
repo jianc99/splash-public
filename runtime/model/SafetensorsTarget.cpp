@@ -33,7 +33,9 @@ namespace {
 // kept only while macOS reports normal pressure and the file cache holds them
 // above its floor (vm.vm_page_filecache_min), below which macOS would
 // compress the engine's memory to keep them; otherwise the row reads uncached
-// and they are dropped. A row read so counts as read through the file cache
+// and they are dropped, also once reading has stopped (the engine samples
+// the host between commands, SparseRowStore::keepFileCache, and at the
+// unload). A row read so counts as read through the file cache
 // (SparseRowStats). A shard replaced at its path since the checkpoint opened
 // it reads uncached (reopenWeightSource), as before. Off, the default, every
 // piece reads uncached, and nothing is opened again or sampled.

@@ -252,8 +252,10 @@ void fallsBackWhenTheHostHasNoRoom(const std::filesystem::path &path) {
   host.normalPressure = false;
   require(!spans.cached(), "spans read cached under pressure");
   require(!cachedPages(path, false)[5], "the spans' pages stayed in the file cache under pressure");
+  // Three drops: the first sample's too, which found no room for the pages
+  // an earlier process may have left.
   const CachedSpansStats stats = spans.stats();
-  require(stats.bytes == 2 * kPage && !stats.cached && stats.samples == 6 && stats.drops == 2,
+  require(stats.bytes == 2 * kPage && !stats.cached && stats.samples == 6 && stats.drops == 3,
           "the spans' samples and drops are miscounted");
   host.normalPressure = true;
   CachedSpans unsampled({{cached.get(), 0, kPage}}, [] { return std::optional<FileCacheSample>{}; },
@@ -273,6 +275,66 @@ void fallsBackWhenTheHostHasNoRoom(const std::filesystem::path &path) {
   require(!overlapped, "the host was sampled by two readers at once");
   require(samples > before, "spans of no interval were not sampled again");
   require(readCached >= 8 * 1000, "spans with room read uncached under readers at once");
+}
+
+// Pages an earlier process kept are dropped by the first sample that finds
+// no room (under pressure: a new process's first read), and by none that
+// finds room, which reads them as they are; as the spans go (the model's
+// unload), a last sample drops the pages they kept if the host has no room
+// then and leaves them for the next process otherwise. Their statistics
+// count the samples and the drops.
+void guardsPagesAcrossProcesses(const std::filesystem::path &path) {
+  constexpr uint64_t kPage = 16384;
+  std::vector<uint8_t> bytes(8 * kPage);
+  for (size_t i = 0; i < bytes.size(); ++i) bytes[i] = static_cast<uint8_t>(i * 29 + i / 733);
+  splash::test::writeFile(path, bytes);
+  const WeightSource uncached(path);
+  const std::shared_ptr<const WeightSource> cached = reopenWeightSource(uncached, WeightReads::Cached);
+  require(cached != nullptr, "the fixture was not opened again");
+  // The spans' pages read through the file cache, as an earlier process's
+  // reads leave them, and whether they are there.
+  const auto keep = [&] {
+    std::array<uint8_t, 4> piece{};
+    for (const uint64_t page : {4, 5}) cached->readFile(page * kPage + 8, piece);
+  };
+  const auto kept = [&] {
+    const std::vector<bool> pages = cachedPages(path, false);
+    return pages[4] && pages[5];
+  };
+  FileCacheSample host{.normalPressure = true, .fileBackedBytes = 8 * kPage, .floorBytes = 0};
+  const auto spansOf = [&] {
+    return std::make_unique<CachedSpans>(std::vector<CachedSpans::Span>{{cached.get(), 4 * kPage, 2 * kPage}},
+                                         [&] { return std::optional<FileCacheSample>{host}; },
+                                         std::chrono::nanoseconds(0));
+  };
+  const auto statsAre = [](const CachedSpansStats &stats, bool cachedNow, uint64_t samples, uint64_t drops) {
+    return stats.bytes == 2 * kPage && stats.cached == cachedNow && stats.samples == samples && stats.drops == drops;
+  };
+
+  require(std::ranges::none_of(cachedPages(path, true), std::identity{}), "the fixture's pages were not dropped");
+  keep();
+  require(kept(), "a cached read did not keep its page in the file cache");
+  std::unique_ptr<CachedSpans> spans = spansOf();
+  require(spans->cached() && kept() && statsAre(spans->stats(), true, 1, 0),
+          "a new process with room for them dropped the pages an earlier one kept");
+  spans.reset();
+  require(kept(), "an unload with room for them dropped the spans' pages");
+
+  host.normalPressure = false;
+  spans = spansOf();
+  require(!spans->cached() && statsAre(spans->stats(), false, 1, 1),
+          "a new process under pressure read cached or did not drop the pages an earlier one kept");
+  require(!kept(), "a new process under pressure left the pages an earlier one kept");
+  require(!spans->cached() && statsAre(spans->stats(), false, 2, 1), "spans that kept no page dropped them again");
+  spans.reset();
+
+  host.normalPressure = true;
+  spans = spansOf();
+  require(spans->cached(), "spans with room read uncached");
+  keep();
+  host.normalPressure = false;
+  spans.reset();
+  require(!kept(), "an unload under pressure left the pages the spans kept");
 }
 
 void aFailingSourceIsNamed(const std::filesystem::path &path) {
@@ -305,9 +367,11 @@ int main() {
     readsThroughTheFileCache(directory.path() / "cached.bin");
     judgesTheFileCacheRoom();
     fallsBackWhenTheHostHasNoRoom(directory.path() / "spans.bin");
+    guardsPagesAcrossProcesses(directory.path() / "processes.bin");
     aFailingSourceIsNamed(path);
     std::cout << "weight source: reads, reads as blocks, reads through the file cache while the host has room, "
-                 "writes to the open file, replacement and naming PASS\n";
+                 "drops the pages kept once it has none, at the first sample and the last too, writes to the "
+                 "open file, replacement and naming PASS\n";
   } catch (const std::exception &error) {
     std::cerr << error.what() << '\n';
     return 1;

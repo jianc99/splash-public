@@ -521,6 +521,10 @@ void SparseRowStore::prefetch(std::span<const uint32_t> ids) {
 
 void SparseRowStore::drainPrefetch() { impl_->adoptPrefetches(); }
 
+void SparseRowStore::keepFileCache() {
+  if (CachedSpans *spans = impl_->reader->cachedSpans()) static_cast<void>(spans->cached());
+}
+
 SparseRowStats SparseRowStore::stats() const {
   const Impl &s = *impl_;
   SparseRowStats result;

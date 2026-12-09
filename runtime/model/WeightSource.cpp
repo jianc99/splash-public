@@ -18,6 +18,7 @@
 #include <stdexcept>
 #include <string>
 #include <system_error>
+#include <utility>
 
 namespace splash::model {
 namespace {
@@ -178,20 +179,17 @@ CachedSpans::CachedSpans(std::vector<Span> spans, Sampler sampler, std::chrono::
   for (const Span &span : spans_) bytes_ += span.bytes;
 }
 
+CachedSpans::~CachedSpans() {
+  const std::lock_guard lock(sampling_);
+  sample();
+}
+
 bool CachedSpans::cached() {
   const int64_t now = AwakeClock::now().time_since_epoch().count();
   if (now >= nextSample_.load(std::memory_order_relaxed)) {
     std::unique_lock lock(sampling_, std::try_to_lock);
     if (lock && now >= nextSample_.load(std::memory_order_relaxed)) {
-      const bool kept = cached_.load(std::memory_order_relaxed);
-      const std::optional<FileCacheSample> sample = sampler_();
-      const bool room = sample && fileCacheRoom(*sample, bytes_);
-      cached_.store(room, std::memory_order_relaxed);
-      samples_.fetch_add(1, std::memory_order_relaxed);
-      if (kept && !room) {
-        drop();
-        drops_.fetch_add(1, std::memory_order_relaxed);
-      }
+      sample();
       nextSample_.store((AwakeClock::now() + interval_).time_since_epoch().count(), std::memory_order_relaxed);
     }
   }
@@ -201,6 +199,19 @@ bool CachedSpans::cached() {
 CachedSpansStats CachedSpans::stats() const noexcept {
   return {bytes_, cached_.load(std::memory_order_relaxed), samples_.load(std::memory_order_relaxed),
           drops_.load(std::memory_order_relaxed)};
+}
+
+void CachedSpans::sample() {
+  const std::optional<FileCacheSample> host = sampler_();
+  const bool room = host && fileCacheRoom(*host, bytes_);
+  cached_.store(room, std::memory_order_relaxed);
+  samples_.fetch_add(1, std::memory_order_relaxed);
+  if (room) {
+    kept_ = true;
+  } else if (std::exchange(kept_, false)) {
+    drop();
+    drops_.fetch_add(1, std::memory_order_relaxed);
+  }
 }
 
 void CachedSpans::drop() const noexcept {

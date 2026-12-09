@@ -219,6 +219,13 @@ public:
   // tests wait for prefetched rows so.
   void drainPrefetch();
 
+  // Samples the host for the pages its reader keeps in the file cache, as a
+  // read would (CachedSpans): the engine calls it between commands, while it
+  // serves and while it idles (its control pass), so that pages kept once
+  // reading stopped are dropped too once the host has no room for them.
+  // Nothing for a reader that keeps none.
+  void keepFileCache();
+
   [[nodiscard]] SparseRowStats stats() const;
 
 private:

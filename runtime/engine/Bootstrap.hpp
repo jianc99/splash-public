@@ -178,13 +178,16 @@ public:
     // server takes a StartFailed after Ready for a protocol failure.
     void announceReady();
 
-    // The control pass the transport runs at a command-free point: it
-    // samples the thermal state, keeps the disk tier within what its volume
-    // leaves it (Cache::keepDiskLimit), and runs the memory control pass
-    // (MemoryControl::run).
+    // The control pass the transport runs at a command-free point, twice a
+    // second while the engine serves or idles: it samples the thermal state,
+    // keeps the disk tier within what its volume leaves it
+    // (Cache::keepDiskLimit), samples the host for the PLE table's pages in
+    // the file cache (RuntimeResources::keepTableFileCache), and runs the
+    // memory control pass (MemoryControl::run).
     [[nodiscard]] bool controlPass(MemoryPressure pressure) {
         sampleThermalState();
         resources_->cache().keepDiskLimit();
+        resources_->keepTableFileCache();
         return memoryControl_.run(pressure);
     }
 private:

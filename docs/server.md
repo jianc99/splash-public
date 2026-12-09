@@ -582,9 +582,13 @@ size with a warning.
   it, it compresses other memory, the engine's too, to keep them. So the
   planes read through the cache only while macOS reports normal pressure and
   its file-backed pages are at least the planes' bytes above the floor, so
-  that other file pages fill it, sampled every 100 ms while rows are read;
-  otherwise they read uncached and the pages kept of them are dropped
-  (`CachedSpans`, `runtime/model/WeightSource.hpp`). Off, the default, they
+  that other file pages fill it, sampled every 100 ms while rows are read and
+  twice a second between commands, so also while the engine idles or has
+  released its weights; otherwise they read uncached and the pages kept of
+  them are dropped (`CachedSpans`, `runtime/model/WeightSource.hpp`). A new
+  engine whose first sample finds no room drops the pages an earlier one
+  left, and an engine that unloads drops them when the host has no room
+  then, and leaves them for the next one otherwise. Off, the default, they
   read uncached. The gather then reads the rows with the table's own kernel,
   so a row's values are computed exactly as from the table.
 - A prefill knows its rows on the CPU and stages them before its command is

@@ -1620,6 +1620,10 @@ std::optional<model::SparseRowStats> RuntimeResources::streamedTableStats() cons
   return std::nullopt;
 }
 
+void RuntimeResources::keepTableFileCache() {
+  if (model::SparseRowStore *table = model_.streamedTable()) table->keepFileCache();
+}
+
 std::optional<model::ExpertStoreStats> RuntimeResources::streamedExpertStats() const {
   if (const model::ExpertStore *experts = model_.expertStore()) return experts->stats();
   return std::nullopt;

@@ -457,8 +457,11 @@ NOTE_ALLOWANCE: dict[str, int] = {
 # scales and biases through the file cache while the host has room for them
 # (RuntimeResourcesConfig::pleFileCache). 35,621 adds 10 for that option's
 # /status: per use the stages and rows read through the file cache, and the
-# host's samples and the drops of those pages they led to.
-ENGINE_LINE_BUDGET = 35_621
+# host's samples and the drops of those pages they led to. 35,630 adds 9 for
+# the control pass's sample of the host for those pages, which drops them
+# once memory is short while the engine idles or has released its weights
+# (RuntimeResources::keepTableFileCache).
+ENGINE_LINE_BUDGET = 35_630
 C_LIKE_SUFFIXES = SOURCE_SUFFIXES | {".swift"}
 HASH_COMMENT_SUFFIXES = {"", ".sh", ".bash", ".fish", ".mk", ".yml", ".yaml", ".toml"}
 C_LIKE_COMMENT = re.compile(

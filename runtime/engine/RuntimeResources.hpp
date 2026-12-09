@@ -361,6 +361,8 @@ public:
   [[nodiscard]] AneFfnSnapshot aneFfnSnapshot() const;
   // The streamed PLE table's store (--ple-memory), if the model has one.
   [[nodiscard]] std::optional<model::SparseRowStats> streamedTableStats() const;
+  // Between commands: model::SparseRowStore::keepFileCache of that store.
+  void keepTableFileCache();
   // The streamed routed experts' store (--expert-memory), if the model has one.
   [[nodiscard]] std::optional<model::ExpertStoreStats> streamedExpertStats() const;
   // Which requests keep their KV on the SSD cache (EngineConfig::spill).

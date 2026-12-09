@@ -7,7 +7,8 @@
 // skipping rows an earlier prefetch still reads and dropping a row it fails
 // to read; a store that goes while a prefetch reads waits for it; a
 // committed store's cache holds its host memory before rows fill it; and it
-// counts the rows read through the file cache.
+// counts the rows read through the file cache, and samples the host for the
+// pages kept there between stages.
 #include "TestChecks.hpp"
 #include "TestFiles.hpp"
 #include "model/SparseRowStore.hpp"
@@ -406,17 +407,20 @@ void dropsAFailedPrefetch() {
 }
 
 // A stage counts the rows its reader read through the file cache, and the
-// stages that read rows and those that read any so; the store reports the
-// spans its reader keeps in the file cache, if any.
-void countsReadsThroughTheFileCache(const std::filesystem::path &directory) {
+// stages that read rows and those that read any so; between stages the
+// store samples the host for the pages the reader keeps there, as the
+// engine does while it idles (keepFileCache), which drops them once the
+// host has no room for them, and reports what the samples found.
+void countsAndKeepsTheFileCache(const std::filesystem::path &directory) {
   Fixture f(1000, 1000);
+  f.store->keepFileCache(); // a reader that keeps no page
   require(!f.store->stats().fileCache, "a reader that keeps no page in the file cache reported pages");
   f.stage({1, 2, 3});
   f.reader->cached = true;
   require(f.stage({4, 5, 1}).cachedRows == 2, "a stage miscounted the rows read through the file cache");
   require(f.stage({4, 5}).cachedRows == 0, "a stage of cached rows counted reads");
   f.stage({6}, false, SparseRowUse::Prefill);
-  const SparseRowStats stats = f.store->stats();
+  SparseRowStats stats = f.store->stats();
   const SparseRowStats::Use &decode = stats.uses[1], &prefill = stats.uses[0];
   require(decode.stages == 3 && decode.readStages == 2 && decode.cachedStages == 1 && decode.cachedReadRows == 2 &&
               prefill.readStages == 1 && prefill.cachedStages == 1 && prefill.cachedReadRows == 1,
@@ -427,11 +431,23 @@ void countsReadsThroughTheFileCache(const std::filesystem::path &directory) {
   const WeightSource uncached(path);
   const std::shared_ptr<const WeightSource> source = reopenWeightSource(uncached, WeightReads::Cached);
   require(source != nullptr, "the kept fixture was not opened again");
-  CachedSpans spans({{source.get(), 16384, 2 * 16384}}, [] { return std::optional<FileCacheSample>{}; });
+  FileCacheSample host{.normalPressure = true, .fileBackedBytes = 1ull << 30, .floorBytes = 0};
+  std::atomic<uint32_t> samples{0};
+  CachedSpans spans({{source.get(), 16384, 2 * 16384}}, [&] {
+    ++samples;
+    return std::optional<FileCacheSample>{host};
+  }, std::chrono::nanoseconds(0));
   f.reader->spans = &spans;
-  const std::optional<CachedSpansStats> kept = f.store->stats().fileCache;
-  require(kept && kept->bytes == 2 * 16384 && !kept->cached && !kept->samples && !kept->drops,
-          "the spans a reader keeps in the file cache were not reported");
+  f.store->keepFileCache();
+  stats = f.store->stats();
+  require(samples == 1 && stats.fileCache && stats.fileCache->bytes == 2 * 16384 && stats.fileCache->cached &&
+              stats.fileCache->samples == 1 && !stats.fileCache->drops,
+          "an idle store did not sample the host for the pages its reader keeps");
+  host.normalPressure = false;
+  f.store->keepFileCache();
+  stats = f.store->stats();
+  require(samples == 2 && !stats.fileCache->cached && stats.fileCache->drops == 1,
+          "an idle store kept its reader's pages under pressure");
   f.reader->spans = nullptr;
 }
 
@@ -605,7 +621,7 @@ int main() {
       tearsDownWithAPrefetchInFlight();
       dropsAFailedPrefetch();
       concurrentUse();
-      countsReadsThroughTheFileCache(directory.path());
+      countsAndKeepsTheFileCache(directory.path());
       readsAnOpenFile(directory.path());
       readsRowsAcrossBlocks(directory.path());
       keepsTheSourceIdentity(directory.path());
