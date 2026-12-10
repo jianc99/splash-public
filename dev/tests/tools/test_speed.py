@@ -96,6 +96,21 @@ def arguments(**changes):
     return args
 
 
+class ArgumentTests(unittest.TestCase):
+    def test_a_concurrency_below_1_is_refused_before_any_request(self):
+        for concurrency in ("0", "1,0", "-2"):
+            with self.subTest(concurrency=concurrency):
+                argv = ["--engine", "e", "http://unused", "--concurrency", concurrency]
+                with (
+                    contextlib.redirect_stderr(io.StringIO()) as printed,
+                    self.assertRaises(SystemExit),
+                ):
+                    speed.parse_args(argv)
+                self.assertIn(
+                    "--concurrency takes counts of 1 or more", printed.getvalue()
+                )
+
+
 class StreamTests(unittest.TestCase):
     def serve(self, script, status=200):
         server = FakeServer(script, status)

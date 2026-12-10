@@ -340,7 +340,7 @@ def parse_args(argv=None):
         default=[],
         metavar="LABEL URL [MODEL [API_KEY]]",
         help="a server: a label, its base URL, its model (else the first of /v1/models) "
-        "and API key; repeat for more, measured one after another",
+        "and API key; repeat for servers on other Macs, measured one after another",
     )
     parser.add_argument(
         "--report",
@@ -408,7 +408,11 @@ def parse_args(argv=None):
         "SEED for the same text",
     )
     parser.add_argument(
-        "--timeout", type=float, default=900, help="a request's seconds (900)"
+        "--timeout",
+        type=float,
+        default=900,
+        help="the seconds a request waits to connect and for each next part of its "
+        "stream (900)",
     )
     parser.add_argument(
         "--out",
@@ -421,6 +425,8 @@ def parse_args(argv=None):
         parser.error("--engine takes LABEL URL [MODEL [API_KEY]]")
     if not args.engine and not args.report:
         parser.error("give --engine or --report")
+    if any(count < 1 for count in args.concurrency):
+        parser.error("--concurrency takes counts of 1 or more")
     return args
 
 
