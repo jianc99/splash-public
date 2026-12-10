@@ -454,8 +454,9 @@ one table, which notes runs whose Mac, settings or prompts differ:
 python3 dev/benchmarks/speed.py --report splash.json llama.json
 ```
 
-Give each engine's own base URL and the name its `/v1/models` lists, such as
-`--engine llama.cpp http://127.0.0.1:8080/v1` for
+Give each engine a label and its own base URL, and after them its model's
+name where its `/v1/models` lists more than one (the script takes the
+first), such as `--engine llama.cpp http://127.0.0.1:8080/v1` for
 `llama-server -m MODEL.gguf --jinja --port 8080`. LM Studio serves on port
 1234 and Ollama on 11434 by default, oMLX on 8000 like Splash. An engine
 serves at most its parallel slots at once and queues the rest (llama-server's
