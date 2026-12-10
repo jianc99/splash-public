@@ -5324,13 +5324,14 @@ void withPrefillArena(
 namespace {
 
 // The lane state of a model of `descriptor` in `stateFormat` and the arenas
-// of `geometry`, beside which `sharded` is that geometry with sharded
-// selection's scratch.
+// of its geometry `without` sharded selection's scratch or `with` it, as
+// `sharded`, and the bytes that scratch adds to the arenas without it.
 ModelMemoryPlan memoryPlanOf(const ModelDescriptor &descriptor, ops::GdnStateFormat stateFormat,
-                             const RuntimeGeometry &geometry, const RuntimeGeometry &sharded,
+                             const RuntimeGeometry &without, const RuntimeGeometry &with, bool sharded,
                              const ops::ExecutionPlans &operators) {
   CompositeStateLayout states = descriptor.stateLayout;
   states.target.format = stateFormat;
+  const RuntimeGeometry &geometry = sharded ? with : without;
   const uint64_t tables = decodePageTableBytes(geometry, operators, 1);
   return {states.laneBytes(),
           plannedPrefillBytes(geometry, operators),
@@ -5339,7 +5340,7 @@ ModelMemoryPlan memoryPlanOf(const ModelDescriptor &descriptor, ops::GdnStateFor
           tables,
           decodePageTableBytes(geometry, operators, geometry.target.kvLayout.blockPages()) - tables,
           geometry.target.shardedSelection,
-          plannedDecodeBytes(sharded, operators) - plannedDecodeBytes(geometry, operators)};
+          plannedDecodeBytes(with, operators) - plannedDecodeBytes(without, operators)};
 }
 
 } // namespace
@@ -5353,7 +5354,7 @@ ModelMemoryPlan plannedRuntimeMemory(const LoadedModel &model,
   const auto geometry = [&](bool sharded) {
     return RuntimeGeometry::from(model, kvFormat, stateFormat, parts, lanes, sharded);
   };
-  return memoryPlanOf(model.descriptor, stateFormat, geometry(shardedSelection), geometry(true), operators);
+  return memoryPlanOf(model.descriptor, stateFormat, geometry(false), geometry(true), shardedSelection, operators);
 }
 
 ModelMemoryPlan plannedRuntimeMemory(const ModelDescriptor &descriptor, const QwenTargetGeometry &target,
@@ -5363,7 +5364,7 @@ ModelMemoryPlan plannedRuntimeMemory(const ModelDescriptor &descriptor, const Qw
   const auto geometry = [&](bool sharded) {
     return RuntimeGeometry::from(descriptor, descriptor.draft, target, kvFormat, stateFormat, parts, lanes, sharded);
   };
-  return memoryPlanOf(descriptor, stateFormat, geometry(shardedSelection), geometry(true), operators);
+  return memoryPlanOf(descriptor, stateFormat, geometry(false), geometry(true), shardedSelection, operators);
 }
 
 bool ModelMemoryPlan::holdShardedSelection(uint32_t askedTokens, uint32_t heldTokens, uint32_t &windowTokens) {
