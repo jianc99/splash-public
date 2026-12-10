@@ -1086,8 +1086,9 @@ class UpstreamTest(unittest.TestCase):
         fake = fake_hub(self, self.cache)
         required = (
             r"this model requires an MLX checkpoint \(affine 2, 3, 4, 5, 6 or 8 bits "
-            r"in groups of 32, 64 or 128, mxfp4, mxfp8 or nvfp4\), an NVFP4 or FP8 "
-            r"checkpoint of Model Optimizer or compressed-tensors, a fine-grained FP8 "
+            r"in groups of 32, 64 or 128, mxfp4, mxfp8 or nvfp4\), an NVFP4, FP8 or "
+            r"MXFP8 checkpoint of Model Optimizer or compressed-tensors, a fine-grained "
+            r"FP8 checkpoint, a GPTQ, AWQ, AutoRound or compressed-tensors integer "
             r"checkpoint, or a supported GGUF"
         )
         formats = (
@@ -1095,24 +1096,24 @@ class UpstreamTest(unittest.TestCase):
             "64 or 128, or as mxfp4, mxfp8 or nvfp4"
         )
         for name, quantization, refusal in (
-            # A transformers quantization_config alone is another method.
+            # A transformers quantization_config alone of a method the engine
+            # does not load.
             (
-                "gptq",
+                "bitsandbytes",
                 {
                     "quantization_config": {
-                        "quant_method": "gptq",
-                        "bits": 4,
-                        "group_size": 64,
+                        "quant_method": "bitsandbytes",
+                        "load_in_4bit": True,
                     }
                 },
                 required,
             ),
             (
-                "awq",
+                "hqq",
                 {
                     "quantization_config": {
-                        "quant_method": "awq",
-                        "bits": 4,
+                        "quant_method": "hqq",
+                        "nbits": 4,
                         "group_size": 64,
                     }
                 },
