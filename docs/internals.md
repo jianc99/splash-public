@@ -1633,7 +1633,10 @@ cycle takes 72.1-73.3 ms against 71.2-71.3 without, and a 9.3K-token prompt
 prefills at 857-893 tokens/s against 915-945 (747-761 against 770-786 with `--disable-ane`). The
 memory plan holds 304 MiB for the adapter, 71 MiB more of linear scratch and 96 MiB more for the
 split.
-`lora-projection` checks each path against the float product on the device.
+`lora-projection` checks each path against the float product on the device. `lora-peft` checks an adapter
+as PEFT saves it through the loader against PEFT's own formula in fp64 on the CPU, in every weight format and
+on every plan a decode step's 1 to 128 rows and a prefill chunk's take, `B = 0` against the model without an
+adapter, and a start's memory plan with an adapter.
 
 ## Sparse attention
 
