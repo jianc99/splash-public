@@ -457,8 +457,20 @@ void QwenStateStorage::clearDraftRings(uint32_t index) {
 }
 
 uint64_t QwenStateStorage::releaseOneIdle(bool keepLane) noexcept {
-  const uint64_t before = backend_.memoryStats().allocatedBytes;
   const BufferCounts kept = keptForStart(keepLane, false);
+  // A pooled draft ring may be one that a decode cycle's tail still binds
+  // (Runtime::decodeAsync), which holds its memory until the tail ends: wait
+  // for the tail, as a release of memory does (MetalBackend::releaseMemory),
+  // so that the ring's bytes return now. A tail that failed left the backend
+  // unhealthy, which says why.
+  if (idleCells() <= kept.cells && !idleCachedCells() && idleRings() > kept.rings) {
+    try {
+      backend_.settleTail();
+    } catch (...) {
+      return 0;
+    }
+  }
+  const uint64_t before = backend_.memoryStats().allocatedBytes;
   if (idleCells() > kept.cells)
     pool_->cells.pop_back();
   else if (idleCachedCells())
