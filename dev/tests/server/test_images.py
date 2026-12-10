@@ -725,6 +725,47 @@ class ImageRequestTest(HarnessTestCase):
             [[False], [True, False], [True, False, False]],
         )
 
+    def test_a_refusal_after_the_output_began_is_retried_by_the_client(self):
+        # A suspended request whose prefix went after its output began cannot
+        # be sent again under the output its client has: it ends 503
+        # image_pixels_needed, and its images are forgotten, so the client's
+        # retry carries every pixel.
+        needed = api.engine_runtime.RequestFailed(
+            2, b"image_pixels_needed", b"no pixels", retryable=True
+        )
+        runtime = FakeRuntime()
+        harness, first, second = self.screenshot_turns(runtime)
+        self.enterContext(
+            mock.patch.object(native_wire, "MAX_FRAME_PAYLOAD_BYTES", 1 << 20)
+        )
+        harness.request("POST", "/v1/chat/completions", chat_body(messages=first))
+        runtime.manual = True
+        job = harness.app.prepare(chat_body(messages=second), deadline=FOREVER)
+        harness.backend.submit(job)
+        call = runtime.calls[-1]
+        self.assertTrue(call.request.frame.image_spans[0].pixels_omitted)
+        call.emit(native_wire.StartEvent(call.request_id, 0, 0))
+        call.emit(native_wire.TokensEvent(call.request_id, 0, (4,)))
+        call.complete(error=needed)
+        kinds = []
+        while not kinds or kinds[-1] not in ("done", "error"):
+            kind, error = job.events.get(timeout=5)
+            kinds.append(kind)
+        self.assertEqual(kinds, ["start", "text", "error"])
+        self.assertEqual((error.status, error.code), (503, "image_pixels_needed"))
+        self.assertEqual(len(runtime.requests), 2)
+        self.assertEqual(self.image_status(harness), (0, 0))
+        self.assertEqual(harness.backend.active, {})
+        runtime.manual = False
+        status, _, payload = harness.request(
+            "POST", "/v1/chat/completions", chat_body(messages=second)
+        )
+        self.assertEqual(status, 200, payload)
+        self.assertEqual(
+            [span.pixels_omitted for span in runtime.requests[-1].frame.image_spans],
+            [False, False],
+        )
+
     def test_a_request_waiting_for_its_pixels_ends_with_what_ends_it(self):
         # A resend whose images fail ends the request with that error; one
         # its client cancels while it waits, and one the server closes over,
