@@ -518,7 +518,9 @@ void swiGlu(MetalBackend &backend, const Linear &linear, StepKind step) {
   }
   section(step == StepKind::Decode
               ? "SwiGLU: a gate, up and down with updates at a decode step's 80 and 128 rows, in two row groups"
-              : "SwiGLU: a gate, up and down with updates at a decode tile's rows and a chunk's");
+              : linear.int8Activations() == Int8Activations::Off
+                    ? "SwiGLU: a gate, up and down with updates at a decode tile's rows and a bf16 chunk's"
+                    : "SwiGLU: a gate, up and down with updates at a decode tile's rows and a chunk's");
 }
 void sharedKernels(MetalBackend &backend) {
   // shared_scalar_gate: one threadgroup per row, each row's dot with the scalar gate's weight row.
@@ -915,6 +917,7 @@ int main(int argc, char **argv) {
       updates(backend, linear);
       zeroUpdate(backend, linear);
       swiGlu(backend, linear, StepKind::Prefill);
+      swiGlu(backend, Linear(backend.capabilities(), Int8Activations::Off, StepKind::Prefill), StepKind::Prefill);
       swiGlu(backend, Linear(backend.capabilities(), Int8Activations::On, StepKind::Decode), StepKind::Decode);
       sharedKernels(backend);
       float32Head(backend);
