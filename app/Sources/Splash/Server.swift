@@ -211,6 +211,11 @@ final class Server {
     let record: ChildRecord
     private var stopRequested = false
     private var watch: Task<Void, Never>?
+    /// The latest change of GPU use sent (`share`), which the next one waits for.
+    private var sharing: Task<Void, Never>?
+    /// The GPU use the server runs with as far as it has said: the one it started with, then each
+    /// change it took (`share`).
+    private var sharedGpu: String?
 
     init(runtime: Runtime, log: URL, defaults: UserDefaults, killAfter: Duration = Server.killAfter) {
         self.runtime = runtime
@@ -273,8 +278,11 @@ final class Server {
     }
 
     private func launch(_ model: String, settings: ServeSettings) {
+        sharing?.cancel()
+        sharing = nil
         self.model = model
         self.settings = settings
+        sharedGpu = settings["--gpu-share"]
         asleep = false
         recovering = false
         context = nil
@@ -534,6 +542,54 @@ final class Server {
             }
             try? await Task.sleep(for: .seconds(2))
         }
+    }
+
+    /// Sets how much of the time the model running keeps the GPU busy (`--gpu-share`; nil for all of
+    /// it), at once, one change after another. Its settings take the value as it is sent, so that it
+    /// asks no restart. The server takes it with a 200, or a 202 where its engine takes it once the
+    /// command it runs ends; one busy (503) or out of reach is asked again while the value is still
+    /// the one wanted. Where the server refuses it, as one before 1.8.1 does, or never takes it, the
+    /// settings go back to the share it last took, and a restart then applies the value.
+    func share(_ percent: String?) {
+        guard phase == .ready else { return }
+        settings["--gpu-share"] = percent
+        let previous = sharing
+        sharing = Task { [weak self] in
+            await previous?.value
+            guard let self else { return }
+            var taken = false
+            for attempt in 0..<Server.shareAttempts {
+                if attempt > 0 { try? await Task.sleep(for: Server.shareRetry) }
+                // A newer change sends its own value.
+                guard !Task.isCancelled, phase == .ready, settings["--gpu-share"] == percent else { break }
+                let status = await post(gpuShare: percent)
+                if status == 200 || status == 202 {
+                    taken = true
+                    break
+                }
+                if status == 400 || status == 404 { break }
+            }
+            guard !Task.isCancelled else { return }
+            if taken {
+                sharedGpu = percent
+            } else if settings["--gpu-share"] == percent {
+                settings["--gpu-share"] = sharedGpu
+            }
+        }
+    }
+
+    /// How often `share` asks a busy server, and how long it waits between.
+    static let shareAttempts = 3
+    static let shareRetry: Duration = .seconds(1)
+
+    /// POSTs GPU use (nil for 100) to the server: the HTTP status it answers, nil for none.
+    private func post(gpuShare percent: String?) async -> Int? {
+        var request = settings.request("v1/gpu-share")
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try? JSONEncoder().encode(["percent": percent.flatMap(Int.init) ?? 100])
+        let answer = try? await URLSession.shared.data(for: request)
+        return (answer?.1 as? HTTPURLResponse)?.statusCode
     }
 
     /// Asks the server's status and takes what it reports.
