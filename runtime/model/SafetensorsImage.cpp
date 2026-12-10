@@ -832,7 +832,9 @@ private:
     gguf::TensorScale g;
     uint32_t format;
     const bool mxfp4 = packed && weight.dtype == "U8", mxfp8 = !packed && weight.dtype == "F8_E4M3";
-    if ((mxfp4 || mxfp8) && checkpoint_.require(module + ".weight_scale").dtype == "U8") {
+    // Fine-grained FP8 keeps its block scales in weight_scale_inv alone.
+    const SourceTensor *exponents = checkpoint_.find(module + ".weight_scale");
+    if ((mxfp4 || mxfp8) && exponents && exponents->dtype == "U8") {
       format = mxfp4 ? GGUF_FMT_MXFP4 : GGUF_FMT_MXFP8;
       require(codes, {weight.dtype}, {rows, mxfp4 ? columns / 2 : columns});
       source.scales = &require(module + ".weight_scale", {"U8"}, {rows, columns / 32});
