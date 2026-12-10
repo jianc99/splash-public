@@ -1211,6 +1211,36 @@ void testSyntheticFineGrainedFp8(MetalBackend &backend, const std::filesystem::p
             "streamableWeights is not what a fine-grained FP8 MoE target loads");
 }
 
+// FP8 rows under one g per tensor (Model Optimizer's) or per row
+// (compressed-tensors') that are not whole 256-value blocks, as a down
+// projection of 640 inputs (Qwen3.8-Flash-Next's experts'), plan as FP8_128
+// under that g; rows of whole 256-value blocks keep FP8's.
+void testFp8RowsOf128(const std::filesystem::path &root) {
+    using splash::test::FloatCheckpoint;
+    Qwen3_8Layout target = syntheticTarget();
+    target.intermediateSize = 640;
+    const auto fp8 = [](const std::string &) -> uint32_t { return GGUF_FMT_FP8; };
+    for (const FloatCheckpoint checkpoint : {FloatCheckpoint::ModelOptimizer, FloatCheckpoint::CompressedTensors}) {
+        const std::string name = checkpointName(checkpoint);
+        const std::filesystem::path directory = root / name;
+        splash::test::writeSyntheticShard(directory / "model.safetensors",
+                                          splash::test::floatTargetTensors(target, fp8, checkpoint));
+        const splash::model::SafetensorsCheckpoint safetensors(directory);
+        const std::vector<splash::model::gguf::Image> images = splash::model::safetensors::planImages(
+            safetensors, target, splash::model::safetensors::normStorage(safetensors, target));
+        const std::string mlp = "model.language_model.layers.1.mlp.";
+        const splash::model::gguf::TensorRows down = plannedRows(images, mlp + "down_proj"),
+                                              up = plannedRows(images, mlp + "up_proj");
+        const uint64_t perValue = checkpoint == FloatCheckpoint::CompressedTensors ? 1 : 0;
+        require(down.type == kQuantFormats[GGUF_FMT_FP8128].ggml_type &&
+                    down.rowBytes == 640 / 128 * kQuantFormats[GGUF_FMT_FP8128].block_bytes &&
+                    down.scale.rowsPerValue == (perValue ? perValue : down.rows) && !down.scale.blocks &&
+                    up.type == kQuantFormats[GGUF_FMT_FP8].ggml_type &&
+                    up.scale.rowsPerValue == (perValue ? perValue : up.rows),
+                "a " + name + " FP8 projection of 640 inputs did not plan as FP8_128 under its g");
+    }
+}
+
 // An MLX MoE target loads as block images: the experts in mixed formats, the
 // routed gate projection nvfp4 with each expert's global_scale, which divided
 // by 6 * 448 is its expert scale, the routed up projection BF16 values MXFP8
@@ -2042,6 +2072,7 @@ int main(int argc, const char *argv[]) {
             testSyntheticFloatMoeModel(production, temporary.path() / (at + "-moe-model"), checkpoint);
         }
         testSyntheticFineGrainedFp8(production, temporary.path() / "fine-grained-fp8");
+        testFp8RowsOf128(temporary.path() / "fp8-rows-of-128");
         std::cout << "PASS model-loading\n";
     } catch (const std::exception &error) {
         std::cerr << "FAIL: unexpected exception: " << error.what() << '\n';
