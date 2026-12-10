@@ -431,12 +431,9 @@ void testQuantization(const std::filesystem::path &fixtures) {
     std::string_view from, to, error;
   };
   for (const Refused &refused : std::initializer_list<Refused>{
-           // MLX's own object, not the quantization_config a transformers
-           // checkpoint (GPTQ, AWQ, ...) states.
-           {dense, R"("quantization": {)", R"("unused": {)",
-            "this model requires an MLX checkpoint (affine 2, 3, 4, 5, 6 or 8 bits in groups of 32, 64 or 128, mxfp4, "
-            "mxfp8 or nvfp4), an NVFP4 or FP8 checkpoint of Model Optimizer or compressed-tensors, or a supported "
-            "GGUF"},
+           // MLX's own object, not the copy of it mlx-lm writes as a
+           // quantization_config, which names no method.
+           {dense, R"("quantization": {)", R"("unused": {)", "quantization_config quant_method must be a string"},
            {dense, R"("bits": 4)", R"("bits": 7)",
             "quantization is affine 7-bit in groups of 64; MLX weights load as affine 2, 3, 4, 5, 6 or 8 bits in "
             "groups of 32, 64 or 128, or as mxfp4, mxfp8 or nvfp4"},
@@ -450,6 +447,28 @@ void testQuantization(const std::filesystem::path &fixtures) {
        })
     refuses(refused.model.with(&SourceModel::config, refused.from, refused.to), refused.error,
             "an MLX quantization was accepted with " + std::string(refused.to));
+  // A checkpoint that states no quantization, or states null, holds its
+  // weights unquantized, as the releases of every family do, whatever its
+  // dtype keys say: the images load them as 16-bit weights and refuse a
+  // tensor of another type by name. A transformers quantization_config of a
+  // method the images do not load is refused by its name.
+  const auto unquantizedCheckpoint = [&](const SourceModel &model) {
+    return withQuantizationConfig(model, "null").with(&SourceModel::config, R"("quantization_config")",
+                                                      R"("unused_config")");
+  };
+  for (const SourceModel &model : {dense, moe}) {
+    static_cast<void>(inspect(unquantizedCheckpoint(model)));
+    static_cast<void>(inspect(withQuantizationConfig(model, "null")));
+  }
+  static_cast<void>(inspect(unquantizedCheckpoint(dense).with(&SourceModel::config, R"("dtype": "bfloat16")",
+                                                              R"("dtype": "float32")")));
+  for (const std::string_view method : {"bitsandbytes", "hqq"})
+    refuses(withQuantizationConfig(dense, R"({"quant_method": ")" + std::string(method) + R"(", "bits": 4})"),
+            "quantization_config quant_method " + std::string(method) +
+                " is no method Splash loads: it loads checkpoints of quant_method modelopt",
+            "a quantization_config of " + std::string(method) + " was accepted");
+  refuses(withQuantizationConfig(dense, R"(["gptq"])"), "quantization_config must be an object",
+          "a quantization_config of no object was accepted");
   // A projection of each kind and the head left unquantized, which the images
   // load as their 16-bit values.
   struct Unquantized final {
@@ -1054,10 +1073,11 @@ void testFlint(const std::filesystem::path &fixtures) {
     refuses(masked(token), "is not one of the target's reserved tokens 150019 to 150143",
             "a Flint draft's mask token outside the reserved tokens was accepted");
   // mlx-community's MLX Flint (its quantization trimmed to a few layers'
-  // entries) makes the same layout from safetensors; the release's
-  // config.json, which states no quantization, is no MLX checkpoint.
+  // entries) makes the same layout from safetensors, and so does the
+  // release's config.json, which states no quantization: its BF16
+  // checkpoint's.
   SourceModel mlx = flint.with(&SourceModel::record, R"("gguf")", R"("mlx-affine")");
-  refuses(mlx, "this model requires an MLX checkpoint", "an MLX Flint without its quantization was accepted");
+  require(inspect(mlx).target == descriptor.target, "the release's Flint made another descriptor than its GGUF");
   mlx.config = text(fixtures / "flint" / "mlx-config.json");
   const model::ModelDescriptor mlxDescriptor = inspect(mlx);
   require(mlxDescriptor.targetSource == model::TargetSource::Safetensors && mlxDescriptor.family() == "Flint" &&
