@@ -280,7 +280,10 @@ Qwen3.8-Flash-Next's hyper-connection up projections of 320 inputs do under
 block-scaled checkpoint's rows take, each 128 values of a row under the scale
 of their 128 × 128 block (`gguf::TensorScale::blocks`; [Fine-grained FP8
 targets](models.md#fine-grained-fp8-targets)), and FP8 rows of one `g` that
-are not whole 256-value blocks. Every MoE layer's image holds its routed
+are not whole 256-value blocks. A checkpoint's
+16-bit n-gram table is its rows as stored, at any width, as a GGUF's is, which
+a streamed table reads as `readRepackRows` reads rows as stored
+(`quant_stored_row_bytes`). Every MoE layer's image holds its routed
 experts' scales after them, F32 [3][experts] (`ImageBuilder::expertScales`):
 a GGUF experts tensor's `.scale` as stored, whatever its type, and 1 for
 experts without one, which the expert passes multiply their sums by
