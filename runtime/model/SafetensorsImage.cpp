@@ -944,6 +944,18 @@ private:
       source.zeros = &require(module + ".qzeros", {"I32"}, {groups, packedRows});
       if (!awq && checkpoint_.find(module + ".g_idx")) source.groups = &require(module + ".g_idx", {"I32"}, {columns});
     }
+    // A row's columns that a group size does not divide end in a group of
+    // the remainder (compressed-tensors stores ceil(columns / group_size)
+    // groups), and their shapes then tell a smaller group: 2 groups of 128
+    // over 192 columns read as groups of 96, which would put columns 96-127
+    // in the second. Only a power-of-two group size whose groups are not
+    // whole has such shapes, and their group is not a power of two; it loads
+    // by a g_idx, which gives each column's group.
+    if (groups > 1 && !std::has_single_bit(group) && !source.groups)
+      throw WeightStoreError(module + " holds " + std::to_string(groups) + " groups of " + std::to_string(columns) +
+                             " columns: groups of " + std::to_string(group) + ", or of a larger group size whose "
+                             "last group holds the remainder, which its shapes do not tell apart; integer weights "
+                             "load in groups of a power of two dividing their rows, or as a g_idx groups them");
     source.group = group;
     requireWholeBlocks(module, format, columns);
     return {module, kQuantFormats[format].ggml_type, 0, rows, ggufRowBytes(kQuantFormats[format], columns), {},
