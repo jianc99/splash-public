@@ -844,7 +844,8 @@ struct Runtime::Impl {
     const ops::DecodeRowKernels rowKernels = std::visit([](const auto &layout) {
       return ops::DecodeRowKernels{.messageGates = layout.messageGates(),
                                    .blockResidualMixes = layout.blockResidualMixes(),
-                                   .relativeAttention = !layout.relativeAttention().empty()};
+                                   .relativeAttention = !layout.relativeAttention().empty(),
+                                   .hyperNorms = layout.hyperConnected()};
     }, geometry.layout);
     for (uint32_t lanes = 1; lanes <= kLaneCount; ++lanes)
       stepClasses[lanes - 1] = operators.decodeRowClasses(mostStepRows, moe, rowKernels, lanes);
@@ -857,7 +858,8 @@ struct Runtime::Impl {
           return std::vector<ops::RelativeAttentionVariant>(variants.begin(), variants.end());
         },
         geometry.layout);
-    prefillClasses = operators.prefillRowClasses(moe, relativeAttention, geometry.target.kvLayout);
+    prefillClasses = operators.prefillRowClasses(moe, relativeAttention, geometry.target.kvLayout,
+                                                 geometry.target.hyperConnected());
     if (value.verifyRows == VerifyRows::Auto) {
       verifyBudget.emplace();
       if (model.expertStore()) {
