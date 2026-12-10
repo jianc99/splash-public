@@ -1085,7 +1085,7 @@ is allocated: Qwen4-35B-A3B serves as before.
 
 Vision comes from the target repository: MLX's `vision_tower.*` tensors (or
 transformers' `model.visual.*`, as Model Optimizer keeps them, whose patch
-embedding is already in the image's order), linking
+embedding is already in the image's order, or MLX-LM's `visual.*`), linking
 only `config.json` and the shards holding them, or the GGUF repository's root
 projector, a GGUF whose name holds `mmproj` (as `mmproj-BF16.gguf` or
 `MODEL-mmproj-BF16.gguf`), chosen by its header: a `clip` projector whose

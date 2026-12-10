@@ -1695,6 +1695,15 @@ class UpstreamTest(unittest.TestCase):
         self.assertNotIn(
             "someone/mlx-lm/model-00002-of-00002.safetensors", fake.downloads
         )
+        # Unquantized, a tower under visual.* is the engine's to prepare
+        # (VisionLoader.cpp), and its shard is linked as the tower's.
+        fake.publish("someone/mlx-lm-bf16", "a" * 40, indexed("visual.", ".bias"))
+        chosen = selection(self.root, "someone/mlx-lm-bf16", language_only=False)
+        self.prepare(chosen)
+        self.assertEqual(
+            sorted(p.name for p in (chosen.link / "vision").iterdir()),
+            ["model-00002-of-00002.safetensors"],
+        )
 
     def test_a_shard_name_read_as_a_glob_is_never_downloaded(self):
         def target(root):
