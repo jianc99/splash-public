@@ -818,7 +818,10 @@ ended the turn before. Where the engine no longer
 holds that prefix (evicted, another conversation's image, a restore cut
 short), it refuses the request before it takes any memory, and Splash sends
 it once more with every image's pixels, from its image cache; past 256 MiB
-that request returns the 400 above. A suspended request that finds its prefix
+that request returns the 400 above, a stream too: a stream that would pass
+256 MiB with every image's pixels sends nothing, not even a ping, until the
+engine starts its request, so that this refusal can still answer with its
+status. A suspended request that finds its prefix
 gone after its output began returns 503 `image_pixels_needed`, which a retry
 answers. `/status.image_cache` reports `sent_images`, the images whose pixels
 requests leave out (the 4,096 most recently used), and `pixel_resends`, the

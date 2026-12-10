@@ -815,6 +815,75 @@ class ImageRequestTest(HarnessTestCase):
         self.assertEqual(len(runtime.requests), 5)
         self.assertEqual(self.image_status(harness), (0, 2))
 
+    def test_a_stream_past_the_frame_opens_only_once_its_request_starts(self):
+        # A Messages stream whose retry with every screenshot would exceed the
+        # frame sends no ping before the engine starts it: refused for its
+        # pixels after several keepalive waits, it answers with the 400 a
+        # request of them all meets, which Claude Code takes images out on,
+        # not with an error event in a stream already opened with a 200.
+        needed = api.engine_runtime.RequestFailed(
+            2, b"image_pixels_needed", b"no pixels", retryable=True
+        )
+        runtime = FakeRuntime()
+        harness, first, second = self.screenshot_turns(runtime)
+        self.enterContext(mock.patch.object(api, "SSE_KEEPALIVE_SECONDS", 0.05))
+
+        def blocks(messages):
+            converted = []
+            for message in messages:
+                if isinstance(message["content"], str):
+                    converted.append(message)
+                    continue
+                content = []
+                for part in message["content"]:
+                    if part["type"] != "image_url":
+                        content.append(part)
+                        continue
+                    url = part["image_url"]["url"]
+                    media_type, _, data = url.partition(";base64,")
+                    source = {
+                        "type": "base64",
+                        "media_type": media_type.removeprefix("data:"),
+                        "data": data,
+                    }
+                    content.append({"type": "image", "source": source})
+                converted.append({"role": message["role"], "content": content})
+            return converted
+
+        status, _, payload = harness.request(
+            "POST", "/v1/messages", anthropic_body(messages=blocks(first))
+        )
+        self.assertEqual(status, 200, payload)
+        runtime.manual = True
+        answered = {}
+
+        def stream():
+            connection, response = harness.open_stream(
+                "/v1/messages", anthropic_body(messages=blocks(second), stream=True)
+            )
+            answered["status"], answered["body"] = response.status, response.read()
+            connection.close()
+
+        streaming = threading.Thread(target=stream)
+        streaming.start()
+        for _ in range(500):
+            if len(runtime.calls) == 2:
+                break
+            threading.Event().wait(0.01)
+        self.assertTrue(runtime.calls[-1].request.frame.image_spans[0].pixels_omitted)
+        threading.Event().wait(0.3)
+        runtime.calls[-1].complete(error=needed)
+        streaming.join(5)
+        self.assertEqual(answered["status"], 400, answered["body"])
+        message = json.loads(answered["body"])["error"]["message"]
+        self.assertTrue(
+            message.startswith(
+                "messages.0.content.1.image: images exceed the request size limit"
+            ),
+            message,
+        )
+        self.assertEqual(len(runtime.requests), 2)
+
     def test_a_resend_past_the_frame_is_refused_as_a_request_past_it_is(self):
         # Neither screenshot fits beside the other in the frame: the turn sent
         # again with both is refused as 1.8.0 refused the turn, in Messages
