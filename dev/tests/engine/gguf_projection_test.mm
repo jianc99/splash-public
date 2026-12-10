@@ -10,8 +10,8 @@
 // - fused: three segments of different formats in one projection equal the projections of each segment alone, on the
 //   register tile at K 4096, so that formats of 256-input units split sixteen ways too, and one lane of them on the
 //   16-row tile the 8-row tile's;
-// - both on the staged tile's spread walk too (LinearConfig::spread), over partitions from 72 steps down to 9, an odd
-//   count, whose tiles' walks wrap past the partition's end;
+// - both on the staged tile's spread walk too (LinearConfig::spread) where the family walks it, over partitions from
+//   72 steps down to 9, an odd count, whose tiles' walks wrap past the partition's end;
 // - side by side: two tensors of one format as one projection (Projection::sideBySide) on the production plans of a
 //   decode step's rows on Apple9's, Apple10's and Apple11's rows, each its tensors' own configuration and each
 //   tensor's columns bit for bit its own projection's;
@@ -133,6 +133,13 @@ void section(const std::string &what) {
 // outputs lie outside their fp64 bounds (q4k, K 2048, one lane: -11.8125 where the bound is [12.0625, 12.5]), so it
 // must gain a law there only with these cases passing.
 bool matrixRuns(const Linear &linear) { return linear.calibration().projection.matrixSplits.has_value(); }
+// Whether this device's family walks the staged tile's K spread (ProjectionCalibration::spreadFromCores: Apple10's
+// and Apple11's rows). A family whose plans never walk it runs none of the walk's decode, fused and one-pass cases:
+// on an Apple9 GPU (10-core M4) under shader validation, zp4g32's 64-row residual tile summed one bf16 step off on
+// the spread walk alone (K 320, 640 and 2304, seven lanes: -11.5 where the bound is [-11.4375, -11.4375]), its
+// lockstep walk and every run without validation exact, so it must gain a spread law there only with these cases
+// passing.
+bool spreadRuns(const Linear &linear) { return linear.calibration().projection.spreadFromCores != kNever; }
 
 const char *tileName(LinearTile tile) {
   return tile == LinearTile::GgufRegister ? "register" : tile == LinearTile::GgufMatrix ? "matrix" : "staged";
@@ -544,6 +551,11 @@ LinearWorkload decode(LinearMatrix matrix, uint32_t lanes, LinearEpilogue epilog
 // each lane's rows equal to a one-lane projection of them, on the staged tile's 16-row tile too.
 void decodeTile(MetalBackend &backend, const Linear &linear, LinearTile tile, bool spread, uint32_t K,
                 const std::vector<Fmt> &formats) {
+  if (spread && !spreadRuns(linear)) {
+    section(walkName(tile, spread) + " decode at K " + std::to_string(K) +
+            ": skipped, the family never walks the staged tile spread");
+    return;
+  }
   constexpr uint32_t N = 512, columns = N + kPadding;
   // The staged and matrix tiles round their weights to half; the staged tile holds the decode tiles' 64 rows, the
   // matrix tile a decode step's 128 in two row groups.
@@ -759,6 +771,10 @@ void columnTile(MetalBackend &backend, const Linear &linear, const std::vector<u
 // to the 8-row tile. The register tile's K holds a 256-input unit per partition at the most splits, so that every
 // triple takes every split.
 void fusedDecode(MetalBackend &backend, const Linear &linear, LinearTile tile, bool spread) {
+  if (spread && !spreadRuns(linear)) {
+    section(walkName(tile, spread) + " fused: skipped, the family never walks the staged tile spread");
+    return;
+  }
   const uint32_t K = tile == LinearTile::GgufRegister ? 256 * LinearConfig::kMaximumSplits : decodeInputs(spread);
   const std::vector<Fmt> formats = tileFormats(tile);
   uint32_t mostSplits = 1;
@@ -909,6 +925,11 @@ void gateUpPairs(MetalBackend &backend, const Linear &linear, LinearTile tile) {
 // Q4_K and MLX 4-bit at the 27B's [17408, 5120]: at every lane count, K split the tile takes and walk, and for one
 // lane on the 16-row tile too, bitwise the output of the gate and up passes, whatever the partials held before.
 void oneGateUpPass(MetalBackend &backend, const Linear &linear, bool spread) {
+  if (spread && !spreadRuns(linear)) {
+    section(walkName(LinearTile::GgufStaged, spread) +
+            " one-pass gate/up: skipped, the family never walks the staged tile spread");
+    return;
+  }
   uint32_t mostSplits = 1;
   const auto pairs = [&](Fmt f, uint32_t N, uint32_t K, uint32_t columns, std::span<const uint32_t> lanes) {
     const Tensor g = tensor(backend, f, N, K), u = tensor(backend, f, N, K);
