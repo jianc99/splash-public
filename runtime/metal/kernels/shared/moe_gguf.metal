@@ -355,8 +355,15 @@ template [[host_name("moe_expert_gguf_m8k2_gate_up_mixed_s0_softcap4_25")]] kern
 // tile once it is ready; if it never is, the threadgroup marks it given up and returns, and the last arrival, which
 // finds that mark where it marks the word ready, runs the tile itself. Of the two exchanges the second sees the
 // first's mark, so every down tile runs once, after its tile's gate/up tiles, and no threadgroup waits on another but
-// for its bounded loads. Each read of another threadgroup's intermediate follows a device-scope fence after the atomic
-// that saw its arrival, as split_reduce.h's.
+// for its bounded loads. Each read of another threadgroup's intermediate follows a device-scope fence after the
+// atomic that saw its arrival, as split_reduce.h's, but through a plain device pointer, not split_reduce.h's
+// coherent(device) one, which MSL names for memory threadgroups share: the down tile's staged matmul2d reads the
+// intermediate as an MPP tensor, whose source types exclude coherent(device) (the SDK's MPPTensorOpsMatMul2dImpl.h),
+// so the order rests on the fences alone. A probe of this handoff (producers that fence and arrive as here and mark
+// the tile ready; consumers that first read their tile and the next, then poll, fence and read again, as loads or as
+// a 64-thread matmul2d) read no stale value with the fences: some 4e10 loads on Apple11 (M6) and 1.85e10 on Apple9
+// (M4), and none through matmul2d on either; on Apple11 without the consumer's fence 9.9e7 threads read an earlier
+// dispatch's values, through plain and coherent pointers alike.
 constant constexpr uint kMoeChainedReady = 1, kMoeChainedGivenUp = 2;
 static_assert(MOE_CHAINED_MAX_DOWN_COLUMNS <= GGUF_STAGED_THREADS, "a thread marks each down column tile");
 template <ushort Rows, ushort Tables, uint Shared, class Activation, ushort Partitions>
