@@ -589,7 +589,7 @@ class ImageCacheTest(unittest.TestCase):
         # engine before adds nothing.
         sent.add(1, 0, [green])
         sent.add(0, 0, [red])
-        self.assertEqual(len(sent), 1)
+        self.assertEqual((sent.count(0), sent.count(1)), (0, 1))
         self.assertTrue(sent.holds(1, 0, green))
         self.assertFalse(sent.holds(1, 0, blue))
 
@@ -1253,7 +1253,10 @@ class ImageRequestTest(HarnessTestCase):
         self.assertTrue(omitted())
         self.assertFalse(omitted(cache_salt="another"))
         self.assertTrue(omitted(cache_salt="another"))
+        self.assertEqual(self.image_status(harness), (2, 0))
         runtime.restart_count += 1
+        # /status counts the images the engine running now was sent: none.
+        self.assertEqual(self.image_status(harness), (0, 0))
         self.assertFalse(omitted())
         self.assertTrue(omitted())
         forget_sent_images(harness)

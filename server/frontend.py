@@ -386,7 +386,9 @@ class Frontend:
             # The images the engine was sent, whose pixels requests leave
             # out, and the requests sent again with them as it no longer held
             # them.
-            "sent_images": len(self.backend.sent_images),
+            "sent_images": self.backend.sent_images.count(
+                self.backend.runtime.restart_count
+            ),
             "pixel_resends": self.backend.pixel_resends,
         }
         status["tokenizer_cache"] = self.prompt_tokenizer.stats()
