@@ -2414,8 +2414,9 @@ struct MetalBackend::Impl {
     std::shared_ptr<CommandTail> tail;
 
     // Waits for the tail in flight, if any, as long as the watchdog lets a
-    // command go without progress; a tail that failed or never ended leaves
-    // the backend unhealthy.
+    // command go without progress, and, as a command's wait does
+    // (CommandTicket::State::awaitCompletion), until the process shuts down;
+    // a tail that failed or never ended leaves the backend unhealthy.
     void settleTail() {
         const std::shared_ptr<CommandTail> pending = std::move(tail);
         if (!pending) return;
@@ -2425,13 +2426,24 @@ struct MetalBackend::Impl {
         {
             CommandTail::End &end = *pending->end;
             std::unique_lock lock(end.mutex);
-            while (!end.ended) {
+            while (!end.condition.wait_until(lock, std::min(deadline, AwakeClock::now() + kTicketWaitSlice),
+                                             [&] { return end.ended; })) {
                 if (AwakeClock::now() >= deadline) {
                     lock.unlock();
                     markUnhealthy("Metal command tail did not end within the command timeout");
                     asyncState->throwUnhealthy();
                 }
-                end.condition.wait_until(lock, std::min(deadline, AwakeClock::now() + kTicketWaitSlice));
+                // Between slices, outside the lock, which the tail's end
+                // takes; a tail that ended meanwhile leaves the backend
+                // healthy.
+                lock.unlock();
+                const bool interrupted = asyncState->waitInterrupted();
+                lock.lock();
+                if (interrupted && !end.ended) {
+                    lock.unlock();
+                    markUnhealthy("shutdown requested while waiting for a Metal command tail");
+                    asyncState->throwUnhealthy();
+                }
             }
         }
         if (pending->buffer.status != MTLCommandBufferStatusCompleted) {
