@@ -151,16 +151,17 @@ Flint's sinks (`self_attn.softmax_offset`) widen to the F32 its GGUF holds, its
 leading layers' FFN is dense and its shared expert, two routed experts wide and
 ungated, runs as two slices.
 
-Splash suggests Qwen4-35B-A3B as a GGUF only: the app and shell completion
-offer `unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M` and no MLX conversion
-(`install/suggested-models.tsv`). In our tests on a 36 GB M5 Max, 108 runs
-of each quantization over twelve long-reasoning prompts at a 16K-token cap,
+For long reasoning on Qwen4-35B-A3B we recommend its GGUF, and the app
+suggests `unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M` on every Mac
+(`install/suggested-models.tsv` lists it before the MLX conversion, for the
+same memory). In our tests on a 36 GB M5 Max, 108 runs of each quantization
+over twelve long-reasoning prompts at a 16K-token cap,
 `mlx-community/Qwen4-35B-A3B-4bit`, which quantizes every linear layer to
 4-bit affine in groups of 64, attention and GDN included, ran out of tokens
 with its thinking open 72 times against the GGUF's 49 and fell into
 verbatim thinking loops 7 times against none (#1050); on the GGUF Splash
-loops no more than llama.cpp. An MLX conversion already installed still
-serves.
+loops no more than llama.cpp. The MLX conversion is supported and serves as
+any other.
 
 ## Model Optimizer targets
 
