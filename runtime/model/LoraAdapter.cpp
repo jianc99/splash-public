@@ -198,9 +198,16 @@ AdapterBytes adapterBytes(const Modules &modules, uint32_t rank) {
 
 } // namespace
 
-uint64_t loraAdapterBytes(const std::filesystem::path &directory, const LoraAdapterLayout &layout) {
+uint64_t loraAdapterBytes(const std::filesystem::path &directory, const LoraAdapterLayout &layout,
+                          bool sharedExpert) {
   const SafetensorsCheckpoint checkpoint(directory);
-  return adapterBytes(indexModules(checkpoint, layout), paddedRank(layout.rank)).total();
+  const Modules modules = indexModules(checkpoint, layout);
+  if (!sharedExpert)
+    for (const auto &[key, tensors] : modules)
+      if (sharedModule(key.second))
+        throw WeightStoreError("LoRA adapter module updates a shared expert no external FFN runs: layer " +
+                               std::to_string(key.first) + " " + std::string(moduleName(Module(key.second))));
+  return adapterBytes(modules, paddedRank(layout.rank)).total();
 }
 
 void attachLoraAdapter(metal::MetalBackend &backend, std::span<const LoraLayerTargets> layers,
@@ -287,9 +294,9 @@ void attachLoraAdapter(metal::MetalBackend &backend, std::span<const LoraLayerTa
     updates[projection].push_back({segment, seedLayer * kModuleCount + moduleId, tensors, tiled});
   }
   uint64_t offset = 0;
-  const auto take = [&](uint64_t bytes) {
-    const metal::MetalBuffer view = backend.view(buffer, offset, bytes);
-    offset += aligned(bytes);
+  const auto take = [&](uint64_t size) {
+    const metal::MetalBuffer view = backend.view(buffer, offset, size);
+    offset += aligned(size);
     return view;
   };
   for (auto &[projection, modulesOf] : updates) {
