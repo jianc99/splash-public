@@ -1003,6 +1003,10 @@ void readRepackRows(const gguf::Repack &repack, uint64_t first, uint64_t count, 
   }
 }
 
+bool readsWholeSources(const gguf::Repack &repack) {
+  return std::ranges::any_of(repack.sources, [](const gguf::TensorRows &rows) { return readsCodeColumns(rows); });
+}
+
 std::optional<FileRows> storedRepackRows(const gguf::Repack &repack, uint64_t first, uint64_t count) {
   const uint64_t rowBytes = ggufRowBytes(kQuantFormats[repack.format], repack.columns);
   uint64_t start = 0;

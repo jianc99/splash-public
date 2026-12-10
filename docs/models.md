@@ -364,7 +364,8 @@ only when it divides the row: a remainder is a group of its own
 not a power of two loads only by a `g_idx`. A module left unquantized loads as
 an MLX target's does ([16-bit weights](#16-bit-weights)). The codes stored
 along a weight's columns (GPTQ, AWQ) are read as whole rows of their tensor,
-every row of a repack chunk at once. Many of these checkpoints keep their
+every row of a repack chunk at once, and a streamed expert's a whole expert
+a read. Many of these checkpoints keep their
 unquantized tensors in F16 (AutoAWQ casts a model to F16; cyankiwi's
 Qwen3.6-35B-A3B-AWQ-4bit): a transformers checkpoint's F16 or F32 norms load
 as their F32 `1 + w` (its gated norm as the F32 value), its GDN convolution
