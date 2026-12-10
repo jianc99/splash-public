@@ -457,6 +457,13 @@ extension LaunchOption {
             section: .main,
             kind: .choice(standard: "4", choices: [1, 2, 3, 5, 6, 7, 8].map { (String($0), String($0)) }, custom: nil)),
         LaunchOption(
+            flag: "--gpu-share", title: "GPU use",
+            help: "How much of the time the model may keep the GPU busy: Balanced three quarters of it, Quiet half. Less makes the GPU draw less power and the fans quieter, and answers come about that much slower: on a 48 GB M5 Pro MacBook Pro with Qwen4-35B-A3B, Balanced answered at three quarters of the speed with the GPU at 18 W instead of 24 W, and Quiet at half with 12 W and the fans at their lowest instead of 6,000 rpm. A change applies at once.",
+            section: .main,
+            kind: .choice(standard: "Full", choices: [("75", "Balanced"), ("50", "Quiet")],
+                          custom: Value(prompt: "60", message: "A percentage of the time, \(GpuShare.least) to 100.",
+                                        parse: GpuShare.parse, title: { "\($0)%" }))),
+        LaunchOption(
             flag: "--idle-release", title: "Free memory when idle",
             help: "An idle model frees its memory and loads again with the next message.",
             section: .main,
@@ -802,6 +809,20 @@ enum Sampling {
         guard let value = family.sampling?[setting.name] else { return "Model’s Default" }
         if setting.name == "top_k" { return value <= 0 ? "Off" : String(Int(value)) }
         return value == value.rounded() ? String(Int(value)) : String(value)
+    }
+}
+
+/// How much of the time the model may keep the GPU busy, in percent (`--gpu-share`), which the
+/// model running takes at once (`Server.share`): `least` is serve's LEAST_GPU_SHARE_PERCENT, which a
+/// test holds it to (ServeSettingsTests).
+enum GpuShare {
+    static let least = 10
+
+    /// The percent typed, as `--gpu-share` takes it: a whole one from `least` to 100, a % sign
+    /// after it or not.
+    @Sendable static func parse(_ text: String) -> String? {
+        Int(text.trimmingCharacters(in: .whitespaces).replacing(/\s*%$/, with: ""))
+            .flatMap { (least...100).contains($0) ? String($0) : nil }
     }
 }
 

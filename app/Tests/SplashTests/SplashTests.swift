@@ -284,6 +284,15 @@ struct ServeSettingsTests {
         #expect(Int(floor.1) == HistorySpacing.floor)
     }
 
+    /// The app takes the GPU shares `splash serve` takes: its least is the server's
+    /// LEAST_GPU_SHARE_PERCENT.
+    @Test func theAppTakesTheGpuSharesSplashServeTakes() throws {
+        let protocolSource = URL(filePath: #filePath).deletingLastPathComponent().appending(path: "../../../server/protocol.py")
+        let source = try String(contentsOf: protocolSource, encoding: .utf8)
+        let least = try #require(source.firstMatch(of: /(?m)^LEAST_GPU_SHARE_PERCENT = (\d+)$/))
+        #expect(Int(least.1) == GpuShare.least)
+    }
+
     /// Restore Defaults acts on the options the card shows the model picked; the values kept for
     /// those it leaves out stay, and the API key; alone they don't offer it.
     @Test func defaultsAreRestoredForTheOptionsShown() {
@@ -532,6 +541,8 @@ struct ServeSettingsTests {
         #expect(try custom("--expert-memory").parse("2.5 g") == "2.5G")
         #expect(try custom("--expert-memory").parse("lots") == nil)
         #expect(try custom("--idle-release").parse("45M") == "45m")
+        #expect(try custom("--gpu-share").parse(" 60 % ") == "60" && custom("--gpu-share").parse("10") == "10")
+        #expect(try ["9", "101", "60.5", "half", ""].allSatisfy { try custom("--gpu-share").parse($0) == nil })
         #expect(try custom("--port").parse("0") == nil)
         #expect(try custom("--served-model-name").parse("gpt-4o,  o3 ") == "gpt-4o, o3")
         // The sampling defaults the server takes (parse_sampling_default): a setting it names, top_k

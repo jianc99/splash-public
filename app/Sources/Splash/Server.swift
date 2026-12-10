@@ -199,6 +199,8 @@ final class Server {
     let record: ChildRecord
     private var stopRequested = false
     private var watch: Task<Void, Never>?
+    /// The latest change of GPU use sent (`share`), which the next one waits for.
+    private var sharing: Task<Void, Never>?
 
     init(runtime: Runtime, log: URL, defaults: UserDefaults, killAfter: Duration = Server.killAfter) {
         self.runtime = runtime
@@ -261,6 +263,8 @@ final class Server {
     }
 
     private func launch(_ model: String, settings: ServeSettings) {
+        sharing?.cancel()
+        sharing = nil
         self.model = model
         self.settings = settings
         asleep = false
@@ -469,6 +473,30 @@ final class Server {
                 await askStatus()
             }
             try? await Task.sleep(for: .seconds(2))
+        }
+    }
+
+    /// Sets how much of the time the model running keeps the GPU busy (`--gpu-share`; nil for all of
+    /// it), at once, one change after another. Its settings take the value as it is sent, so that it
+    /// asks no restart, and go back where the server refuses it, as one before 1.8.1 does: a restart
+    /// then applies it.
+    func share(_ percent: String?) {
+        guard phase == .ready else { return }
+        let before = settings["--gpu-share"]
+        settings["--gpu-share"] = percent
+        let previous = sharing
+        sharing = Task { [weak self] in
+            await previous?.value
+            guard let self, !Task.isCancelled, phase == .ready else { return }
+            var request = settings.request("v1/gpu-share")
+            request.httpMethod = "POST"
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            request.httpBody = try? JSONEncoder().encode(["percent": percent.flatMap(Int.init) ?? 100])
+            let answer = try? await URLSession.shared.data(for: request)
+            guard !Task.isCancelled else { return }
+            if (answer?.1 as? HTTPURLResponse)?.statusCode != 200, settings["--gpu-share"] == percent {
+                settings["--gpu-share"] = before
+            }
         }
     }
 

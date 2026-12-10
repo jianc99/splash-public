@@ -98,6 +98,20 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
+    def do_POST(self):
+        # GPU use, its percent written for the test to read; refused as a server before 1.8.1
+        # refuses it where the test writes "refuse-gpu-share".
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        refused = self.path != "/v1/gpu-share" or (root / "refuse-gpu-share").exists()
+        if not refused:
+            (root / "gpu-share").write_text(str(body["percent"]))
+        data = b"{}"
+        self.send_response(404 if refused else 200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
 
 def stop():
     # As a server that stops restarting its engine: its record says why, then it exits.

@@ -110,7 +110,17 @@ ones of one model (`--revision`, `--draft-model`, `--draft-revision`, `--mmproj`
 sets itself, `--reasoning-effort` and `--ple-file-cache`, which it leaves to the command line,
 from one table (`LaunchOption.all`) the tests hold to `splash serve --help`.
 Its Loop option gives `--loop-adapter` the two adapters of
-Looped-Qwen4-35B-A3B's repository, which a Qwen4-35B-A3B start fetches. It offers a model only those its family can use, and passes
+Looped-Qwen4-35B-A3B's repository, which a Qwen4-35B-A3B start fetches. Its GPU
+use option sets `--gpu-share`: Full, the default, 100; Balanced 75; Quiet 50; or
+a percent typed in. Balanced answers at about three quarters of the speed and
+Quiet at about half, the GPU drawing that much less power: on a 48 GB M5 Pro
+MacBook Pro decoding Qwen4-35B-A3B, 18 W and 12 W instead of 24 W, the fans at
+5,160 rpm and at their floor instead of 6,000 (an M5 Max Mac Studio's stay at
+their floor). It is the one option a
+model takes while it runs: a change
+reaches the running server at once through `POST /v1/gpu-share`, and asks no
+restart, unless the server refuses it, as one before 1.8.1 does, when it
+applies at the next start ([GPU share](internals.md#gpu-share)). It offers a model only those its family can use, and passes
 no other: at launch it runs `install/families.py`, which reports for each
 family it serves, from the engine's `families` command and the options' own
 needs (`ServeOption.needs`), the options none of its models can use and the

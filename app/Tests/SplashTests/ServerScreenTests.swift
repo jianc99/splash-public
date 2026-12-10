@@ -155,6 +155,36 @@ extension ServerScreenTests {
 }
 
 extension ServerScreenTests {
+    /// GPU use reaches the model running at once, Full as 100: the server takes it, and it asks no
+    /// restart. A server that refuses it, as one before 1.8.1 does, keeps the share it started
+    /// with, which a restart then applies.
+    @Test func gpuUseReachesTheModelRunningAtOnce() async throws {
+        let fake = try FakeRuntime("splash-gpu-use", launcher: "stepped_server")
+        defer { try? FileManager.default.removeItem(at: fake.root) }
+        let state = fake.state()
+        defer { state.quit() }
+        func signal(_ name: String) throws {
+            try "".write(to: fake.root.appending(path: name), atomically: true, encoding: .utf8)
+        }
+        func sent() -> String? { try? String(contentsOf: fake.root.appending(path: "gpu-share"), encoding: .utf8) }
+        state.options["--port"] = String(fake.port)
+        state.server.start("example/Model", settings: state.settings(for: "example/Model"))
+        try signal("loaded")
+        try signal("warm")
+        try await waitFor(state.server.phase == .ready, "ready")
+        #expect(sent() == nil)
+        state.options["--gpu-share"] = "50"
+        try await waitFor(sent() == "50", "Quiet sent")
+        #expect(state.server.settings["--gpu-share"] == "50" && !state.optionsChanged)
+        state.options["--gpu-share"] = nil
+        try await waitFor(sent() == "100", "Full sent")
+        #expect(state.server.settings["--gpu-share"] == nil && !state.optionsChanged)
+        try signal("refuse-gpu-share")
+        state.options["--gpu-share"] = "75"
+        try await waitFor(state.server.settings["--gpu-share"] == nil, "the refused share undone")
+        #expect(sent() == "100" && state.optionsChanged)
+    }
+
     /// The server's line for its own failure of a request the engine took names the request, as
     /// the backend's lines do: it ends that request's row, which stays the one row.
     @Test func aFailureLineThatNamesARequestEndsItsRow() throws {
