@@ -1133,7 +1133,7 @@ class UpstreamTest(unittest.TestCase):
                     }
                 },
                 "quantization_config is W4A8_AWQ; Model Optimizer weights load as "
-                "NVFP4, W4A16_NVFP4, FP8 or FP8_PB_WO",
+                "NVFP4, W4A16_NVFP4, FP8, FP8_PB_WO or MXFP8",
             ),
             (
                 "mxfp4-g64",
@@ -1274,8 +1274,8 @@ class UpstreamTest(unittest.TestCase):
                 "Qwen/Qwen3.8-27B",
                 transformers_release,
                 r"this model requires an MLX checkpoint \(affine 2, 3, 4, 5, 6 or 8 "
-                r"bits in groups of 32, 64 or 128, mxfp4, mxfp8 or nvfp4\), an NVFP4 or "
-                r"FP8 checkpoint of Model Optimizer or compressed-tensors, a "
+                r"bits in groups of 32, 64 or 128, mxfp4, mxfp8 or nvfp4\), an NVFP4, "
+                r"FP8 or MXFP8 checkpoint of Model Optimizer or compressed-tensors, a "
                 r"fine-grained FP8 checkpoint, a GPTQ, AWQ, AutoRound or "
                 r"compressed-tensors integer checkpoint, or a supported GGUF",
             ),

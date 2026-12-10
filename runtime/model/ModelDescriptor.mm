@@ -636,17 +636,23 @@ constexpr uint32_t kFp8BlockSize = 128;
 // A Model Optimizer target's quantization, its config.json's
 // quantization_config of quant_method "modelopt": each layer it quantizes, by
 // its quantized_layers or else by its quant_algo, holds NVFP4 in groups of 16
-// (NVFP4, W4A16_NVFP4), FP8 with a scale per tensor (FP8) or FP8 with a scale
+// (NVFP4, W4A16_NVFP4), FP8 with a scale per tensor (FP8), FP8 with a scale
 // per 128 x 128 block (FP8_PB_WO, its group_size the block's, 128 unless
 // stated; FP8_BLOCK_SCALES, the name early Qwen3.8-Flash-Next checkpoints
-// give it, as vLLM's and SGLang's modelopt configs read), which the block
-// kernels read weights-only; a projection it leaves unquantized loads as Q8_0
-// or as stored, as --weights says (model/SafetensorsImage.hpp). Its activation and KV cache quantization play
-// no part: the kernels read activations in bf16 and keep Splash's own KV
+// give it, as vLLM's and SGLang's modelopt configs read) or MXFP8 in groups
+// of 32 (MXFP8), which the block kernels read weights-only, its scales as
+// Model Optimizer writes them by default (no weight_scale_encoding); a
+// projection it leaves unquantized loads as Q8_0 or as stored, as --weights
+// says (model/SafetensorsImage.hpp). Its activation and KV cache quantization
+// play no part: the kernels read activations in bf16 and keep Splash's own KV
 // formats.
 void requireModelOptimizerQuantization(NSDictionary *quantization) {
   const auto requireAlgorithm = [](NSDictionary *entry, const std::string &label) {
     const std::string algorithm = requireString(entry, @"quant_algo", label + " quant_algo");
+    if (stated(entry, @"weight_scale_encoding"))
+      throw std::invalid_argument(label + " encodes its scales as " +
+                                  requireString(entry, @"weight_scale_encoding", label + " weight_scale_encoding") +
+                                  "; Model Optimizer weights load with the scales it writes by default");
     if (algorithm == "FP8") return;
     if (algorithm == "FP8_PB_WO" || algorithm == "FP8_BLOCK_SCALES") {
       if (entry[@"group_size"] && requireWhole(entry[@"group_size"], label + " group_size") != kFp8BlockSize)
@@ -655,13 +661,16 @@ void requireModelOptimizerQuantization(NSDictionary *quantization) {
                                     "; Model Optimizer block FP8 loads in blocks of 128");
       return;
     }
-    if (algorithm != "NVFP4" && algorithm != "W4A16_NVFP4")
+    const bool mxfp8 = algorithm == "MXFP8";
+    if (algorithm != "NVFP4" && algorithm != "W4A16_NVFP4" && !mxfp8)
       throw std::invalid_argument(label + " is " + algorithm +
-                                  "; Model Optimizer weights load as NVFP4, W4A16_NVFP4, FP8 or FP8_PB_WO");
-    if (entry[@"group_size"] && requireWhole(entry[@"group_size"], label + " group_size") != 16)
-      throw std::invalid_argument(label + " is NVFP4 in groups of " +
+                                  "; Model Optimizer weights load as NVFP4, W4A16_NVFP4, FP8, FP8_PB_WO or MXFP8");
+    const uint32_t group = mxfp8 ? 32 : 16;
+    if (entry[@"group_size"] && requireWhole(entry[@"group_size"], label + " group_size") != group)
+      throw std::invalid_argument(label + " is " + algorithm + " in groups of " +
                                   std::to_string(requireWhole(entry[@"group_size"], label + " group_size")) +
-                                  "; Model Optimizer NVFP4 loads in groups of 16");
+                                  "; Model Optimizer " + (mxfp8 ? "MXFP8" : "NVFP4") + " loads in groups of " +
+                                  std::to_string(group));
   };
   NSDictionary *layers = quantization[@"quantized_layers"];
   if (![layers isKindOfClass:[NSDictionary class]]) return requireAlgorithm(quantization, "quantization_config");
@@ -691,11 +700,15 @@ void requireIntegerWeights(id bits, id groupSize, const std::string &label) {
 // as unsloth's NVFP4 releases are): each config group's weights are NVFP4
 // (nvfp4-pack-quantized: float 4-bit by tensor_group in groups of 16), FP8
 // (float-quantized: float 8-bit by channel, tensor or block, the block's
-// block_structure [128, 128]) or integers (pack-quantized: int 4 or 8 bits by
-// group or channel, symmetric or not, requireIntegerWeights), all in their
+// block_structure [128, 128]), MXFP4 (mxfp4-pack-quantized: float 4-bit by
+// group in groups of 32), MXFP8 (mxfp8-quantized: float 8-bit by group in
+// groups of 32) or integers (pack-quantized: int 4 or 8 bits by group or
+// channel, symmetric or not, requireIntegerWeights), each the one its scheme
+// names in a mixed-precision checkpoint, whose groups state none (a group's
+// null format is the checkpoint's, as AutoRound's writes it); all in their
 // stored column order (no actorder "group", whose columns' groups are
-// permuted), floats symmetric; a projection no group quantizes loads as Q8_0
-// or as stored, as --weights says (model/SafetensorsImage.hpp). Its activation and KV cache schemes play no
+// permuted); a projection no group quantizes loads as Q8_0 or as stored, as
+// --weights says (model/SafetensorsImage.hpp). Its activation and KV cache schemes play no
 // part.
 void requireCompressedTensorsQuantization(NSDictionary *quantization) {
   NSDictionary *groups = quantization[@"config_groups"];
@@ -709,8 +722,10 @@ void requireCompressedTensorsQuantization(NSDictionary *quantization) {
     if ([group isKindOfClass:[NSDictionary class]]) weights = group[@"weights"];
     if (![weights isKindOfClass:[NSDictionary class]])
       throw std::invalid_argument(label + " weights must be an object");
-    const std::string groupFormat = group[@"format"] ? requireString(group, @"format", label + " format") : format;
-    const auto is = [&](std::string_view named) { return groupFormat == named; };
+    const std::string groupFormat =
+        stated(group, @"format") ? requireString(group, @"format", label + " format") : format;
+    const bool mixed = groupFormat == "mixed-precision";
+    const auto is = [&](std::string_view named) { return mixed || groupFormat == named; };
     const std::string type = requireString(weights, @"type", label + " weights type");
     const std::string strategy = requireString(weights, @"strategy", label + " weights strategy");
     const uint64_t bits = requireWhole(weights[@"num_bits"], label + " weights num_bits");
@@ -725,14 +740,19 @@ void requireCompressedTensorsQuantization(NSDictionary *quantization) {
                            requireWhole(blockStructure[1], label + " weights block_structure") == kFp8BlockSize;
     const bool fp8 = is("float-quantized") && type == "float" && bits == 8 &&
                      (strategy == "channel" || strategy == "tensor" || (strategy == "block" && blocks128));
+    const bool mxfp4 = is("mxfp4-pack-quantized") && type == "float" && bits == 4 && strategy == "group" &&
+                       groupSize == 32;
+    const bool mxfp8 = is("mxfp8-quantized") && type == "float" && bits == 8 && strategy == "group" &&
+                       groupSize == 32;
     const bool integer = is("pack-quantized") && type == "int" && (strategy == "group" || strategy == "channel");
-    if (!nvfp4 && !fp8 && !integer)
+    if (!nvfp4 && !fp8 && !mxfp4 && !mxfp8 && !integer)
       throw std::invalid_argument(label + " is " + groupFormat + ": " + type + " " + std::to_string(bits) + "-bit by " +
                                   strategy + (groupSize ? " in groups of " + std::to_string(groupSize) : "") +
                                   "; compressed-tensors weights load as NVFP4 (nvfp4-pack-quantized: float 4-bit by "
                                   "tensor_group in groups of 16), FP8 (float-quantized: float 8-bit by channel, "
-                                  "tensor or block of [128, 128]) or integers (pack-quantized: int 4- or 8-bit by "
-                                  "group or channel)");
+                                  "tensor or block of [128, 128]), MXFP4 or MXFP8 (mxfp4-pack-quantized, "
+                                  "mxfp8-quantized: float 4- or 8-bit by group in groups of 32) or integers "
+                                  "(pack-quantized: int 4- or 8-bit by group or channel)");
     if (integer) requireIntegerWeights(weights[@"num_bits"], strategy == "channel" ? @(-1) : weights[@"group_size"],
                                        label + " weights");
     if ((!integer && [weights[@"symmetric"] isEqual:@NO]) || [weights[@"actorder"] isEqual:@"group"] ||
@@ -885,9 +905,9 @@ void requireQuantization(NSDictionary *config) {
   }
   throw std::invalid_argument("this model requires an MLX checkpoint (" + std::string(safetensors::kMlxAffineFormats) +
                               ", " + std::string(safetensors::kMlxFloatFormats) +
-                              "), an NVFP4 or FP8 checkpoint of Model Optimizer or compressed-tensors, a fine-grained "
-                              "FP8 checkpoint, a GPTQ, AWQ, AutoRound or compressed-tensors integer checkpoint, or a "
-                              "supported GGUF");
+                              "), an NVFP4, FP8 or MXFP8 checkpoint of Model Optimizer or compressed-tensors, a "
+                              "fine-grained FP8 checkpoint, a GPTQ, AWQ, AutoRound or compressed-tensors integer "
+                              "checkpoint, or a supported GGUF");
 }
 
 // A DFlash2 checkpoint's config: the draft's layout. Its attention heads

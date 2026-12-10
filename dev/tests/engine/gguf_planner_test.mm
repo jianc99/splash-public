@@ -2001,7 +2001,9 @@ void checkSafetensorsAffineGroups128(const std::filesystem::path &directory) {
 // GPTQ q_gemm.cu ((q - (z + 1)) * s, its v1 zero_offset) and awq_triton.py
 // ((q - z) * s, codes and zeros in reverse_awq_order). A g_idx that keeps
 // each group's columns together loads its groups as it orders them; one of
-// act-order groups, a 3-bit tensor and 8-bit AWQ are refused.
+// act-order groups, a 3-bit tensor and 8-bit AWQ are refused. And
+// compressed-tensors' MXFP4 and MXFP8 and Model Optimizer's MXFP8 load as the
+// same native rows as MLX's mxfp4 and mxfp8 of the same codes and exponents.
 void checkSafetensorsIntegers(const std::filesystem::path &directory) {
   using splash::test::SyntheticTensor;
   enum class Method { CompressedTensors, Gptq, Awq };
@@ -2226,6 +2228,52 @@ void checkSafetensorsIntegers(const std::filesystem::path &directory) {
               (result.error ? ": " + *result.error : ""));
   }
 
+  // MXFP4 and MXFP8: MLX's modules against compressed-tensors' and Model Optimizer's of the same bytes.
+  for (const bool mxfp8 : {false, true}) {
+    std::mt19937 rng(1500 + mxfp8);
+    const auto [rows, columns] = modules.front().second;
+    const std::string name = modules.front().first;
+    std::vector<uint8_t> codes(rows * columns / (mxfp8 ? 1 : 2)), exponents(rows * columns / 32);
+    for (uint8_t &byte : codes) byte = uint8_t(rng());
+    if (mxfp8)
+      for (uint8_t &byte : codes)
+        if ((byte & 0x7F) == 0x7F) byte ^= 1;
+    for (uint8_t &byte : exponents) byte = uint8_t(110 + rng() % 20);
+    const auto nativeRows = [&](bool mlx) -> std::optional<std::pair<uint32_t, std::vector<uint8_t>>> {
+      std::vector<SyntheticTensor> tensors;
+      for (SyntheticTensor &tensor : splash::test::mlxTargetTensors(g, [](const std::string &) {
+             return std::pair{4u, 64u};
+           }))
+        if (tensor.name.substr(0, tensor.name.rfind('.')) != name) tensors.push_back(std::move(tensor));
+      if (mlx) {
+        tensors.push_back({name + ".weight", "U32", {rows, columns * (mxfp8 ? 8 : 4) / 32}, codes});
+        tensors.push_back({name + ".scales", "U8", {rows, columns / 32}, exponents});
+      } else {
+        tensors.push_back({name + (mxfp8 ? ".weight" : ".weight_packed"), mxfp8 ? "F8_E4M3" : "U8",
+                           {rows, columns / (mxfp8 ? 1 : 2)}, codes});
+        tensors.push_back({name + ".weight_scale", "U8", {rows, columns / 32}, exponents});
+      }
+      checkpoint.reset();
+      splash::test::writeSyntheticShard(root / "model.safetensors", tensors);
+      try {
+        checkpoint = std::make_unique<model::SafetensorsCheckpoint>(root);
+        const Plan result{model::safetensors::planImages(*checkpoint, g, model::safetensors::normStorage(*checkpoint, g)),
+                          std::nullopt};
+        const model::gguf::Repack *repack = repackOf(result, name);
+        if (!repack) return std::nullopt;
+        std::vector<uint8_t> native(repack->rows * model::ggufRowBytes(kQuantFormats[repack->format], repack->columns));
+        model::readRepackRows(*repack, 0, repack->rows, native.data());
+        return std::pair{repack->format, native};
+      } catch (const std::exception &) {
+        return std::nullopt;
+      }
+    };
+    const auto mlx = nativeRows(true), packed = nativeRows(false);
+    check(mlx && packed && mlx->first == (mxfp8 ? GGUF_FMT_MXFP8 : GGUF_FMT_MXFP4) && *mlx == *packed,
+          std::string(mxfp8 ? "compressed-tensors' and Model Optimizer's MXFP8 (F8_E4M3 values, U8 exponents)"
+                            : "compressed-tensors' MXFP4 (U8 codes, U8 exponents)") +
+              " load as the native rows MLX's of the same bytes do");
+  }
 }
 
 // The rule every 16-bit weight loads by (gguf::float16Planes), on a GGUF and
@@ -2698,7 +2746,7 @@ int main() {
             [&] { checkSafetensorsFloat16Widths(directory.path()); });
     guarded("planner on a safetensors checkpoint's affine groups of 128",
             [&] { checkSafetensorsAffineGroups128(directory.path()); });
-    guarded("planner on integer checkpoints", [&] { checkSafetensorsIntegers(directory.path()); });
+    guarded("planner on integer checkpoints and MX floats", [&] { checkSafetensorsIntegers(directory.path()); });
     guarded("planner on 16-bit weights under --weights", [&] { checkFloat16Weights(directory.path()); });
     guarded("planner on Qwen4's transformers layout", [&] { checkQwen4Transformers(directory.path()); });
     std::printf("%s (%d failures)\n", failures ? "GGUF planner tests FAILED" : "GGUF planner tests passed", failures);

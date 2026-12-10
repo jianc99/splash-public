@@ -435,8 +435,9 @@ void testQuantization(const std::filesystem::path &fixtures) {
            // checkpoint (GPTQ, AWQ, ...) states.
            {dense, R"("quantization": {)", R"("unused": {)",
             "this model requires an MLX checkpoint (affine 2, 3, 4, 5, 6 or 8 bits in groups of 32, 64 or 128, mxfp4, "
-            "mxfp8 or nvfp4), an NVFP4 or FP8 checkpoint of Model Optimizer or compressed-tensors, a fine-grained FP8 "
-            "checkpoint, a GPTQ, AWQ, AutoRound or compressed-tensors integer checkpoint, or a supported GGUF"},
+            "mxfp8 or nvfp4), an NVFP4, FP8 or MXFP8 checkpoint of Model Optimizer or compressed-tensors, a "
+            "fine-grained FP8 checkpoint, a GPTQ, AWQ, AutoRound or compressed-tensors integer checkpoint, or a "
+            "supported GGUF"},
            {dense, R"("bits": 4)", R"("bits": 7)",
             "quantization is affine 7-bit in groups of 64; MLX weights load as affine 2, 3, 4, 5, 6 or 8 bits in "
             "groups of 32, 64 or 128, or as mxfp4, mxfp8 or nvfp4"},
@@ -511,6 +512,10 @@ void testQuantization(const std::filesystem::path &fixtures) {
            // Projections left unquantized.
            {dense, R"("quant_algo": "NVFP4", "ignore": ["*.self_attn.q_proj"])"},
            {dense, R"("quant_algo": "MIXED_PRECISION", "quantized_layers": {"lm_head": {"quant_algo": "NVFP4"}})"},
+           // MXFP8, as local-inference-lab's Flash-Next release states its attention and shared experts.
+           {dense, R"("quant_algo": "MXFP8")"},
+           {moe, R"("quant_algo": "MIXED_PRECISION", "quantized_layers": {"lm_head": )"
+                 R"({"quant_algo": "MXFP8", "group_size": 32}})"},
            {moe, moeLayers("model.language_model.layers.0.mlp.experts")},
            {moe, R"("quant_algo": "NVFP4", "ignore": ["*.experts.*.down_proj"])"},
        })
@@ -522,10 +527,16 @@ void testQuantization(const std::filesystem::path &fixtures) {
   };
   for (const RefusedModelOptimizer &refused : std::initializer_list<RefusedModelOptimizer>{
            {dense, R"("quant_algo": "W4A8_AWQ")",
-            "quantization_config is W4A8_AWQ; Model Optimizer weights load as NVFP4, W4A16_NVFP4, FP8 or FP8_PB_WO"},
+            "quantization_config is W4A8_AWQ; Model Optimizer weights load as NVFP4, W4A16_NVFP4, FP8, FP8_PB_WO or "
+            "MXFP8"},
            {dense, R"("quant_algo": "FP8_PB_WO", "group_size": 64)",
             "quantization_config is FP8_PB_WO in blocks of 64; Model Optimizer block FP8 loads in blocks of 128"},
            {dense, R"("quant_algo": "NVFP4", "group_size": 32)", "quantization_config is NVFP4 in groups of 32"},
+           {dense, R"("quant_algo": "MXFP8", "group_size": 16)", "quantization_config is MXFP8 in groups of 16"},
+           // local-inference-lab's Flash-Next NVFP4 experts, whose scales Model Optimizer's default does not hold.
+           {dense, R"("quant_algo": "MIXED_PRECISION", "quantized_layers": {"lm_head": )"
+                   R"({"quant_algo": "NVFP4", "group_size": 16, "weight_scale_encoding": "csf"}})",
+            "quantization_config quantized_layers lm_head encodes its scales as csf"},
            {dense, R"("quant_algo": "MIXED_PRECISION", "quantized_layers": {"lm_head": {"quant_algo": "INT4_AWQ"}})",
             "quantization_config quantized_layers lm_head is INT4_AWQ"},
        })
@@ -576,7 +587,9 @@ void testQuantization(const std::filesystem::path &fixtures) {
           nvfp4Group(R"(["re:.*mlp\\.experts\\.\\d+\\.(gate|up)_proj$", "re:.*shared_expert\\.(gate|up|down)_proj$"])"),
       ignore)));
   // Integers (pack-quantized), as RedHatAI's, cyankiwi's, lued's and nicosuter's Qwen3.8-27B releases state them:
-  // 4 or 8 bits by group or channel, symmetric or not, static or no actorder.
+  // 4 or 8 bits by group or channel, symmetric or not, static or no actorder; MXFP4 and MXFP8 by group of 32, as
+  // RedHatAI's MXFP4 and intel-ai's MXFP8 releases state them, and a mixed-precision checkpoint's groups of either
+  // by their schemes alone (intel-ai's Flash-Next MXFP4 release).
   const auto integerGroup = [](std::string_view weights, std::string_view format = R"("format": "pack-quantized", )") {
     return std::string(R"("group_0": {)") + std::string(format) +
            R"("targets": ["Linear"], "input_activations": null, "weights": {"actorder": null, )" +
@@ -591,6 +604,24 @@ void testQuantization(const std::filesystem::path &fixtures) {
            R"("group_size": null, "num_bits": 4, "strategy": "channel", "symmetric": true, "type": "int", )"
            R"("zp_dtype": null)"})
     static_cast<void>(inspect(compressedTensors(dense, integerGroup(weights), R"(["lm_head"])")));
+  static_cast<void>(inspect(compressedTensors(
+      dense, integerGroup(R"("group_size": 32, "num_bits": 4, "strategy": "group", "symmetric": true, "type": "float")",
+                          R"("format": "mxfp4-pack-quantized", )"),
+      R"(["lm_head"])")));
+  static_cast<void>(inspect(compressedTensors(
+      dense, integerGroup(R"("group_size": 32, "num_bits": 8, "strategy": "group", "symmetric": true, "type": "float")",
+                          R"("format": "mxfp8-quantized", )"),
+      R"(["lm_head"])")));
+  // intel-ai's MXFP8 release: its group's format null, the checkpoint's mxfp8-quantized.
+  static_cast<void>(inspect(withQuantizationConfig(
+      dense, R"({"quant_method": "compressed-tensors", "format": "mxfp8-quantized", "config_groups": {)" +
+                 integerGroup(R"("group_size": 32, "num_bits": 8, "strategy": "group", "symmetric": true, )"
+                              R"("type": "float")",
+                              R"("format": null, )") +
+                 R"(}, "ignore": ["lm_head"], "provider": "auto-round"})")));
+  static_cast<void>(inspect(compressedTensors(
+      moe, integerGroup(R"("group_size": 32, "num_bits": 4, "strategy": "group", "symmetric": true, "type": "float")", ""),
+      R"(["lm_head"])")));
   struct RefusedGroups final {
     const SourceModel &model;
     std::string groups, ignore;
@@ -609,6 +640,10 @@ void testQuantization(const std::filesystem::path &fixtures) {
            {dense, integerGroup(R"("group_size": 128, "num_bits": 4, "strategy": "tensor", "symmetric": true, )"
                                 R"("type": "int")"),
             "[]", "quantization_config config_groups group_0 is pack-quantized: int 4-bit by tensor in groups of 128"},
+           {dense, integerGroup(R"("group_size": 32, "num_bits": 4, "strategy": "group", "symmetric": false, )"
+                                R"("type": "float")",
+                                R"("format": "mxfp4-pack-quantized", )"),
+            "[]", "quantization_config config_groups group_0 is asymmetric or ordered by activation groups"},
            {dense, nvfp4Group(R"(["Linear"])", R"("group_size": 32)"), "[]",
             "quantization_config config_groups group_1 is nvfp4-pack-quantized: float 4-bit by tensor_group in "
             "groups of 32"},
@@ -617,7 +652,7 @@ void testQuantization(const std::filesystem::path &fixtures) {
            {dense, fp8Blocks("[64, 64]"), "[]",
             "quantization_config config_groups group_0 is float-quantized: float 8-bit by block; compressed-tensors "
             "weights load as NVFP4 (nvfp4-pack-quantized: float 4-bit by tensor_group in groups of 16), FP8 "
-            "(float-quantized: float 8-bit by channel, tensor or block of [128, 128]) or integers"},
+            "(float-quantized: float 8-bit by channel, tensor or block of [128, 128]), MXFP4 or MXFP8"},
        })
     refuses(compressedTensors(refused.model, refused.groups, refused.ignore), refused.error,
             "a compressed-tensors quantization was accepted with " + refused.groups);
