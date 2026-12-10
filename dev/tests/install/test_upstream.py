@@ -1717,9 +1717,10 @@ class UpstreamTest(unittest.TestCase):
         # ukisai/Swift-1.5-4bit-MLX keeps its tower under MLX-LM's names,
         # visual.*, its modules quantized, in a shard of its own; an MLX-VLM
         # conversion may quantize one under vision_tower.*, and Model
-        # Optimizer under model.visual.*. Each is refused as quantized, not as
-        # missing, before any download, and serving text leaves the tower's
-        # shard out.
+        # Optimizer under model.visual.*, as a fine-grained FP8 checkpoint
+        # with its block scales' inverses. Each is refused as quantized, not
+        # as missing, before any download, and serving text leaves the
+        # tower's shard out.
         def indexed(prefix, scales):
             shards = {
                 f"{prefix}blocks.0.attn.qkv.weight": "model-00002-of-00002.safetensors",
@@ -1756,6 +1757,11 @@ class UpstreamTest(unittest.TestCase):
                 "someone/model-optimizer",
                 indexed("model.visual.", ".weight_scale"),
                 "model.visual.blocks.0.attn.qkv.weight_scale",
+            ),
+            (
+                "someone/fine-grained-fp8",
+                indexed("model.visual.", ".weight_scale_inv"),
+                "model.visual.blocks.0.attn.qkv.weight_scale_inv",
             ),
             ("someone/single", single, "visual.blocks.0.attn.qkv.scales"),
         ):

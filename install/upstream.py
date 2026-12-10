@@ -57,10 +57,11 @@ CHAT_TEMPLATE = "chat_template.jinja"
 # release its own), transformers' Inkling 2 (as its MLX conversions keep
 # them), and MLX-LM's (as ukisai/Swift-1.5-4bit-MLX keeps its quantized one).
 VISION_TOWER = ("vision_tower.", "model.visual.", "model.vision_tower.", "visual.")
-# The tensors a quantized module keeps beside its packed weight, MLX's and
-# Model Optimizer's, which no vision tower the engine prepares holds
-# (VisionLoader.cpp bindCheckpoint).
-QUANTIZED_SCALES = (".scales", ".weight_scale")
+# The tensors a quantized module keeps beside its packed weight, MLX's (as
+# GPTQ's and AWQ's), Model Optimizer's (as compressed-tensors') and a
+# fine-grained FP8 checkpoint's block scales' inverses, which no vision tower
+# the engine prepares holds (VisionLoader.cpp bindCheckpoint).
+QUANTIZED_SCALES = (".scales", ".weight_scale", ".weight_scale_inv")
 # Where an MLX repository keeps its image processor's configuration: a file of
 # its own, or the image_processor object of processor_config.json, where newer
 # Transformers releases save it.
