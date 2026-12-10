@@ -190,7 +190,8 @@ static inline void gguf_repack_group(device const uchar *row, uint fmt, uint G, 
       if (j == 0) for (uint i = 0; i < f.meta_bytes; ++i) meta[i] = blk[i];   // the scales and g
       break;
     }
-    case GGUF_FMT_FP8: case GGUF_FMT_MXFP8: {   // the meta unit (FP8's g, MXFP8's e), then E4M3 values[256 or 32]
+    case GGUF_FMT_FP8: case GGUF_FMT_FP8128: case GGUF_FMT_MXFP8: {
+      // the meta unit (FP8's g, MXFP8's e), then E4M3 values[256, 128 or 32]
       for (uint e = 0; e < 32; ++e) lo[quant_slot(e)] = blk[f.meta_bytes + 32 * j + e];
       gguf_store_bits(lo, 8, out0);
       if (j == 0) for (uint i = 0; i < f.meta_bytes; ++i) meta[i] = blk[i];

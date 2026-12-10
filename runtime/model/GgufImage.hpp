@@ -48,16 +48,16 @@ struct RowOrder {
 // bias and its codes, an mxfp4 tensor's block_mxfp4, its E8M0 scale and
 // codes (GGUF_FMT_MXFP4), or an mxfp8 tensor's E8M0 scale and E4M3 values;
 // per 256 elements (NVFP4_64's 64) an nvfp4 tensor's E4M3 scales, its row's
-// tensor scale (TensorScale) and codes, or an fp8 tensor's row's tensor scale
-// and E4M3 values. Or a BF16 weight, which the writer quantizes into
-// native af4g64 rows as MLX's affine quantization rounds it (a DFlash2
-// draft's projections).
+// tensor scale (TensorScale) and codes, or per 256 (FP8_128's 128) an fp8
+// tensor's row's tensor scale and E4M3 values. Or a BF16 weight, which the
+// writer quantizes into native af4g64 rows as MLX's affine quantization
+// rounds it (a DFlash2 draft's projections).
 struct SafetensorsSource {
   const SourceTensor *codes = nullptr, *scales = nullptr, *biases = nullptr;
   const SourceTensor *bfloat16 = nullptr;
 };
 // Whether a quantized safetensors tensor may be in a format: MLX affine,
-// mxfp4, mxfp8, nvfp4 or fp8.
+// mxfp4, mxfp8, nvfp4 or fp8 (of either block size).
 [[nodiscard]] constexpr bool safetensorsFormat(uint32_t format) {
   return quant_loader_format(format) || format == GGUF_FMT_MXFP4;
 }

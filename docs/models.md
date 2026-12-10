@@ -169,7 +169,9 @@ weight is `g * e4m3`, its E4M3 value (`.weight`, F8_E4M3) and the tensor's
 FP32 `.weight_scale`. The kernels read them weights-only, as NVFP4 and FP8 rows
 of `runtime/metal/abi/QuantFormat.h` whose meta unit holds `g` beside the
 E4M3 scales, so every kernel decodes them through the format table alone;
-`.input_scale` and the KV cache quantization, which scale activations on
+FP8 rows of a multiple of 128 inputs but not of 256 take FP8's form of
+128-element blocks (`fp8128`, a `g` per 128 values), as NVFP4's take its
+64-element one. `.input_scale` and the KV cache quantization, which scale activations on
 NVIDIA GPUs, play no part. The checkpoints keep transformers' module names:
 `model.language_model.*`, `lm_head`, each routed expert a module
 `mlp.experts.<e>` of its own (stacked into one tensor's planes, each expert

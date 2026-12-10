@@ -60,7 +60,13 @@
 // MXFP4's indices and the values as Q8_0's. An NVFP4 tensor whose rows are not
 // whole 256-element blocks (llama.cpp's blocks are 64 elements) takes NVFP4's
 // form of 64-element blocks, NVFP4_64 (its 4 E4M3 scales, g at QUANT_NVFP464_G,
-// its codes from QUANT_NVFP464_CODES), whose meta unit spans two groups.
+// its codes from QUANT_NVFP464_CODES), whose meta unit spans two groups. FP8's
+// form of 128-element blocks, FP8_128 (g, then from QUANT_FP8_VALUES the 128
+// E4M3 bytes), whose meta unit spans four groups, holds a g per 128 elements
+// of a row: a block-scaled FP8 tensor's (transformers' fine-grained FP8, Qwen's
+// FP8 releases, of a scale per 128 x 128 block, row r's block b taking the
+// scale of block (r / 128, b)), and a tensor's of a g per tensor or row whose
+// rows are not whole 256-element blocks.
 //
 // MXFP8 (the OCP microscaling format: MLX's mode "mxfp8", Inkling 2's
 // release) holds E4M3 values with an E8M0 exponent e per 32 elements: value =
@@ -140,22 +146,26 @@
 #define GGUF_FMT_MXFP8 45u
 #define GGUF_FMT_BF1664 46u
 #define GGUF_FMT_F1664 47u
-#define GGUF_FMT_COUNT 48u
+#define GGUF_FMT_FP8128 48u
+#define GGUF_FMT_COUNT 49u
 
 // The tensor type an image descriptor names for an MLX affine format: no GGUF
 // type is of this form.
 #define QUANT_AFFINE_TYPE(bits, group) (0x4D4C0000u | ((bits) << 8) | (group))
-// The tensor types of NVFP4's, FP8's and MXFP8's native blocks, which the
-// loader writes ("NVF4", "FP8E", "MXF8"): no GGUF type is any of them.
+// The tensor types of the native blocks of NVFP4 and FP8 (of both block
+// sizes) and MXFP8, which the loader writes ("NVF4", "FP8E", "NV64", "MXF8",
+// "FP8B"): no GGUF type is any of them.
 #define QUANT_NVFP4_TYPE 0x4E564634u
 #define QUANT_FP8_TYPE 0x46503845u
 #define QUANT_NVFP464_TYPE 0x4E563634u
 #define QUANT_MXFP8_TYPE 0x4D584638u
+#define QUANT_FP8128_TYPE 0x46503842u
 // The tensor types of BF16's and F16's forms of 64-element blocks ("BF64",
 // "F164"), whose native blocks are 64 of a GGUF tensor's 16-bit values.
 #define QUANT_BF1664_TYPE 0x42463634u
 #define QUANT_F1664_TYPE 0x46313634u
-// Byte offsets in NVFP4's native block (its scales at 0) and FP8's (its g at 0).
+// Byte offsets in NVFP4's native block (its scales at 0) and FP8's (its g at 0,
+// as FP8_128's).
 #define QUANT_NVFP4_G 16u
 #define QUANT_NVFP4_CODES 20u
 #define QUANT_FP8_VALUES 4u
@@ -227,6 +237,7 @@ QUANT_CONSTANT QuantFormat kQuantFormats[GGUF_FMT_COUNT] = {
     // BF16's and F16's forms of 64-element blocks; meta: g, which the repack writes.
     {QUANT_BF1664_TYPE, 64, 128, 64, 0, 4, 2, "bf1664"},
     {QUANT_F1664_TYPE, 64, 128, 64, 0, 4, 2, "f1664"},
+    {QUANT_FP8128_TYPE, 128, 132, 32, 0, 4, 4, "fp8128"},   // FP8's form of 128-element blocks; meta: g
 };
 
 // The format that stores a GGUF tensor type (or a loader's);
@@ -253,12 +264,17 @@ inline constexpr bool quant_affine_format(uint32_t format) {
 }
 inline constexpr uint32_t quant_affine_bits(uint32_t format) { return (kQuantFormats[format].ggml_type >> 8) & 0xFF; }
 // Whether a format's native block is the loader's rather than a GGUF type's:
-// the MLX affine formats, NVFP4 (of both block sizes), FP8, MXFP8 and the
+// the MLX affine formats, NVFP4 and FP8 (of both block sizes), MXFP8 and the
 // 16-bit floats' forms of 64-element blocks.
 inline constexpr bool quant_loader_format(uint32_t format) {
   return quant_affine_format(format) || format == GGUF_FMT_NVFP4 || format == GGUF_FMT_NVFP464 ||
-         format == GGUF_FMT_FP8 || format == GGUF_FMT_MXFP8 || format == GGUF_FMT_BF1664 ||
-         format == GGUF_FMT_F1664;
+         format == GGUF_FMT_FP8 || format == GGUF_FMT_FP8128 || format == GGUF_FMT_MXFP8 ||
+         format == GGUF_FMT_BF1664 || format == GGUF_FMT_F1664;
+}
+// Whether a format is FP8 of either block size: E4M3 values under an FP32 g
+// per native block.
+inline constexpr bool quant_fp8_format(uint32_t format) {
+  return format == GGUF_FMT_FP8 || format == GGUF_FMT_FP8128;
 }
 // The format of a 16-bit float tensor's planes (GGUF_FMT_BF16 or
 // GGUF_FMT_F16) of `columns` inputs: its own, or its form of 64-element
