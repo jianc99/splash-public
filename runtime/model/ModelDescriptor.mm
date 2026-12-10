@@ -1274,7 +1274,7 @@ std::string_view inspectSourceConfiguration(std::string_view targetFormat, std::
     const ModelDescriptor descriptor = describeSourceModel({}, targetFormat, visionFormat, target, checkpoint);
     if (descriptor.targetSource == TargetSource::Gguf) {
       if (!targetHeaders) throw std::invalid_argument("a GGUF target is checked with its headers");
-      const OpenGguf headers(findTargetGgufs(*targetHeaders), GgufContents::Headers);
+      const OpenGguf headers(findTargetGgufs(*targetHeaders), SourceContents::Headers);
       std::visit(
           [&](const auto &layout) {
             const auto formats = [&](gguf::Float16Weights weights) {
@@ -1287,16 +1287,18 @@ std::string_view inspectSourceConfiguration(std::string_view targetFormat, std::
             if (quantizableWeights) *quantizableWeights = differ;
           },
           descriptor.target);
-    } else if (targetHeaders && quantizableWeights) {
-      // A checkpoint whose headers do not plan is refused when it loads, not
-      // here: what --weights auto does to it stays unsaid.
+    } else if (targetHeaders) {
+      // The checkpoint planned from its shards' headers as every start plans
+      // it, which refuses it where a start would: a tensor missing, or of a
+      // type or shape the images do not read.
       try {
-        const SafetensorsCheckpoint checkpoint(*targetHeaders);
-        *quantizableWeights = std::visit(
+        const SafetensorsCheckpoint checkpoint(*targetHeaders, SourceContents::Headers);
+        const bool changes = std::visit(
             [&](const auto &layout) { return weightsAutoChanges(safetensorsTargetPlan(layout), checkpoint); },
             descriptor.target);
-      } catch (const std::exception &) {
-        quantizableWeights->reset();
+        if (quantizableWeights) *quantizableWeights = changes;
+      } catch (const WeightStoreError &error) {
+        throw WeightStoreError(std::string("safetensors weights this build cannot load: ") + error.what());
       }
     }
     return descriptor.family();

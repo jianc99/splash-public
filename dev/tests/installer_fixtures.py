@@ -64,18 +64,64 @@ def family_config(family, name="config.json"):
     return json.loads((CONFIGS / family.name.lower() / name).read_text())
 
 
+def safetensors_tensors(family):
+    """The language model's tensors of a real MLX checkpoint of family's,
+    name: (dtype, shape), as the fixture mlx-tensors.json keeps them: each
+    tensor of every layer of one name, dtype and shape once, the layer
+    number N, with the layers as [first, end, step] runs. Their headers alone
+    were read: Qwen3.8-27B's mlx-community/Qwen3.8-27B-4bit (revision
+    b935172e4bb5), Qwen3.6-35B-A3B's mlx-community/Qwen3.6-35B-A3B-4bit
+    (38740b847e4c), Qwen3.5-122B-A10B's ornith-ai/Ornith-1.5-122B-MLX-4bit
+    (06a57aba4fba), Qwen3.8-Flash-Next's mlx-community/Qwen3.8-Flash-Next-4bit
+    (07b5dc6c5460), Qwen4-35B-A3B's mlx-community/Qwen4-35B-A3B-4bit
+    (8f55c0174eea), Flint's mlx-community/flint-mixed-3-4bit (b1c305855ae7) and
+    Inkling-2-Mini's release, thinkingmachines/Inkling-2-Mini (fcd43a4241eb),
+    whose config.json the family's fixture is."""
+    tensors = {}
+    for name, dtype, shape, *runs in family_config(family, "mlx-tensors.json"):
+        layers = [n for run in runs[0] for n in range(*run)] if runs else [None]
+        for layer in layers:
+            tensors[name.replace(".layers.N.", f".layers.{layer}.")] = (dtype, shape)
+    return tensors
+
+
 def mlx_target(root, family, *, changes=None):
     """An MLX repository of family's target: its MLX config.json, with
     changes to its text model's keys (text_config, or a flat config's own),
-    tokenizer files and weights."""
+    tokenizer files and weights: one shard's header of every tensor of the
+    language model of a real checkpoint of the family's
+    (safetensors_tensors), without their data."""
     root.mkdir(parents=True, exist_ok=True)
     mlx = CONFIGS / family.name.lower() / "mlx-config.json"
     target = family_config(family, mlx.name if mlx.exists() else "config.json")
     (target["text_config"] if "text_config" in target else target).update(changes or {})
     (root / "config.json").write_text(json.dumps(target))
-    for name in ("tokenizer.json", "tokenizer_config.json", "model.safetensors"):
+    for name in ("tokenizer.json", "tokenizer_config.json"):
         (root / name).write_text("{}")
+    fixture_files.write_safetensors_header(
+        root / "model.safetensors", safetensors_tensors(family)
+    )
     return root
+
+
+def mlx_shards(root, family, shards, rest):
+    """family's MLX target at root (mlx_target) split into an index's shards
+    in place of its one model.safetensors: each tensor shards names in the
+    shard it names (a tower's, of no language model tensor, one BF16 value),
+    and every other tensor of the language model (safetensors_tensors) in the
+    shard rest, each shard the header of its tensors without their data."""
+    (root / "model.safetensors").unlink()
+    tensors = safetensors_tensors(family)
+    placed = dict.fromkeys(tensors, rest) | shards
+    (root / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": placed})
+    )
+    for shard in set(placed.values()):
+        (root / shard).parent.mkdir(parents=True, exist_ok=True)
+        fixture_files.write_safetensors_header(
+            root / shard,
+            {n: tensors.get(n, ("BF16", [1])) for n, s in placed.items() if s == shard},
+        )
 
 
 def draft_dir(root, family, **changes):

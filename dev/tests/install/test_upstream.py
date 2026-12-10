@@ -19,6 +19,7 @@ from unittest import mock
 import httpx
 from huggingface_hub.errors import IncompleteSnapshotError, RepositoryNotFoundError
 
+from dev.tests import fixture_files
 from dev.tests.install.test_cached import cached_main, qwen4_gguf, vision_target
 from dev.tests.installer_fixtures import (
     CONFIGS,
@@ -48,10 +49,12 @@ from dev.tests.installer_fixtures import (
     listing,
     missing_repository,
     missing_revision,
+    mlx_shards,
     mlx_target,
     pin_owners,
     pins,
     prepared_towers,
+    safetensors_tensors,
     selection,
     tensor_table,
     write_target,
@@ -253,7 +256,7 @@ class UpstreamTest(unittest.TestCase):
             write_target(
                 directory / "model.gguf", fixture(family=family), tensor_table(family)
             )
-            return {"gguf_headers": directory}
+            return {"headers": directory}
 
         for family in GGUF_CONFIGS:
             configs = CONFIGS / family.name.lower()
@@ -284,7 +287,7 @@ class UpstreamTest(unittest.TestCase):
                 "gguf",
                 "none",
                 configs / "config.json",
-                gguf_headers=unsloth,
+                headers=unsloth,
                 draft=configs / "draft" / "config.json",
             ),
             INKLING,
@@ -1083,6 +1086,7 @@ class UpstreamTest(unittest.TestCase):
             return build
 
         fake = fake_hub(self, self.cache)
+
         def unloaded(method):
             return (
                 f"quantization_config quant_method {method} is no method Splash "
@@ -1412,9 +1416,10 @@ class UpstreamTest(unittest.TestCase):
         )
         record = assembly.verify(chosen.link)
         self.assertEqual(record["family"], MOE.name)
-        # Its shard's header is not one: what --weights auto does to its
-        # weights is recorded as unsaid, and the app does not offer the option.
-        self.assertIsNone(record["quantizable_weights"])
+        # The engine planned its shard's header: --weights auto loads its
+        # quantized weights as the default does, and the app does not offer
+        # the option.
+        self.assertIs(record["quantizable_weights"], False)
         self.assertEqual(
             record["sources"],
             {
@@ -1451,12 +1456,7 @@ class UpstreamTest(unittest.TestCase):
 
         def target(root):
             mlx_target(root, DENSE)
-            (root / "model.safetensors").unlink()
-            (root / "model.safetensors.index.json").write_text(
-                json.dumps({"weight_map": shards})
-            )
-            for name in set(shards.values()):
-                (root / name).write_text(name)
+            mlx_shards(root, DENSE, shards, "model-00002-of-00002.safetensors")
             (root / "preprocessor_config.json").write_text(json.dumps(PROCESSOR))
 
         fake = fake_hub(self, self.cache)
@@ -1502,16 +1502,11 @@ class UpstreamTest(unittest.TestCase):
         def target(processor):
             def build(root):
                 mlx_target(root, DENSE)
-                (root / "model.safetensors").unlink()
                 shards = {
                     "vision_tower.blocks.0.attn.qkv.weight": "model-00001-of-00002.safetensors",
                     "language_model.lm_head.weight": "model-00002-of-00002.safetensors",
                 }
-                (root / "model.safetensors.index.json").write_text(
-                    json.dumps({"weight_map": shards})
-                )
-                for name in set(shards.values()):
-                    (root / name).write_text(name)
+                mlx_shards(root, DENSE, shards, "model-00002-of-00002.safetensors")
                 (root / "processor_config.json").write_text(json.dumps(processor))
 
             return build
@@ -1560,13 +1555,7 @@ class UpstreamTest(unittest.TestCase):
 
         def target(root):
             mlx_target(root, DENSE)
-            (root / "model.safetensors").unlink()
-            (root / "model.safetensors.index.json").write_text(
-                json.dumps({"weight_map": shards})
-            )
-            for name in set(shards.values()):
-                (root / name).parent.mkdir(parents=True, exist_ok=True)
-                (root / name).write_text(name)
+            mlx_shards(root, DENSE, shards, "model-00002-of-00002.safetensors")
             (root / "preprocessor_config.json").write_text(json.dumps(PROCESSOR))
 
         fake = fake_hub(self, self.cache)
@@ -1623,40 +1612,28 @@ class UpstreamTest(unittest.TestCase):
         self.assertNotIn(f"{MODEL}/model-*.safetensors", fake.downloads)
 
     def test_a_single_checkpoint_file_is_searched_for_the_tower_by_header(self):
-        def checkpoint(tensors):
+        def checkpoint(tower):
             def build(root):
                 mlx_target(root, DENSE)
-                header = json.dumps(
-                    {
-                        t: {"dtype": "U8", "shape": [1], "data_offsets": [0, 1]}
-                        for t in tensors
-                    }
-                    | {"__metadata__": {"format": "mlx"}}
-                ).encode()
-                (root / "model.safetensors").write_bytes(
-                    len(header).to_bytes(8, "little") + header + b"\0"
+                tensors = safetensors_tensors(DENSE)
+                if tower:
+                    tensors["vision_tower.patch_embed.weight"] = ("BF16", [1])
+                fixture_files.write_safetensors_header(
+                    root / "model.safetensors", tensors
                 )
                 (root / "preprocessor_config.json").write_text(json.dumps(PROCESSOR))
 
             return build
 
         fake = fake_hub(self, self.cache)
-        fake.publish(
-            MODEL,
-            "b" * 40,
-            checkpoint(
-                ["vision_tower.patch_embed.weight", "language_model.lm_head.weight"]
-            ),
-        )
+        fake.publish(MODEL, "b" * 40, checkpoint(True))
         chosen = selection(self.root, language_only=False)
         self.prepare(chosen)
         self.assertEqual(
             sorted(p.name for p in (chosen.link / "vision").iterdir()),
             ["model.safetensors"],
         )
-        fake.publish(
-            "someone/text", "c" * 40, checkpoint(["language_model.lm_head.weight"])
-        )
+        fake.publish("someone/text", "c" * 40, checkpoint(False))
         with self.assertRaisesRegex(models.ModelError, "no vision tower"):
             self.prepare(selection(self.root, "someone/text", language_only=False))
         # Its header was read by range requests, not a download.

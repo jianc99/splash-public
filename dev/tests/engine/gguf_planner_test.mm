@@ -1086,7 +1086,7 @@ void checkSplitUnread(const std::filesystem::path &directory) {
     parts.push_back(split / ("part-" + std::to_string(number) + ".gguf"));
     splash::test::writeFile(parts.back(), test_gguf::file(keys, tensors));
   }
-  const model::OpenGguf gguf(parts, model::GgufContents::Headers);
+  const model::OpenGguf gguf(parts, model::SourceContents::Headers);
   std::string refusal;
   const auto start = std::chrono::steady_clock::now();
   try {
@@ -2425,6 +2425,72 @@ void checkQwen4Transformers(const std::filesystem::path &directory) {
   }
 }
 
+// A safetensors checkpoint of its shards' headers alone, as the installer
+// copies them before any download (SourceContents::Headers), plans the
+// images its files plan, the same images of the same formats and bytes,
+// without reading a value: of an MLX target of each family's layout (4-bit in
+// groups of 64, a MoE's router and shared-expert gate 8-bit, as
+// mlx-community's releases keep them), whose q and k norms tell multipliers.
+// Its tensors' data lies past its files, which a checkpoint of whole files
+// refuses, and a tensor it lacks is refused alike, by name.
+void checkSafetensorsHeaders(const std::filesystem::path &directory) {
+  const auto releaseBits = [](const std::string &module) {
+    return module.ends_with(".gate") || module.ends_with("shared_expert_gate") ? std::pair{8u, 64u}
+                                                                                : std::pair{4u, 64u};
+  };
+  const auto images = [](const model::SafetensorsCheckpoint &checkpoint, const auto &layout) {
+    std::vector<std::string> result;
+    for (const model::gguf::Image &image :
+         model::safetensors::planImages(checkpoint, layout, model::safetensors::normStorage(checkpoint, layout)))
+      result.push_back(image.name + " " + std::to_string(image.bytes) + " " + model::gguf::imageFormats(image));
+    return result;
+  };
+  // The shard of tensors in directory as its header alone.
+  const auto headerOnly = [](const std::filesystem::path &directory,
+                             const std::vector<splash::test::SyntheticTensor> &tensors) {
+    const std::filesystem::path path = directory / "model.safetensors";
+    splash::test::writeSyntheticShard(path, tensors);
+    uint64_t length = 0;
+    std::ifstream(path, std::ios::binary).read(reinterpret_cast<char *>(&length), sizeof length);
+    std::filesystem::resize_file(path, sizeof length + length);
+  };
+  const auto planned = [&](const auto &layout, const std::string &name) {
+    const std::filesystem::path files = directory / ("safetensors-files-" + name),
+                                headers = directory / ("safetensors-headers-" + name);
+    std::vector<splash::test::SyntheticTensor> tensors = splash::test::mlxTargetTensors(layout, releaseBits);
+    splash::test::writeSyntheticShard(files / "model.safetensors", tensors);
+    headerOnly(headers, tensors);
+    const model::SafetensorsCheckpoint whole(files), header(headers, model::SourceContents::Headers);
+    check(whole.holdsValues() && !header.holdsValues() &&
+              model::safetensors::normStorage(header, layout) == model::safetensors::NormStorage::Multipliers,
+          "a checkpoint of headers alone holds no values to read: " + name);
+    check(images(header, layout) == images(whole, layout),
+          "a checkpoint of headers alone plans the images its files plan: " + name);
+    std::string refused;
+    try {
+      const model::SafetensorsCheckpoint asFiles(headers);
+    } catch (const std::exception &error) {
+      refused = error.what();
+    }
+    check(refused == "safetensors data range is invalid",
+          "a checkpoint of headers alone opened as files was not refused: " + name);
+    const std::string dropped = tensors[tensors.size() / 2].name;
+    std::erase_if(tensors, [&](const splash::test::SyntheticTensor &tensor) { return tensor.name == dropped; });
+    headerOnly(headers, tensors);
+    refused.clear();
+    try {
+      const model::SafetensorsCheckpoint lacking(headers, model::SourceContents::Headers);
+      static_cast<void>(images(lacking, layout));
+    } catch (const std::exception &error) {
+      refused = error.what();
+    }
+    check(refused.find(dropped) != std::string::npos,
+          "a checkpoint of headers alone lacking " + dropped + " was not refused by name: " + refused);
+  };
+  planned(model::Qwen3_8Layout{}, "dense");
+  planned(model::Qwen3_6MoeLayout{}, "moe");
+}
+
 } // namespace
 
 int main() {
@@ -2451,6 +2517,7 @@ int main() {
             [&] { checkSafetensorsAffineGroups128(directory.path()); });
     guarded("planner on 16-bit weights under --weights", [&] { checkFloat16Weights(directory.path()); });
     guarded("planner on Qwen4's transformers layout", [&] { checkQwen4Transformers(directory.path()); });
+    guarded("planner on a safetensors checkpoint's headers", [&] { checkSafetensorsHeaders(directory.path()); });
     std::printf("%s (%d failures)\n", failures ? "GGUF planner tests FAILED" : "GGUF planner tests passed", failures);
     return failures ? 1 : 0;
   }

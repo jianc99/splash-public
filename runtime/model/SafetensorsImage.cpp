@@ -312,10 +312,11 @@ public:
   // modules (`name`, one F32 or BF16 value: Qwen's FP8 release's
   // ngram_embedding.weight_scale, which mlx-community's oQ conversions keep,
   // at 1), which must be 1: the gather reads the table's rows as stored. None
-  // is 1.
+  // is 1, and the start that loads a checkpoint of headers alone reads it.
   void unitScale(const std::string &name) const {
     if (!checkpoint_.find(name)) return;
     const SourceTensor &tensor = scalar(name, {"F32", "BF16"});
+    if (!checkpoint_.holdsValues()) return;
     float scale = 0.0F;
     if (tensor.dtype == "F32") {
       tensor.read(0, {reinterpret_cast<uint8_t *>(&scale), sizeof(scale)});
@@ -542,13 +543,15 @@ private:
   // converter divides them (into the .scale of its GGUFs, bit for bit), MLX's
   // global_scale over the 6 * 448 its dequantization divides it by (the
   // release's amax, which its converters keep), or mlx-lm's weight_scale_2
-  // as stored; 1s for experts of any other format.
+  // as stored; 1s for experts of any other format, and of a checkpoint of
+  // headers alone, whose values the plan does not read.
   std::vector<float> expertScaleValues(const std::string &module, uint64_t experts) const {
     // The F32 values of a tensor of `count` values ([count], or one of shape []).
     const auto values = [&](const std::string &name, uint64_t count) {
-      std::vector<float> result(count);
+      std::vector<float> result(count, 1.0F);
       const SourceTensor &tensor = count == 1 ? scalar(name, {"F32"}) : require(name, {"F32"}, {count});
-      tensor.read(0, {reinterpret_cast<uint8_t *>(result.data()), count * sizeof(float)});
+      if (checkpoint_.holdsValues())
+        tensor.read(0, {reinterpret_cast<uint8_t *>(result.data()), count * sizeof(float)});
       return result;
     };
     std::vector<float> scales(experts, 1.0F);
@@ -963,12 +966,16 @@ NormStorage normStorage(const SafetensorsCheckpoint &checkpoint, const QwenTarge
       const SourceTensor *tensor = checkpoint.find(name);
       if (!tensor || tensor->dtype != "BF16" || tensor->bytes != uint64_t{geometry.attentionHeadDimension} * 2)
         throw WeightStoreError("source tensor type or shape does not match: " + name);
+      if (!checkpoint.holdsValues()) continue;
       std::vector<uint16_t> values(geometry.attentionHeadDimension);
       tensor->read(0, {reinterpret_cast<uint8_t *>(values.data()), values.size() * sizeof(uint16_t)});
       for (const uint16_t value : values) sum += widenBfloat16(value);
       count += values.size();
     }
   }
+  // Of headers alone, the storage the start that reads them tells: it
+  // changes how the norms convert, not which tensors the plan reads.
+  if (!checkpoint.holdsValues()) return NormStorage::Multipliers;
   if (!count) throw WeightStoreError("the checkpoint holds no attention q or k norm to tell its norms' storage by");
   const double mean = sum / double(count), multipliers = geometry.attentionNormMean, below = multipliers - 1.0;
   return std::abs(mean - below) < std::abs(mean - multipliers) ? NormStorage::BelowMultipliers
