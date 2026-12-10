@@ -19,9 +19,8 @@ MLX target's processor and the shards holding its tower) and the tower's
 configuration, so a model of no family Splash serves is told so whatever its
 tower, and the check runs again with the draft's `config.json` once the
 family's draft is chosen.
-A GGUF that holds most of its values unquantized is refused first
-(`gguf.require_quantized`, [GGUF targets](#gguf-targets)), and a model the
-engine refuses with its reason; no weight file is downloaded for either. An MLX
+A model the engine refuses is refused with its reason, and no weight file is
+downloaded for it. An MLX
 target's tensor shapes are checked only when the model loads; an MLX vision
 tower's weights, which must not be quantized (`VisionLoader.cpp`), once its
 files have downloaded ([Vision](#vision)) and at every load.
@@ -439,13 +438,14 @@ Q8_0 under `--weights auto`, and with `--weights original`, the default, its pla
 stored, with an FP32 scale of 1 per 256 values ([16-bit
 weights](#16-bit-weights)); the staged tiles round each value once to half, the
 Apple9 register tile reads BF16 exactly and takes no F16, so a projection with
-an F16 weight stages there. Whole-BF16 and F16 models are not a target: before
-any weight download, and before the engine's model check, the installer
-refuses a GGUF whose BF16, F16 and F32 tensors hold more of its values than
-its quantized ones (`gguf.require_quantized`), with one message that asks for
-a quantized variant. A whole-BF16 file with its token table quantized is still
-refused; these files pass, and so does a MoE whose routed experts alone are
-quantized. The native loader does not check this.
+an F16 weight stages there. A whole-BF16 or F16 GGUF, such as unsloth's
+`BF16` variants, is a target like any other: its tensors are of formats the
+image holds, and the engine's model check plans it from its headers before
+any download (unsloth's `BF16` of Qwen3.6-35B-A3B, Qwen4-35B-A3B,
+Qwen3.8-27B, Qwen3.8-Flash-Next, Flint and Ornith-1.5-122B, 12-10). An F32
+projection, routed expert or
+head, as a whole-F32 file holds, is a type the planes do not hold, which the
+model check refuses by name before any download.
 
 Routed experts of BF16 or F16 values load as MXFP8 where every 32 of their
 values are exactly an MXFP8 block's (an E8M0 power of two times E4M3 values),
