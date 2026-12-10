@@ -1077,12 +1077,17 @@ def safetensors_headers(repo, shards, scratch):
     as it plans a GGUF from its headers (check_model)."""
     directory = Path(tempfile.mkdtemp(prefix="headers-", dir=scratch))
     names = sorted(shards)
-    # The Hub answers a few range requests at once as fast as one.
-    with ThreadPoolExecutor(HEADER_READERS) as pool:
-        for name, (header, _) in zip(
-            names, pool.map(lambda n: _safetensors_header(repo, n), names)
-        ):
-            (directory / name).write_bytes(header)
+
+    def read():
+        # The Hub answers a few range requests at once as fast as one.
+        with ThreadPoolExecutor(HEADER_READERS) as pool:
+            return list(pool.map(lambda n: _safetensors_header(repo, n), names))
+
+    # On a thread of its own, so that Ctrl+C stops the wait for the reads in
+    # flight at once, as a download's (hub._interruptible): a read stalled
+    # where the network is gone takes its timeout and retries, a minute.
+    for name, (header, _) in zip(names, hub._interruptible(read)):
+        (directory / name).write_bytes(header)
     return directory
 
 
