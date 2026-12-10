@@ -78,11 +78,11 @@ struct EngineConfig final {
   // the next request (WeightResidency): the native loop's; empty where
   // nothing is released.
   std::optional<WeightResidencyConfig> weights;
-  // The tokens of KV the memory plan holds a lone request beside so many
-  // bytes more than its lane's state (EngineMemoryPlan::
-  // residentTokensBeside), by which a start whose images' vision memory and
-  // prompt cannot fit together spills, or else is refused at once
-  // (Engine::imagesFit); none checks nothing.
+  // The tokens of KV a lone request's claims take beside so many bytes more
+  // than its lane's state (EngineMemoryPlan::residentTokensBeside, lone), by
+  // which a start whose images' vision memory and prompt cannot fit together
+  // spills, or else is refused at once (Engine::imagesFit); none checks
+  // nothing.
   std::function<uint64_t(uint64_t)> residentTokensBeside;
 };
 
@@ -1331,10 +1331,12 @@ private:
   // Whether a Resident start's images fit beside its prompt's KV in what a
   // lone request may take (EngineConfig::residentTokensBeside): with none
   // held or encoded, its vision scratch and image buffers, its lane's state
-  // and its prompt's KV. Its refusal otherwise, which takes nothing: the
-  // vision scratch would make the governor reclaim every cached prefix
-  // before the request failed for its KV. One whose KV the SSD cache holds in
-  // less memory spills instead (placement).
+  // and the KV of its prompt through the command that writes the images'
+  // last rows, past which their memory is reclaimable. Its refusal
+  // otherwise, which takes nothing: the vision scratch would make the
+  // governor reclaim every cached prefix before the request failed for its
+  // KV. One whose KV the SSD cache holds in less memory spills instead
+  // (placement).
   [[nodiscard]] std::optional<LaneEnd> imagesFit(const Request &request, uint32_t restoredTokens) const;
   // The end of a request that cannot fit even alone: what it could not
   // allocate and why, and its memoryShortfall; for a Resident lane, the

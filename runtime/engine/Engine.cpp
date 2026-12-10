@@ -2206,15 +2206,21 @@ std::optional<Engine::LaneEnd> Engine::imagesFit(const Request &active, uint32_t
   images.restoredTokens = restoredTokens;
   const uint64_t vision = model_.imageStartBytes(images);
   const uint64_t fits = config_.residentTokensBeside(vision);
-  if (active.exactTokens.size() < fits)
+  // The images' memory is reclaimable once the command that writes their
+  // last rows completes (the encode drops the pixels, the rows go to the
+  // cache, the encoder idles): only the tokens through it take KV beside it.
+  const uint64_t end = std::ranges::max(active.request.images, {}, &ImageSpan::end).end();
+  const uint64_t beside = std::min<uint64_t>(active.exactTokens.size(), end + model_.commandLimits().commandRows);
+  if (beside < fits)
     return std::nullopt;
   // A prompt fits with its first output token: fewer tokens than this one's.
   const auto prompt = static_cast<uint32_t>(fits ? fits - 1 : 0);
   return LaneEnd{.outcome = LaneOutcome::CapacityExhausted,
                  .message = "the request's images need " + std::to_string(vision / kMiB) +
                             " MiB of vision scratch and image buffers, beside which the memory a lone request may "
-                            "take holds the KV of " + std::to_string(fits) + " tokens, fewer than its " +
-                            std::to_string(active.exactTokens.size()) + "; refused before it took any memory",
+                            "take holds the KV of " + std::to_string(fits) + " tokens, fewer than the " +
+                            std::to_string(beside) + " of its tokens that take KV beside them; refused before it "
+                            "took any memory",
                  .capacity = {CapacityLimit::ImageMemory, prompt}};
 }
 

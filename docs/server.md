@@ -510,10 +510,13 @@ cache](#kv-on-the-ssd) holds it names its lane, tokens and
 `device_untracked_bytes` the same way, with what its least start needs
 (`memory_needed_bytes`) and what memory has for it (`memory_available_bytes`).
 A request with images is refused at its start, before it takes any memory,
-where its vision scratch and image buffers, its lane's state and its prompt's
-KV cannot fit together in what the memory plan holds a lone request: building
-the scratch would otherwise reclaim every cached prefix before the request
-failed for its KV. Where its KV can go to the [SSD cache](#kv-on-the-ssd) in
+where its vision scratch and image buffers, its lane's state and the KV of its
+prompt through the command that writes the images' last rows cannot fit
+together in what a lone request's claims take, the plan's whole KV extents
+with a [streamed expert store](#streamed-experts) at its floor: building the
+scratch would otherwise reclaim every cached prefix before the request failed
+for its KV. Past that command the images' memory can be reclaimed, so an image
+early in a long prompt does not count against the rest of it. Where its KV can go to the [SSD cache](#kv-on-the-ssd) in
 less memory, it goes there instead, and is refused only where that cache
 cannot take it. Its message names the tokens of KV that fit beside its
 images. The client is told the prompt tokens memory holds the request now,

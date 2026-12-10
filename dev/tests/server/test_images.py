@@ -361,7 +361,8 @@ class ImageRequestTest(HarnessTestCase):
         native = (
             "the request's images need 551 MiB of vision scratch and image "
             "buffers, beside which the memory a lone request may take holds the "
-            "KV of 41 tokens, fewer than its 66; refused before it took any memory"
+            "KV of 41 tokens, fewer than the 66 of its tokens that take KV beside "
+            "them; refused before it took any memory"
         )
         failure = api.engine_runtime.RequestFailed(
             1,

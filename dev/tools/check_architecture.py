@@ -460,8 +460,13 @@ NOTE_ALLOWANCE: dict[str, int] = {
 # host's samples and the drops of those pages they led to. 35,623 adds 2 for
 # a context the plan caps at 128K where its arenas gave sharded selection's
 # scratch back, which memory bounds, not the model's window
-# (model::ModelMemoryPlan::contextCapTokens, ContextBounds).
-ENGINE_LINE_BUDGET = 35_623
+# (model::ModelMemoryPlan::contextCapTokens, ContextBounds). 35,636 adds 13
+# for an image start's check of what a lone request's claims take beside its
+# images, whole extents of the pool's size with a streamed experts' store at
+# its floor, against its prompt through the command that writes the images'
+# last rows, past which their memory is reclaimable
+# (EngineMemoryPlan::residentTokensBeside, Engine::imagesFit).
+ENGINE_LINE_BUDGET = 35_636
 C_LIKE_SUFFIXES = SOURCE_SUFFIXES | {".swift"}
 HASH_COMMENT_SUFFIXES = {"", ".sh", ".bash", ".fish", ".mk", ".yml", ".yaml", ".toml"}
 C_LIKE_COMMENT = re.compile(
