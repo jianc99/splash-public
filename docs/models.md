@@ -182,9 +182,9 @@ leading layers' FFN is dense and its shared expert, two routed experts wide and
 ungated, runs as two slices.
 
 For long reasoning on Qwen4-35B-A3B we recommend its GGUF, and the app
-suggests `unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M` on every Mac
-(`install/suggested-models.tsv` lists it before the MLX conversion, for the
-same memory). In our tests on a 36 GB M5 Max, 108 runs of each quantization
+suggests `unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M` on every Mac it suggests
+Qwen4-35B-A3B on, 24 GB or more (`install/suggested-models.tsv` lists it
+before the MLX conversion, for the same memory). In our tests on a 36 GB M5 Max, 108 runs of each quantization
 over twelve long-reasoning prompts at a 16K-token cap,
 `mlx-community/Qwen4-35B-A3B-4bit`, which quantizes every linear layer to
 4-bit affine in groups of 64, attention and GDN included, ran out of tokens
