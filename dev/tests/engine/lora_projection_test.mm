@@ -680,7 +680,8 @@ void adapter(MetalBackend &backend) {
     test::writeSyntheticShard(directory.path() / "adapter_model.safetensors", shard);
     const std::vector<model::LoraLayerTargets> targets = layers.targets();
     model::attachLoraAdapter(backend, targets, directory.path(), layout, weights, true, {});
-    return model::loraAdapterBytes(directory.path(), layout);
+    return model::loraAdapterBytes(directory.path(), layout,
+                                   model::loraTargetShapes(targets, weights.logitsProjection, true));
   };
   Layers layers(backend);
   model::QwenTargetWeightsBase weights;
@@ -841,10 +842,13 @@ void adapter(MetalBackend &backend) {
     const test::TemporaryDirectory directory("splash-lora-shared");
     test::writeSyntheticShard(directory.path() / "adapter_model.safetensors",
                               tensors({module("0.mlp.shared_expert.down_proj", "F32", 256, 512, rank)}, rank));
-    test::rejects([&] { static_cast<void>(model::loraAdapterBytes(directory.path(), layout, false)); },
+    model::LoraTargetShapes shapes;
+    shapes.layers.resize(1);
+    test::rejects([&] { static_cast<void>(model::loraAdapterBytes(directory.path(), layout, shapes)); },
                   "updates a shared expert no external FFN runs: layer 0 mlp.shared_expert.down_proj",
                   "a shared expert's module was sized for a target that runs none");
-    test::require(model::loraAdapterBytes(directory.path(), layout, true) > 0,
+    shapes.layers[0].sharedDown = {256, 512};
+    test::require(model::loraAdapterBytes(directory.path(), layout, shapes) > 0,
                   "a shared expert's module was refused for a Qwen4 target");
   }
   section("adapter: a tensor that is no module's, a module without its B, of another shape or rank, or of a layer "

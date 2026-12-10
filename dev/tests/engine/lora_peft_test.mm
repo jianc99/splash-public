@@ -39,6 +39,7 @@
 #include "metal/CommandGraph.hpp"
 #include "metal/MetalBackend.hpp"
 #include "model/LoraAdapter.hpp"
+#include "model/ModelSizing.hpp"
 #include "model/QwenTarget.hpp"
 #include "model/WeightStore.hpp"
 #include "ops/Linear.hpp"
@@ -58,6 +59,7 @@
 #include <random>
 #include <sstream>
 #include <string>
+#include <tuple>
 #include <vector>
 
 using namespace splash;
@@ -568,6 +570,26 @@ std::vector<model::LoraLayerTargets> targets(Layer &l) {
   t[2].gdnOutputOrder = GdnHeadOrder::Grouped;
   return t;
 }
+// What targets() gives each module, as the shapes loraAdapterBytes checks an adapter against before the
+// weights load.
+model::LoraTargetShapes layerShapes() {
+  model::LoraTargetShapes s;
+  s.layers.resize(3);
+  model::LoraTargetShapes::Layer &first = s.layers[0];
+  first.query = {kQuery, kHidden};
+  first.key = first.value = {kKv, kHidden};
+  first.attentionOutput = {kHidden, kQuery};
+  first.gate = first.up = {kFfn, kHidden};
+  first.down = {kHidden, kFfn};
+  for (const uint32_t layer : {1u, 2u}) {
+    model::LoraTargetShapes::Layer &gdn = s.layers[layer];
+    gdn.gdnQkv = {kGdnQkv, kHidden};
+    gdn.gdnZ = {kGdnZ, kHidden};
+    gdn.gdnOutput = {kHidden, kGdnValues};
+  }
+  s.head = {kVocabulary, kHidden};
+  return s;
+}
 // The adapter's modules over the layer: every module but layer 0's k_proj (a fused projection's segment without
 // an update), and layer 2's out_proj alone.
 struct Adapter {
@@ -635,7 +657,9 @@ Updated withoutUpdates(const Layer &l) {
 Updated attach(MetalBackend &backend, Layer &l, const Adapter &a, const fs::path &dir, const std::string &label) {
   writeAdapter(dir, a.modules(), a.dtype, adapterConfig(a.rank, a.alpha, a.rslora));
   const model::LoraAdapterLayout layout{a.rank, float(a.scale)};
-  const uint64_t planned = model::loraAdapterBytes(dir, layout, false);
+  const model::LoraTargetShapes shapes = model::loraTargetShapes(targets(l), l.weights.logitsProjection, false);
+  if (!(shapes == layerShapes())) fail(label + ": the layer's projections give other shapes than layerShapes");
+  const uint64_t planned = model::loraAdapterBytes(dir, layout, shapes);
   for (Projection *p : {&l.attention, &l.output, &l.gateP, &l.upP, &l.downP, &l.gdnIn, &l.gdnOutTiled,
                         &l.gdnOutGrouped, &l.weights.logitsProjection})
     p->lora = {};
@@ -1008,11 +1032,11 @@ void zero(MetalBackend &backend) {
   section("B = 0: the projections without updates bit for bit (residual plans and the FFN within 2^-7 rms)");
 }
 
-// Fails unless loraAdapterBytes refuses the adapter in `dir`, naming `name`.
-void rejects(const fs::path &dir, const model::LoraAdapterLayout &layout, bool sharedExpert, const std::string &name,
-             const std::string &what) {
+// Fails unless loraAdapterBytes refuses the adapter in `dir` over a target of `shapes`, naming `name`.
+void rejects(const fs::path &dir, const model::LoraAdapterLayout &layout, const model::LoraTargetShapes &shapes,
+             const std::string &name, const std::string &what) {
   try {
-    static_cast<void>(model::loraAdapterBytes(dir, layout, sharedExpert));
+    static_cast<void>(model::loraAdapterBytes(dir, layout, shapes));
   } catch (const std::exception &e) {
     if (std::string(e.what()).find(name) == std::string::npos)
       fail(what + ": refused without naming " + name + ": " + e.what());
@@ -1053,8 +1077,13 @@ void shared(MetalBackend &backend) {
       const fs::path dir = root.path() / name;
       writeAdapter(dir, modules, Dtype::BF16, adapterConfig(16, 32, false));
       const model::LoraAdapterLayout layout{16, float(scale)};
-      rejects(dir, layout, false, "shared_expert", "a shared expert without an external FFN");
-      const uint64_t planned = model::loraAdapterBytes(dir, layout, true);
+      rejects(dir, layout, model::loraTargetShapes(t, weights.logitsProjection, false), "shared_expert",
+              "a shared expert without an external FFN");
+      const model::LoraTargetShapes shapes = model::loraTargetShapes(t, weights.logitsProjection, true);
+      if (!(shapes.layers.at(0).sharedGate == model::LoraSegment{kShared, kHidden} &&
+            shapes.layers[0].sharedDown == model::LoraSegment{kHidden, kShared}))
+        fail(name + ": the shared expert's projections give other shapes than its segments'");
+      const uint64_t planned = model::loraAdapterBytes(dir, layout, shapes);
       const uint64_t before = backend.memoryStats().allocatedBytes;
       model::attachLoraAdapter(backend, t, dir, layout, weights, true, {});
       const uint64_t allocated = backend.memoryStats().allocatedBytes - before;
@@ -1104,8 +1133,8 @@ void shared(MetalBackend &backend) {
   section("a Qwen4 shared expert: dense projections updated, the MoE passes' segments zeroed in counted bytes");
 }
 
-// Tensors and shapes no module of the target takes, refused before the weights load where the names tell
-// (loraAdapterBytes) and at attach where the shapes do, each naming what it refuses.
+// Tensors and shapes no module of the target takes, each refused whole before the weights load
+// (loraAdapterBytes over the target's shapes) and again at attach, naming what it refuses.
 void refusals(MetalBackend &backend) {
   const test::TemporaryDirectory root("splash-lora-refusals");
   const model::LoraAdapterLayout layout{16, 2.0f};
@@ -1116,7 +1145,7 @@ void refusals(MetalBackend &backend) {
     writeAdapter(dir, {randomModule("model.layers.0.self_attn.q_proj", kHidden, kQuery, 16, 2, 0.5, Dtype::F32),
                        randomModule(module, in, out, 16, 2, 0.5, Dtype::F32)},
                  Dtype::F32, adapterConfig(16, 32, false));
-    rejects(dir, layout, true, name, what);
+    rejects(dir, layout, layerShapes(), name, what);
   };
   named("model.embed_tokens", kHidden, kVocabulary, "embed_tokens", "the token embedding");
   named("model.layers.0.mlp.experts.3.gate_proj", kHidden, kFfn, "experts.3", "a routed expert");
@@ -1134,7 +1163,7 @@ void refusals(MetalBackend &backend) {
     const fs::path dir = root.path() / std::to_string(case_++);
     writeAdapter(dir, {randomModule("model.layers.0.self_attn.q_proj", kHidden, kQuery, 16, 2, 0.5, Dtype::F32)},
                  Dtype::F32, adapterConfig(16, 32, false), {std::move(tensor)});
-    rejects(dir, layout, true, name, what);
+    rejects(dir, layout, layerShapes(), name, what);
   };
   raw({"base_model.model.model.layers.0.self_attn.q_proj.lora_magnitude_vector", "F32", {kQuery},
        std::vector<uint8_t>(kQuery * 4)},
@@ -1153,14 +1182,15 @@ void refusals(MetalBackend &backend) {
     Module q = randomModule("model.layers.0.self_attn.q_proj", kHidden, kQuery, 16, 2, 0.5, Dtype::F32);
     writeAdapter(dir, {}, Dtype::F32, adapterConfig(16, 32, false),
                  {{pefted(q.name) + ".lora_A.weight", "F32", {16, kHidden}, std::vector<uint8_t>(16 * kHidden * 4)}});
-    rejects(dir, layout, true, "q_proj", "an A without its B");
+    rejects(dir, layout, layerShapes(), "q_proj", "an A without its B");
   }
-  // Shapes, at attach: a module of a layer past the target's, of a projection a layer does not have, of other inputs
-  // or outputs than its projection's, and a NaN.
-  const auto attached = [&](const Module &m, const std::string &name, const std::string &what) {
+  // Shapes, before the weights load and at attach: a module of a layer past the target's, of a projection a layer
+  // does not have, of other inputs or outputs than its projection's; and a NaN, which only attach reads.
+  const auto attached = [&](const Module &m, const std::string &name, const std::string &what, bool values = false) {
     const fs::path dir = root.path() / std::to_string(case_++);
     auto layer = makeLayer(backend, Q80, false);
     writeAdapter(dir, {m}, Dtype::F32, adapterConfig(16, 32, false));
+    if (!values) rejects(dir, layout, layerShapes(), name, what + " (before the weights load)");
     try {
       const std::vector<model::LoraLayerTargets> t = targets(*layer);
       model::attachLoraAdapter(backend, t, dir, layout, layer->weights, false, kGdnHeads);
@@ -1184,7 +1214,7 @@ void refusals(MetalBackend &backend) {
   {
     Module nan = randomModule("model.layers.0.self_attn.v_proj", kHidden, kKv, 16, 2, 0.5, Dtype::F32);
     nan.b[5] = std::nanf("");
-    attached(nan, "not finite", "a NaN in B");
+    attached(nan, "not finite", "a NaN in B", true);
   }
   section("refusals by name and shape");
 }
@@ -1229,7 +1259,8 @@ void plan(const char *metallib) {
       add("lm_head", h, t.vocabularySize);
       writeAdapter(root.path() / "lora", modules, Dtype::BF16, adapterConfig(16, 32, false));
       config.model.lora = model::LoraAdapterLayout{16, 2.0f};
-      result.planned = model::loraAdapterBytes(root.path() / "lora", *config.model.lora, false);
+      result.planned =
+          model::loraAdapterBytes(root.path() / "lora", *config.model.lora, model::loraTargetShapes(t, false));
     }
     engine::RuntimeBootstrapConfig bootstrap;
     bootstrap.resources = config;
@@ -1266,7 +1297,37 @@ void plan(const char *metallib) {
   } catch (const std::exception &e) {
     fail(std::string("a start with an adapter: ") + e.what());
   }
-  section("the memory plan counts the adapter and its scratch");
+  // An adapter that does not fit the target is refused whole by the sizing a start runs before any weight loads
+  // (model::streamableWeights), naming its module: of a layer past the target's, of a GDN projection in an
+  // attention layer, and of other inputs than its projection's.
+  {
+    const test::TemporaryDirectory root("splash-lora-misfit");
+    engine::RuntimeResourcesConfig config = test::loadableConfig(metallib, root.path(), "lora-misfit");
+    const auto &t = std::get<model::Qwen3_8Layout>(config.model.target);
+    uint32_t attention = 0;
+    while (!t.isFullAttentionLayer(attention)) ++attention;
+    const uint32_t h = t.hiddenSize, values = t.gdnValueHeads * t.gdnHeadDimension;
+    config.model.lora = model::LoraAdapterLayout{16, 2.0f};
+    for (const auto &[module, in, out, name] : std::initializer_list<std::tuple<std::string, uint32_t, uint32_t, std::string>>{
+             {"model.layers." + std::to_string(t.layers) + ".mlp.gate_proj", h, t.intermediateSize,
+              "layer " + std::to_string(t.layers)},
+             {"model.layers." + std::to_string(attention) + ".linear_attn.in_proj_z", h, values, "in_proj_z"},
+             {"model.layers.0.mlp.down_proj", t.intermediateSize + 32, h, "down_proj"}}) {
+      fs::remove_all(root.path() / "lora");
+      writeAdapter(root.path() / "lora",
+                   {randomModule("model.layers.0.mlp.gate_proj", h, t.intermediateSize, 16, 2.0, 0.01, Dtype::BF16),
+                    randomModule(module, in, out, 16, 2.0, 0.01, Dtype::BF16)},
+                   Dtype::BF16, adapterConfig(16, 32, false));
+      try {
+        static_cast<void>(model::streamableWeights(root.path(), config.model, {}));
+        fail("a start's sizing accepted an adapter of " + module);
+      } catch (const std::exception &e) {
+        if (std::string(e.what()).find(name) == std::string::npos)
+          fail("a start's sizing refused an adapter of " + module + " without naming " + name + ": " + e.what());
+      }
+    }
+  }
+  section("the memory plan counts the adapter and its scratch; a misfit refuses the start before the weights load");
 }
 
 }  // namespace

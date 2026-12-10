@@ -1820,9 +1820,10 @@ may be:
 - the vocabulary head, `lm_head`.
 
 A MoE layer's routed experts take none, and neither do the other families'
-shared experts, Inkling 2's layers or a vision tower. The engine refuses at
-startup an adapter with a tensor of any other name, a module of a layer that
-has no such projection, a module that does not match its projection, and a
+shared experts, Inkling 2's layers or a vision tower. An adapter applies
+whole or not at all: the engine refuses it at startup, before the target's
+weights load, for a tensor of any other name, a module of a layer that has
+no such projection, a module that does not match its projection, and a
 configuration that changes what a module computes: DoRA, a bias,
 `modules_to_save`, per-module ranks or alphas (`rank_pattern`,
 `alpha_pattern`) and `fan_in_fan_out`. rsLoRA's scale, `alpha / sqrt(r)`, is
