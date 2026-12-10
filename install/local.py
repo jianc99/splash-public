@@ -297,6 +297,11 @@ def _draft(family, draft):
     with no request to the Hub (hub.Repository.resolve)."""
     if draft:
         return hub.Repository.local_directory(draft)
+    # Splash ships no hf command: Hugging Face's own package installs it.
+    download = (
+        f"run 'hf download {family.draft_repo}' "
+        "(hf comes with 'pip install -U huggingface_hub')"
+    )
     try:
         return upstream.family_draft(
             family,
@@ -304,13 +309,12 @@ def _draft(family, draft):
                 name,
                 unreachable="no draft was given, and preparing local files asks no Hub",
             ),
-            f"run 'hf download {family.draft_repo}' to draft with it",
+            f"{download} to draft with it",
         )
     except ModelError as error:
         raise ModelError(
-            f"{error}; run 'hf download {family.draft_repo}', or pass a local "
-            f"{family.name} DFlash2 draft directory with --draft-model on the "
-            "command line or draft= in Python"
+            f"{error}; {download}, or pass a local {family.name} DFlash2 draft "
+            "directory with --draft-model on the command line or draft= in Python"
         ) from None
 
 
