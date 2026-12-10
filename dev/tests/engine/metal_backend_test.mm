@@ -2606,6 +2606,28 @@ void commandTails(const std::string &metallibPath) {
             "a command continues no tail of the command before it", "a command continued a tail another followed");
     require(*value == expected && backend.healthy() && !backend.commandInFlight(),
             "a refused continuation ran or held the backend");
+    // A continuation refused as its submission begins (here: its command is
+    // still in flight, held at a host step) leaves the tail in flight to the
+    // next command.
+    std::atomic<bool> release{false};
+    const std::vector<EventStep> hold{{1, {}, 0, EventStep::Kind::Host, [&] {
+                                           while (!release) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                                       }}};
+    CommandTicket held =
+        backend.submitCommandPartsAsync(Command{part, {}}, [&] { return Command{part, hold}; }, {}, tailPart);
+    const uint64_t heldTail = backend.tailFollows();
+    rejects([&] { (void)backend.submitCommandPartsAsync(Command{part, {}}, [&] { return Command{part, {}}; }, {}, {}, true); },
+            "Metal backend already has an in-flight command", "a continuation ran beside the command in flight");
+    const uint64_t afterRefusal = backend.tailFollows();
+    release = true;
+    (void)held.wait();
+    expected += 2;
+    require(heldTail != 0 && afterRefusal == heldTail,
+            "a continuation refused as its submission began dropped the tail in flight");
+    (void)backend.submitCommandPartsAsync(Command{part, {}}, [&] { return Command{part, {}}; }, {}, {}, true).wait();
+    expected += kTailDispatches + 2;
+    require(*value == expected && backend.tailFollows() == 0 && backend.healthy() && !backend.commandInFlight(),
+            "the command after a refused continuation did not continue the tail in flight");
     // Memory goes once the tail ends.
     MetalBuffer released = sharedBuffer(backend, sizeof(uint32_t));
     (void)backend.submitCommandPartsAsync(Command{part, {}}, [&] { return Command{part, {}}; }, {}, tailPart).wait();

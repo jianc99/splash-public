@@ -2045,12 +2045,13 @@ struct MetalBackend::Impl {
                          const std::function<Command()> &tailPart = {},
                          bool continuesTail = false) {
         // A command that does not continue the tail in flight waits for it
-        // first; one that does takes its buffer (CommandTail).
+        // first; one that does takes its buffer (CommandTail) once its
+        // submission began, so that a command refused before then leaves the
+        // tail to the next one, or to settleTail.
         std::shared_ptr<CommandTail> continued;
         if (continuesTail) {
             if (!tail || tail->after != asyncState->lastSequence())
                 throw MetalBackendError("a command continues no tail of the command before it");
-            continued = std::move(tail);
         } else {
             settleTail();
         }
@@ -2062,6 +2063,7 @@ struct MetalBackend::Impl {
         ticketState->completion = std::move(completion);
         ticketState->retainedAllocations = std::move(retained);
         ticketState->sequence = asyncState->beginSubmission();
+        if (continuesTail) continued = std::move(tail);
 
         auto failEncoding = [](std::string message) { throw MetalBackendError(std::move(message)); };
         // Why a second part was not built (below), if it was not.
