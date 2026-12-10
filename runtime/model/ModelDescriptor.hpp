@@ -2,6 +2,7 @@
 
 #include "DFlashDraft.hpp"
 #include "Flint.hpp"
+#include "GgufImage.hpp"
 #include "Inkling2Loop.hpp"
 #include "Model.hpp"
 #include "Qwen3_6Moe.hpp"
@@ -161,16 +162,15 @@ struct FamilyFacts final {
 // a safetensors checkpoint's shards'. It plans the target from them as every
 // start plans it (gguf::planImages, safetensorsTargetPlan), without the
 // values a start reads (SafetensorsCheckpoint::holdsValues), and refuses what
-// a start would. With them it sets *quantizableWeights to whether --weights auto
-// loads any of the target's tensors in another format than --weights
-// original does (gguf::imageFormats of its two plans), which the app offers
-// the option by; it leaves it unset for a checkpoint without them.
+// a start would. With them it sets *weights to the target's weights under
+// the two --weights modes (gguf::weightModes); it leaves it unset for a
+// checkpoint without them.
 [[nodiscard]] std::string_view
 inspectSourceConfiguration(std::string_view targetFormat, std::string_view visionFormat,
                            const std::filesystem::path &config,
                            const std::optional<std::filesystem::path> &targetHeaders,
                            const std::optional<std::filesystem::path> &draft,
-                           std::optional<bool> *quantizableWeights = nullptr);
+                           std::optional<gguf::WeightModes> *weights = nullptr);
 
 // Prepares once the image of the vision tower that an upstream model's
 // configuration describes (inspectSourceConfiguration's arguments but the

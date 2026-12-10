@@ -1238,6 +1238,34 @@ class UpstreamTest(unittest.TestCase):
             self.prepare(selection(self.root, f"someone/{name}"))
             assembly.verify(selection(self.root, f"someone/{name}").link)
 
+    def test_a_target_s_weights_are_told_where_weights_auto_loads_them_otherwise(self):
+        # As the engine's check of its headers planned them: said only where
+        # they take more than the Mac's memory as stored and fit it under
+        # --weights auto, naming the option.
+        # Qwen4-35B-A3B's BF16 GGUF, as the engine plans it.
+        stored, quantized = 70_684_000_000, 37_810_000_000
+        planned = {
+            "family": DENSE.name,
+            "quantizable_weights": True,
+            "weight_bytes": {"original": stored, "auto": quantized},
+        }
+        self.assertEqual(
+            upstream.weights_note(planned, memory=64 * 2**30),
+            "Its weights take 65.8 GiB as stored (--weights original, the "
+            "default), more than this Mac's 64 GiB of memory, and 35.2 GiB under "
+            "--weights auto, which loads its BF16 and F16 projections, experts "
+            "and head as Q8_0: start it with --weights auto (Weights: Auto in the "
+            "app), or as stored a MoE model's routed experts stream from the SSD "
+            "and a dense model does not load.",
+        )
+        for checked, memory in (
+            (planned, 128 * 2**30),
+            (planned, 32 * 2**30),
+            (planned | {"quantizable_weights": False}, 64 * 2**30),
+            ({"family": DENSE.name}, 64 * 2**30),
+        ):
+            self.assertIsNone(upstream.weights_note(checked, memory=memory))
+
     def test_a_model_splash_cannot_serve_is_refused_before_its_vision_tower(self):
         # With vision or without, a model of another size with an MLX tower,
         # as Qwen3.5-4B is, is refused for what it is, before anything but

@@ -753,7 +753,7 @@ void testConfigurationCheck(const std::filesystem::path &fixtures) {
   const test::TemporaryDirectory directory("splash-model-check");
   uint32_t checks = 0;
   // Whether the last check found weights --weights auto loads otherwise.
-  std::optional<bool> quantizable;
+  std::optional<model::gguf::WeightModes> weights;
   const auto check = [&](std::string_view targetFormat, std::string_view visionFormat, std::string_view config,
                          const std::optional<GgufHeaders> &headers, std::optional<std::string_view> draft) {
     // Each check's files in a directory of their own.
@@ -772,9 +772,9 @@ void testConfigurationCheck(const std::filesystem::path &fixtures) {
       }
     }
     if (draft) test::writeFile(draftConfig.emplace(root / "draft.json"), *draft);
-    quantizable.reset();
+    weights.reset();
     return std::string(model::inspectSourceConfiguration(targetFormat, visionFormat, root / "config.json",
-                                                         headerDirectory, draftConfig, &quantizable));
+                                                         headerDirectory, draftConfig, &weights));
   };
   const SourceModel dense = mlxModel(fixtures, "qwen3.8-27b");
   const SourceModel moe = mlxModel(fixtures, "qwen3.6-35b-a3b");
@@ -797,14 +797,29 @@ void testConfigurationCheck(const std::filesystem::path &fixtures) {
               check("gguf", "none", kMoeGgufConfig, moeHeaders, std::nullopt) == "Qwen3.6-35B-A3B",
           "a GGUF's derived config and headers were not found to be its family");
   // A GGUF none of whose tensors is 16-bit loads the same under either
-  // --weights; one with a BF16 head does not; a checkpoint's weights the
-  // check does not read.
-  require(quantizable == false, "a GGUF of quantized tensors was found to load otherwise under --weights auto");
+  // --weights, in as many bytes; one with a BF16 head does not: its head's
+  // planes take BF16's 516 bytes a 256-value block as stored and Q8_0's 34 a
+  // 32-value block under auto, each plane in whole weight-file alignments; a
+  // checkpoint's weights the check does not read.
+  require(weights && !weights->differ && weights->originalBytes == weights->autoBytes,
+          "a GGUF of quantized tensors was found to load otherwise under --weights auto");
+  const model::Qwen3_8Layout denseLayout;
+  const auto headPlanes = [&](uint32_t format) {
+    const model::GgufPlaneBytes planes =
+        model::ggufPlaneBytes(kQuantFormats[format], denseLayout.vocabularySize, denseLayout.hiddenSize);
+    return planes.plane0 + planes.plane1 + planes.meta;
+  };
+  const uint64_t headBytes = headPlanes(GGUF_FMT_BF16) - headPlanes(GGUF_FMT_Q80);
+  const auto bf16Head = [&] {
+    return weights && weights->differ && weights->originalBytes > weights->autoBytes &&
+           weights->originalBytes - weights->autoBytes + 3 * model::kWeightFileAlignment > headBytes &&
+           weights->originalBytes - weights->autoBytes < headBytes + 3 * model::kWeightFileAlignment;
+  };
   require(check("gguf", "none", kDenseGgufConfig, ggufHeaders(model::Qwen3_8Layout{}, gguf_fixtures::ggmlType("BF16")),
                 std::nullopt) == "Qwen3.8-27B" &&
-              quantizable == true,
+              bf16Head(),
           "a GGUF with a BF16 head was not found to load otherwise under --weights auto");
-  require(check("mlx-affine", "none", moe.config, std::nullopt, std::nullopt) == "Qwen3.6-35B-A3B" && !quantizable,
+  require(check("mlx-affine", "none", moe.config, std::nullopt, std::nullopt) == "Qwen3.6-35B-A3B" && !weights,
           "a checkpoint's check named what --weights auto does to weights it did not read");
   // A safetensors target with its shards' headers alone, as the installer
   // reads them before any download: an MLX Qwen3.8-27B 4-bit in groups of 64
@@ -820,21 +835,22 @@ void testConfigurationCheck(const std::filesystem::path &fixtures) {
     uint64_t length = 0;
     std::ifstream(target / "model.safetensors", std::ios::binary).read(reinterpret_cast<char *>(&length), sizeof length);
     std::filesystem::resize_file(target / "model.safetensors", sizeof length + length);
-    quantizable.reset();
+    weights.reset();
     return std::string(
-        model::inspectSourceConfiguration("mlx-affine", "none", root / "config.json", target, std::nullopt, &quantizable));
+        model::inspectSourceConfiguration("mlx-affine", "none", root / "config.json", target, std::nullopt, &weights));
   };
   const auto fourBit = [](const std::string &) { return std::pair{4u, 64u}; };
   std::vector<test::SyntheticTensor> checkpoint = test::mlxTargetTensors(model::Qwen3_8Layout{}, fourBit);
-  require(shards(checkpoint) == "Qwen3.8-27B" && quantizable == false,
+  require(shards(checkpoint) == "Qwen3.8-27B" && weights && !weights->differ &&
+              weights->originalBytes == weights->autoBytes,
           "a checkpoint's headers were not found to plan as its family's");
-  std::vector<test::SyntheticTensor> bf16Head;
+  std::vector<test::SyntheticTensor> unquantizedHead;
   for (const test::SyntheticTensor &tensor : checkpoint)
     if (!tensor.name.starts_with("language_model.lm_head."))
-      bf16Head.push_back(tensor);
+      unquantizedHead.push_back(tensor);
     else if (tensor.name.ends_with(".weight"))
-      bf16Head.push_back({tensor.name, "BF16", {tensor.shape[0], tensor.shape[1] * 8}});
-  require(shards(bf16Head) == "Qwen3.8-27B" && quantizable == true,
+      unquantizedHead.push_back({tensor.name, "BF16", {tensor.shape[0], tensor.shape[1] * 8}});
+  require(shards(unquantizedHead) == "Qwen3.8-27B" && bf16Head(),
           "a checkpoint with a BF16 head was not found to load otherwise under --weights auto");
   std::erase_if(checkpoint, [](const test::SyntheticTensor &tensor) {
     return tensor.name.starts_with("language_model.model.layers.3.self_attn.o_proj.");

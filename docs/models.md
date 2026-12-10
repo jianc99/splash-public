@@ -643,6 +643,23 @@ image's record names the format every tensor loads in, so the two modes of a
 model with 16-bit projections never share a
 [persistent cache](server.md#persistent-cache).
 
+A model whose weights are all 16-bit, a GGUF's `BF16` variant or a
+family's release, takes about twice the memory of its Q8_0: Qwen4-35B-A3B's
+BF16 GGUF 65.8 GiB of weights as stored and 35.2 GiB under `--weights auto`,
+its PLE table besides, which streams where memory is short. The engine's
+model check of its headers reports both (`weight_bytes` beside
+`quantizable_weights`), and where the Mac's memory holds less than the
+weights as stored and at least them under `auto`, the installer says so
+before any download, naming `--weights auto` (the app's Weights: Auto): as
+stored, a MoE model's routed experts would stream from the SSD, twice
+Q8_0's bytes at every step, and a dense model would not load. It says
+nothing of a model that fits as stored, or of one, such as Unsloth's
+UD-Q4_K_M and UD-Q8_K_XL, that keeps a few projections 16-bit. No suggested
+model (`install/suggested-models.tsv`) is a 16-bit variant: one installs by
+its ID, such as `unsloth/Qwen3.6-35B-A3B-GGUF:BF16` or
+`mlx-community/Qwen3.6-35B-A3B-bf16`, and `--weights` stays `original` by
+default.
+
 What the mode costs, on Inkling-2-Mini's release
 (thinkingmachines/Inkling-2-Mini, BF16 attention projections and head) on a
 16-core M5 Pro, 48 GB: teacher-forced over 1,933 positions of five prompts on
