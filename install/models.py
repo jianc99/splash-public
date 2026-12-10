@@ -464,10 +464,11 @@ def parse_args(argv=None):
     prepare.add_argument(
         "--loop-adapter",
         type=serve_options.parse_loop_adapter,
-        metavar="OWNER/REPO:FOLDER",
-        help="also fetch this loop adapter into the Hub cache, for starts "
-        "without the Hub (--offline) to serve; one the cache holds is taken "
-        "as it is, without the Hub",
+        metavar="FOLDER",
+        help="also fetch this loop adapter, a Hub repository's folder as "
+        "OWNER/REPO:FOLDER, into the Hub cache, for starts without the Hub "
+        "(--offline) to serve; one the cache holds is taken as it is, without "
+        "the Hub, and a local folder as it is",
     )
     commands.add_parser("verify").add_argument("--full", action="store_true")
     commands.add_parser("link", help="print the selection link")
@@ -478,6 +479,21 @@ def parse_args(argv=None):
     args = parser.parse_args(argv)
     if args.model is None and getattr(args, "loop_adapter", None) is None:
         parser.error("the following arguments are required: --model")
+    if args.model is None:
+        # prepare --loop-adapter alone: a model's options would be dropped.
+        given = [
+            option
+            for option, value in (
+                ("--revision", args.revision),
+                ("--draft-model", args.draft_model),
+                ("--draft-revision", args.draft_revision),
+                ("--language-only", args.language_only),
+            )
+            if value
+        ]
+        if given:
+            need = "needs" if len(given) == 1 else "need"
+            parser.error(f"{' and '.join(given)} {need} --model")
     if args.draft_revision is not None and local_draft(args.draft_model):
         parser.error(DRAFT_REVISION_OF_A_DIRECTORY)
     return args
