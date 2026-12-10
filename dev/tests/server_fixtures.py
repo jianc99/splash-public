@@ -315,6 +315,10 @@ class PassthroughStreamer:
     def count_reasoning_tokens(_chat_format, _thinking, _tool_calls=False):
         return 0
 
+    @staticmethod
+    def reasoning_open(_chat_format, _thinking, _tool_calls=False):
+        return False
+
 
 class Plan:
     def __init__(
@@ -962,7 +966,7 @@ def main_args(**overrides):
             "default_reasoning_effort": None,
             "thinking_token_budget": None,
             "thinking_end_text": None,
-            "strict_thinking": False,
+            "strict_thinking": "auto",
             "chat_template_file": None,
             "max_context": None,
             "max_memory": None,

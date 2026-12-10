@@ -121,6 +121,12 @@ class ToolPolicy:
         }
 
 
+def offers_calls(policy):
+    """Whether output under `policy`, a request's (None without tools), may
+    call a tool: tools are offered under a choice other than none."""
+    return policy is not None and bool(policy.schemas)
+
+
 class ParameterTypes:
     """The JSON types by which the values of a request's tool calls convert,
     read by the output projector as a call first names a tool, and kept for
