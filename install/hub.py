@@ -910,7 +910,10 @@ def loop_adapter_folder(adapter, *, cached=False):
     HF_HUB_OFFLINE is set (Repository.resolve). With cached, the files the
     Hub cache holds at the commit it records for that branch are taken
     without a request: `install/models.py prepare --loop-adapter` fetches an
-    adapter once, ahead of the offline starts that serve it."""
+    adapter once, ahead of the offline starts that serve it. Where the Hub
+    does not answer and the snapshot that stands in lacks the folder, as
+    that of another adapter of the repository, the refusal is the Hub's, by
+    its kind."""
     if not isinstance(adapter, serve_options.HubLoopAdapter):
         return adapter
     if cached:
@@ -921,7 +924,14 @@ def loop_adapter_folder(adapter, *, cached=False):
             ):
                 return path
     names = [f"{adapter.folder}/{name}" for name in serve_options.LOOP_ADAPTER_FILES]
-    return Repository.resolve(adapter.repo).download(names)[names[0]].parent
+    repository = Repository.resolve(adapter.repo)
+    if repository.unreachable_reason and not repository.files.issuperset(names):
+        raise models.ModelError(
+            f"cannot fetch {adapter}: could not reach the Hub "
+            f"({repository.unreachable_reason}), and the Hub cache lacks it",
+            kind=repository.unreachable_kind,
+        )
+    return repository.download(names)[names[0]].parent
 
 
 def _paths(directory):
