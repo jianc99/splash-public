@@ -3408,7 +3408,8 @@ attention's cache lengths. The next cycle continues the tail, its first part
 the draft's head and proposals, only where the same lanes in the same state
 lanes decode at the positions and anchors the tail derived, no constrained
 lane among them, and no command came between (`Runtime::Impl::
-continuesDraftAhead`); its time then runs from the tail's start. Any other
+continuesDraftAhead`); its GPU time then adds the tail's run, not the
+GPU's idle time between the two. Any other
 command, and a release of memory, waits for the tail first, and a decode
 cycle that does not continue it writes its own draft inputs only then. The
 tail computes what the cycle's own draft step would, so outputs are those of
