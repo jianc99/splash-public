@@ -26,6 +26,8 @@ def post_messages(exchange, body, deadline):
             output_field="max_tokens",
             stop_field="stop_sequences",
         )
+    if job.resend_images is not None:
+        job.resend_images = partial(_resend_naming, job.resend_images, body["messages"])
     respond = stream if streamed else complete
     return job, partial(respond, exchange, omitted=omitted)
 
@@ -52,6 +54,12 @@ def _oldest_image_named(messages):
         if images := _image_paths(messages):
             raise APIError(400, f"{images[0]}: {error.message}") from error
         raise
+
+
+def _resend_naming(resend, messages):
+    """A job's resend_images, refused as the request would have been."""
+    with _oldest_image_named(messages):
+        return resend()
 
 
 def _system_content(value, label):

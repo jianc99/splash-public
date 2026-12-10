@@ -468,7 +468,11 @@ NOTE_ALLOWANCE: dict[str, int] = {
 # with a streamed experts' store at its floor, against its prompt through the
 # command that writes the images' last rows, past which their memory is
 # reclaimable (EngineMemoryPlan::residentTokensBeside, Engine::imagesFit).
-ENGINE_LINE_BUDGET = 35_638
+# 35,683 adds 45 for a request that leaves out the pixels of images its
+# cached prefix holds: the span flag the protocol reads, and the refusal,
+# before it takes anything, of one whose restored prefix does not hold them
+# (Engine::pixelsNeeded), with its outcome.
+ENGINE_LINE_BUDGET = 35_683
 C_LIKE_SUFFIXES = SOURCE_SUFFIXES | {".swift"}
 HASH_COMMENT_SUFFIXES = {"", ".sh", ".bash", ".fish", ".mk", ".yml", ".yaml", ".toml"}
 C_LIKE_COMMENT = re.compile(

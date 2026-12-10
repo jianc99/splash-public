@@ -885,11 +885,22 @@ ProtocolResult<ClientMessage> decodeRequest(std::vector<uint8_t> &&payload,
   request.imageSpans.resize(imageSpanCount);
   uint64_t pixelBytes = 0;
   for (ImageSpan &span : request.imageSpans) {
+    uint32_t flags = 0;
     if (!reader.u32(span.offset) || !reader.u32(span.tokens) ||
         !reader.u32(span.gridHeight) || !reader.u32(span.gridWidth) ||
         !reader.u32(span.contentHeight) || !reader.u32(span.contentWidth) ||
-        !reader.u64(span.digestLo) || !reader.u64(span.digestHi) ||
-        !checkedAdd(pixelBytes, span.pixelBytes(limits.imagePatchPixels), pixelBytes)) {
+        !reader.u64(span.digestLo) || !reader.u64(span.digestHi) || !reader.u32(flags)) {
+      return failure<ClientMessage>(
+          requestIssue(IssueCode::InvalidPayloadLength, request.requestId,
+                       "image span payload is malformed"));
+    }
+    if (flags & ~kImagePixelsOmittedFlag) {
+      return failure<ClientMessage>(
+          requestIssue(IssueCode::InvalidEnumValue, request.requestId,
+                       "image span flags are not defined by native protocol"));
+    }
+    span.pixelsOmitted = flags & kImagePixelsOmittedFlag;
+    if (!checkedAdd(pixelBytes, span.carriedPixelBytes(limits.imagePatchPixels), pixelBytes)) {
       return failure<ClientMessage>(
           requestIssue(IssueCode::InvalidPayloadLength, request.requestId,
                        "image span payload is malformed"));
