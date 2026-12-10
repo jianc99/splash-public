@@ -3406,7 +3406,7 @@ verify left, on the GPU (`ops::DraftAttention::addAhead`): each lane's
 anchor, the last token it retained, and its next position, the cycle's plus
 the rows it retained, which give the draft's block, its RoPE rows and its
 attention's cache lengths. The next cycle continues the tail, its first part
-the draft's head and proposals, only where the same lanes in the same state
+the draft's head and proposals, only where the same requests in the same state
 lanes decode at the positions and anchors the tail derived, no constrained
 lane among them, and no command came between (`Runtime::Impl::
 continuesDraftAhead`); its time then runs from the tail's start. Any other
