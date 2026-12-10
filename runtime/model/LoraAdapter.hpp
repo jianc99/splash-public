@@ -45,8 +45,22 @@ struct LoraGdnHeads final {
   uint32_t keyHeads = 0, valueHeads = 0, headDimension = 0;
 };
 
-// The bytes attachLoraAdapter allocates for the adapter in `directory`.
-[[nodiscard]] uint64_t loraAdapterBytes(const std::filesystem::path &directory, const LoraAdapterLayout &layout);
+// Whether a target of `layout` runs a shared expert an adapter may update
+// as a dense FFN beside its MoE passes (attachLoraAdapter): a Qwen4 MoE's,
+// not looped, of one shared slice.
+template <class Layout> [[nodiscard]] constexpr bool loraSharedExpert(const Layout &layout) noexcept {
+  if constexpr (requires { layout.looped(); layout.sharedExpertSlices; })
+    return !layout.looped() && layout.sharedExpertSlices == 1;
+  else
+    return false;
+}
+
+// The bytes attachLoraAdapter allocates for the adapter in `directory`. Read
+// before the target's weights load (ModelSizing), it refuses there a tensor
+// that is no module's and, without `sharedExpert` (loraSharedExpert), a
+// shared expert's module.
+[[nodiscard]] uint64_t loraAdapterBytes(const std::filesystem::path &directory, const LoraAdapterLayout &layout,
+                                        bool sharedExpert = true);
 
 // Attaches the adapter's updates to `layers`' projections and counts them in
 // `weights`: its allocation, and its fingerprint, which then covers the
@@ -106,9 +120,7 @@ void attachLoraAdapter(metal::MetalBackend &backend, Weights &weights, const std
   // its shared expert inside the loop steps, and the other MoE targets run
   // none outside their passes, so an adapter naming the shared expert there
   // is refused rather than silently dropped.
-  bool sharedExternal = false;
-  if constexpr (requires { weights.loop; weights.layout.sharedExpertSlices; })
-    sharedExternal = !weights.loop.has_value() && weights.layout.sharedExpertSlices == 1;
+  const bool sharedExternal = loraSharedExpert(weights.layout);
   LoraGdnHeads gdnHeads;
   if constexpr (requires { weights.layout.gdnKeyHeads; })
     gdnHeads = {weights.layout.gdnKeyHeads, weights.layout.gdnValueHeads, weights.layout.gdnHeadDimension};
