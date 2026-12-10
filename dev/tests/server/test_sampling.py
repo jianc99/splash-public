@@ -389,8 +389,7 @@ class SamplingTests(HarnessTestCase):
         """A request that turns thinking off gets its family's sampling, the
         one a request that thinks gets, through every API and every way it
         turns thinking off: Splash keeps no sampling of its own for answers
-        without thinking (1.7.9 took it out), for 122B's temperature 0.6 as
-        for Qwen's 1.0."""
+        without thinking, for 122B's temperature 0.6 as for Qwen's 1.0."""
         cases = (
             ("/v1/chat/completions", chat_body(), None),
             ("/v1/chat/completions", chat_body(reasoning_effort="high"), True),
