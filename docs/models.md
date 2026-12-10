@@ -266,13 +266,13 @@ llm-compressor's `FP8_BLOCK` scheme writes it), MXFP4 or MXFP8
 groups of 32, such as `RedHatAI/Qwen3.8-27B-MXFP4` and intel-ai's AutoRound
 MXFP8 releases) or integers (`pack-quantized`, [below](#integer-targets)),
 each the one its scheme names in a `mixed-precision` checkpoint whose groups
-name no format, and in their stored column order (no `actorder` `group`),
-floats symmetric; anything else is refused before any weight download, naming
-the group. So is a `transform_config` rotation (QuIP's, SpinQuant's) applied at
-inference, at a module's `input` or `output` or attention's `q_attn` or
-`k_cache`; one at a weight's input or output (`weight_input`,
-`weight_output`) is in the values stored. A projection no
-group quantizes, or one an `ignore` entry names, such as the BF16 head of
+name no format, and in their stored column order (no `actorder` `group`, or
+its aliases `dynamic` and `true`), floats symmetric; anything else is refused
+before any weight download, naming the group. So is a `transform_config`
+rotation (QuIP's, SpinQuant's) applied at inference, at a module's `input` or
+`output` or attention's `q_attn` or `k_cache`; one at a weight's input or
+output (`weight_input`, `weight_output`) is in the values stored. A projection
+no group quantizes, or one an `ignore` entry names, such as the BF16 head of
 RedHatAI's checkpoints, loads as an MLX target's does ([16-bit
 weights](#16-bit-weights)). An
 NVFP4
@@ -334,9 +334,9 @@ AutoAWQ's GEMM, such as `QuantTrio/Qwen3.6-35B-A3B-AWQ`), AutoRound
 `Intel/Qwen3.5-122B-A10B-int4-AutoRound`) and compressed-tensors
 (`pack-quantized`, such as `RedHatAI/Qwen3.8-27B-INT4` and
 `cyankiwi/Qwen3.8-27B-AWQ-INT4`) load as safetensors targets beside MLX's.
-Their weights are `s * (q - z)`: a b-bit code `q`, 4 or 8 bits, and its
-group's F16 or BF16 scale `s` and integer zero point `z`, in groups of a
-multiple of 32 columns or of a whole row. They load in the zero-point formats
+Their weights are `s * (q - z)`: a b-bit code `q`, 4 or 8 bits (AWQ's 4
+alone), and its group's F16 or BF16 scale `s` and integer zero point `z`, in
+groups of a multiple of 32 columns or of a whole row. They load in the zero-point formats
 of `runtime/metal/abi/QuantFormat.h` (`zp<b>g<32, 64 or 128>`, the largest
 group that divides the checkpoint's: a row's scale repeats in each 128): the
 codes in the planes the MLX affine formats of their width use, and per group
@@ -358,9 +358,10 @@ codes, beside GPTQ's `.scales`. A `g_idx` (GPTQ's, compressed-tensors'
 `.weight_g_idx`) whose groups each keep their columns together loads in the
 order it gives the groups; one of act-order groups, whose columns the
 weight's groups would need permuted (GPTQ's `desc_act` without
-`static_groups`, compressed-tensors' `actorder` `group`), is refused, by the
-config before any download and by the loader otherwise. A module's bits and
-group size are read from its tensors' shapes, so GPTQModel's `dynamic` and
+`static_groups`, compressed-tensors' `actorder` `group`, `dynamic` or `true`),
+is refused, by the config before any download and by the loader otherwise. A
+module's bits and group size are read from its tensors' shapes, so
+GPTQModel's `dynamic` and
 AutoRound's `extra_config` overrides load as they state, each checked for the
 bits, groups and act order served. Those shapes tell a group of a power of two
 only when it divides the row: a remainder is a group of its own
