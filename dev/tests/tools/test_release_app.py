@@ -160,6 +160,12 @@ class ReleaseAppTests(unittest.TestCase):
                 release_app.checkout_problems("1.5.0"),
                 ["the checkout has changes: README.md, notes.md"],
             )
+            # Whatever the checkout's git configuration hides of them.
+            git("config", "status.showUntrackedFiles", "no")
+            self.assertEqual(
+                release_app.checkout_problems("1.5.0"),
+                ["the checkout has changes: README.md, notes.md"],
+            )
             git("add", "README.md", "notes.md")
             git("commit", "-q", "-m", "Second")
             self.assertEqual(

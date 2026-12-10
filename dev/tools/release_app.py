@@ -177,7 +177,9 @@ def checkout_problems(version):
         ).stdout.rstrip()
 
     problems = []
-    changed = [line[3:] for line in git("status", "--porcelain").splitlines()]
+    # Untracked files whatever status.showUntrackedFiles says.
+    status = git("status", "--porcelain", "--untracked-files=normal")
+    changed = [line[3:] for line in status.splitlines()]
     if changed:
         problems.append(f"the checkout has changes: {', '.join(changed)}")
     tagged = git("rev-parse", f"refs/tags/{version}^{{commit}}")
