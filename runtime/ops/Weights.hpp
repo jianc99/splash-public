@@ -88,9 +88,10 @@ struct ProjectionShape final {
   // tile does not add the update, the plan's sums before it
   // (Linear::scratchSize).
   uint32_t loraValues = 0;
-  // Its destination is FloatOutput::Float32 (the vocabulary head): its LoRA
-  // update is added to its fp32 output rows in place, so it takes no
-  // loraRows scratch (Linear::scratchSize).
+  // With a LoRA update, its destination is FloatOutput::Float32 (the
+  // vocabulary head): the update is added to its fp32 output rows in place,
+  // so it takes no loraRows scratch (Linear::scratchSize). false without an
+  // update, so that a projection's shape is as it was before updates.
   bool float32Output = false;
   auto operator<=>(const ProjectionShape &) const = default;
 };
@@ -243,7 +244,7 @@ public:
             weights && decodeInt8Formats,
             planOutputs_,
             lora.values(),
-            destination == FloatOutput::Float32};
+            lora && destination == FloatOutput::Float32};
   }
 
   // Two or three projections of one input, each one unrotated tensor of one
