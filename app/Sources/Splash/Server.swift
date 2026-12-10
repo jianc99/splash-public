@@ -406,7 +406,8 @@ final class Server {
         } else {
             let record = runtime.serveRecord(port: settings.port)
             phase = .failed(Self.exitProblem(record: record, pid: pid, port: settings.port,
-                                             holder: runtime.serveLockHolder(port: settings.port)))
+                                             holder: runtime.serveLockHolder(port: settings.port),
+                                             autoWeights: settings.takesWeights && settings["--weights"] != "auto"))
             // A failure that a change of the launch options would let start offers it.
             remedy = record.flatMap { $0.pid == pid ? $0.failure : nil }
                 .flatMap { Self.remedy(for: $0, settings: settings, memory: Catalog.memory, local: model?.hasPrefix("/") == true) }
@@ -414,13 +415,14 @@ final class Server {
     }
 
     /// Why process `pid` serving `port` ended unasked, as its serve record says: the failure it
-    /// recorded, at its start or once ready; that another Splash server serves the
-    /// port, where `holder`, the process holding the port's lock, is not this one: the launcher
-    /// refuses it and leaves that server's record; else that it stopped, where it recorded
-    /// nothing: it crashed or was killed.
-    nonisolated static func exitProblem(record: ServeRecord?, pid: pid_t, port: Int, holder: pid_t?) -> String {
+    /// recorded, at its start or once ready (`problem`, with `autoWeights`); that another Splash
+    /// server serves the port, where `holder`, the process holding the port's lock, is not this
+    /// one: the launcher refuses it and leaves that server's record; else that it stopped, where
+    /// it recorded nothing: it crashed or was killed.
+    nonisolated static func exitProblem(record: ServeRecord?, pid: pid_t, port: Int, holder: pid_t?,
+                                        autoWeights: Bool = false) -> String {
         if let record, record.pid == pid, let failure = record.failure {
-            return problem(failure, port: port)
+            return problem(failure, port: port, autoWeights: autoWeights)
         }
         if let holder, holder != pid {
             return "Another Splash server is using port \(port). Stop it, or choose another port in Launch Options › Advanced."
@@ -457,19 +459,23 @@ final class Server {
     }
 
     /// A failure on `port` in the words of the launch options: the model, with its reserves,
-    /// needs more memory than the limit set or this Mac gives; the context length set is more than
-    /// the memory left, or the SSD cache, holds; other apps hold the memory, GPU memory or port it
-    /// needs; an update holds Splash; its files could not be prepared, or Splash cannot serve them;
-    /// a failure of no class, which the log tells more of; a launch option's value the launcher
-    /// refused, by the option's title; else the failure's own message.
-    nonisolated static func problem(_ failure: ServeRecord.Failure, port: Int) -> String {
+    /// needs more memory than the limit set or this Mac gives, where, with `autoWeights`, for a
+    /// model started with its 16-bit weights as stored, Weights: Auto is an option; the context
+    /// length set is more than the memory left, or the SSD cache, holds; other apps hold the
+    /// memory, GPU memory or port it needs; an update holds Splash; its files could not be
+    /// prepared, or Splash cannot serve them; a failure of no class, which the log tells more of;
+    /// a launch option's value the launcher refused, by the option's title; else the failure's
+    /// own message.
+    nonisolated static func problem(_ failure: ServeRecord.Failure, port: Int, autoWeights: Bool = false) -> String {
         switch (failure.kind, failure.bound) {
         case ("memory_budget", "max_memory"):
             return "It needs \(Format.memory(failure.required_bytes ?? 0)) of memory but the memory limit is "
                 + "\(Format.memory(failure.budget_bytes ?? 0)). Raise the memory limit in Launch Options."
         case ("memory_budget", "device_memory"):
             return "It needs \(Format.memory(failure.required_bytes ?? 0)) of memory but this Mac can give it "
-                + "\(Format.memory(failure.budget_bytes ?? 0)). Choose a smaller model."
+                + "\(Format.memory(failure.budget_bytes ?? 0)). "
+                + (autoWeights ? "Set Weights to Auto in Launch Options, which loads its 16-bit weights in 8 bits, "
+                    + "or choose a smaller model." : "Choose a smaller model.")
         case ("context_budget", let bound?):
             let tokens = ContextLength.figure(failure.plan_context_tokens ?? 0)
             switch bound {
