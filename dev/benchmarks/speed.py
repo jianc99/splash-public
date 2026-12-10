@@ -8,7 +8,8 @@ llama-server, oMLX, LM Studio, Ollama and others. Python 3.9 or later, no
 packages. Two cases:
 
 - short: the 16 coding prompts of speed_prompts.json beside this file, one
-  request at a time, then at each --concurrency above 1;
+  request at a time, then at each --concurrency above 1, each pass behind a
+  tag of its own so that no prefix cache holds what a pass before it sent;
 - long: a prompt of about --long-tokens tokens, each time behind a new random
   tag so that no cache holds it (cold), then the same request again (replay),
   which a prefix cache answers.
@@ -206,7 +207,7 @@ def run_engine(engine: dict, prompts: list, args) -> list:
             (
                 i,
                 r,
-                (tag(args.nonce, concurrency, r, i) if args.nonce else "") + text,
+                tag(*([args.nonce] if args.nonce else []), concurrency, r, i) + text,
                 args.max_tokens,
             )
             for r in range(args.repeats)
@@ -357,8 +358,7 @@ def parse_args(argv=None):
         "--repeats",
         type=int,
         default=1,
-        help="passes over the short prompts (default: 1); a pass after the first "
-        "reads prompts a prefix cache holds unless --nonce",
+        help="passes over the short prompts (default: 1), each behind a tag of its own",
     )
     parser.add_argument(
         "--concurrency",
@@ -399,8 +399,9 @@ def parse_args(argv=None):
         nargs="?",
         const=secrets.token_hex(4),
         metavar="SEED",
-        help="start each short prompt with a tag of its own so that no prefix cache "
-        "holds it; give every engine the same SEED for the same text",
+        help="start each short prompt's tag with SEED so that a later run against "
+        "the same server finds none in its prefix cache; give every engine the same "
+        "SEED for the same text",
     )
     parser.add_argument(
         "--timeout", type=float, default=900, help="a request's seconds (900)"

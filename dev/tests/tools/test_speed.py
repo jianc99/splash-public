@@ -262,6 +262,24 @@ class MainTests(unittest.TestCase):
         rows = json.loads(out.read_text())["requests"]
         self.assertEqual([row.get("error") for row in rows], [None] * len(rows))
 
+    def test_each_concurrency_sends_prompts_no_earlier_pass_sent(self):
+        # Without --nonce, the run at 2 does not send the prompts the run at 1
+        # left in the server's prefix cache, nor a second pass the first's.
+        server = FakeServer([(0, chunk("a")), (0, USAGE)])
+        self.addCleanup(server.close)
+        directory = self.directory()
+        prompts = directory / "prompts.json"
+        prompts.write_text(json.dumps({"prompts": [{"text": "one"}, {"text": "two"}]}))
+        argv = ["--engine", "fake", server.url, "--prompts", str(prompts)]
+        argv += ["--concurrency", "1,2", "--repeats", "2", "--long-tokens", "0"]
+        argv += ["--warmup", "0", "--out", str(directory / "run.json")]
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(speed.main(argv), 0)
+        texts = [body["messages"][0]["content"] for body in server.bodies]
+        self.assertEqual(len(texts), 8)
+        self.assertEqual(len(set(texts)), 8, texts)
+        self.assertEqual(texts[:2], ["[1-0-0]\n\none", "[1-0-1]\n\ntwo"])
+
     def test_a_run_writes_its_json_and_reports_it(self):
         server = FakeServer([(0, chunk("a")), (0.01, chunk("b")), (0, USAGE)])
         self.addCleanup(server.close)
