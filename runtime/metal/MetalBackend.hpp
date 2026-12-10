@@ -404,10 +404,10 @@ public:
   ~MetalBackend();
   // Invoked before allocations and submissions; may throw to stop bootstrap.
   void setOperationGuard(std::function<void()> guard);
-  // Asked between the slices of a ticket's wait(); true gives up the wait as
-  // the watchdog does and marks the backend unhealthy: the process is
-  // shutting down. Destroying or replacing a ticket still waits for its
-  // command.
+  // Asked between the slices of a ticket's wait() and of settleTail; true
+  // gives up the wait as the watchdog does and marks the backend unhealthy:
+  // the process is shutting down. Destroying or replacing a ticket still
+  // waits for its command.
   void setWaitInterrupt(std::function<bool()> shuttingDown);
   void checkOperation() const;
   // Stop new submissions before teardown. Commands already committed to the
@@ -540,8 +540,9 @@ public:
   // while no other was submitted since, or 0 without one.
   [[nodiscard]] uint64_t tailFollows() const noexcept;
   // Waits for the tail in flight, if any (submitCommandPartsAsync), as long
-  // as the watchdog lets a command go without progress. A tail that failed
-  // or never ended leaves the backend unhealthy, and this throws.
+  // as the watchdog lets a command go without progress and the process does
+  // not shut down (setWaitInterrupt), as a command's wait does. A tail that
+  // failed or never ended leaves the backend unhealthy, and this throws.
   void settleTail();
 
   // Startup: compiles now the pipelines a later submission of these

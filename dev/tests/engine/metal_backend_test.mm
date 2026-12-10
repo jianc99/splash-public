@@ -641,6 +641,60 @@ void shutdownInterruptsACommandWait(const std::string &metallibPath) {
     std::cout << "PASS shutdown interrupts a command wait\n";
 }
 
+// A shutdown gives up a wait for a command's tail (settleTail) as it gives up
+// a command's wait, long before the watchdog would: the wait throws and the
+// backend is unhealthy, and the tail keeps its allocations until the GPU ends
+// it.
+void shutdownInterruptsATailWait(const std::string &metallibPath) {
+    constexpr double kTimeoutSeconds = 30.0;
+    MetalBackend backend(metallibPath, kResidencyKeepAliveSeconds, kTimeoutSeconds);
+    std::atomic<bool> stop{false};
+    backend.setWaitInterrupt([&] { return stop.load(); });
+    MetalBuffer buffer = sharedBuffer(backend, sizeof(uint32_t));
+    const uint32_t count = 1, one = 1;
+    std::vector<ComputeDispatch> part(1, addition(buffer, count, one));
+    id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+    id<MTLCommandBuffer> command = [[device newCommandQueue] commandBuffer];
+    commandWatchdogGate = [device newSharedEvent];
+    // The command commits as usual; its tail, built after that, commits
+    // behind the gate.
+    std::optional<MethodReplacement> gated;
+    (void)backend
+        .submitCommandPartsAsync(Command{part, {}}, [&] { return Command{part, {}}; }, {},
+                                 [&] {
+                                     gated.emplace(command, @selector(commit),
+                                                   reinterpret_cast<IMP>(commitBehindWatchdogGate));
+                                     originalCommandCommit = gated->original;
+                                     return Command{part, {}};
+                                 })
+        .wait();
+    gated.reset();
+    require(backend.tailFollows() != 0, "the held tail was left out");
+    auto settled = std::async(std::launch::async, [&]() -> std::string {
+        try {
+            backend.settleTail();
+        } catch (const MetalBackendError &error) {
+            return error.what();
+        }
+        return "the tail ended";
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    stop = true;
+    const bool interrupted = settled.wait_for(std::chrono::seconds(3)) == std::future_status::ready;
+    part.clear();
+    buffer = {};
+    const bool kept = backend.memoryStats().allocatedBytes != 0;
+    commandWatchdogGate.signaledValue = 1;
+    const std::string failure = settled.get();
+    const bool released = awaitAllocationsReleased(backend);
+    commandWatchdogGate = nil;
+    require(interrupted && failure.find("shutdown") != std::string::npos && !backend.healthy(),
+            "a shutdown did not give up the wait for a tail: " + failure);
+    require(kept && released, "an interrupted wait for a tail released its allocations before the GPU ended it, "
+                              "or they stayed after");
+    std::cout << "PASS shutdown interrupts a tail wait\n";
+}
+
 // Destroying a ticket during a shutdown still waits for its command: only
 // wait() gives a command up for a shutdown, and only the watchdog judges the
 // backend's health meanwhile.
@@ -3762,6 +3816,7 @@ std::span<const splash::test::TestCase> behaviourTests() {
         {"abandonedTicketReturnsAfterTheWatchdog", [] { abandonedTicketReturnsAfterTheWatchdog(metallib); }},
         {"stopRefusesSubmission", [] { stopRefusesSubmission(metallib); }},
         {"shutdownInterruptsACommandWait", [] { shutdownInterruptsACommandWait(metallib); }},
+        {"shutdownInterruptsATailWait", [] { shutdownInterruptsATailWait(metallib); }},
         {"shutdownLeavesTicketTeardownToTheCommand", [] { shutdownLeavesTicketTeardownToTheCommand(metallib); }},
         {"shutdownSparesACommandThatCompletes", [] { shutdownSparesACommandThatCompletes(metallib); }},
         {"dispatchProfilingCoversEveryCommand", [] { dispatchProfilingCoversEveryCommand(metallib); }},
