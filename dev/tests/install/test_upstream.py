@@ -1633,6 +1633,86 @@ class UpstreamTest(unittest.TestCase):
             "someone/no-tower-shard/model-00001-of-00002.safetensors", fake.downloads
         )
 
+    def test_a_quantized_tower_is_refused_as_such_before_any_download(self):
+        # ukisai/Swift-1.5-4bit-MLX keeps its tower under MLX-LM's names,
+        # visual.*, its modules quantized, in a shard of its own; an MLX-VLM
+        # conversion may quantize one under vision_tower.*, and Model
+        # Optimizer under model.visual.*. Each is refused as quantized, not as
+        # missing, before any download, and serving text leaves the tower's
+        # shard out.
+        def indexed(prefix, scales):
+            shards = {
+                f"{prefix}blocks.0.attn.qkv.weight": "model-00002-of-00002.safetensors",
+                f"{prefix}blocks.0.attn.qkv{scales}": "model-00002-of-00002.safetensors",
+                "language_model.model.embed_tokens.weight": "model-00001-of-00002.safetensors",
+                "language_model.lm_head.weight": "model-00001-of-00002.safetensors",
+            }
+
+            def build(root):
+                mlx_target(root, DENSE)
+                (root / "model.safetensors").unlink()
+                (root / "model.safetensors.index.json").write_text(
+                    json.dumps({"weight_map": shards})
+                )
+                for name in set(shards.values()):
+                    (root / name).write_text(name)
+                (root / "preprocessor_config.json").write_text(json.dumps(PROCESSOR))
+
+            return build
+
+        def single(root):
+            mlx_target(root, DENSE)
+            tensors = ["visual.blocks.0.attn.qkv.scales", "lm_head.weight"]
+            header = json.dumps(
+                {
+                    t: {"dtype": "U8", "shape": [1], "data_offsets": [0, 1]}
+                    for t in tensors
+                }
+            ).encode()
+            (root / "model.safetensors").write_bytes(
+                len(header).to_bytes(8, "little") + header + b"\0"
+            )
+            (root / "preprocessor_config.json").write_text(json.dumps(PROCESSOR))
+
+        fake = fake_hub(self, self.cache)
+        for model, build, tensor in (
+            (
+                "someone/mlx-lm",
+                indexed("visual.", ".scales"),
+                "visual.blocks.0.attn.qkv.scales",
+            ),
+            (
+                "someone/mlx-vlm",
+                indexed("vision_tower.", ".scales"),
+                "vision_tower.blocks.0.attn.qkv.scales",
+            ),
+            (
+                "someone/model-optimizer",
+                indexed("model.visual.", ".weight_scale"),
+                "model.visual.blocks.0.attn.qkv.weight_scale",
+            ),
+            ("someone/single", single, "visual.blocks.0.attn.qkv.scales"),
+        ):
+            with self.subTest(model=model):
+                fake.publish(model, "a" * 40, build)
+                with self.assertRaisesRegex(
+                    models.VisionError,
+                    f"{model}'s vision tower is quantized \\({re.escape(tensor)}\\): "
+                    "quantized vision towers are not supported; use --language-only",
+                ):
+                    self.prepare(selection(self.root, model, language_only=False))
+                weights = [d for d in fake.downloads if d.endswith(".safetensors")]
+                self.assertFalse([d for d in weights if d.startswith(model)])
+        chosen = selection(self.root, "someone/mlx-lm", language_only=True)
+        self.prepare(chosen)
+        self.assertEqual(
+            sorted(p.name for p in (chosen.link / "target").iterdir()),
+            ["model-00001-of-00002.safetensors"],
+        )
+        self.assertNotIn(
+            "someone/mlx-lm/model-00002-of-00002.safetensors", fake.downloads
+        )
+
     def test_a_shard_name_read_as_a_glob_is_never_downloaded(self):
         def target(root):
             mlx_target(root, DENSE)

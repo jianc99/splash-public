@@ -53,9 +53,13 @@ TIKTOKEN_MODEL = "tiktoken.model"
 CHAT_TEMPLATE = "chat_template.jinja"
 # The name prefixes of a safetensors checkpoint's vision tower tensors: MLX's,
 # transformers' (as NVIDIA's Model Optimizer keeps them, and Inkling 2's
-# release its own), and transformers' Inkling 2 (as its MLX conversions keep
-# them).
-VISION_TOWER = ("vision_tower.", "model.visual.", "model.vision_tower.")
+# release its own), transformers' Inkling 2 (as its MLX conversions keep
+# them), and MLX-LM's (as ukisai/Swift-1.5-4bit-MLX keeps its quantized one).
+VISION_TOWER = ("vision_tower.", "model.visual.", "model.vision_tower.", "visual.")
+# The tensors a quantized module keeps beside its packed weight, MLX's and
+# Model Optimizer's, which no vision tower the engine prepares holds
+# (VisionLoader.cpp bindCheckpoint).
+QUANTIZED_SCALES = (".scales", ".weight_scale")
 # Where an MLX repository keeps its image processor's configuration: a file of
 # its own, or the image_processor object of processor_config.json, where newer
 # Transformers releases save it.
@@ -813,10 +817,16 @@ def mlx_target(repo, language_only):
         try:
             _validate_processor(_image_processor(repo, family), family)
             shards = _weight_files(repo, VISION_TOWER)
+            quantized = shards and _quantized_tensor(repo, VISION_TOWER)
         except models.ModelError as error:
             raise models.VisionError(str(error)) from None
         if not shards:
             raise models.VisionError(f"{repo.name} has no vision tower")
+        if quantized:
+            raise models.VisionError(
+                f"{repo.name}'s vision tower is quantized ({quantized}): quantized "
+                "vision towers are not supported"
+            )
         vision_format = "safetensors"
         try:
             check_model("mlx-affine", vision_format, config)
@@ -912,6 +922,21 @@ def _image_processor(repo, family):
             f"{repo.name}'s processor_config.json has no image_processor"
         )
     return config
+
+
+def _quantized_tensor(repo, prefix):
+    """The first tensor of the checkpoint's whose name starts with prefix
+    that holds a quantized module's scales (QUANTIZED_SCALES), or None: from
+    its shard index, or a single file's header, without a download."""
+    if "model.safetensors.index.json" in repo.files:
+        index = models.read_json(repo.file("model.safetensors.index.json"))
+        tensors = index["weight_map"]
+    else:
+        tensors = _safetensors_tensors(repo, "model.safetensors")
+    return min(
+        (t for t in tensors if t.startswith(prefix) and t.endswith(QUANTIZED_SCALES)),
+        default=None,
+    )
 
 
 def _weight_files(repo, prefix="", exclude=None):
