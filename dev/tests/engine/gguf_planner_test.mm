@@ -2173,13 +2173,13 @@ void checkFloat16Weights(const std::filesystem::path &directory) {
         "planner loads a checkpoint's 16-bit projections as stored by default");
   // What the app offers --weights by (model-check): a checkpoint with 16-bit
   // projections plans otherwise under auto, one of quantized modules alike.
-  check(model::weightsAutoChanges(model::safetensorsTargetPlan(flint), checkpoint),
+  check(model::weightModes(model::safetensorsTargetPlan(flint), checkpoint).differ,
         "a checkpoint with BF16 projections was found to load alike under --weights auto");
   const std::filesystem::path quantizedRoot = directory / "quantized-mlx";
   std::filesystem::create_directories(quantizedRoot);
   splash::test::writeSyntheticShard(quantizedRoot / "model.safetensors",
                                     splash::test::mlxTargetTensors(flint, bitsAndGroup));
-  check(!model::weightsAutoChanges(model::safetensorsTargetPlan(flint), model::SafetensorsCheckpoint(quantizedRoot)),
+  check(!model::weightModes(model::safetensorsTargetPlan(flint), model::SafetensorsCheckpoint(quantizedRoot)).differ,
         "a checkpoint of quantized modules was found to load otherwise under --weights auto");
   for (const bool isQ8 : {true, false}) {
     const std::vector<model::gguf::Image> &images = isQ8 ? mlxQ8 : mlxPublished;

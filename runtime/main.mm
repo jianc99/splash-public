@@ -437,15 +437,23 @@ int checkModel(int argc, char **argv) {
   const auto path = [&](int index) {
     return index < argc ? std::optional<std::filesystem::path>(argv[index]) : std::nullopt;
   };
-  std::optional<bool> quantizable;
+  std::optional<model::gguf::WeightModes> weights;
   const std::string_view family = model::inspectSourceConfiguration(
-      argv[2], argv[3], argv[4], draftIndex == 6 ? path(5) : std::nullopt, path(draftIndex), &quantizable);
+      argv[2], argv[3], argv[4], draftIndex == 6 ? path(5) : std::nullopt, path(draftIndex), &weights);
   // quantizable_weights: whether --weights auto loads any weight of the
-  // target in another format; absent where its headers were not given.
+  // target in another format; weight_bytes: the bytes its weights load into
+  // under either; both absent where its headers were not given.
   json::Writer w;
   w.object([&] {
     w.field("family", family);
-    if (quantizable) w.field("quantizable_weights", *quantizable);
+    if (weights) {
+      w.field("quantizable_weights", weights->differ);
+      w.key("weight_bytes");
+      w.object([&] {
+        w.field("original", weights->originalBytes);
+        w.field("auto", weights->autoBytes);
+      });
+    }
   });
   std::printf("%s\n", w.str().c_str());
   return 0;

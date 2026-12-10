@@ -310,6 +310,34 @@ enum class WeightForm : uint8_t { Stored, Mxfp8, Q8_0, Bfloat16 };
 // --expert-memory and a streamed table change nothing.
 [[nodiscard]] std::string imageFormats(const Image &image);
 
+// A target's weights under the two --weights modes, as the images
+// `images(options)` plans of it under each (PlanOptions::weights): the bytes
+// its first `weightImages` images take, its layers', the routed experts'
+// with them, its head's and its embedding's, and not those of a family's
+// tables after them, which stream where memory is short; and whether auto
+// loads any tensor in another format than original does (imageFormats),
+// which the app offers the option by. Both planners' targets alike, from
+// their headers (the engine's model check).
+struct WeightModes final {
+  uint64_t originalBytes = 0, autoBytes = 0;
+  bool differ = false;
+};
+template <class Images> [[nodiscard]] WeightModes weightModes(const Images &images, size_t weightImages) {
+  WeightModes modes;
+  const auto planned = [&](Float16Weights weights, uint64_t &bytes) {
+    std::vector<std::string> formats;
+    const std::vector<Image> plan = images(PlanOptions{.weights = weights});
+    for (size_t index = 0; index < plan.size(); ++index) {
+      formats.push_back(imageFormats(plan[index]));
+      if (index < weightImages) bytes += plan[index].bytes;
+    }
+    return formats;
+  };
+  modes.differ =
+      planned(Float16Weights::Q8_0, modes.autoBytes) != planned(Float16Weights::Published, modes.originalBytes);
+  return modes;
+}
+
 // The destination bytes of `sourceBytes` bytes of rows copied with
 // `conversion`: halved when narrowed, doubled when widened (and for the decay
 // of BF16 values and a centered norm), four per element of whole rows when

@@ -1266,7 +1266,7 @@ std::string_view inspectSourceConfiguration(std::string_view targetFormat, std::
                                             const std::filesystem::path &config,
                                             const std::optional<std::filesystem::path> &targetHeaders,
                                             const std::optional<std::filesystem::path> &draft,
-                                            std::optional<bool> *quantizableWeights) {
+                                            std::optional<gguf::WeightModes> *weights) {
   @autoreleasepool {
     NSDictionary *target = readObject(config, "upstream model config");
     NSDictionary *checkpoint = draft ? readObject(*draft, "draft config") : nil;
@@ -1275,28 +1275,25 @@ std::string_view inspectSourceConfiguration(std::string_view targetFormat, std::
     if (descriptor.targetSource == TargetSource::Gguf) {
       if (!targetHeaders) throw std::invalid_argument("a GGUF target is checked with its headers");
       const OpenGguf headers(findTargetGgufs(*targetHeaders), SourceContents::Headers);
-      std::visit(
+      const gguf::WeightModes modes = std::visit(
           [&](const auto &layout) {
-            const auto formats = [&](gguf::Float16Weights weights) {
-              std::vector<std::string> result;
-              for (const gguf::Image &image : ggufTargetPlan(layout).images(headers.file(), {.weights = weights}))
-                result.push_back(gguf::imageFormats(image));
-              return result;
-            };
-            const bool differ = formats(gguf::Float16Weights::Q8_0) != formats(gguf::Float16Weights::Published);
-            if (quantizableWeights) *quantizableWeights = differ;
+            const GgufTargetPlan plan = ggufTargetPlan(layout);
+            return gguf::weightModes(
+                [&](const gguf::PlanOptions &options) { return plan.images(headers.file(), options); },
+                plan.layerImages + 2);
           },
           descriptor.target);
+      if (weights) *weights = modes;
     } else if (targetHeaders) {
       // The checkpoint planned from its shards' headers as every start plans
       // it, which refuses it where a start would: a tensor missing, or of a
       // type or shape the images do not read.
       try {
         const SafetensorsCheckpoint checkpoint(*targetHeaders, SourceContents::Headers);
-        const bool changes = std::visit(
-            [&](const auto &layout) { return weightsAutoChanges(safetensorsTargetPlan(layout), checkpoint); },
+        const gguf::WeightModes modes = std::visit(
+            [&](const auto &layout) { return weightModes(safetensorsTargetPlan(layout), checkpoint); },
             descriptor.target);
-        if (quantizableWeights) *quantizableWeights = changes;
+        if (weights) *weights = modes;
       } catch (const WeightStoreError &error) {
         throw WeightStoreError(std::string("safetensors weights this build cannot load: ") + error.what());
       }
