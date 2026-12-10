@@ -2059,7 +2059,7 @@ void checkSafetensorsIntegers(const std::filesystem::path &directory) {
   const auto methodValue = [&](const Case &c, const std::string &name, uint64_t rows, uint64_t columns, uint64_t row,
                                uint64_t column) {
     const uint32_t b = c.bits, perWord = 32 / b, mask = (1u << b) - 1;
-    const uint64_t group = c.group < 0 ? columns : uint64_t(c.group), groups = columns / group;
+    const uint64_t group = c.group < 0 ? columns : uint64_t(c.group), groups = (columns + group - 1) / group;
     uint64_t j = column / group;
     if (c.index != Case::None) j = word(stored.at(name + (c.method == Method::Gptq ? ".g_idx" : ".weight_g_idx")), column);
     switch (c.method) {
@@ -2103,7 +2103,8 @@ void checkSafetensorsIntegers(const std::filesystem::path &directory) {
     for (const auto &[name, shape] : modules) {
       const auto [rows, columns] = shape;
       const uint32_t perWord = 32 / c.bits;
-      const uint64_t group = c.group < 0 ? columns : uint64_t(c.group), groups = columns / group;
+      // A remainder of a row's columns is a group of its own, as compressed-tensors stores it (ceil).
+      const uint64_t group = c.group < 0 ? columns : uint64_t(c.group), groups = (columns + group - 1) / group;
       const auto add = [&](const std::string &suffix, const std::string &dtype, std::vector<uint64_t> dims) {
         uint64_t count = dtype == "I32" ? 4 : 2;
         for (uint64_t dim : dims) count *= dim;
@@ -2253,6 +2254,23 @@ void checkSafetensorsIntegers(const std::filesystem::path &directory) {
               error.find("activation order") != std::string::npos,
           "loader refuses GPTQ whose g_idx deals its columns out to act-order groups" +
               (error.empty() ? std::string() : ": " + error));
+  }
+  // Groups of 256 over the 384 columns of the first module, two of them: the shapes tell groups of 192, which
+  // would take columns 192-255 into the second group. Refused unless a g_idx gives each column's group, by which
+  // each weight is its method's value.
+  for (const Method method : {Method::CompressedTensors, Method::Gptq}) {
+    Case c{method, 4, 256};
+    const std::string label = std::string(methods[int(method)]) + " 4-bit in groups of 256 over 384 columns";
+    const Plan refused = planned(c, 1410 + int(method));
+    check(refused.error && refused.error->find(modules.front().first + " holds 2 groups of 384 columns") !=
+                               std::string::npos,
+          "planner refuses " + label + " without a g_idx" + (refused.error ? ": " + *refused.error : ""));
+    c.index = Case::Trivial;
+    const Plan result = planned(c, 1420 + int(method));
+    const model::gguf::Repack *repack = result.error ? nullptr : repackOf(result, modules.front().first);
+    check(repack && exact(c, *repack, modules.front().first, 256, 384),
+          "planner loads " + label + " by its g_idx, each weight its method's value" +
+              (result.error ? ": " + *result.error : ""));
   }
   for (const Case &c : {Case{Method::Gptq, 3, 128}, Case{Method::Awq, 8, 128}, Case{Method::CompressedTensors, 2, 32}}) {
     const Plan result = planned(c, 1400 + c.bits);
