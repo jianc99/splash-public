@@ -631,7 +631,9 @@ release store them). The same values write the same images in every layout,
 and a layer's experts load in one form, as one stack of them does: MXFP8 where
 every expert's values are MXFP8's. A BF16 or F16 PLE table loads as stored at
 any width, loaded or streamed, as a GGUF's does: Qwen4-35B-A3B's release keeps
-rows of 128 values, Qwen3.8-Flash-Next's of 160.
+rows of 128 values, Qwen3.8-Flash-Next's of 160. A norm a checkpoint keeps in
+F32 (Qwen3.5-122B-A10B's release keeps its GDN gated norms so) loads as the
+values its BF16 form would.
 
 What the mode costs, on Inkling-2-Mini's release
 (thinkingmachines/Inkling-2-Mini, BF16 attention projections and head) on a

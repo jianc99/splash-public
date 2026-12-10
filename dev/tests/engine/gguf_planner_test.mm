@@ -2797,6 +2797,51 @@ void checkSafetensorsFloat16Tables(const std::filesystem::path &directory) {
     }
 }
 
+// A checkpoint's F32 norm weights (Qwen3.5-122B-A10B's release keeps its GDN
+// gated norms in F32) load into the values their BF16 ones would: in images
+// of norms as stored (bf16), narrowed to the bf16 values they must equal; in
+// images of F32 norms, as stored where a BF16 one widens (the gated norm)
+// and centered as a BF16 one is (1 + w).
+void checkSafetensorsFloat32Norms(const std::filesystem::path &directory) {
+  SmallTarget target = smallTarget(true);
+  const model::QwenTargetDimensions &g = target.geometry;
+  const std::string layer = "language_model.model.layers.0.";
+  const std::string gated = layer + "linear_attn.norm.weight", input = layer + "input_layernorm.weight";
+  std::vector<splash::test::SyntheticTensor> tensors =
+      splash::test::mlxTargetTensors(g, [](const std::string &) { return std::pair{4u, 64u}; });
+  for (splash::test::SyntheticTensor &tensor : tensors)
+    if (tensor.name == gated || tensor.name == input) {
+      const float value = 1.5F;
+      tensor.dtype = "F32";
+      tensor.data.resize(tensor.shape.front() * sizeof value);
+      for (uint64_t at = 0; at < tensor.shape.front(); ++at)
+        std::memcpy(tensor.data.data() + at * sizeof value, &value, sizeof value);
+    }
+  const std::filesystem::path root = directory / "float32-norms";
+  splash::test::writeSyntheticShard(root / "model.safetensors", tensors);
+  const model::SafetensorsCheckpoint checkpoint(root);
+  using model::gguf::Conversion;
+  using model::safetensors::NormStorage;
+  for (const auto &[storage, gatedConversion, inputConversion] :
+       {std::tuple{NormStorage::Multipliers, Conversion::NarrowToBfloat16, Conversion::NarrowToBfloat16},
+        std::tuple{NormStorage::BelowMultipliers, Conversion::None, Conversion::CenteredNorm}}) {
+    const std::string mode = storage == NormStorage::Multipliers ? " of norms as stored" : " of F32 norms";
+    std::vector<model::gguf::Image> images;
+    std::string error;
+    try {
+      images = model::safetensors::planImages(checkpoint, g, storage);
+    } catch (const std::exception &refusal) {
+      error = refusal.what();
+    }
+    const model::gguf::Copy *gatedCopy = images.empty() ? nullptr : copyOf(images[0], gated);
+    const model::gguf::Copy *inputCopy = images.empty() ? nullptr : copyOf(images[0], input);
+    check(gatedCopy && gatedCopy->source.type == model::ggml::kF32 && gatedCopy->conversion == gatedConversion &&
+              inputCopy && inputCopy->source.type == model::ggml::kF32 && inputCopy->conversion == inputConversion,
+          "planner loads a checkpoint's F32 gated and input norms into the values of its BF16 ones in an image" +
+              mode + (error.empty() ? "" : ": " + error));
+  }
+}
+
 } // namespace
 
 int main() {
@@ -2825,6 +2870,7 @@ int main() {
     guarded("planner on Qwen4's transformers layout", [&] { checkQwen4Transformers(directory.path()); });
     guarded("planner on a checkpoint's expert layouts", [&] { checkSafetensorsExpertLayouts(directory.path()); });
     guarded("planner on a checkpoint's 16-bit tables", [&] { checkSafetensorsFloat16Tables(directory.path()); });
+    guarded("planner on a checkpoint's F32 norms", [&] { checkSafetensorsFloat32Norms(directory.path()); });
     std::printf("%s (%d failures)\n", failures ? "GGUF planner tests FAILED" : "GGUF planner tests passed", failures);
     return failures ? 1 : 0;
   }
