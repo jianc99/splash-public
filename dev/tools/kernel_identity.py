@@ -9,15 +9,18 @@ id. Two functions are identical when their modules' text is, but for the
 module's offset in its library, which the disassembly prints before it, and
 the names of the other symbols a module defines, its internal functions and
 their threadgroup and constant variables, and the names a module's types are
-given: the numbers of its lambdas' anonymous classes (%class.anon.N), the
-mangled names of its classes in the type-based alias metadata (!"_ZTS..."),
-and the names of its structs (%struct.X). C++ names the symbols for their
-signatures and numbers the lambdas across the source file, so a template
-value added with its old value renames the symbols, the lambdas and the alias
-names without changing any code; and the library's linker gives each struct
-layout the name of the first module's struct of that layout, so a struct of
-an existing layout added anywhere in the library renames it in every kernel
-(GgufColumnParams renamed GgufDecodeParams, five uint32s, in 1,502 kernels).
+given: the numbers of its lambdas' anonymous classes (%class.anon.N) and of
+its anonymous unions (%union.anon.N), the mangled names of its classes in the
+type-based alias metadata (!"_ZTS..."), and the names of its structs
+(%struct.X). C++ names the symbols for their signatures and numbers the
+lambdas across the source file, so a template value added with its old value
+renames the symbols, the lambdas and the alias names without changing any
+code; and the library's linker gives each struct layout the name of the first
+module's struct of that layout, so a struct of an existing layout added
+anywhere in the library renames it in every kernel (GgufColumnParams renamed
+GgufDecodeParams, five uint32s, in 1,502 kernels), and numbers the anonymous
+unions across the library (message_gate_rows_bf16's %union.anon.80 became
+%union.anon.96 with the LoRA kernels' matmul2d tensors in gguf_linear.metal).
 Each is compared in the order it first appears.
 
 By default it compares the kernels the decode path may run: every function
@@ -56,6 +59,7 @@ SYMBOL = re.compile(r"@([-\w$.]+)")
 # (%"struct.FmtQ2K::Meta").
 TYPE_NAMES = (
     (re.compile(r"%class\.anon(?:\.\d+)*"), "%class.anon.defined.{}"),
+    (re.compile(r"%union\.anon(?:\.\d+)*"), "%union.anon.defined.{}"),
     (re.compile(r'!"_ZTS[^"]*"'), '!"_ZTS.defined.{}"'),
     (re.compile(r'%(?:struct\.[-\w$.]+|"struct\.[^"]*")'), "%struct.defined.{}"),
 )
