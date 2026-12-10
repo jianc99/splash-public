@@ -11,6 +11,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from dev.benchmarks import speed
 
@@ -261,6 +262,48 @@ class MainTests(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stderr)
         rows = json.loads(out.read_text())["requests"]
         self.assertEqual([row.get("error") for row in rows], [None] * len(rows))
+
+    def test_an_engine_that_fails_keeps_the_engines_measured_before_it(self):
+        # A second engine with no model to name (nothing listens on its port),
+        # whose warmup fails or that Ctrl-C stops ends the run, whose --out
+        # keeps the first engine's requests.
+        server = FakeServer([(0, chunk("a")), (0, USAGE)])
+        self.addCleanup(server.close)
+        refusing = FakeServer([], status=400)
+        self.addCleanup(refusing.close)
+        with socket.socket() as closed:  # a port nothing listens on
+            closed.bind(("127.0.0.1", 0))
+            gone = f"http://127.0.0.1:{closed.getsockname()[1]}/v1"
+        directory = self.directory()
+        prompts = directory / "prompts.json"
+        prompts.write_text(json.dumps({"prompts": [{"text": "one"}, {"text": "two"}]}))
+        measured = speed.run_engine
+
+        def interrupted(engine, *arguments):
+            if engine["label"] == "stopped":
+                raise KeyboardInterrupt
+            return measured(engine, *arguments)
+
+        for second, failure in (
+            (["gone", gone], "gone: no model from"),
+            (["refusing", refusing.url], "refusing: warmup failed: .*HTTP 400"),
+            (["stopped", server.url], "stopped: interrupted"),
+        ):
+            with self.subTest(second=second[0]):
+                out = directory / f"{second[0]}.json"
+                argv = ["--engine", "fake", server.url, "--engine", *second]
+                argv += ["--prompts", str(prompts), "--long-tokens", "0"]
+                argv += ["--warmup", "1", "--out", str(out)]
+                with (
+                    contextlib.redirect_stdout(io.StringIO()),
+                    mock.patch.object(speed, "run_engine", interrupted),
+                    self.assertRaisesRegex(SystemExit, failure),
+                ):
+                    speed.main(argv)
+                run = json.loads(out.read_text())
+                self.assertEqual([each["label"] for each in run["engines"]], ["fake"])
+                self.assertEqual({row["engine"] for row in run["requests"]}, {"fake"})
+                self.assertEqual([line["ok"] for line in run["summary"]], [2])
 
     def test_each_concurrency_sends_prompts_no_earlier_pass_sent(self):
         # Without --nonce, the run at 2 does not send the prompts the run at 1
