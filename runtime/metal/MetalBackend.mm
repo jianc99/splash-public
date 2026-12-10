@@ -1319,6 +1319,21 @@ struct MetalBackend::Impl {
     uint32_t everyFromLast = 0;
     std::vector<DispatchSnapshot> everySnapshots;
 
+    // Puts a snapshot's host step `step` among `events` in dispatch order. A
+    // host step whose beside dispatches it comes among keeps those before it
+    // beside its work, and the rest run after its work, as the dispatches
+    // after a step's beside ones do: no other step comes among them
+    // (EventStep::beside), and they write nothing the work reads, so either
+    // order holds what they compute. A command whose work streams (a PLE
+    // table's rows, an expert load) then takes its snapshots.
+    static void insertSnapshot(std::vector<EventStep> &events, EventStep step) {
+        for (EventStep &other : events)
+            if (other.kind == EventStep::Kind::Host && other.before <= step.before &&
+                step.before < other.before + other.beside)
+                other.beside = step.before - other.before;
+        events.insert(std::ranges::upper_bound(events, step.before, {}, &EventStep::before), std::move(step));
+    }
+
     // `command` with a host step after each of its dispatches of everyPrefix,
     // its events in `events`; none if it holds none.
     std::optional<Command> withEverySnapshot(const Command &command, std::vector<EventStep> &events) {
@@ -1341,7 +1356,7 @@ struct MetalBackend::Impl {
                 taken.buffer.assign(contents, contents + view.sizeBytes());
                 everySnapshots.push_back(taken);
             };
-            events.insert(std::ranges::upper_bound(events, step.before, {}, &EventStep::before), std::move(step));
+            insertSnapshot(events, std::move(step));
             any = true;
         }
         if (!any) return std::nullopt;
@@ -1398,7 +1413,7 @@ struct MetalBackend::Impl {
             }
         };
         events.assign(command.events.begin(), command.events.end());
-        events.insert(std::ranges::upper_bound(events, before, {}, &EventStep::before), std::move(step));
+        insertSnapshot(events, std::move(step));
         snapshotPipeline.clear();
         return Command{command.dispatches, events};
     }
