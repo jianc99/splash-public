@@ -88,7 +88,7 @@ Modules indexModules(const SafetensorsCheckpoint &checkpoint, const LoraAdapterL
     if (!named)
       throw WeightStoreError("LoRA adapter tensor names no module Splash applies (" +
                              std::string(kModuleNames[0]) + " ... " + std::string(kModuleNames[kModuleCount - 1]) +
-                             " of a layer, linear_attn.* included, or lm_head): " + std::string(name));
+                             " of a layer, or lm_head): " + std::string(name));
     const SourceTensor &tensor = checkpoint.require(name);
     if (tensor.shape.size() != 2 || tensor.shape[isA ? 0 : 1] != layout.rank ||
         (tensor.dtype != "F32" && tensor.dtype != "F16" && tensor.dtype != "BF16"))
@@ -228,7 +228,9 @@ void attachLoraAdapter(metal::MetalBackend &backend, std::span<const LoraLayerTa
   metal::MetalBuffer buffer = backend.allocateBuffer(bytes.total(), metal::BufferStorage::Shared, "lora adapter");
   auto *base = static_cast<uint8_t *>(buffer.contents());
   std::memset(base, 0, buffer.sizeBytes());
-  // The modules by projection, each with its segment, in segment order.
+  // The modules by projection, each with its segment, in segment order; the
+  // projections in the order of their first module, which lays the buffer out
+  // and so the fingerprint the same way at every start.
   struct Update final {
     size_t segment;
     uint32_t seed;
@@ -236,7 +238,7 @@ void attachLoraAdapter(metal::MetalBackend &backend, std::span<const LoraLayerTa
     // A's columns in the tiled value-head order (tiledColumns).
     bool tiled = false;
   };
-  std::map<ops::Projection *, std::vector<Update>> updates;
+  std::vector<std::pair<ops::Projection *, std::vector<Update>>> updates;
   bool anyShared = false;
   for (const auto &[key, tensors] : modules) {
     const auto [layer, moduleId] = key;
@@ -296,7 +298,9 @@ void attachLoraAdapter(metal::MetalBackend &backend, std::span<const LoraLayerTa
                   uint64_t{gdnHeads.valueHeads} * gdnHeads.headDimension != projection->inputSize))
       throw WeightStoreError("LoRA adapter module's GDN heads do not tile its projection's inputs: " + label);
     const uint32_t seedLayer = module == Module::LmHead ? uint32_t(layers.size()) : layer;
-    updates[projection].push_back({segment, seedLayer * kModuleCount + moduleId, tensors, tiled});
+    auto of = std::find_if(updates.begin(), updates.end(), [&](const auto &u) { return u.first == projection; });
+    if (of == updates.end()) of = updates.insert(updates.end(), {projection, {}});
+    of->second.push_back({segment, seedLayer * kModuleCount + moduleId, tensors, tiled});
   }
   uint64_t offset = 0;
   const auto take = [&](uint64_t size) {
