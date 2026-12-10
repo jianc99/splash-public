@@ -154,16 +154,35 @@ uint16_t bf16(float value) {
   return static_cast<uint16_t>(rounded);
 }
 
+bool sharedModule(uint32_t module) {
+  return module == uint32_t(Module::SharedGate) || module == uint32_t(Module::SharedUp) ||
+         module == uint32_t(Module::SharedDown);
+}
+
+// The bytes of the adapter's A and B rows (one buffer, each view aligned), and
+// of the zeros the MoE passes read for a shared expert the adapter updates:
+// a view at least as large as any plane of such a segment, a float32 weight
+// each at most, which every zeroed plane shares (attachLoraAdapter).
+struct AdapterBytes final {
+  uint64_t rows = 0, zeros = 0;
+  [[nodiscard]] uint64_t total() const noexcept { return rows + zeros; }
+};
+AdapterBytes adapterBytes(const Modules &modules, uint32_t rank) {
+  AdapterBytes bytes;
+  for (const auto &[key, tensors] : modules) {
+    bytes.rows += aligned(uint64_t{rank} * tensors.a->shape[1] * sizeof(uint16_t)) +
+                  aligned(tensors.b->shape[0] * uint64_t{rank} * sizeof(uint16_t));
+    if (sharedModule(key.second))
+      bytes.zeros = std::max(bytes.zeros, aligned(tensors.b->shape[0] * tensors.a->shape[1] * sizeof(float)));
+  }
+  return bytes;
+}
+
 } // namespace
 
 uint64_t loraAdapterBytes(const std::filesystem::path &directory, const LoraAdapterLayout &layout) {
   const SafetensorsCheckpoint checkpoint(directory);
-  const uint64_t rank = paddedRank(layout.rank);
-  uint64_t bytes = 0;
-  for (const auto &[key, tensors] : indexModules(checkpoint, layout))
-    bytes += aligned(rank * tensors.a->shape[1] * sizeof(uint16_t)) +
-             aligned(tensors.b->shape[0] * rank * sizeof(uint16_t));
-  return bytes;
+  return adapterBytes(indexModules(checkpoint, layout), paddedRank(layout.rank)).total();
 }
 
 void attachLoraAdapter(metal::MetalBackend &backend, std::span<const LoraLayerTargets> layers,
@@ -173,6 +192,12 @@ void attachLoraAdapter(metal::MetalBackend &backend, std::span<const LoraLayerTa
   const SafetensorsCheckpoint checkpoint(directory);
   const Modules modules = indexModules(checkpoint, layout);
   const uint32_t rank = paddedRank(layout.rank);
+  // One buffer of every A and B, which the CPU reads too (ops::AneFfn), and
+  // after them the zeros of the shared experts the adapter updates.
+  const AdapterBytes bytes = adapterBytes(modules, rank);
+  metal::MetalBuffer buffer = backend.allocateBuffer(bytes.total(), metal::BufferStorage::Shared, "lora adapter");
+  auto *base = static_cast<uint8_t *>(buffer.contents());
+  std::memset(base, 0, buffer.sizeBytes());
   // The modules by projection, each with its segment, in segment order.
   struct Update final {
     size_t segment;
@@ -205,10 +230,9 @@ void attachLoraAdapter(metal::MetalBackend &backend, std::span<const LoraLayerTa
         const auto zeroed = [&](ops::QuantizedSegment &seg) {
           const auto zero = [&](metal::MetalBuffer &buf) {
             if (!buf.sizeBytes()) return;
-            metal::MetalBuffer fresh = backend.allocateBuffer(buf.sizeBytes(), metal::BufferStorage::Shared,
-                                                              "lora zeroed shared expert");
-            std::memset(fresh.contents(), 0, fresh.sizeBytes());
-            buf = fresh;
+            if (buf.sizeBytes() > bytes.zeros)
+              throw WeightStoreError("LoRA adapter's shared expert holds a plane past its zeros: " + label);
+            buf = backend.view(buffer, bytes.rows, buf.sizeBytes());
           };
           zero(seg.plane0);
           zero(seg.plane1);
@@ -236,11 +260,6 @@ void attachLoraAdapter(metal::MetalBackend &backend, std::span<const LoraLayerTa
     const uint32_t seedLayer = module == Module::LmHead ? uint32_t(layers.size()) : layer;
     updates[projection].push_back({segment, seedLayer * kModuleCount + moduleId, tensors});
   }
-  // One buffer of every A and B, which the CPU reads too (ops::AneFfn).
-  metal::MetalBuffer buffer = backend.allocateBuffer(loraAdapterBytes(directory, layout), metal::BufferStorage::Shared,
-                                                     "lora adapter");
-  auto *base = static_cast<uint8_t *>(buffer.contents());
-  std::memset(base, 0, buffer.sizeBytes());
   uint64_t offset = 0;
   const auto take = [&](uint64_t bytes) {
     const metal::MetalBuffer view = backend.view(buffer, offset, bytes);
