@@ -433,6 +433,11 @@ struct ServeSettingsTests {
             == "It needs \(10.1.formatted()) GB of memory but the memory limit is 1 GB. Raise the memory limit in Launch Options.")
         #expect(problem(failure("memory_budget", "device_memory", required: 10_858_659_840, budget: 1_073_741_824))
             == "It needs \(10.1.formatted()) GB of memory but this Mac can give it 1 GB. Choose a smaller model.")
+        // Of a model whose 16-bit weights Weights: Auto would load in 8 bits, started without it.
+        #expect(Server.problem(failure("memory_budget", "device_memory", required: 10_858_659_840, budget: 1_073_741_824),
+                               port: 8000, autoWeights: true)
+            == "It needs \(10.1.formatted()) GB of memory but this Mac can give it 1 GB. Set Weights to Auto in Launch "
+            + "Options, which loads its 16-bit weights in 8 bits, or choose a smaller model.")
         #expect(problem(failure("context_budget", "device_memory", plan: 73728))
             == "Its context fits up to 72K tokens on this Mac. Choose a shorter context length, or Auto.")
         #expect(problem(failure("context_budget", "max_memory", plan: 73721))
@@ -664,6 +669,27 @@ struct AppStateTests {
                 #expect(!place.path(percentEncoded: false).hasPrefix(library), "\(place.path) is in the user's Library")
             }
         }
+    }
+
+    /// A start's settings say whether its model takes Weights, as its record's
+    /// `quantizable_weights` says, which a failure for want of this Mac's memory names
+    /// (`Server.problem`); a model whose record doesn't say doesn't.
+    @Test func aStartsSettingsSayWhetherItsModelTakesWeights() async throws {
+        let fake = try FakeRuntime("splash-takes-weights", launcher: "stepped_server")
+        defer { try? FileManager.default.removeItem(at: fake.root) }
+        let launcher = fake.root.appending(path: "install/launcher.py").path(percentEncoded: false)
+        for (model, quantizable) in [("a/sixteen-bit", "true"), ("a/quantized", "false")] {
+            let link = Runtime(root: fake.root).models.appending(path: model)
+            try FileManager.default.createDirectory(at: link, withIntermediateDirectories: true)
+            let record = #"{"model": "\#(model)", "family": "Qwen3.8-27B", "quantizable_weights": \#(quantizable), "#
+                + #""files": {"target": {"path": "\#(launcher)", "bytes": 1000}}}"#
+            try record.write(to: link.appending(path: "model.json"), atomically: true, encoding: .utf8)
+        }
+        let state = try await ServerScreenTests.launchedWithModels(fake)
+        defer { state.quit() }
+        #expect(state.settings(for: "a/sixteen-bit").takesWeights)
+        #expect(!state.settings(for: "a/quantized").takesWeights)
+        #expect(!state.settings(for: "mlx-community/Qwen3.8-27B-4bit").takesWeights)
     }
 
     /// What model files on this Mac start with besides is kept as it is set, joins the settings
@@ -1283,6 +1309,42 @@ struct ServerTests {
         try await waitFor(!server.running, "the stop")
         #expect(server.phase == .stopped)
         #expect(lines.last!.hasPrefix(#"{"event": "download""#))
+    }
+
+    /// A start that needs more memory than this Mac gives fails saying so, and, for a model whose
+    /// 16-bit weights Weights: Auto loads in 8 bits, started as stored, that Auto is an option: its
+    /// settings say it takes Weights (`AppState.settings`, from its record's `quantizable_weights`).
+    @MainActor @Test func aStartOutOfTheMacsMemorySaysWhetherAutoWeightsIsAnOption() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "splash-device-memory-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let runtime = Runtime(root: root)
+        for folder in [runtime.python.deletingLastPathComponent(), runtime.locks] {
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        }
+        let record = runtime.locks.appending(path: "serve-0.json").path(percentEncoded: false)
+        let failure = #"{\"kind\":\"memory_budget\",\"message\":\"m\",\"bound\":\"device_memory\","#
+            + #"\"required_bytes\":10858659840,\"budget_bytes\":1073741824}"#
+        try """
+        #!/bin/sh
+        echo "{\\"pid\\":$$,\\"phase\\":\\"failed\\",\\"failure\\":\(failure)}" > '\(record)'
+        exit 1
+
+        """.write(to: runtime.python, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: runtime.python.path)
+        let server = Server(runtime: runtime, log: root.appending(path: "server.log"), defaults: .kept(in: root))
+        let needs = "It needs \(10.1.formatted()) GB of memory but this Mac can give it 1 GB. "
+        for (takesWeights, weights, said) in [
+            (true, nil, "Set Weights to Auto in Launch Options, which loads its 16-bit weights in 8 bits, or choose a "
+                + "smaller model."),
+            (true, "auto", "Choose a smaller model."),
+            (false, nil, "Choose a smaller model."),
+        ] as [(Bool, String?, String)] {
+            var settings = ServeSettings(values: ["--port": "0"], takesWeights: takesWeights)
+            settings["--weights"] = weights
+            server.start("a/b", settings: settings)
+            try await waitFor(!server.running, "the failure")
+            #expect(server.phase == .failed(needs + said))
+        }
     }
 
     /// A server whose engine failed as its start ended has started: its record says recovering,

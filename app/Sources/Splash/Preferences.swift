@@ -41,6 +41,11 @@ struct ServeSettings: Equatable {
     /// family's (`--draft-model`).
     var projector: String?
     var draft: String?
+    /// Whether the model takes Weights (`--weights`), as one does whose 16-bit weights Auto loads
+    /// in 8 bits (`ModelFamily.weights`), which its start's settings say (`AppState.settings`):
+    /// what a start that ran out of this Mac's memory with them as stored can set
+    /// (`Server.problem`).
+    var takesWeights = false
 
     /// Whether the model starts without its vision, as Text only has it (`--language-only`), which
     /// `splash serve` refuses beside a vision projector.

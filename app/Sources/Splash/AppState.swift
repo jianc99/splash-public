@@ -792,13 +792,15 @@ final class AppState {
         return kept.mapValues { ModelFiles(projector: $0["projector"], draft: $0["draft"]) }
     }
 
-    /// The settings `model` starts with: the launch options it takes, and, for model files on this
-    /// Mac, their own projector and draft.
+    /// The settings `model` starts with: the launch options it takes, whether it takes Weights,
+    /// and, for model files on this Mac, their own projector and draft.
     func settings(for model: String) -> ServeSettings {
-        var settings = options.usable(by: family(of: model))
+        let family = family(of: model)
+        var settings = options.usable(by: family)
         let files = modelFiles[model]
         settings.projector = files?.projector
         settings.draft = files?.draft
+        settings.takesWeights = family.uses("--weights")
         return settings
     }
 
