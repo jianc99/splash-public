@@ -49,6 +49,10 @@
 //   window of the whole expert, on 8- and 32-row tiles alone: no 64-row
 //   passes are compiled for two slices (ops::MoePlan refuses them).
 // Streamed experts (model::ExpertStore) run in expert_store_test.mm.
+// GGUF_MOE_FORMATS=name[,name...] sweeps the MoE models that hold one of
+// those formats (their kQuantFormats names) alone: a format's MoE checks in a
+// run of their own, as the whole sweep takes longer under shader validation
+// than a GPU is free for at a time.
 // `gguf-moe METALLIB chained-stress N` runs the chained passes against their
 // passes apart alone, N times on fresh rows (chainedStress), under shader
 // validation as float-stress runs.
@@ -94,6 +98,7 @@
 #include <map>
 #include <numeric>
 #include <random>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -1381,6 +1386,17 @@ int int8Experts(MetalBackend &backend) {
   return failures;
 }
 
+// Whether the format sweep takes a model holding format f: every model, or
+// with GGUF_MOE_FORMATS those holding one of its formats.
+bool swept(Fmt f) {
+  const char *only = std::getenv("GGUF_MOE_FORMATS");
+  if (!only) return true;
+  std::stringstream list(only);
+  for (std::string name; std::getline(list, name, ',');)
+    if (name == fmtName(f)) return true;
+  return false;
+}
+
 int moe(MetalBackend &backend) {
   int failures = 0;
   if (!kWideTiles) printf("64-row tiles: not compiled for the routing's two shared slices\n");
@@ -1473,7 +1489,10 @@ int moe(MetalBackend &backend) {
       models.push_back({fmtNamed(gate), fmtNamed(up), fmtNamed(down), fmtNamed(gate), fmtNamed(up), fmtNamed(down)});
   } else {
     for (int f = 0; f < FMT_COUNT; ++f)
-      for (const bool upInGateFormats : {false, true}) models.push_back(modelFormats(shape, f, upInGateFormats));
+      for (const bool upInGateFormats : {false, true}) {
+        const std::array<Fmt, 6> formats = modelFormats(shape, f, upInGateFormats);
+        if (std::ranges::any_of(formats, swept)) models.push_back(formats);
+      }
   }
   for (const std::array<Fmt, 6> &formatSet : models) {
     const Model m = makeModel(backend, shape, formatSet);
