@@ -91,7 +91,9 @@ class PackageTests(unittest.TestCase):
     def test_the_archive_records_the_checkout_it_is_built_from(self):
         # Its commit and whether it was clean, which make release-app checks
         # of the archive it carries: one built with an edit, since stashed,
-        # is not taken for its commit's.
+        # or with an untracked source the build takes (the Makefile's
+        # wildcards), whatever git's configuration hides of them, is not
+        # taken for its commit's.
         isolated = {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
         with (
             tempfile.TemporaryDirectory() as temporary,
@@ -123,9 +125,26 @@ class PackageTests(unittest.TestCase):
                     return run(command, **options)
                 return subprocess.CompletedProcess(command, 0)
 
-            for version, edited in (("1.5.0", False), ("1.5.1", True)):
+            for version, edited, untracked in (
+                ("1.5.0", False, False),
+                ("1.5.1", True, False),
+                ("1.5.2", False, True),
+            ):
                 if edited:
                     (root / "server/server.py").write_text("edited")
+                if untracked:
+                    subprocess.run(
+                        ["git", "checkout", "-q", "server/server.py"],
+                        cwd=root,
+                        check=True,
+                    )
+                    subprocess.run(
+                        ["git", "config", "status.showUntrackedFiles", "no"],
+                        cwd=root,
+                        check=True,
+                    )
+                    (root / "runtime/metal/kernels/decode").mkdir(parents=True)
+                    (root / "runtime/metal/kernels/decode/extra.metal").write_text("")
                 with (
                     self.subTest(version=version),
                     mock.patch.object(package, "ROOT", root),
@@ -137,8 +156,9 @@ class PackageTests(unittest.TestCase):
                 name = package.archive_name(version, "26.4")
                 with tarfile.open(root / f"dist/{name}.tar.gz") as archive:
                     built = json.load(archive.extractfile(f"{name}/release.json"))
+                clean = not (edited or untracked)
                 self.assertEqual(
-                    built, {"version": version, "commit": head, "clean": not edited}
+                    built, {"version": version, "commit": head, "clean": clean}
                 )
 
     def test_release_has_only_runtime_files_and_excludes_credentials(self):

@@ -347,12 +347,13 @@ def main(argv=None):
         ).stdout.strip()
 
     # The commit the archive is built from and whether its checkout was clean,
-    # untracked files included: make release-app carries only an archive built
-    # from a clean checkout of the commit it makes the app of
+    # untracked files included, which the Makefile's wildcards build, whatever
+    # status.showUntrackedFiles says: make release-app carries only an archive
+    # built from a clean checkout of the commit it makes the app of
     # (release_app.command_line).
     checkout = {
         "commit": git("rev-parse", "HEAD"),
-        "clean": not git("status", "--porcelain"),
+        "clean": not git("status", "--porcelain", "--untracked-files=normal"),
     }
     with tempfile.TemporaryDirectory(prefix=".package-", dir=dist) as temporary:
         stage = Path(temporary) / name
