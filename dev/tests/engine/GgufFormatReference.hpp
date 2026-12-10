@@ -314,11 +314,42 @@ std::vector<uint8_t> makeAffineNative(Fmt f, uint32_t N, uint32_t K, std::mt1993
   return v;
 }
 
+// The zero-point formats (metal/abi/QuantFormat.h): the loader's native block {meta, codes}, the meta the FP32 of
+// an fp16 or bf16 scale s with the zero point z in its low bits, the codes as an affine block's; value = s * (code -
+// z), exact in fp32, as compressed-tensors' dequantize, vLLM's GPTQ q_gemm.cu and its awq_triton.py compute it.
+inline bool zeroPoint(Fmt f) { return quant_zero_point_format(f); }
+inline uint32_t zeroPointMeta(float s, uint32_t z) {
+  uint32_t bits; memcpy(&bits, &s, 4);
+  return bits | z;
+}
+inline float zeroPointValue(uint32_t meta, uint32_t code) {
+  const uint32_t bits = meta & ~QUANT_ZERO_POINT_BITS;
+  float s; memcpy(&s, &bits, 4);
+  return s * float(int(code) - int(meta & QUANT_ZERO_POINT_BITS));
+}
+// N native rows of random codes whose scales s are drawn from `scale`, rounded to fp16 in even blocks and to bf16
+// in odd ones (the two scale types checkpoints hold), each zero point z drawn from 0 to 2^b, the range GPTQ's v1
+// zeros reach (2^b - 1 stored, 1 below).
+template <class Scale>
+std::vector<uint8_t> makeZeroPointNative(Fmt f, uint32_t N, uint32_t K, std::mt19937 &rng, Scale scale) {
+  const QuantFormat &fi = kQuantFormats[f];
+  const uint32_t bits = quant_affine_bits(f);
+  std::vector<uint8_t> v((size_t)N * rowBytes(f, K));
+  for (auto &b : v) b = (uint8_t)rng();
+  std::uniform_int_distribution<uint32_t> zero(0, 1u << bits);
+  for (size_t b = 0; b < v.size() / fi.block_bytes; ++b) {
+    const float s = b % 2 ? bf2f(f2bf(scale())) : h2f(f2h(scale()));
+    const uint32_t meta = zeroPointMeta(s, zero(rng));
+    memcpy(v.data() + b * fi.block_bytes, &meta, 4);
+  }
+  return v;
+}
+
 // The range of a format's half scales that gives its weights the magnitudes a
 // model's have (a few hundredths), so the GEMM checks see realistic sums; an
-// MLX affine format's, its bf16 scales'.
+// MLX affine or zero-point format's, its bf16 or fp16 scales'.
 inline std::uniform_real_distribution<float> scaleRange(Fmt f) {
-  if (affine(f)) {
+  if (affine(f) || zeroPoint(f)) {
     const float top = 0.064f / float(1u << quant_affine_bits(f));
     return std::uniform_real_distribution<float>(top / 4, top);
   }
@@ -344,6 +375,7 @@ inline std::uniform_real_distribution<float> scaleRange(Fmt f) {
 inline std::vector<uint8_t> makeNative(Fmt f, uint32_t N, uint32_t K, std::mt19937 &rng) {
   std::uniform_real_distribution<float> range = scaleRange(f);
   if (affine(f)) return makeAffineNative(f, N, K, rng, [&] { return range(rng); });
+  if (zeroPoint(f)) return makeZeroPointNative(f, N, K, rng, [&] { return range(rng); });
   if (nvfp4(f) || fp8(f) || f == MXFP8) return makeFloatNative(f, N, K, rng, [&] { return range(rng); });
   return makeNative(f, N, K, rng, [&] { return f2h(range(rng)); });
 }
@@ -378,12 +410,14 @@ inline void groupPack(Fmt f, const uint8_t *row, uint32_t g, float vals[32], uin
   const uint8_t *blk = row + (g * 32 / fi.block_elements) * fi.block_bytes;
   const uint32_t j = (g * 32 % fi.block_elements) / 32;
   uint8_t lo[32], hi[32];   // per slot: the (low) code and its high bits
-  if (affine(f)) {   // the codes' low 2 (2, 3 bits) or 4 bits (4, 5, 6) and the rest as Q2_K, Q3_K, Q4_K, Q5_K, Q6_K
+  if (affine(f) || zeroPoint(f)) {   // the codes' low 2 (2, 3 bits) or 4 bits (4, 5, 6) and the rest as Q2_K,
+                                     // Q3_K, Q4_K, Q5_K, Q6_K
     const uint32_t bits = quant_affine_bits(f), low = bits == 8 ? 8 : bits <= 3 ? 2 : 4;
     uint16_t sb, zb; memcpy(&sb, blk, 2); memcpy(&zb, blk + 2, 2);
+    uint32_t meta; memcpy(&meta, blk, 4);
     for (uint32_t e = 0; e < 32; ++e) {
       const uint32_t code = affineCode(blk + 4, bits, 32 * j + e);
-      vals[e] = std::fma(float(code), bf2f(sb), bf2f(zb));
+      vals[e] = zeroPoint(f) ? zeroPointValue(meta, code) : std::fma(float(code), bf2f(sb), bf2f(zb));
       lo[quant_slot(e)] = uint8_t(code & ((1u << low) - 1));
       hi[quant_slot(e)] = uint8_t(code >> low);
     }
@@ -651,7 +685,7 @@ inline void groupPack(Fmt f, const uint8_t *row, uint32_t g, float vals[32], uin
 inline void metaPack(Fmt f, const uint8_t *row, uint32_t unit, uint8_t *dst) {
   const QuantFormat &fi = kQuantFormats[f];
   const uint8_t *blk = row + unit * fi.block_bytes;
-  if (affine(f)) { memcpy(dst, blk, fi.meta_bytes); return; }   // s, z
+  if (affine(f) || zeroPoint(f)) { memcpy(dst, blk, fi.meta_bytes); return; }   // s, z or the meta word
   switch (f) {
     // The block's leading fields.
     case Q4K: case Q5K: case IQ4XS: case IQ4NL: case Q80: case IQ3S: case IQ3XXS: case IQ2XXS: case IQ2XS: case IQ2S:

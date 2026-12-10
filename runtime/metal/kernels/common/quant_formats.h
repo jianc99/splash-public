@@ -593,15 +593,39 @@ template <uint Bits, uint Groups> struct FmtAffine {
     return {float2(float(as_type<bfloat>(ushort(mt & 0xFFFF)))), float2(float(as_type<bfloat>(ushort(mt >> 16))))};
   }
 };
+// Zero-point integers (GPTQ, AWQ, AutoRound, compressed-tensors' pack-quantized), Bits-bit codes in groups of
+// 32 * Groups elements: the affine format's planes; meta the group's scale s, an FP32 whose low bits hold the zero
+// point z (QUANT_ZERO_POINT_BITS). value = s * code - s * z, each product and the sum exact in fp32: s has at most 11
+// significant bits and code and z at most 9.
+template <uint Bits, uint Groups> struct FmtZeroPoint {
+  typedef FmtAffine<Bits, Groups> Codes;
+  QUANT_FORMAT(quant_zero_point_format_of(Bits, 32 * Groups), QuantLinear, 0, 32 * MetaGroups, false);
+  typedef typename Codes::Payload Payload; typedef typename Codes::Chunk Chunk; typedef uint Meta;
+  static Payload load(device uchar *p0, device uchar *p1) { return Codes::load(p0, p1); }
+  static Meta loadMeta(device uchar *m) { return *((device uint *)m); }
+  static Chunk chunk(Payload w, ushort c) { return Codes::chunk(w, c); }
+  static Chunk loadChunk(device uchar *p0, device uchar *p1, ushort c) { return Codes::loadChunk(p0, p1, c); }
+  static uint4 codes(Chunk q) { return Codes::codes(q); }
+  static QuantCoef coef(Meta mt, ushort) {
+    const float s = as_type<float>(mt & ~QUANT_ZERO_POINT_BITS);
+    return {float2(s), float2(-s * float(mt & QUANT_ZERO_POINT_BITS))};
+  }
+};
 // Whether a linear format's codes reach 128, past the 7-bit codes a bf16 operand 128 + code holds exactly
 // (kernels/decode/linear_gguf_sgmatrix.metal).
 template <class F> struct QuantWideCodes { static constexpr constant bool value = false; };
 template <uint Groups> struct QuantWideCodes<FmtAffine<8, Groups>> { static constexpr constant bool value = true; };
+template <uint Groups> struct QuantWideCodes<FmtZeroPoint<8, Groups>> { static constexpr constant bool value = true; };
 #define QUANT_AFFINE_GROUPS(B)                                                                                     \
   typedef FmtAffine<B, 1> FmtAF##B##G32; typedef FmtAffine<B, 2> FmtAF##B##G64; typedef FmtAffine<B, 4> FmtAF##B##G128;
 QUANT_AFFINE_GROUPS(2) QUANT_AFFINE_GROUPS(3) QUANT_AFFINE_GROUPS(4) QUANT_AFFINE_GROUPS(5) QUANT_AFFINE_GROUPS(6)
 QUANT_AFFINE_GROUPS(8)
 #undef QUANT_AFFINE_GROUPS
+#define QUANT_ZERO_POINT_GROUPS(B)                                                                                 \
+  typedef FmtZeroPoint<B, 1> FmtZP##B##G32; typedef FmtZeroPoint<B, 2> FmtZP##B##G64;                              \
+  typedef FmtZeroPoint<B, 4> FmtZP##B##G128;
+QUANT_ZERO_POINT_GROUPS(4) QUANT_ZERO_POINT_GROUPS(8)
+#undef QUANT_ZERO_POINT_GROUPS
 
 #undef QUANT_FORMAT
 
@@ -616,7 +640,8 @@ QUANT_AFFINE_GROUPS(8)
   X(FmtAF5G64, af5g64) X(FmtAF5G128, af5g128) X(FmtAF6G32, af6g32) X(FmtAF6G64, af6g64) X(FmtAF6G128, af6g128)    \
   X(FmtAF8G32, af8g32) X(FmtAF8G64, af8g64) X(FmtAF8G128, af8g128) X(FmtNVFP4, nvfp4) X(FmtFP8, fp8)            \
   X(FmtQ50, q50) X(FmtQ51, q51) X(FmtBF16, bf16) X(FmtQ20, q20) X(FmtNVFP464, nvfp464) X(FmtMXFP8, mxfp8)      \
-  X(FmtBF1664, bf1664) X(FmtFP8128, fp8128)
+  X(FmtBF1664, bf1664) X(FmtFP8128, fp8128) X(FmtZP4G32, zp4g32) X(FmtZP4G64, zp4g64) X(FmtZP4G128, zp4g128)   \
+  X(FmtZP8G32, zp8g32) X(FmtZP8G64, zp8g64) X(FmtZP8G128, zp8g128)
 #define QUANT_FORMATS(X) QUANT_REGISTER_FORMATS(X) X(FmtF16, f16) X(FmtF1664, f1664)
 
 // Runs body(F()) with the format type of run-time format id `format` (GGUF_FMT_*), for kernels whose tiles pick
