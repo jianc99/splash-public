@@ -1109,6 +1109,7 @@ class Frontend:
             ).hexdigest()[:8]
             tools_signature = (len(tools), digest)
         image_spans, image_pixels, resend_images = (), b"", None
+        resend_past_frame = False
         if prepared_images:
             prompt_tokens, image_spans, image_pixels = self._expand_image_pads(
                 prompt_tokens, prepared_images, image_positions
@@ -1121,6 +1122,15 @@ class Frontend:
                     len(prompt_tokens),
                     deadline,
                 )
+                try:
+                    self._check_image_request_size(
+                        len(prompt_tokens),
+                        len(image_spans),
+                        sum(span.pixel_bytes for span in image_spans),
+                        check_context=False,
+                    )
+                except FrameSizeError:
+                    resend_past_frame = True
         remaining_request_time(deadline)
         requested = body.get("max_completion_tokens", body.get("max_tokens"))
         if output_field is None:
@@ -1173,6 +1183,7 @@ class Frontend:
             image_pixels=image_pixels,
             image_owner=prepared_images if prepared_images else None,
             resend_images=resend_images,
+            resend_past_frame=resend_past_frame,
             tools_signature=tools_signature,
             generation_prompt_tokens=rendered.generation_prompt_tokens,
             head_tokens=rendered.head_tokens,

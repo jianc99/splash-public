@@ -219,6 +219,10 @@ class Job:
     # its output begins, as it lets go of its pixels once the frame is
     # written.
     resend_images: Callable[[], tuple] | None = None
+    # Whether that retry, of every image's pixels, exceeds the request frame
+    # (FrameSizeError): a stream then opens only once the engine starts the
+    # request, so that a refusal for pixels answers with its HTTP status.
+    resend_past_frame: bool = False
     public_id: str = ""
     created_at: int = field(default_factory=lambda: int(time.time()))
     # (count, short hash) of the normalized tool list, so the console shows

@@ -268,6 +268,7 @@ class StreamKeepaliveTests(HarnessTestCase):
             may_call_tools=True,
             chat_format=QWEN,
             response_validator=None,
+            resend_past_frame=False,
             deadline=100,
             events=SimpleNamespace(get=next_event),
         )
