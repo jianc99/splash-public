@@ -154,7 +154,7 @@ ungated, runs as two slices.
 Splash suggests Qwen4-35B-A3B as a GGUF only: the app and shell completion
 offer `unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M` and no MLX conversion
 (`install/suggested-models.tsv`). In our tests on a 36 GB M5 Max, 108 runs
-each of twelve long-reasoning prompts at a 16K-token cap,
+of each quantization over twelve long-reasoning prompts at a 16K-token cap,
 `mlx-community/Qwen4-35B-A3B-4bit`, which quantizes every linear layer to
 4-bit affine in groups of 64, attention and GDN included, ran out of tokens
 with its thinking open 72 times against the GGUF's 49 and fell into
