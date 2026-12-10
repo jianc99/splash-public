@@ -1,3 +1,4 @@
+import _thread
 import contextlib
 import dataclasses
 import errno
@@ -8,10 +9,13 @@ import json
 import os
 import re
 import shutil
+import signal
 import stat
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -1314,6 +1318,42 @@ class UpstreamTest(unittest.TestCase):
             {"family": DENSE.name, "memory_budget_bytes": on_36},
         ):
             self.assertIsNone(upstream.weights_note(checked))
+
+    def test_a_stop_ends_the_reads_of_a_checkpoint_s_headers_at_once(self):
+        # Ctrl+C, or the app's SIGINT, while the range reads of a target's
+        # shard headers stall, as where the network is gone: raised at once,
+        # as during a download (hub._interruptible), not once each read in
+        # flight ends, which the app's SIGKILL 5 s on would cut short.
+        started, release = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+        text = json.dumps(
+            {"x": {"dtype": "BF16", "shape": [1], "data_offsets": [0, 2]}}
+        )
+        header = len(text).to_bytes(8, "little") + text.encode()
+
+        class Stalled:
+            files = {f"model-{i:05d}-of-00040.safetensors" for i in range(1, 41)}
+
+            def open(self, name, *, block_size):
+                started.set()
+                release.wait(10)
+                return io.BytesIO(header)
+
+        def interrupt():
+            started.wait()
+            _thread.interrupt_main()
+
+        # A test run as a background job inherits SIGINT ignored, which
+        # interrupt_main would not raise.
+        self.addCleanup(signal.signal, signal.SIGINT, signal.getsignal(signal.SIGINT))
+        signal.signal(signal.SIGINT, signal.default_int_handler)
+        interrupter = threading.Thread(target=interrupt)
+        interrupter.start()
+        begun = time.monotonic()
+        with self.assertRaises(KeyboardInterrupt):
+            upstream.safetensors_headers(Stalled(), Stalled.files, self.root)
+        self.assertLess(time.monotonic() - begun, 2)
+        interrupter.join()
 
     def test_a_model_splash_cannot_serve_is_refused_before_its_vision_tower(self):
         # With vision or without, a model of another size with an MLX tower,
