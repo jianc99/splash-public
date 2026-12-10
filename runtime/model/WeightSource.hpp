@@ -103,18 +103,20 @@ struct FileCacheSample final {
 };
 // The live sample; none when macOS does not report any part of it.
 [[nodiscard]] std::optional<FileCacheSample> sampleFileCache() noexcept;
-// Whether pages of `bytes` read through the file cache may be there as
-// `sample` finds the host: at normal pressure, with the file-backed pages at
-// least `bytes` above the floor. The other file pages then fill the floor
-// however many of those pages are kept, so keeping them leaves macOS no more
-// file cache to protect than it keeps without them; before they are kept,
-// the same test leaves them room to come in, and once they are, it fails as
-// soon as the other file pages could fall short of the floor.
-[[nodiscard]] bool fileCacheRoom(const FileCacheSample &sample, uint64_t bytes) noexcept;
+// Whether pages read through the file cache may come in as `sample` finds the
+// host: at normal pressure, with its file-backed pages at or above the floor,
+// so that macOS takes file pages, theirs among them, before it compresses any
+// memory. A table's pages come in a row at a time, as the rows are read.
+[[nodiscard]] bool fileCacheRoom(const FileCacheSample &sample) noexcept;
+
+// How a streamed table's rows reach its files (--ple-file-cache): uncached
+// (Off), or through the file cache while macOS reports normal pressure (On)
+// or while the host has room for their pages (Auto, fileCacheRoom).
+enum class TableFileCache : uint8_t { Off, On, Auto };
 
 // What a CachedSpans found and did: its spans' bytes, whether they read
 // through the file cache as last sampled, its samples of the host, and the
-// times it dropped their pages for want of room.
+// times it dropped their pages under memory pressure.
 struct CachedSpansStats final {
   uint64_t bytes = 0;
   bool cached = false;
@@ -122,12 +124,14 @@ struct CachedSpansStats final {
   uint64_t drops = 0;
 };
 
-// Spans of open files that read through the file cache while the host has
-// room for their pages (fileCacheRoom), sampled at most once an interval by
-// whichever reader asks first. Once it has not, they read uncached and the
-// pages they kept are dropped from the cache (msync MS_INVALIDATE), so that
-// the file cache macOS keeps however short memory is holds nothing more for
-// them and they cost no memory the engine's plan has.
+// Spans of open files that read through the file cache as `mode` (On or
+// Auto) allows the host as last sampled, at most once an interval by
+// whichever reader asks first, and uncached otherwise. Their pages stay
+// where macOS leaves them, warm for the next process to read the same file,
+// as clean file pages it takes back without writing them; only once macOS
+// reports memory pressure (warning or critical) are they dropped from the
+// cache (msync MS_INVALIDATE), once as it starts, with those a previous
+// process left.
 class CachedSpans final {
 public:
   // Bytes [offset, offset + bytes) of the file open in `file`, from its start.
@@ -139,8 +143,8 @@ public:
   using Sampler = std::function<std::optional<FileCacheSample>()>;
   static constexpr std::chrono::milliseconds kInterval{100};
 
-  explicit CachedSpans(std::vector<Span> spans, Sampler sampler = sampleFileCache,
-                       std::chrono::nanoseconds interval = kInterval);
+  CachedSpans(std::vector<Span> spans, TableFileCache mode, Sampler sampler = sampleFileCache,
+              std::chrono::nanoseconds interval = kInterval);
   // Whether the spans read through the file cache now, from threads at once.
   [[nodiscard]] bool cached();
   [[nodiscard]] uint64_t bytes() const noexcept { return bytes_; }
@@ -150,10 +154,12 @@ private:
   void drop() const noexcept;
 
   std::vector<Span> spans_;
+  TableFileCache mode_;
   Sampler sampler_;
   std::chrono::nanoseconds interval_;
   uint64_t bytes_ = 0;
   std::mutex sampling_;
+  bool pressed_ = false; // under pressure as last sampled; with sampling_
   std::atomic<int64_t> nextSample_{std::numeric_limits<int64_t>::min()};
   std::atomic<bool> cached_{false};
   std::atomic<uint64_t> samples_{0}, drops_{0};
