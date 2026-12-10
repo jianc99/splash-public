@@ -1113,7 +1113,7 @@ class Frontend:
             ).hexdigest()[:8]
             tools_signature = (len(tools), digest)
         image_spans, image_pixels, resend_images = (), b"", None
-        resend_past_frame = False
+        resend_bytes, resend_past_frame = 0, False
         if prepared_images:
             prompt_tokens, image_spans, image_pixels = self._expand_image_pads(
                 prompt_tokens, prepared_images, image_positions
@@ -1126,6 +1126,7 @@ class Frontend:
                     len(prompt_tokens),
                     deadline,
                 )
+                resend_bytes = sum(map(len, rendered.image_urls))
                 try:
                     self._check_image_request_size(
                         len(prompt_tokens),
@@ -1187,6 +1188,7 @@ class Frontend:
             image_pixels=image_pixels,
             image_owner=prepared_images if prepared_images else None,
             resend_images=resend_images,
+            resend_bytes=resend_bytes,
             resend_past_frame=resend_past_frame,
             tools_signature=tools_signature,
             generation_prompt_tokens=rendered.generation_prompt_tokens,

@@ -219,6 +219,9 @@ class Job:
     # its output begins, as it lets go of its pixels once the frame is
     # written.
     resend_images: Callable[[], tuple] | None = None
+    # The bytes of those sources, which the request body budget charges
+    # while it holds them (retain_for).
+    resend_bytes: int = 0
     # Whether that retry, of every image's pixels, exceeds the request frame
     # (FrameSizeError): a stream then opens only once the engine starts the
     # request, so that a refusal for pixels answers with its HTTP status.

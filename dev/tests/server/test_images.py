@@ -1164,6 +1164,56 @@ class ImageRequestTest(HarnessTestCase):
             self.assertEqual(kinds[-1], "done")
             self.assertIsNone(job.resend_images)
 
+    def test_a_request_s_images_count_against_the_body_budget_while_held(self):
+        # The data URLs a request that leaves pixels out holds to send it
+        # again count against the request body budget for as long as it
+        # holds them: until its output begins, or until its resend has taken
+        # them.
+        needed = api.engine_runtime.RequestFailed(
+            2, b"image_pixels_needed", b"no pixels", retryable=True
+        )
+        runtime = FakeRuntime()
+        harness, first, second = self.screenshot_turns(runtime)
+        self.enterContext(
+            mock.patch.object(native_wire, "MAX_FRAME_PAYLOAD_BYTES", 1 << 20)
+        )
+        harness.request("POST", "/v1/chat/completions", chat_body(messages=first))
+        budget = harness.server.request_bodies
+        sources = sum(
+            len(message["content"][-1]["image_url"]["url"]) for message in second[::2]
+        )
+        held = Plan([[4]], block=True, after_terminal=True)
+        resent = Plan([[4]], block=True)
+        for plans in ([held], [Plan(exception=needed), resent]):
+            runtime.plans[:] = plans
+            answered = {}
+
+            def turn(answered=answered):
+                answered["status"] = harness.request(
+                    "POST", "/v1/chat/completions", chat_body(messages=second)
+                )[0]
+
+            sending = threading.Thread(target=turn)
+            sending.start()
+            self.assertTrue(plans[-1].started.wait(5))
+            if plans[-1] is held:
+                # Started, without output: its images may go again.
+                self.assertEqual(budget.stats()["active"], sources)
+                held.release.set()
+                self.assertTrue(held.terminal.wait(5))
+                held.terminal_release.set()
+            else:
+                # Sent again: its images go no more.
+                for _ in range(500):
+                    if not budget.stats()["active"]:
+                        break
+                    threading.Event().wait(0.01)
+                self.assertEqual(budget.stats()["active"], 0)
+                resent.release.set()
+            sending.join(5)
+            self.assertEqual(answered["status"], 200)
+            self.assertEqual(budget.stats()["active"], 0)
+
     def test_a_request_waiting_for_its_pixels_ends_with_what_ends_it(self):
         # A resend whose images fail ends the request with that error; one
         # its client cancels while it waits, and one the server closes over,
