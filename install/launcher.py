@@ -471,8 +471,11 @@ def serve(args):
     # the installer takes them.
     model_artifacts.take_stop_signals()
     if args.offline:
-        # The installer and the server both read it.
+        # The installer and the server both read it; and pip, as make brings
+        # a source checkout's environment up to date, installs from no
+        # package index: a package it lacks fails the build, unfetched.
         os.environ["HF_HUB_OFFLINE"] = "1"
+        os.environ["PIP_NO_INDEX"] = "1"
     if sys.dont_write_bytecode:
         # A child inherits the environment, not -B: every Python program
         # serve starts writes no bytecode either (the server's PDF workers,

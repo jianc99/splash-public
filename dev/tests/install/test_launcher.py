@@ -1504,6 +1504,56 @@ class LauncherTests(unittest.TestCase):
             launcher.model_artifacts.DRAFT_REVISION_OF_A_DIRECTORY, error.getvalue()
         )
 
+    def test_an_offline_source_checkout_installs_its_environment_from_no_index(
+        self,
+    ):
+        """--offline reaches no network from a source checkout either: the
+        make that brings its environment up to date runs pip with no package
+        index (PIP_NO_INDEX), so a requirement it lacks fails the build."""
+        for offline in (False, True):
+            with (
+                self.subTest(offline=offline),
+                tempfile.TemporaryDirectory() as temporary,
+                mock.patch.dict(os.environ),
+            ):
+                runtime = Path(temporary)
+                for name in ("HF_HUB_OFFLINE", "PIP_NO_INDEX"):
+                    os.environ.pop(name, None)
+                built = []
+
+                def run(command, **options):
+                    built.append((command, os.environ.get("PIP_NO_INDEX")))
+                    return subprocess.CompletedProcess(command, 0)
+
+                with (
+                    mock.patch.object(launcher.paths, "PACKAGED", False),
+                    mock.patch.object(launcher, "RUNTIME_DIR", runtime),
+                    mock.patch.object(launcher.socket, "socket"),
+                    mock.patch.object(launcher.subprocess, "run", side_effect=run),
+                    mock.patch.object(launcher, "_run_held", return_value=0),
+                    mock.patch.object(
+                        launcher.model_artifacts,
+                        "selection_link",
+                        return_value=runtime / "selected",
+                    ),
+                    mock.patch.object(launcher.os, "execve"),
+                ):
+                    launcher.main(
+                        [
+                            "serve",
+                            "--model",
+                            MODEL_ID,
+                            *(["--offline"] if offline else []),
+                        ]
+                    )
+                self.assertEqual(
+                    built[0],
+                    (
+                        ["make", "platform-check", "install-environment"],
+                        "1" if offline else None,
+                    ),
+                )
+
     def test_offline_serve_forbids_the_hub_to_installer_and_server(self):
         for offline in (False, True):
             with (
