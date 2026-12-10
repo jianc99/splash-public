@@ -47,7 +47,10 @@ NO_PARENT = 0xFFFFFFFF
 # The most words of a mask response's forced tokens: a row and a token for as
 # many tokens as a request simulates, after each of its rows.
 MAX_FORCED_WORDS = 2 * (MAX_SIMULATION_TOKENS + 1) * MAX_SIMULATION_TOKENS
-MAX_IMAGE_SPANS = 64
+# Images a request carries, PDF pages among them, as the engine checks them
+# (ProtocolLimits::maxImageSpans): nothing is sized by the count, and the
+# context and the frame (MAX_FRAME_PAYLOAD_BYTES) bound what the images take.
+MAX_IMAGE_SPANS = 1024
 MAX_MASK_WORDS = 1 << 20
 
 _MAGIC = b"SPLH"

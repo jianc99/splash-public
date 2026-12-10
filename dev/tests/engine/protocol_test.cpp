@@ -342,16 +342,22 @@ std::vector<uint8_t> supervisionBudgets() {
 }
 
 // Each client frame the server writes decodes to its message, each event
-// serializes to exactly the bytes the server decodes, and the server times
-// the engine by the engine's own budgets.
+// serializes to exactly the bytes the server decodes, the server times the
+// engine by the engine's own budgets, and it sends at most the images the
+// engine takes.
 void testGoldenVectors(const char *path) {
   constexpr std::string_view test = "golden vectors";
   const auto golden = readGolden(path);
   CHECK(test, golden.size() ==
-                  clientMessages().size() + engineEvents().size() + 1);
+                  clientMessages().size() + engineEvents().size() + 2);
   const auto supervision = golden.find("supervision");
   CHECK(test, supervision != golden.end() &&
                   supervision->second == supervisionBudgets());
+  const auto imageSpans = golden.find("image_spans");
+  std::vector<uint8_t> maxImageSpans;
+  for (uint32_t shift = 0; shift < 32; shift += 8)
+    maxImageSpans.push_back(static_cast<uint8_t>(kLimits.maxImageSpans >> shift));
+  CHECK(test, imageSpans != golden.end() && imageSpans->second == maxImageSpans);
   for (const auto &[name, expected] : clientMessages()) {
     const auto found = golden.find(name);
     const auto decoded = found == golden.end()
@@ -858,6 +864,19 @@ void testPromptAndImageSpanRejections() {
   ProtocolLimits oneImage;
   oneImage.maxImageSpans = 1;
   expectRequestIssue(test, twoImages, IssueCode::LimitExceeded, oneImage);
+  // A request carries 1,024 images, a token each here, and no more.
+  const auto images = [&](uint32_t count) {
+    RequestFrame result = image;
+    result.promptTokens.assign(count + 1, 7);
+    result.imageSpans.assign(count, image.imageSpans[0]);
+    for (uint32_t index = 0; index < count; ++index)
+      result.imageSpans[index].offset = index;
+    result.imagePixels.assign(count * image.imagePixels.size(), 5);
+    return result;
+  };
+  const RequestFrame most = images(1024);
+  CHECK(test, roundTrip(most) == most);
+  expectRequestIssue(test, images(1025), IssueCode::LimitExceeded);
   // A tower of 20-pixel patches (Inkling's) takes its grids' pixels in
   // them: 16-pixel ones are a short payload, and its own decode whole.
   ProtocolLimits inkling;

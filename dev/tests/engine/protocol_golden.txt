@@ -46,3 +46,8 @@ status_json 53504c4812000701300000000000000028030000000000007b0a202022736368656d
 # little-endian u32 milliseconds, command_timeout, loop_stall, stop,
 # probation, start_retry_window and mask_wait (runtime/Supervision.hpp).
 supervision c0d4010030750000983a000060ea00003075000088130000
+
+# The most images a request carries, not a frame: a little-endian u32, the
+# engine's ProtocolLimits::maxImageSpans and server/protocol.py's
+# MAX_IMAGE_SPANS.
+image_spans 00040000
