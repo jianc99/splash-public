@@ -2538,9 +2538,9 @@ void commandInTwoParts(const std::string &metallibPath) {
 // A command's tail (submitCommandPartsAsync) runs after the command's last
 // buffer, also one a host step held, outside the command: its ticket
 // completes first, nothing of the tail in flight to the gate. The next
-// command continues it, its time from the tail's start, only where no other
-// command came between; any other command, or a release of memory, waits for
-// it first. A tail that cannot be built is left out.
+// command continues it, its time the tail's run and its own, only where no
+// other command came between; any other command, or a release of memory,
+// waits for it first. A tail that cannot be built is left out.
 void commandTails(const std::string &metallibPath) {
     constexpr auto kHeld = std::chrono::milliseconds(20);
     constexpr uint32_t kTailDispatches = 256;
@@ -2570,8 +2570,8 @@ void commandTails(const std::string &metallibPath) {
     require(*value == 2 + kTailDispatches && backend.tailFollows() == 0,
             "a settled tail did not run whole after its command");
 
-    // Continued: the next command's parts follow the tail, and its time runs
-    // from the tail's start; one submission each.
+    // Continued: the next command's parts follow the tail, and its time
+    // counts the tail's run; one submission each.
     uint32_t expected = 2 + kTailDispatches;
     const uint64_t submitted = BackendInstrumentation::submittedCommands(backend);
     (void)backend.submitCommandPartsAsync(Command{part, {}}, [&] { return Command{part, {}}; }, {}, tailPart).wait();
@@ -2589,6 +2589,18 @@ void commandTails(const std::string &metallibPath) {
         backend.submitCommandPartsAsync(Command{part, {}}, [&] { return Command{part, {}}; }).wait();
     expected += 2;
     require(continued.gpuSeconds > alone.gpuSeconds, "a command that continues a tail does not time from its start");
+    // The GPU's idle time between the tail and the command that continues
+    // it, while the host plans that command, is none of the command's.
+    constexpr auto kIdle = std::chrono::milliseconds(300);
+    (void)backend.submitCommandPartsAsync(Command{part, {}}, [&] { return Command{part, {}}; }, {}, tailPart).wait();
+    std::this_thread::sleep_for(kIdle);
+    const CommandTiming afterIdle =
+        backend.submitCommandPartsAsync(Command{part, {}}, [&] { return Command{part, {}}; }, {}, {}, true).wait();
+    expected += 2 + kTailDispatches + 2;
+    require(afterIdle.gpuSeconds > alone.gpuSeconds &&
+                afterIdle.gpuSeconds < std::chrono::duration<double>(kIdle).count() / 2,
+            "a command that continues a tail does not time the tail's run and its own, apart from the GPU's idle "
+            "time between them: " + std::to_string(afterIdle.gpuSeconds * 1000.0) + " ms");
 
     // A tail no command continues: the next command waits for it.
     (void)backend.submitCommandPartsAsync(Command{part, {}}, [&] { return Command{part, {}}; }, {}, tailPart).wait();

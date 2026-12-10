@@ -295,7 +295,9 @@ struct Command {
 struct CommandTiming {
   // From the GPU start of a command's first Metal command buffer to the end
   // of its last: a command split at event signals (EventStep) also counts the
-  // time its later buffers wait for the other agent or its host steps.
+  // time its later buffers wait for the other agent or its host steps. A
+  // command that continues a tail (submitCommandPartsAsync) adds the tail's
+  // run, not the GPU's idle time between the two.
   double gpuSeconds = 0.0;
   double wallSeconds = 0.0;
   // Of gpuSeconds, the image encodes' a prefill command ran after
@@ -524,7 +526,7 @@ public:
   // the command's last one, outside the command: the ticket completes before
   // the tail, which the GPU runs while the host takes the command's results.
   // The next command continues it (`continuesTail`), taking the tail's buffer
-  // as its first, whose time and failure count as the command's, or the
+  // as its first, whose run and failure count as the command's, or the
   // backend waits for the tail before that command, as before releasing
   // memory (settleTail). So the tail may read and write what the command
   // after it would, but nothing the host writes or reads between the two:
