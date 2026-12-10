@@ -439,9 +439,11 @@ the run's wall time. Token counts are the server's usage
 (`stream_options.include_usage`); a server that sends none is counted by its
 streamed chunks, marked `~`. The `--out` JSON holds every request. A decode
 rate follows the text each answer takes, so read a difference smaller than
-about two standard errors as noise. A second run against the same server
-finds the short prompts in its prefix cache: `--nonce` puts a tag of its own
-before each, the same for every engine given the same `--nonce SEED`.
+about two standard errors as noise. Each concurrency and pass sends the
+short prompts behind a tag of its own, so that none reads what an earlier one
+left in the server's prefix cache; a second run against the same server finds
+them there, which `--nonce SEED` avoids by starting each tag with SEED, the
+same text for every engine given the same SEED.
 
 To compare engines, run them on one Mac, plugged in and otherwise idle, one
 engine loaded at a time, on the same model file with the same options: serve
