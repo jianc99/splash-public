@@ -284,22 +284,28 @@ bool Engine::tick(double now) {
   progressed = writeBehind_.run(now, copyDemandBytes(), governor().claimWaiting()) || progressed;
   // The earliest submitted of the lanes with work in flight, and the
   // earliest admitted of them and, while a request waits for the SSD cache's
-  // quota, of those that compete for it (competesForQuota).
+  // quota, of those that compete for it (competesForQuota). A pause
+  // (setGpuShare) holds the lanes of the command before it, which work again
+  // at its end: the waits behind them do not count it.
   const bool quotaWaits = std::ranges::any_of(
       requests_, [](const auto &entry) { return entry.second.resourceWait.diskQuota; });
   uint64_t earliestWorking = std::numeric_limits<uint64_t>::max();
   uint64_t earliestWorkingAdmission = std::numeric_limits<uint64_t>::max();
   uint64_t earliestQuotaAdmission = std::numeric_limits<uint64_t>::max();
-  if (pending_) {
-    for (const BatchItem &item : pending_->plan.items) {
-      const Request &lane = request(item.requestId);
-      earliestWorking =
-          std::min(earliestWorking, scheduler_.submissionOrder(item.requestId));
-      earliestWorkingAdmission = std::min(earliestWorkingAdmission, lane.admission);
-      if (quotaWaits && competesForQuota(lane))
-        earliestQuotaAdmission = std::min(earliestQuotaAdmission, lane.admission);
-    }
-  }
+  const auto works = [&](uint64_t id) {
+    const Request &lane = request(id);
+    earliestWorking = std::min(earliestWorking, scheduler_.submissionOrder(id));
+    earliestWorkingAdmission = std::min(earliestWorkingAdmission, lane.admission);
+    if (quotaWaits && competesForQuota(lane))
+      earliestQuotaAdmission = std::min(earliestQuotaAdmission, lane.admission);
+  };
+  if (pending_)
+    for (const BatchItem &item : pending_->plan.items)
+      works(item.requestId);
+  else if (pause_)
+    for (const uint64_t id : pause_->lanes)
+      if (requests_.contains(id))
+        works(id);
   const bool draining = drainingForRecovery();
   for (auto &[id, active] : requests_) {
     // A mask request left unanswered past the limit ends its request: a lane
@@ -370,8 +376,11 @@ bool Engine::tick(double now) {
     // the commands owe a whole pause.
     if (gpuShare_ < 100) {
       gpuShareOwedMilliseconds_ += (now - command.startedMilliseconds) * (100.0 / gpuShare_ - 1.0);
-      if (gpuShareOwedMilliseconds_ >= kGpuSharePauseMilliseconds)
-        pause_ = Pause{now, now + gpuShareOwedMilliseconds_, true};
+      if (gpuShareOwedMilliseconds_ >= kGpuSharePauseMilliseconds) {
+        pause_ = Pause{now, now + gpuShareOwedMilliseconds_, true, {}};
+        for (const BatchItem &item : command.plan.items)
+          pause_->lanes.push_back(item.requestId);
+      }
     }
     busySinceMilliseconds_ = now;
     sweepTerminal(now);
@@ -538,7 +547,7 @@ bool Engine::tick(double now) {
   if (!progressed) {
     busySinceMilliseconds_.reset();
     if (gpuShareOwedMilliseconds_ > 0.0)
-      pause_ = Pause{now, now + gpuShareOwedMilliseconds_, false};
+      pause_ = Pause{now, now + gpuShareOwedMilliseconds_, false, {}};
     gpuShareOwedMilliseconds_ = 0.0;
   }
   return progressed;

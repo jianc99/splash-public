@@ -1342,6 +1342,47 @@ void testAdmissionWaitsOutEarlierLanes() {
   }
 }
 
+// Below a whole GPU share a pause holds the working lane's next command; a
+// request that waits for memory behind it does not reach its limit through the
+// pauses, as it does not at 100 while the lane works, and once the lane ends,
+// its wait runs to the limit as before. At 10, each 50 ms command owes 450 ms.
+void testAGpuSharePauseKeepsAWaitBehindItsLanes() {
+  for (const uint32_t percent : {100u, 50u, 10u}) {
+    test::TestKvStorage storage(32, 4096, 4);
+    KvPool pool(storage, 0);
+    engine::Cache resources(pool, nullptr, nullptr);
+    Executor executor;
+    executor.decodeFinishes = false;
+    Events events;
+    EngineConfig config = test::engineConfig();
+    config.resourceWaitTimeoutMilliseconds = 100.0;
+    engine::Engine engine(config, resources, executor, events);
+    guardReleases(storage, engine);
+    engine.setGpuShare(percent, 0.0);
+    auto running = request(310, {310});
+    running.maxNewTokens = 100000;
+    running.deadlineMilliseconds = 1e9;
+    engine.submit(std::move(running));
+    static_cast<void>(engine.tick(1));
+    executor.beginAllocationFailure = metal::AllocationFailure::HostPressure;
+    executor.beginGrowthBlocked = [] { return true; };
+    auto waiting = request(311, {311});
+    waiting.deadlineMilliseconds = 1e9;
+    engine.submit(std::move(waiting));
+    double now = 1;
+    while (now < 3000 && !events.failedCount)
+      static_cast<void>(engine.tick(now += 50));
+    require(events.failedCount == 0 && (percent == 100) == (engine.snapshot().pausedMilliseconds == 0.0),
+            "at " + std::to_string(percent) + "% a request waiting behind a working lane failed in its pauses");
+    executor.decodeFinishes = true;
+    while (!events.failedCount && now < 20000)
+      static_cast<void>(engine.tick(now += 10));
+    require(events.completedCount == 1 && events.failures == std::vector<std::string>{"resource_timeout"},
+            "at " + std::to_string(percent) + "% a wait with nothing ahead of it did not expire");
+    require(idle(engine) && executor.requests.empty(), "the resource wait leaked a request");
+  }
+}
+
 // A lane in service refused memory counts the lanes admitted before its first refusal: a start submitted after it and
 // admitted after that refusal does not extend its wait, however often the lane is refused again while that start runs.
 // The wait fails at its limit, retryably, while the start's command is still in flight.
@@ -6691,6 +6732,7 @@ std::span<const test::TestCase> memoryTests() {
       {"testPausedPageShortageKeepsCachedStates", testPausedPageShortageKeepsCachedStates},
       {"testSingletonHostPressureWaitRecoversOrTerminates", testSingletonHostPressureWaitRecoversOrTerminates},
       {"testAdmissionWaitsOutEarlierLanes", testAdmissionWaitsOutEarlierLanes},
+      {"testAGpuSharePauseKeepsAWaitBehindItsLanes", testAGpuSharePauseKeepsAWaitBehindItsLanes},
       {"testStartsAdmittedBesideALaneInServiceDoNotExtendItsWait",
        testStartsAdmittedBesideALaneInServiceDoNotExtendItsWait},
       {"testLaneAdmittedBeforeARefusalHoldsTheWaitOpen", testLaneAdmittedBeforeARefusalHoldsTheWaitOpen},

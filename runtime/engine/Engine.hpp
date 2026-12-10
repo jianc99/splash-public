@@ -1428,12 +1428,13 @@ private:
   // (less, after a late pause, its lateness), and the pause after the latest
   // command, or after the engine found nothing to do: from then until the
   // next plan may start. Only a pause after a command leaves its lateness as
-  // credit.
+  // credit; it holds that command's lanes (tick's resource waits).
   uint32_t gpuShare_ = 100;
   double gpuShareOwedMilliseconds_ = 0.0;
   struct Pause final {
     double since = 0.0, until = 0.0;
     bool credits = true;
+    std::vector<uint64_t> lanes;
   };
   std::optional<Pause> pause_;
   // The next prefill unit's wait for a decoder whose memory lands
