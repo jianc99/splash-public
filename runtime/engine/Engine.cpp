@@ -1117,11 +1117,11 @@ bool Engine::admit(Request &active, double now) {
   bool droppedLease = false;
   if (!state.admission.granted() && lookup.state && memoryDenied(state.admission) &&
       judge(state.denial, active.request.id) == Verdict::Fail) {
-    lookup = {};
-    if (std::optional<LaneEnd> refusal = pixelsNeeded(active, 0)) {
+    if (std::optional<LaneEnd> refusal = pixelsNeeded(active, 0, lookup.resumeBoundary())) {
       settle(active, std::move(*refusal));
       return true;
     }
+    lookup = {};
     droppedLease = true;
     state = allocate(begin, spec, Refusal::Waits);
   }
@@ -2258,7 +2258,7 @@ std::string Engine::memoryShortfall(const Request &active, const std::optional<R
   return message;
 }
 
-std::optional<Engine::LaneEnd> Engine::pixelsNeeded(const Request &active, uint32_t restoredTokens) {
+std::optional<Engine::LaneEnd> Engine::pixelsNeeded(const Request &active, uint32_t restoredTokens, uint32_t letGo) {
   const auto missing = std::ranges::find_if(active.request.images, [&](const ImageSpan &span) {
     return span.pixelsOmitted && span.end() > restoredTokens;
   });
@@ -2267,8 +2267,11 @@ std::optional<Engine::LaneEnd> Engine::pixelsNeeded(const Request &active, uint3
   return LaneEnd{.outcome = LaneOutcome::ImagePixelsNeeded,
                  .message = "the request carries no pixels for the image at prompt tokens " +
                             std::to_string(missing->offset) + "-" + std::to_string(missing->end()) +
-                            ", which the cached prefix of " + std::to_string(restoredTokens) +
-                            " tokens it restores does not hold; refused before it took any memory"};
+                            (letGo ? ", which only the cached prefix of " + std::to_string(letGo) +
+                                         " tokens it found holds, a prefix it lets go for the memory it needs"
+                                   : ", which the cached prefix of " + std::to_string(restoredTokens) +
+                                         " tokens it restores does not hold") +
+                            "; refused before it took any memory"};
 }
 
 std::optional<Engine::LaneEnd> Engine::imagesFit(const Request &active, uint32_t restoredTokens) const {

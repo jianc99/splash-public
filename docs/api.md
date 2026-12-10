@@ -816,13 +816,15 @@ where a request holds it again later: the cached prefix of its conversation
 holds it, so the limit counts only a turn's new screenshots and the one that
 ended the turn before. Where the engine no longer
 holds that prefix (evicted, another conversation's image, a restore cut
-short), it refuses the request before it takes any memory, and Splash sends
+short), or would let it go for the memory the request needs, it refuses the
+request before it takes any memory, and Splash sends
 it once more with every image's pixels, from its image cache; past 256 MiB
 that request returns the 400 above, a stream too: a stream that would pass
 256 MiB with every image's pixels sends nothing, not even a ping, until the
 engine starts its request, so that this refusal can still answer with its
 status. A suspended request that finds its prefix
-gone after its output began returns 503 `image_pixels_needed`, which a retry
+gone, or would let it go for memory, after its output began returns 503
+`image_pixels_needed`, which a retry
 answers. `/status.image_cache` reports `sent_images`, the images whose pixels
 requests leave out (the 4,096 most recently used), and `pixel_resends`, the
 requests sent again with them.
@@ -1142,7 +1144,7 @@ its path, `/v1/systemone`'s included: OpenAI's `server_error` with code
 | 503 | `resource_timeout` | The request waited for memory, or for the SSD cache's room for its KV, and got none in time; retry, or free memory. |
 | 503 | `mask_timeout` | The server left the request's token mask unanswered for 5 s; retry. |
 | 503 | `kv_unreadable` | KV of an earlier part of the request could not be read back from the SSD cache, which gave the copy up; a retry recomputes it. |
-| 503 | `image_pixels_needed` | A suspended request that left out the pixels of images the engine was sent found them gone from its cache after its output began ([images and PDFs](#images-and-pdfs)); its retry carries them. |
+| 503 | `image_pixels_needed` | A suspended request that left out the pixels of images the engine was sent found them gone from its cache, or would let them go for memory, after its output began ([images and PDFs](#images-and-pdfs)); its retry carries them. |
 | 503 | `kv_write_budget` | The request's KV does not fit in memory and would go to the SSD cache, whose `--max-cache-disk-writes` budget is spent until it refills; `Retry-After` says when it covers what spilling requests were promised again. |
 | 503 | `runtime_busy` | The server could not hand the request's token mask to the engine: its mask queue was full or the engine connection failed; retry. |
 | 504 | `request_timeout` | The request's `timeout`, or `--request-timeout`, ran out. |

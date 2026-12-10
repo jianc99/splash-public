@@ -1869,8 +1869,9 @@ void testActivationReceivesTheRestoreBoundary() {
 }
 
 // A start without the pixels of an image its prefix holds, which would let that prefix go for memory, is refused
-// for them instead (image_pixels_needed) and never activates without its prefix: the state stays cached, the lane
-// and the KV free, and the next such start restores it.
+// for them instead (image_pixels_needed), saying it lets the prefix that holds them go rather than that it found
+// none, and never activates without its prefix: the state stays cached, the lane and the KV free, and the next such
+// start restores it.
 void testADroppedLeaseNeedsTheOmittedImagesPixels() {
   test::TestKvStorage storage(8, 4096, 4);
   KvPool pool(storage, 0);
@@ -1900,6 +1901,11 @@ void testADroppedLeaseNeedsTheOmittedImagesPixels() {
               executor.requests.empty() && resources.snapshot().pool.pagesActive == 0 &&
               resources.snapshot().stateCache.entries == 1 && idle(engine),
           "a start without its image's pixels gave its prefix up and activated without it");
+  require(events.failureDetails.front().first.ends_with(
+              "at prompt tokens 8-24, which only the cached prefix of 64 tokens it found holds, a prefix it lets go "
+              "for the memory it needs; refused before it took any memory"),
+          "the refusal said the start found no prefix holding the image, not that it lets that prefix go: " +
+              events.failureDetails.front().first);
   executor.statesLacked = nullptr;
   executor.beginGrowthBlocked = nullptr;
   engine.submit(withImage(249, true));
@@ -3640,6 +3646,85 @@ void testAResumeWithoutTheImagesPrefixNeedsItsPixels() {
               events.failureDetails.back().second && executor.requests.empty() &&
               resources.snapshot().pool.pagesActive == 0 && host.governor.ledger().claims().empty(),
           "a resume without its image's pixels or the prefix holding it was not refused cleanly");
+}
+
+// A suspended request alone whose resume is refused memory while its prefix is cached lets that prefix go (judge
+// Fail) and starts without it. With the pixels of the image that prefix holds, it recomputes the image and
+// completes; without them it is refused for them (image_pixels_needed) before it takes a lane or a page, its prefix
+// still cached, and the refusal names the prefix it lets go, not a prefix it lacks.
+void testAResumeLettingItsPrefixGoSaysSo() {
+  for (const bool omitted : {false, true}) {
+    test::TestKvStorage storage{1024, 4096, 4};
+    KvPool pool{storage, 0};
+    engine::Cache resources{pool, nullptr, nullptr};
+    Executor executor{1};
+    Events events;
+    GovernedHost host;
+    engine::Engine engine{host.connect({.prefillCheckpointTokens = 8192}), resources, executor, events};
+    guardReleases(storage, engine);
+    const std::vector<uint32_t> prompt(4097, 5);
+    auto withImage = [&](uint64_t id, bool leaveOut) {
+      EngineRequest value = request(id, prompt);
+      value.images = {{8, 16, 8, 8, 0x1111, 0x2222}};
+      value.images[0].pixelsOmitted = leaveOut;
+      if (!leaveOut)
+        value.imagePixels.assign(value.images[0].pixelBytes(splash::ops::kImagePatchPixels), 1);
+      return value;
+    };
+    double now = 1;
+    engine.submit(withImage(1, false));
+    for (; now < 1000 && !idle(engine); ++now)
+      static_cast<void>(engine.tick(now));
+    require(events.completedCount == 1 && resources.snapshot().stateCache.entries == 1,
+            "the first turn did not cache its prompt's state");
+    executor.decodeFinishes = false;
+    executor.deniedReservations = std::numeric_limits<uint32_t>::max();
+    EngineRequest next = withImage(2, omitted);
+    next.maxNewTokens = 10'000;
+    next.deadlineMilliseconds = 100'000;
+    engine.submit(std::move(next));
+    for (; now < 20'000 && executor.suspensions == 0; ++now) {
+      if (events.emitted >= 200) {
+        storage.growthBlocked = true;
+        storage.allocationFailure = metal::AllocationFailure::HostPressure;
+        host.setPressure(MemoryPressure::Warning);
+      }
+      static_cast<void>(engine.tick(now));
+    }
+    require(events.starts.back() == 4096 && executor.suspensions == 1 && !engine.commandInFlight(),
+            "the second turn did not start from its prefix and suspend");
+    storage.growthBlocked = false;
+    host.setPressure(MemoryPressure::Normal);
+    executor.deniedReservations = 0;
+    executor.decodeFinishes = true;
+    // The prefix stays cached, and while it is, the resume is refused memory by the engine's budget: its
+    // activation lacks the buffers of the cached state.
+    executor.statesLacked = [&] { return resources.snapshot().stateCache.entries != 0 ? 1U : 0U; };
+    executor.resumeGrowthBlocked = [&] { return executor.statesLacked() != 0; };
+    now += 101;
+    for (const double end = now + 5000; now < end && !idle(engine); ++now)
+      static_cast<void>(engine.tick(now));
+    if (!omitted) {
+      require(idle(engine) && events.failedCount == 0 && events.completedCount == 2 && executor.resumptions == 1,
+              "a resume carrying its image's pixels did not let its prefix go and complete: idle " +
+                  std::to_string(idle(engine)) + " failed " + std::to_string(events.failedCount) + " completed " +
+                  std::to_string(events.completedCount) + " resumptions " + std::to_string(executor.resumptions) +
+                  " attempts " + std::to_string(executor.resumeAttempts) + " suspensions " +
+                  std::to_string(executor.suspensions));
+      continue;
+    }
+    require(idle(engine) && executor.resumptions == 0 &&
+                events.failures == std::vector<std::string>{"image_pixels_needed"} &&
+                events.failureDetails.back().second && executor.requests.empty() &&
+                resources.snapshot().stateCache.entries == 1 && resources.snapshot().pool.pagesActive == 0 &&
+                host.governor.ledger().claims().empty(),
+            "a resume without its image's pixels that lets its prefix go was not refused cleanly");
+    require(events.failureDetails.back().first.ends_with(
+                "which only the cached prefix of 4096 tokens it found holds, a prefix it lets go for the memory it "
+                "needs; refused before it took any memory"),
+            "the resume's refusal said it found no prefix holding the image, not that it lets that prefix go: " +
+                events.failureDetails.back().first);
+  }
 }
 
 // Buffers that extents cannot fit stop taking extents once one state's worth is released; neither point is
@@ -6796,6 +6881,7 @@ std::span<const test::TestCase> memoryTests() {
       {"testResumedLaneRebuildsItsPointFromCachedKv(1)", [] { testResumedLaneRebuildsItsPointFromCachedKv(1); }},
       {"testResumedLaneRebuildsItsPointFromCachedKv(2)", [] { testResumedLaneRebuildsItsPointFromCachedKv(2); }},
       {"testAResumeWithoutTheImagesPrefixNeedsItsPixels", testAResumeWithoutTheImagesPrefixNeedsItsPixels},
+      {"testAResumeLettingItsPrefixGoSaysSo", testAResumeLettingItsPrefixGoSaysSo},
       {"testRefusedBuffersTakeAtMostOneStateOfExtents", testRefusedBuffersTakeAtMostOneStateOfExtents},
       {"testRefusedStateAsksAgainOnceAnExtentLeft", testRefusedStateAsksAgainOnceAnExtentLeft},
       {"testPausedPublicationInUseTakesNoKv", testPausedPublicationInUseTakesNoKv},
