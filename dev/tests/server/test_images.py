@@ -6,6 +6,7 @@ import json
 import random
 import struct
 import unittest
+import zlib
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from pathlib import Path
@@ -43,6 +44,49 @@ def png_bytes(width, height, color=(200, 30, 30)):
     buffer = io.BytesIO()
     Image.new("RGB", (width, height), color).save(buffer, format="PNG")
     return buffer.getvalue()
+
+
+def photo_bytes(width, height, **save):
+    """A JPEG of smooth colours and fine stripes, as a photo has both."""
+    import numpy as np
+    from PIL import Image
+
+    y = np.linspace(0, 1, height, dtype=np.float32)[:, None]
+    x = np.linspace(0, 1, width, dtype=np.float32)[None, :]
+    red = 127 + 100 * np.sin(2 * np.pi * (3 * x + 2 * y)) * np.cos(10 * np.pi * y)
+    green = 255 * x * (1 - y) + 20 * np.sin(80 * np.pi * x)
+    blue = 255 * (1 - x) * y + 20 * np.cos(60 * np.pi * y)
+    rgb = np.stack(np.broadcast_arrays(red, green, blue), -1)
+    buffer = io.BytesIO()
+    Image.fromarray(np.clip(rgb, 0, 255).astype(np.uint8)).save(
+        buffer, "JPEG", quality=90, **save
+    )
+    return buffer.getvalue()
+
+
+def with_header_size(payload, height, width):
+    """An image whose header gives it height and width, its data unchanged:
+    what Pillow reads when it opens it, without decoding. A JPEG's frame
+    header (SOFn) holds them, a PNG's IHDR with its CRC."""
+    if payload.startswith(b"\x89PNG"):
+        header = struct.pack(">II", width, height) + payload[24:29]
+        crc = struct.pack(">I", zlib.crc32(b"IHDR" + header))
+        return payload[:16] + header + crc + payload[33:]
+    position = 2
+    while payload[position + 1] not in set(range(0xC0, 0xD0)) - {0xC4, 0xC8, 0xCC}:
+        position += 2 + int.from_bytes(payload[position + 2 : position + 4], "big")
+    size = struct.pack(">HH", height, width)
+    return payload[: position + 5] + size + payload[position + 9 :]
+
+
+def psnr(first, second):
+    """The peak signal-to-noise ratio of two images' bytes, in dB."""
+    import numpy as np
+
+    first, second = (
+        np.frombuffer(pixels, np.uint8).astype(np.float64) for pixels in (first, second)
+    )
+    return 10 * np.log10(255**2 / np.mean((first - second) ** 2))
 
 
 class SmartResizeTest(unittest.TestCase):
@@ -167,6 +211,132 @@ class PrepareTest(unittest.TestCase):
                             prepare(crafted)
                         load.assert_not_called()
                     self.assertEqual(str(refused.exception), images.UNPROCESSABLE)
+
+    def test_a_jpeg_past_the_source_limit_decodes_reduced_to_its_own_grid(self):
+        # A 48 MP photo, past MAX_SOURCE_PIXELS: each preparation decodes it
+        # at half its size, the smallest of a half, a quarter or an eighth
+        # still at least the size it is resized to, which is its own sides',
+        # as for any image, so its grid is too. Its pixels are those of the
+        # whole decode resized, within 40 dB (57 here); turned upright by its
+        # tag, its grid turns. A JPEG at the limit decodes whole.
+        from PIL import Image, JpegImagePlugin
+
+        payload = photo_bytes(8000, 6000)
+        tag = Image.Exif()
+        tag[0x0112] = 6
+        turned = photo_bytes(8000, 6000, exif=tag)
+        with Image.open(io.BytesIO(payload)) as decoded:
+            whole = decoded.convert("RGB")
+        resize = Image.Image.resize
+        for prepare, size, resample in (
+            (images.prepare, images.smart_resize, Image.Resampling.BICUBIC),
+            (images.prepare_inkling, images.inkling_size, Image.Resampling.BILINEAR),
+        ):
+            with self.subTest(prepare=prepare.__name__):
+                decoded = []
+
+                def resizing(image, *args, **kwargs):
+                    decoded.append(image.size)
+                    return resize(image, *args, **kwargs)
+
+                with mock.patch.object(Image.Image, "resize", resizing):
+                    prepared = prepare(payload)
+                    upright = prepare(turned)
+                self.assertEqual(decoded, [(4000, 3000), (3000, 4000)])
+                height, width = size(6000, 8000, images.MAX_PIXELS)
+                reference = whole.resize((width, height), resample)
+                if prepare is images.prepare:
+                    self.assertEqual(
+                        (prepared.grid_height, prepared.grid_width),
+                        (height // 16, width // 16),
+                    )
+                else:
+                    self.assertEqual(
+                        (prepared.content_height, prepared.content_width),
+                        (height, width),
+                    )
+                    canvas = Image.new(
+                        "RGB", (prepared.grid_width * 20, prepared.grid_height * 20)
+                    )
+                    canvas.paste(reference, (0, 0))
+                    reference = canvas
+                self.assertGreater(psnr(prepared.pixels, reference.tobytes()), 40)
+                self.assertEqual(
+                    (upright.grid_height, upright.grid_width),
+                    (prepared.grid_width, prepared.grid_height),
+                )
+                small = photo_bytes(64, 64)
+                with (
+                    mock.patch.object(images, "MAX_SOURCE_PIXELS", 64 * 64),
+                    mock.patch.object(JpegImagePlugin.JpegImageFile, "draft") as draft,
+                ):
+                    prepare(small)
+                draft.assert_not_called()
+
+    def test_a_source_past_its_format_s_pixel_limit_is_refused_before_decode(self):
+        # A PNG past MAX_SOURCE_PIXELS is refused naming its limit and a
+        # JPEG's. A JPEG past MAX_JPEG_SOURCE_PIXELS is refused by Pillow's
+        # decompression bomb check at 300 MP, in Anthropic's words, and by
+        # its own limit where Pillow checks none. Neither is decoded.
+        from PIL import Image, ImageFile
+
+        png = with_header_size(png_bytes(64, 64), 6000, 8000)
+        jpeg = with_header_size(photo_bytes(64, 64), 15000, 20000)
+        for prepare in (images.prepare, images.prepare_inkling):
+            with (
+                self.subTest(prepare=prepare.__name__),
+                mock.patch.object(ImageFile.ImageFile, "load") as load,
+            ):
+                for payload, message, pillow_limit in (
+                    (
+                        png,
+                        "source image exceeds the pixel limit: 48000000 pixels > "
+                        "33554432 for a PNG image, 67108864 for a JPEG",
+                        Image.MAX_IMAGE_PIXELS,
+                    ),
+                    (jpeg, images.UNPROCESSABLE, Image.MAX_IMAGE_PIXELS),
+                    (
+                        jpeg,
+                        "source image exceeds the pixel limit: 300000000 pixels > "
+                        "67108864 for a JPEG image",
+                        None,
+                    ),
+                ):
+                    with (
+                        mock.patch.object(Image, "MAX_IMAGE_PIXELS", pillow_limit),
+                        self.assertRaises(images.ImageError) as refused,
+                    ):
+                        prepare(payload)
+                    self.assertEqual(str(refused.exception), message)
+                load.assert_not_called()
+
+    def test_a_jpeg_past_the_source_limit_takes_the_scans_of_one_at_it(self):
+        # Its decoder passes over every block once a scan, at its full size:
+        # a 64 MiP JPEG takes 50 scans, half of one's at MAX_SOURCE_PIXELS,
+        # and is refused past them before it is decoded.
+        from PIL import Image, ImageFile
+
+        buffer = io.BytesIO()
+        Image.new("L", (64, 64), 128).save(buffer, "JPEG", progressive=True)
+        encoded = buffer.getvalue()
+        last = encoded[encoded.rindex(b"\xff\xda") : -2]
+
+        def scans(count):
+            extra = last * (count - encoded.count(b"\xff\xda"))
+            payload = encoded[:-2] + extra + b"\xff\xd9"
+            return with_header_size(payload, 8192, 8192)
+
+        for prepare in (images.prepare, images.prepare_inkling):
+            for count, decodes in ((50, True), (51, False)):
+                with (
+                    self.subTest(prepare=prepare.__name__, scans=count),
+                    mock.patch.object(ImageFile.ImageFile, "load") as load,
+                ):
+                    # The load does nothing, which fails the conversion.
+                    with self.assertRaises(images.ImageError) as refused:
+                        prepare(scans(count))
+                    self.assertEqual(str(refused.exception), images.UNPROCESSABLE)
+                    self.assertEqual(load.called, decodes)
 
     def test_exif_orientation_is_applied_before_resizing(self):
         from PIL import Image
