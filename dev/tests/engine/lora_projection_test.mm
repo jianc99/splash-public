@@ -310,23 +310,36 @@ LinearConfig config(LinearTile tile, uint32_t splits) {
 void updates(MetalBackend &backend, const Linear &linear) {
   constexpr uint32_t K = 1024, N = 192;
   const Fmt affine = Fmt(GGUF_FMT_AF4G64);
-  for (const Fmt f : {Q4K, affine, IQ2XXS}) {
+  // The formats' updates differ in nothing but the plain plan's sums: a few of the GGUF, MLX and float families.
+  for (const Fmt f : {Q4K, affine, IQ2XXS, Q80, MXFP4, NVFP4}) {
     Projection p = projection({tensor(backend, f, N, K)});
     const Update update = attach(backend, p, 32, {true});
+    const bool every = f == Q4K || f == affine || f == IQ2XXS;
     for (const LinearEpilogue epilogue : {LinearEpilogue::None, LinearEpilogue::Residual}) {
       const std::string kind = std::string(fmtName(f)) + (epilogue == LinearEpilogue::None ? " plain" : " residual");
-      for (const uint32_t rows : {8u, 24u, 64u, 80u, 128u})
+      // A decode step's every row count of one lane's verify block, 1 to 16, and of several lanes' together.
+      for (const uint32_t rows : {1u, 2u, 3u, 5u, 7u, 8u, 13u, 16u, 24u, 64u, 80u, 128u}) {
+        if (!every && rows > 16 && rows != 64) continue;
         for (const uint32_t splits : {1u, 4u})
           checkPlan(backend, linear, Linear::plan({{N, K}, rows, epilogue}, config(LinearTile::GgufStaged, splits),
                                                   FloatOutput::BFloat16),
                     p, update, "staged " + kind + " rows " + std::to_string(rows) + " splits " + std::to_string(splits));
+      }
       if (linear.calibration().projection.matrixSplits)
-        for (const uint32_t rows : {8u, 24u, 64u, 72u, 128u})
+        for (const uint32_t rows : {3u, 5u, 8u, 13u, 16u, 24u, 64u, 72u, 128u}) {
+          if (!every && rows > 16 && rows != 64) continue;
           for (const uint32_t splits : {1u, 4u})
             checkPlan(backend, linear, Linear::plan({{N, K}, rows, epilogue}, config(LinearTile::GgufMatrix, splits),
                                                     FloatOutput::BFloat16),
                       p, update,
                       "matrix " + kind + " rows " + std::to_string(rows) + " splits " + std::to_string(splits));
+        }
+      if (!every) {
+        for (const uint32_t rows : {1u, 16u, 200u})
+          checkPlan(backend, linear, linear.plan(p, rows, epilogue), p, update,
+                    "device plan " + kind + " rows " + std::to_string(rows));
+        continue;
+      }
       if (quant_register_tensor(f, K))
         checkPlan(backend, linear,
                   Linear::plan({{N, K}, 24, epilogue}, config(LinearTile::GgufRegister, 1), FloatOutput::BFloat16), p,
@@ -336,14 +349,14 @@ void updates(MetalBackend &backend, const Linear &linear) {
                 Linear::plan({{N, K}, 200, epilogue}, config(LinearTile::GgufPrefill, 1), FloatOutput::BFloat16), p,
                 update, "prefill " + kind);
       // The device's own plans: of a decode step's rows and of a chunk's, the int8 prefill tile where it runs it.
-      for (const uint32_t rows : {16u, 200u})
+      for (const uint32_t rows : {1u, 5u, 16u, 200u})
         checkPlan(backend, linear, linear.plan(p, rows, epilogue), p, update,
                   "device plan " + kind + " rows " + std::to_string(rows));
     }
   }
-  section("update: one tensor, Q4_K, af4g64 and IQ2_XXS, plain and residual, on the staged and matrix tiles at 8-128 "
+  section("update: one tensor, Q4_K, af4g64 and IQ2_XXS, plain and residual, on the staged and matrix tiles at 1-128 "
           "rows in one and two row groups at 1 and 4 splits, the register tile, the prefill tile at 200 rows and the "
-          "device's plans");
+          "device's plans; Q8_0, MXFP4 and NVFP4 at 1-16 and 64 rows and the device's plans");
 
   // Three tensors of one input, the middle one without a module, at rank 64: a fused projection, which takes no
   // epilogue.
@@ -650,7 +663,7 @@ void adapter(MetalBackend &backend) {
     const test::TemporaryDirectory directory("splash-lora-adapter");
     test::writeSyntheticShard(directory.path() / "adapter_model.safetensors", shard);
     const std::vector<model::LoraLayerTargets> targets = layers.targets();
-    model::attachLoraAdapter(backend, targets, directory.path(), layout, weights, true);
+    model::attachLoraAdapter(backend, targets, directory.path(), layout, weights, true, {});
     return model::loraAdapterBytes(directory.path(), layout);
   };
   Layers layers(backend);
@@ -788,6 +801,58 @@ void adapter(MetalBackend &backend) {
   }
   section("adapter: a tensor that is no module's, a module without its B, of another shape or rank, or of a layer "
           "without its projection is refused by name");
+
+  // A GGUF's GDN writes out_proj's input in llama.cpp's tiled value-head order (ops::GdnHeadOrder): an adapter's A,
+  // of the grouped order a checkpoint trains on, takes its columns there. Two key heads of two value heads each.
+  {
+    constexpr uint32_t keyHeads = 2, valueHeads = 4, dimension = 32, width = valueHeads * dimension;
+    const Module m = module("0.linear_attn.out_proj", "F32", 256, width, rank);
+    for (const ops::GdnHeadOrder order : {ops::GdnHeadOrder::Grouped, ops::GdnHeadOrder::Tiled}) {
+      Projection output = floatProjection(backend, {256}, width);
+      model::LoraLayerTargets target;
+      target.gdnOutput = &output;
+      target.gdnOutputOrder = order;
+      const test::TemporaryDirectory directory("splash-lora-gdn");
+      test::writeSyntheticShard(directory.path() / "adapter_model.safetensors", tensors({m}, rank));
+      model::QwenTargetWeightsBase w;
+      model::attachLoraAdapter(backend, std::span(&target, 1), directory.path(), layout, w, false,
+                               {keyHeads, valueHeads, dimension});
+      // A's rows are the checkpoint's times one power of two: each value at its place in the order.
+      const auto *a = static_cast<const uint16_t *>(output.lora.a.plane0.contents());
+      double ratio = 0;
+      bool placed = true;
+      for (uint32_t j = 0; j < rank; ++j)
+        for (uint32_t h = 0; h < valueHeads; ++h) {
+          const uint32_t to = order == ops::GdnHeadOrder::Tiled
+                                  ? (h % (valueHeads / keyHeads)) * keyHeads + h / (valueHeads / keyHeads)
+                                  : h;
+          for (uint32_t d = 0; d < dimension; ++d) {
+            const double want = bf16ToFloat(floatToBf16(m.a[uint64_t{j} * width + h * dimension + d]));
+            const double got = bf16ToFloat(a[uint64_t{j} * width + to * dimension + d]);
+            if (!ratio) ratio = got / want;
+            placed = placed && got == want * ratio;
+          }
+        }
+      if (!placed || !(ratio > 0))
+        fail(std::string("out_proj's A is not in the ") + (order == ops::GdnHeadOrder::Tiled ? "tiled" : "grouped") +
+             " value-head order");
+    }
+    // Heads that do not tile the projection's inputs are refused.
+    Projection output = floatProjection(backend, {256}, width);
+    model::LoraLayerTargets target;
+    target.gdnOutput = &output;
+    target.gdnOutputOrder = ops::GdnHeadOrder::Tiled;
+    const test::TemporaryDirectory directory("splash-lora-gdn");
+    test::writeSyntheticShard(directory.path() / "adapter_model.safetensors", tensors({m}, rank));
+    model::QwenTargetWeightsBase w;
+    test::rejects(
+        [&] {
+          model::attachLoraAdapter(backend, std::span(&target, 1), directory.path(), layout, w, false,
+                                   {keyHeads, valueHeads, dimension / 2});
+        },
+        "GDN heads do not tile its projection's inputs", "GDN heads that do not tile out_proj's inputs were accepted");
+  }
+  section("adapter: a GGUF's GDN out_proj takes A's columns in the tiled value-head order, an MLX's as they are");
 }
 
 } // namespace

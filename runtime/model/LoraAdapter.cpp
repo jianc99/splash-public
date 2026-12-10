@@ -154,6 +154,22 @@ uint16_t bf16(float value) {
   return static_cast<uint16_t>(rounded);
 }
 
+// A's rows [rank][value heads * head dimension] with each row's value heads
+// moved from the grouped order (h = key head * heads per key + value head)
+// to the tiled one, h at (h % heads per key) * key heads + h / heads per key
+// (ops::GdnHeadOrder).
+std::vector<float> tiledColumns(const std::vector<float> &a, uint32_t rank, LoraGdnHeads heads) {
+  const uint32_t perKey = heads.valueHeads / heads.keyHeads, width = heads.valueHeads * heads.headDimension;
+  std::vector<float> result(a.size());
+  for (uint32_t row = 0; row < rank; ++row)
+    for (uint32_t h = 0; h < heads.valueHeads; ++h) {
+      const uint32_t to = (h % perKey) * heads.keyHeads + h / perKey;
+      std::copy_n(a.begin() + uint64_t{row} * width + uint64_t{h} * heads.headDimension, heads.headDimension,
+                  result.begin() + uint64_t{row} * width + uint64_t{to} * heads.headDimension);
+    }
+  return result;
+}
+
 bool sharedModule(uint32_t module) {
   return module == uint32_t(Module::SharedGate) || module == uint32_t(Module::SharedUp) ||
          module == uint32_t(Module::SharedDown);
@@ -187,7 +203,7 @@ uint64_t loraAdapterBytes(const std::filesystem::path &directory, const LoraAdap
 
 void attachLoraAdapter(metal::MetalBackend &backend, std::span<const LoraLayerTargets> layers,
                        const std::filesystem::path &directory, const LoraAdapterLayout &layout,
-                       QwenTargetWeightsBase &weights, bool sharedExternal) {
+                       QwenTargetWeightsBase &weights, bool sharedExternal, LoraGdnHeads gdnHeads) {
   const uint64_t allocationBaseline = backend.memoryStats().allocatedBytes;
   const SafetensorsCheckpoint checkpoint(directory);
   const Modules modules = indexModules(checkpoint, layout);
@@ -203,6 +219,8 @@ void attachLoraAdapter(metal::MetalBackend &backend, std::span<const LoraLayerTa
     size_t segment;
     uint32_t seed;
     ModuleTensors tensors;
+    // A's columns in the tiled value-head order (tiledColumns).
+    bool tiled = false;
   };
   std::map<ops::Projection *, std::vector<Update>> updates;
   bool anyShared = false;
@@ -257,8 +275,14 @@ void attachLoraAdapter(metal::MetalBackend &backend, std::span<const LoraLayerTa
         s.outputSize % GGUF_STAGED_COLUMNS || projection->inputSize % 32)
       throw WeightStoreError("LoRA adapter module does not match its projection of " + std::to_string(s.outputSize) +
                              " x " + std::to_string(projection->inputSize) + ": " + label);
+    // A GGUF's GDN writes its output, out_proj's input, in llama.cpp's tiled
+    // value-head order (QwenGdnWeights::outputHeadOrder).
+    const bool tiled = module == Module::GdnOut && layers[layer].gdnOutputOrder == ops::GdnHeadOrder::Tiled;
+    if (tiled && (!gdnHeads.keyHeads || gdnHeads.valueHeads % gdnHeads.keyHeads ||
+                  uint64_t{gdnHeads.valueHeads} * gdnHeads.headDimension != projection->inputSize))
+      throw WeightStoreError("LoRA adapter module's GDN heads do not tile its projection's inputs: " + label);
     const uint32_t seedLayer = module == Module::LmHead ? uint32_t(layers.size()) : layer;
-    updates[projection].push_back({segment, seedLayer * kModuleCount + moduleId, tensors});
+    updates[projection].push_back({segment, seedLayer * kModuleCount + moduleId, tensors, tiled});
   }
   uint64_t offset = 0;
   const auto take = [&](uint64_t bytes) {
@@ -282,6 +306,7 @@ void attachLoraAdapter(metal::MetalBackend &backend, std::span<const LoraLayerTa
       const Update &module = modulesOf[slot];
       const uint32_t outputSize = static_cast<uint32_t>(module.tensors.b->shape[0]);
       std::vector<float> a = values(*module.tensors.a), b = values(*module.tensors.b);
+      if (module.tiled) a = tiledColumns(a, layout.rank, gdnHeads);
       // B takes the adapter's scale and a power of two off A's side that
       // puts its largest value in [0.5, 1), where a tile stages it as a half.
       // Compute scaling in double and clamp the exponent so subnormal weights
