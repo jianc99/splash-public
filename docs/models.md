@@ -319,7 +319,15 @@ AutoRound's `extra_config` overrides load as they state, each checked for the
 bits and groups served; a module left unquantized loads as an MLX target's
 does ([16-bit weights](#16-bit-weights)). The codes stored along a weight's
 columns (GPTQ, AWQ) are read as whole rows of their tensor, every row of a
-repack chunk at once.
+repack chunk at once. Many of these checkpoints keep their unquantized
+tensors in F16 (AutoAWQ casts a model to F16; cyankiwi's
+Qwen3.6-35B-A3B-AWQ-4bit): a transformers checkpoint's F16 or F32 norms load
+as their F32 `1 + w` (its gated norm as the F32 value), its GDN convolution
+and time bias as the bf16 values the kernels read, which each F16 value must
+equal exactly (a cast of the release's bf16 does) or the load is refused, its
+router, gates, GDN alpha and beta and float segments as the F32 values they
+equal, its token table as stored, and its F16 projections and head as any
+16-bit projection does ([16-bit weights](#16-bit-weights)).
 
 ## Inkling 2's checkpoints
 

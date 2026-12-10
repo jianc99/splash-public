@@ -591,12 +591,25 @@ void readRows(const gguf::TensorRows &rows, uint64_t first, uint64_t count, uint
   }
 }
 
-// Writes the bf16 values `count` F32 values equal: the kernels read these
-// tensors as bf16, and loading never rounds a weight.
-void narrowToBfloat16(const uint8_t *values, uint64_t count, uint8_t *to, const std::string &name) {
-  for (uint64_t i = 0; i < count; ++i) {
+// Value i of `values` of type F32, BF16 or F16 (ggml::k*), and the bytes
+// each takes.
+uint64_t floatBytes(uint32_t type) { return type == ggml::kF32 ? 4 : 2; }
+float floatValue(const uint8_t *values, uint64_t i, uint32_t type) {
+  if (type == ggml::kF32) {
     float value;
     std::memcpy(&value, values + 4 * i, 4);
+    return value;
+  }
+  uint16_t bits;
+  std::memcpy(&bits, values + 2 * i, 2);
+  return widenFloat16(bits, type == ggml::kF16);
+}
+
+// Writes the bf16 values `count` F32 (or F16) values of `type` equal: the
+// kernels read these tensors as bf16, and loading never rounds a weight.
+void narrowToBfloat16(const uint8_t *values, uint64_t count, uint32_t type, uint8_t *to, const std::string &name) {
+  for (uint64_t i = 0; i < count; ++i) {
+    const float value = floatValue(values, i, type);
     const std::optional<uint16_t> narrowed = exactBfloat16(value);
     if (!narrowed) throw GgufError(name + " is not bf16-exact; it needs an F32 path");
     std::memcpy(to + 2 * i, &*narrowed, 2);
@@ -630,19 +643,12 @@ void transposeToFloat32(const uint8_t *values, uint64_t rows, uint64_t columns, 
     }
 }
 
-// Writes the F32 1 + w of `count` BF16 or F32 RMSNorm weights w, which
-// transformers stores 1 below the weights the norm multiplies by.
-void centeredNorm(const uint8_t *values, uint64_t count, bool bfloat16, uint8_t *to) {
+// Writes the F32 1 + w of `count` BF16, F16 or F32 RMSNorm weights w of
+// `type`, which transformers stores 1 below the weights the norm multiplies
+// by.
+void centeredNorm(const uint8_t *values, uint64_t count, uint32_t type, uint8_t *to) {
   for (uint64_t i = 0; i < count; ++i) {
-    float weight;
-    if (bfloat16) {
-      uint16_t bits;
-      std::memcpy(&bits, values + 2 * i, 2);
-      weight = widenBfloat16(bits);
-    } else {
-      std::memcpy(&weight, values + 4 * i, 4);
-    }
-    const float value = 1.0F + weight;
+    const float value = 1.0F + floatValue(values, i, type);
     std::memcpy(to + 4 * i, &value, 4);
   }
 }
@@ -694,19 +700,20 @@ void addCopyTasks(uint8_t *image, const gguf::Copy &copy, std::vector<std::funct
         readRows(rows, first, count, column, width, staging.data());
         switch (copy.conversion) {
         case gguf::Conversion::NarrowToBfloat16:
-          narrowToBfloat16(staging.data(), count * width / 4, to, rows.name);
+          narrowToBfloat16(staging.data(), count * width / floatBytes(rows.type), rows.type, to, rows.name);
           break;
         case gguf::Conversion::WidenToFloat32:
           widenToFloat32(staging.data(), count * width / 2, rows.type == ggml::kF16, to);
           break;
-        case gguf::Conversion::CenteredNorm: {
-          const bool bfloat16 = rows.type == ggml::kBF16;
-          centeredNorm(staging.data(), count * width / (bfloat16 ? 2 : 4), bfloat16, to);
+        case gguf::Conversion::CenteredNorm:
+          centeredNorm(staging.data(), count * width / floatBytes(rows.type), rows.type, to);
           break;
-        }
         case gguf::Conversion::Decay: {
-          const bool bfloat16 = rows.type == ggml::kBF16;
-          writeGdnDecay(staging.data(), count * width / (bfloat16 ? 2 : 4), bfloat16, to);
+          // An F16 A_log's F32 values, which the decay takes as an F32 one's.
+          const uint64_t values = count * width / floatBytes(rows.type);
+          std::vector<uint8_t> widened(rows.type == ggml::kF16 ? values * 4 : 0);
+          if (rows.type == ggml::kF16) widenToFloat32(staging.data(), values, true, widened.data());
+          writeGdnDecay(widened.empty() ? staging.data() : widened.data(), values, rows.type == ggml::kBF16, to);
           break;
         }
         case gguf::Conversion::DequantizeToFloat32: // decoded on the GPU (addDecodedChunks)
