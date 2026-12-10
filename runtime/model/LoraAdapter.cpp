@@ -12,6 +12,8 @@
 #include <cmath>
 #include <cstring>
 #include <map>
+#include <optional>
+#include <regex>
 #include <string>
 #include <string_view>
 
@@ -30,12 +32,14 @@ constexpr std::string_view kModuleNames[] = {"self_attn.q_proj",       "self_att
 constexpr uint32_t kModuleCount = sizeof(kModuleNames) / sizeof(kModuleNames[0]);
 static_assert(kModuleCount == uint32_t(Module::LmHead));
 constexpr std::string_view kA = ".lora_A.weight", kB = ".lora_B.weight";
+// PEFT saves a module of the model's name "<name>" as "base_model.model.<name>".
+constexpr std::string_view kPeftPrefix = "base_model.model.";
 // Each buffer view starts on a cache line.
 constexpr uint64_t kAlignment = 64;
 
 struct ModuleTensors final {
   const SourceTensor *a = nullptr, *b = nullptr;
-  // The module's rank and scale (LoraAdapterLayout).
+  // The module's own rank and scale (LoraAdapterLayout).
   uint32_t rank = 0;
   float scale = 0.0f;
 };
@@ -58,9 +62,29 @@ ops::Projection sharedProjection(const ops::QuantizedSegment &segment) {
   return ops::Projection(segment.outputSize, segment.inputSize, ops::BlockWeights{{segment}});
 }
 
+// The value of the pattern key that matches `name` as PEFT's get_pattern_key
+// matches one, re.match(r"(.*\.)?(key)$", name); none where no key does. Keys
+// that match with different values refuse the adapter: PEFT takes the first
+// in the file's order, which the config's dictionary does not keep.
+template <class Value>
+std::optional<Value> patternValue(const std::map<std::string, Value> &pattern, const std::string &name,
+                                  std::string_view what) {
+  std::optional<Value> result;
+  std::string first;
+  for (const auto &[key, value] : pattern) {
+    if (!std::regex_match(name, std::regex("(.*\\.)?(" + key + ")"))) continue;
+    if (result && *result != value)
+      throw WeightStoreError("LoRA adapter's " + std::string(what) + " keys " + first + " and " + key +
+                             " both match " + name + " with different values");
+    if (!result) first = key;
+    result = value;
+  }
+  return result;
+}
+
 // The checkpoint's modules: every tensor is the A or the B of a module of a
-// layer, or of the lm_head (incoai/splash#996), of the layout's rank, and
-// each module has both.
+// layer, or of the lm_head (incoai/splash#996), of the module's rank (the
+// adapter's, or its rank_pattern's), and each module has both.
 Modules indexModules(const SafetensorsCheckpoint &checkpoint, const LoraAdapterLayout &layout) {
   Modules modules;
   for (const std::string &text : checkpoint.names("")) {
@@ -95,11 +119,22 @@ Modules indexModules(const SafetensorsCheckpoint &checkpoint, const LoraAdapterL
       throw WeightStoreError("LoRA adapter tensor names no module Splash applies (" +
                              std::string(kModuleNames[0]) + " ... " + std::string(kModuleNames[kModuleCount - 1]) +
                              " of a layer, or lm_head): " + std::string(name));
-    const uint32_t rank = layout.rank;
+    // The module's rank and alpha, by the name PEFT matched its patterns
+    // against: the model's own, past the prefix PEFT saves it under.
+    const std::string peftName(stem.starts_with(kPeftPrefix) ? stem.substr(kPeftPrefix.size()) : stem);
+    const uint32_t rank = patternValue(layout.rankPattern, peftName, "rank_pattern").value_or(layout.rank);
+    const std::optional<double> alpha = patternValue(layout.alphaPattern, peftName, "alpha_pattern");
+    const float scale = rank == layout.rank && !alpha
+                            ? layout.scale
+                            : static_cast<float>(alpha.value_or(layout.alpha) /
+                                                 (layout.rsLora ? std::sqrt(double(rank)) : double(rank)));
+    if (!std::isfinite(scale) || scale <= 0.0f)
+      throw WeightStoreError("LoRA adapter module's scale is not a positive finite float: " + std::string(name));
     const SourceTensor &tensor = checkpoint.require(name);
     if (tensor.shape.size() != 2 || tensor.shape[isA ? 0 : 1] != rank ||
         (tensor.dtype != "F32" && tensor.dtype != "F16" && tensor.dtype != "BF16"))
-      throw WeightStoreError("LoRA adapter tensor is not a float matrix of the adapter's rank: " + std::string(name));
+      throw WeightStoreError("LoRA adapter tensor is not a float matrix of its module's rank " + std::to_string(rank) +
+                             ": " + std::string(name));
     ModuleTensors &tensors = modules[{layer, static_cast<uint32_t>(module)}];
     const SourceTensor *&slot = isA ? tensors.a : tensors.b;
     if (slot)
@@ -107,7 +142,7 @@ Modules indexModules(const SafetensorsCheckpoint &checkpoint, const LoraAdapterL
                              std::to_string(layer) + " " + std::string(moduleName(module)));
     slot = &tensor;
     tensors.rank = rank;
-    tensors.scale = layout.scale;
+    tensors.scale = scale;
   }
   for (const auto &[key, tensors] : modules)
     if (!tensors.a || !tensors.b)

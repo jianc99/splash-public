@@ -1650,8 +1650,9 @@ void testLoopAdapter(const std::filesystem::path &fixtures) {
 }
 
 // A root's LoRA adapter is a plain PEFT LoRA, whose rank and scale the
-// descriptor takes; a configuration that changes what a module computes is
-// refused by the key that does.
+// descriptor takes, and its modules' own from rank_pattern and alpha_pattern;
+// a configuration that changes what a module computes is refused by the key
+// that does.
 void testLoraAdapter(const std::filesystem::path &fixtures) {
   const SourceModel dense = mlxModel(fixtures, "qwen3.8-27b");
   require(!inspect(dense).lora, "a root without an adapter describes one");
@@ -1669,17 +1670,39 @@ void testLoraAdapter(const std::filesystem::path &fixtures) {
   require(inspect(dense, plain).lora == model::LoraAdapterLayout{32, 2.0f},
           "a plain adapter's rank and scale are not its r and lora_alpha / r");
   // rsLoRA scales by alpha over the rank's root.
+  model::LoraAdapterLayout rsLora(16, 2.0f);
+  rsLora.alpha = 8;
+  rsLora.rsLora = true;
   require(inspect(dense, with(R"("r":32,"lora_alpha":64,"use_dora":false,"use_rslora":false)",
                               R"("r":16,"lora_alpha":8,"use_dora":false,"use_rslora":true)"))
-                  .lora == model::LoraAdapterLayout{16, 2.0f},
+                  .lora == rsLora,
           "an rsLoRA adapter's scale is not lora_alpha over the root of r");
+  // rank_pattern and alpha_pattern: each key's rank or alpha, as written; the
+  // modules take them as PEFT matches the keys (model/LoraAdapter.cpp).
+  model::LoraAdapterLayout patterned(32, 2.0f);
+  patterned.rankPattern = {{"linear_attn.out_proj", 8}, {"model.language_model.layers.3.self_attn.o_proj", 256}};
+  patterned.alphaPattern = {{"linear_attn.out_proj", 16}, {"mlp.gate", 32}};
+  require(inspect(dense, with(R"("rank_pattern":{},"alpha_pattern":{})",
+                              R"("rank_pattern":{"linear_attn.out_proj":8,)"
+                              R"("model.language_model.layers.3.self_attn.o_proj":256},)"
+                              R"("alpha_pattern":{"linear_attn.out_proj":16,"mlp.gate":32})"))
+                  .lora == patterned,
+          "an adapter's rank_pattern and alpha_pattern are not its layout's");
+  for (const auto &[from, to, what] : std::initializer_list<std::array<std::string_view, 3>>{
+           {R"("rank_pattern":{})", R"("rank_pattern":{"q_proj":257})", "rank_pattern rank of q_proj is not in"},
+           {R"("rank_pattern":{})", R"("rank_pattern":{"q_proj":0})", "rank_pattern rank of q_proj is not in"},
+           {R"("rank_pattern":{})", R"("rank_pattern":{"q_proj":1.5})", "rank_pattern rank of q_proj is not in"},
+           {R"("alpha_pattern":{})", R"("alpha_pattern":{"q_proj":0})", "alpha_pattern alpha of q_proj is not positive"},
+           {R"("rank_pattern":{})", R"("rank_pattern":{"layers\\.[0-3]\\.q_proj":8})",
+            "rank_pattern key \"layers\\.[0-3]\\.q_proj\" is not a module name Splash matches"},
+           {R"("rank_pattern":{})", R"("rank_pattern":["q_proj"])", "rank_pattern is not an object"}})
+    rejects([&] { static_cast<void>(inspect(dense, with(from, to))); }, std::string(what),
+            "an adapter whose " + std::string(what) + " was accepted");
   for (const auto &[from, to, key] : std::initializer_list<std::array<std::string_view, 3>>{
            {R"("use_dora":false)", R"("use_dora":true)", "use_dora"},
            {R"("bias":"none")", R"("bias":"all")", "bias"},
            {R"("lora_bias":false)", R"("lora_bias":true)", "lora_bias"},
            {R"("fan_in_fan_out":false)", R"("fan_in_fan_out":true)", "fan_in_fan_out"},
-           {R"("rank_pattern":{})", R"("rank_pattern":{"q_proj":8})", "rank_pattern"},
-           {R"("alpha_pattern":{})", R"("alpha_pattern":{"q_proj":8})", "alpha_pattern"},
            {R"("modules_to_save":null)", R"("modules_to_save":["lm_head"])", "modules_to_save"}})
     rejects([&] { static_cast<void>(inspect(dense, with(from, to))); },
             "the LoRA adapter sets " + std::string(key) + ", which Splash does not apply",
