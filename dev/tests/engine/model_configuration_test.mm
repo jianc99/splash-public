@@ -631,6 +631,9 @@ void testQuantization(const std::filesystem::path &fixtures) {
             "groups of 32"},
            {dense, nvfp4Group(R"(["Linear"])", R"("group_size": 16, "actorder": "group")"), "[]",
             "quantization_config config_groups group_1 is asymmetric or ordered by activation groups"},
+           // compressed-tensors' alias of actorder group.
+           {dense, nvfp4Group(R"(["Linear"])", R"("group_size": 16, "actorder": "dynamic")"), "[]",
+            "quantization_config config_groups group_1 is asymmetric or ordered by activation groups"},
        })
     refuses(compressedTensors(refused.model, refused.groups, refused.ignore), refused.error,
             "a compressed-tensors quantization was accepted with " + refused.groups);
