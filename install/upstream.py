@@ -715,20 +715,16 @@ def gguf_target(repo, names, scratch, *, projector=None):
     target.mkdir()
     # The first part's metadata describes the model. Of a later part's
     # metadata the engine decodes split.no alone, which its model check
-    # finds in the header written here, and the inspection decodes none.
-    # Once a later part's header is written, all that is kept of the part is
-    # how many values its float and its quantized tensors hold
-    # (tensor_values).
-    first, counts = None, []
+    # finds in the header written here, and the inspection decodes none:
+    # nothing of a later part is kept once its header is written.
+    first = None
     for link, part in zip(linked, names, strict=True):
         with repo.open(part) as stream:
             header = gguf.Metadata(stream, tensors=True, values=first is None)
         (target / link).write_bytes(header.raw)
         first = first or header
-        counts.append(gguf.tensor_values(header))
     config = scratch / "config.json"
     config.write_bytes(models.json_bytes(gguf.model_config(first)))
-    gguf.require_quantized(counts)
     family = check_model("gguf", "none", config, gguf_headers=target)
     vision_format = "none"
     if projector is not None and family.vision:

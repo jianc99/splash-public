@@ -377,8 +377,7 @@ class UpstreamTest(unittest.TestCase):
     def test_gguf_selection_passes_over_mtp_heads_and_importance_matrices(self):
         # ggml-org/Qwen4-35B-A3B-GGUF's files: an MTP head beside each quant
         # and an importance matrix at the root are no targets, so each
-        # quant's name selects it; its BF16 file is selected too, which the
-        # installer's header check then refuses as unquantized.
+        # quant's name selects it; so is its BF16 file.
         files = {
             "Qwen4-35B-A3B-BF16.gguf",
             "Qwen4-35B-A3B-Q4_K_M.gguf",
