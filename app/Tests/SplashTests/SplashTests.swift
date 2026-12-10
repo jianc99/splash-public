@@ -379,6 +379,9 @@ struct ServeSettingsTests {
         #expect(Sampling.more.map { Sampling.placeholder($0, qwen) } == ["0", "0", "1", "0"])
         let family = try JSONDecoder().decode(ModelFamily.self, from: Data(#"{"unusable": [], "sampling": {"temperature": 1.0, "top_p": 0.95, "top_k": 20}}"#.utf8))
         #expect(family.sampling?["top_k"] == 20)
+        // Qwen3.5-122B-A10B's temperature of 0.6, as its family's record writes it, shows as written.
+        let large = try JSONDecoder().decode(ModelFamily.self, from: Data(#"{"unusable": [], "sampling": {"temperature": 0.6, "top_p": 0.95, "top_k": 20}}"#.utf8))
+        #expect(Sampling.main.map { Sampling.placeholder($0, large) } == ["0.6", "0.95", "20"])
     }
 
     /// The context menu offers the lengths the model picked serves, 1M tokens where YaRN stretches
