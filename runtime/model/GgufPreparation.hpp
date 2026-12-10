@@ -91,6 +91,12 @@ void writeGgufImage(metal::MetalBackend &backend, const metal::MetalBuffer &imag
 void readRepackRows(const gguf::Repack &repack, uint64_t first, uint64_t count, uint8_t *to,
                     SourceRead read = SourceRead::Plain);
 
+// Whether reading any rows of a repack's source reads all of its codes: an
+// integer tensor's stored along its weight's columns (GPTQ's, AWQ's), read as
+// whole rows of its tensor (readRepackRows), so that its rows are read best a
+// whole source at a time; a piece of a source's rows reads its codes again.
+[[nodiscard]] bool readsWholeSources(const gguf::Repack &repack);
+
 // Where rows [first, first + count) of a repack are in a file, when one of
 // its sources stores them as they are and in order, so that they are read
 // with the file's bytes alone: the file and the offset of the first row from
