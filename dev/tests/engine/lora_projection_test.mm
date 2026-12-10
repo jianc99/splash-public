@@ -681,7 +681,7 @@ void adapter(MetalBackend &backend) {
     const std::vector<model::LoraLayerTargets> targets = layers.targets();
     model::attachLoraAdapter(backend, targets, directory.path(), layout, weights, true, {});
     return model::loraAdapterBytes(directory.path(), layout,
-                                   model::loraTargetShapes(targets, weights.logitsProjection, true));
+                                   model::loraTargetShapes(targets, weights.logitsProjection, true, {}));
   };
   Layers layers(backend);
   model::QwenTargetWeightsBase weights;
