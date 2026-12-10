@@ -667,9 +667,10 @@ private:
   // spill, Spill only when its projection's Resident KV is more than its
   // Spill peak (its floor, and the larger of the staging its prompt's
   // history takes and its lane's hot block floor, priced as laneDemand
-  // prices it), and either its images do not fit beside its prompt's
-  // Resident KV in what a lone request may take (imagesFit, its probe's
-  // cached tokens restored) or memory for the Resident KV, less the pages in
+  // prices it), and either its images do not fit beside the Resident KV of
+  // its prompt through the command that writes their last rows in what a
+  // lone request may take (imagesFit, its probe's cached tokens restored) or
+  // memory for the Resident KV, less the pages in
   // memory of the chain it restores (Cache::residentChainPages), beside
   // every lane's projected growth (laneDemand) is not there for its start
   // without the expert store, as the governor finds it keeping that chain,
