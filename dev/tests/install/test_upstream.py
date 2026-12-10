@@ -1089,20 +1089,19 @@ class UpstreamTest(unittest.TestCase):
             return build
 
         fake = fake_hub(self, self.cache)
-        required = (
-            r"this model requires an MLX checkpoint \(affine 2, 3, 4, 5, 6 or 8 bits "
-            r"in groups of 32, 64 or 128, mxfp4, mxfp8 or nvfp4\), an NVFP4, FP8 or "
-            r"MXFP8 checkpoint of Model Optimizer or compressed-tensors, a fine-grained "
-            r"FP8 checkpoint, a GPTQ, AWQ, AutoRound or compressed-tensors integer "
-            r"checkpoint, or a supported GGUF"
-        )
+        def unloaded(method):
+            return (
+                f"quantization_config quant_method {method} is no method Splash "
+                "loads: it loads checkpoints of quant_method modelopt"
+            )
+
         formats = (
             r"; MLX weights load as affine 2, 3, 4, 5, 6 or 8 bits in groups of 32, "
             "64 or 128, or as mxfp4, mxfp8 or nvfp4"
         )
         for name, quantization, refusal in (
-            # A transformers quantization_config alone of a method the engine
-            # does not load.
+            # A transformers quantization_config of a method the images do
+            # not load is refused by its name.
             (
                 "bitsandbytes",
                 {
@@ -1111,7 +1110,7 @@ class UpstreamTest(unittest.TestCase):
                         "load_in_4bit": True,
                     }
                 },
-                required,
+                unloaded("bitsandbytes"),
             ),
             (
                 "hqq",
@@ -1122,7 +1121,7 @@ class UpstreamTest(unittest.TestCase):
                         "group_size": 64,
                     }
                 },
-                required,
+                unloaded("hqq"),
             ),
             (
                 "nvfp4-g32",
@@ -1175,7 +1174,8 @@ class UpstreamTest(unittest.TestCase):
                 self.assertEqual(fake.downloads, [f"someone/{name}/config.json"])
         # MLX writes both keys, and states the mode only in newer versions; a
         # module's entry gives it its own format, affine unless it says. Model
-        # Optimizer and compressed-tensors write a quantization_config alone.
+        # Optimizer and compressed-tensors write a quantization_config alone,
+        # and a checkpoint of unquantized weights neither.
         modelopt = {
             "quant_method": "modelopt",
             "quant_algo": "NVFP4",
@@ -1202,6 +1202,7 @@ class UpstreamTest(unittest.TestCase):
         for name, quantization in (
             ("modelopt", {"quantization_config": modelopt}),
             ("compressed-tensors", {"quantization_config": compressed_tensors}),
+            ("bf16", {}),
         ):
             fake.publish(f"someone/{name}", "c" * 40, target(quantization))
             self.prepare(selection(self.root, f"someone/{name}"))
@@ -1246,10 +1247,9 @@ class UpstreamTest(unittest.TestCase):
             assembly.verify(selection(self.root, f"someone/{name}").link)
 
     def test_a_model_splash_cannot_serve_is_refused_before_its_vision_tower(self):
-        # With vision or without, a BF16 release as transformers saves it,
-        # its tower named model.visual.*, and a model of another size with an
-        # MLX tower, as Qwen3.5-4B is, are refused for what they are, before
-        # anything but config.json is fetched.
+        # With vision or without, a model of another size with an MLX tower,
+        # as Qwen3.5-4B is, is refused for what it is, before anything but
+        # config.json is fetched.
         def tower(root, prefix):
             (root / "model.safetensors").unlink()
             shards = {
@@ -1263,28 +1263,12 @@ class UpstreamTest(unittest.TestCase):
                 (root / name).write_text(name)
             (root / "preprocessor_config.json").write_text(json.dumps(PROCESSOR))
 
-        def transformers_release(root):
-            mlx_target(root, DENSE)
-            config = json.loads((root / "config.json").read_text())
-            del config["quantization"], config["quantization_config"]
-            (root / "config.json").write_text(json.dumps(config))
-            tower(root, "model.visual.")
-
         def other_size(root):
             mlx_target(root, DENSE, changes={"hidden_size": 2560})
             tower(root, "vision_tower.")
 
         fake = FakeHub(self, self.cache)
         for model, build, refusal in (
-            (
-                "Qwen/Qwen3.8-27B",
-                transformers_release,
-                r"this model requires an MLX checkpoint \(affine 2, 3, 4, 5, 6 or 8 "
-                r"bits in groups of 32, 64 or 128, mxfp4, mxfp8 or nvfp4\), an NVFP4, "
-                r"FP8 or MXFP8 checkpoint of Model Optimizer or compressed-tensors, a "
-                r"fine-grained FP8 checkpoint, a GPTQ, AWQ, AutoRound or "
-                r"compressed-tensors integer checkpoint, or a supported GGUF",
-            ),
             (
                 "mlx-community/Qwen3.5-4B-MLX-4bit",
                 other_size,
