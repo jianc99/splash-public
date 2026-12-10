@@ -227,8 +227,8 @@ void autoReadsOnlyAnMlxTableOnALargeMac() {
 // Spans read through the file cache while macOS reports normal pressure (on)
 // and the file cache is at or above its floor (auto), uncached otherwise;
 // their kept pages stay until pressure starts, which drops them once, and no
-// other page; the samples and drops are counted; the host is sampled once an
-// interval, by one reader at a time.
+// other page; the samples and the drops that left none of the spans' pages
+// are counted; the host is sampled once an interval, by one reader at a time.
 void readsAsTheHostAllows(const std::filesystem::path &path) {
   constexpr uint64_t kPage = 16384;
   std::vector<uint8_t> bytes(8 * kPage);
@@ -284,6 +284,11 @@ void readsAsTheHostAllows(const std::filesystem::path &path) {
   CachedSpans unsampled({{cached.get(), 0, kPage}}, TableFileCache::On,
                         [] { return std::optional<FileCacheSample>{}; }, std::chrono::nanoseconds(0));
   require(!unsampled.cached() && !unsampled.stats().drops, "spans read cached on a host that could not be sampled");
+  // A drop that left a span's pages, its file not mapped, is not counted.
+  CachedSpans unmapped({{cached.get(), 0, uint64_t{1} << 62}}, TableFileCache::On,
+                       [] { return std::optional<FileCacheSample>{FileCacheSample{}}; }, std::chrono::nanoseconds(0));
+  require(!unmapped.cached() && unmapped.stats().samples == 1 && !unmapped.stats().drops,
+          "a drop that could not map its span was counted");
 
   const uint32_t before = samples;
   CachedSpans paced({{cached.get(), 0, kPage}}, TableFileCache::Auto,

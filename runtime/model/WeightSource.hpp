@@ -131,7 +131,8 @@ enum class TableFileCache : uint8_t { Off, On, Auto };
 
 // What a CachedSpans found and did: its spans' bytes, whether they read
 // through the file cache as last sampled, its samples of the host, and the
-// times it dropped their pages under memory pressure.
+// times it dropped their pages under memory pressure, each span's mapped and
+// invalidated.
 struct CachedSpansStats final {
   uint64_t bytes = 0;
   bool cached = false;
@@ -166,7 +167,9 @@ public:
   [[nodiscard]] CachedSpansStats stats() const noexcept;
 
 private:
-  void drop() const noexcept;
+  // Drops the spans' pages from the file cache; false where a span's could
+  // not be mapped or invalidated.
+  [[nodiscard]] bool drop() const noexcept;
 
   std::vector<Span> spans_;
   TableFileCache mode_;
