@@ -770,8 +770,9 @@ void requireCompressedTensorsQuantization(NSDictionary *quantization) {
 // IntegerLayout::Gptq), each group's columns consecutive: an act-order
 // checkpoint (desc_act) groups its columns by activation unless its groups
 // are static (static_groups) or whole rows. A dynamic entry (GPTQModel's
-// override of the modules its name matches) states its own bits and group
-// size, or leaves them unquantized ("-:" names).
+// override of the modules its name matches) states its own bits, group size
+// and act order, each the checkpoint's where it states none, or leaves them
+// unquantized ("-:" names).
 void requireGptqQuantization(NSDictionary *quantization) {
   for (NSString *key in @[ @"checkpoint_format", @"format" ])
     if (stated(quantization, key)) {
@@ -780,15 +781,23 @@ void requireGptqQuantization(NSDictionary *quantization) {
       if (format != "gptq")
         throw std::invalid_argument(label + " is " + format + "; GPTQ weights load in its v1 format (gptq)");
     }
-  requireIntegerWeights(quantization[@"bits"], quantization[@"group_size"], "quantization_config");
-  const auto flag = [&](NSString *key) {
-    return stated(quantization, key) && requireBoolean(quantization, key, "quantization_config " +
-                                                                              std::string(key.UTF8String));
+  // The bits, group size and act order of `entry`, the checkpoint's own or a
+  // dynamic entry's (`label`), its keys the checkpoint's where it states none.
+  const auto require = [&](NSDictionary *entry, const std::string &label) {
+    requireIntegerWeights(entry[@"bits"] ?: quantization[@"bits"], entry[@"group_size"] ?: quantization[@"group_size"],
+                          label);
+    const auto flag = [&](NSString *key) {
+      NSDictionary *from = stated(entry, key) ? entry : quantization;
+      return stated(from, key) &&
+             requireBoolean(from, key, (from == entry ? label : "quantization_config") + " " + key.UTF8String);
+    };
+    if (flag(@"desc_act") && !flag(@"static_groups") &&
+        requireNumber(entry[@"group_size"] ?: quantization[@"group_size"], "").intValue != -1)
+      throw std::invalid_argument(label + " desc_act: GPTQ ordered by activation groups its columns out of order; "
+                                          "Splash loads GPTQ whose groups' columns are consecutive (desc_act false, "
+                                          "or static_groups)");
   };
-  if (flag(@"desc_act") && !flag(@"static_groups") && requireNumber(quantization[@"group_size"], "").intValue != -1)
-    throw std::invalid_argument("quantization_config desc_act: GPTQ ordered by activation groups its columns out of "
-                                "order; Splash loads GPTQ whose groups' columns are consecutive (desc_act false, or "
-                                "static_groups)");
+  require(quantization, "quantization_config");
   NSDictionary *dynamic = stated(quantization, @"dynamic");
   if (dynamic && ![dynamic isKindOfClass:[NSDictionary class]])
     throw std::invalid_argument("quantization_config dynamic must be an object");
@@ -796,9 +805,7 @@ void requireGptqQuantization(NSDictionary *quantization) {
     NSDictionary *entry = dynamic[pattern];
     const std::string label = "quantization_config dynamic " + std::string(pattern.UTF8String ?: "");
     if (![entry isKindOfClass:[NSDictionary class]]) throw std::invalid_argument(label + " must be an object");
-    if (![pattern hasPrefix:@"-:"])
-      requireIntegerWeights(entry[@"bits"] ?: quantization[@"bits"], entry[@"group_size"] ?: quantization[@"group_size"],
-                            label);
+    if (![pattern hasPrefix:@"-:"]) require(entry, label);
   }
 }
 

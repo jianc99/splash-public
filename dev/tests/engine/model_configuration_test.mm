@@ -728,7 +728,9 @@ void testQuantization(const std::filesystem::path &fixtures) {
            R"("lm_head": false, "dynamic": {"+:.*down_proj.*": {"bits": 8, "group_size": 32}}, "sym": true)",
            R"("bits": 8, "checkpoint_format": "gptq", "desc_act": false, "group_size": 32, "sym": false)",
            R"("bits": 4, "group_size": -1, "desc_act": true, "sym": true)",
-           R"("bits": 4, "group_size": 128, "desc_act": true, "static_groups": true, "sym": true)"})
+           R"("bits": 4, "group_size": 128, "desc_act": true, "static_groups": true, "sym": true)",
+           R"("bits": 4, "group_size": 128, "desc_act": false, "dynamic": {"+:.*layers\\.0\\..*": )"
+           R"({"desc_act": true, "static_groups": true}, "+:.*down_proj.*": {"desc_act": true, "group_size": -1}})"})
     static_cast<void>(inspect(gptq(dense, accepted)));
   struct RefusedMethod final {
     std::string quantization;
@@ -743,6 +745,15 @@ void testQuantization(const std::filesystem::path &fixtures) {
            {R"("bits": 4, "group_size": 16)", "quantization_config is 4-bit integers in groups of 16"},
            {R"("bits": 4, "group_size": 128, "dynamic": {"+:.*down_proj.*": {"bits": 2}})",
             "quantization_config dynamic +:.*down_proj.* is 2-bit integers in groups of 128"},
+           // A dynamic entry's own act order, or the checkpoint's under a group size of its own, as GPTQModel
+           // applies to the modules the entry matches.
+           {R"("bits": 4, "group_size": 128, "desc_act": false, "dynamic": {"+:.*layers\\.0\\..*": {"desc_act": true}})",
+            "quantization_config dynamic +:.*layers\\.0\\..* desc_act: GPTQ ordered by activation groups its columns "
+            "out of order"},
+           {R"("bits": 4, "group_size": -1, "desc_act": true, "dynamic": {"+:.*down_proj.*": {"group_size": 128}})",
+            "quantization_config dynamic +:.*down_proj.* desc_act: GPTQ ordered by activation groups"},
+           {R"("bits": 4, "group_size": 128, "dynamic": {"+:.*down_proj.*": {"desc_act": "yes"}})",
+            "quantization_config dynamic +:.*down_proj.* desc_act"},
        })
     refuses(gptq(dense, refused.quantization), refused.error,
             "a GPTQ quantization was accepted with " + refused.quantization);
