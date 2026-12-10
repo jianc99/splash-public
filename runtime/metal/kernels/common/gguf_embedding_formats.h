@@ -386,6 +386,26 @@ struct GgufEmbedF16 {
 GGUF_EMBED_AFFINE(2) GGUF_EMBED_AFFINE(3) GGUF_EMBED_AFFINE(4) GGUF_EMBED_AFFINE(5) GGUF_EMBED_AFFINE(6)
 GGUF_EMBED_AFFINE(8)
 #undef GGUF_EMBED_AFFINE
+// A zero-point block {s with z in its low bits, codes} (metal/abi/QuantFormat.h): an affine block's codes; value =
+// fma(code, s, -s z), exact in fp32 as the projections compute it (FmtZeroPoint).
+template <uint Bits, uint Group> struct GgufEmbedZeroPoint {
+  enum : uint { Weights = Group, Bytes = GgufEmbedAffine<Bits, Group>::Bytes, Meta = 0, Codes = 4 };
+  __attribute__((always_inline)) static float decode(device const uchar *block, uint dim) {
+#pragma clang fp reassociate(off)
+    const uint at = (dim % Weights) * Bits, shift = at % 8;
+    device const uchar *codes = block + Codes + at / 8;
+    const uint word = uint(codes[0]) | (shift + Bits > 8 ? uint(codes[1]) << 8 : 0u);
+    const float code = float((word >> shift) & ((1u << Bits) - 1));
+    const uint meta = gguf_u32(block, Meta);
+    const float s = as_type<float>(meta & ~QUANT_ZERO_POINT_BITS);
+    return fma(code, s, -s * float(meta & QUANT_ZERO_POINT_BITS));
+  }
+};
+#define GGUF_EMBED_ZERO_POINT(B)                                                                                   \
+  typedef GgufEmbedZeroPoint<B, 32> GgufEmbedZP##B##G32; typedef GgufEmbedZeroPoint<B, 64> GgufEmbedZP##B##G64;  \
+  typedef GgufEmbedZeroPoint<B, 128> GgufEmbedZP##B##G128;
+GGUF_EMBED_ZERO_POINT(4) GGUF_EMBED_ZERO_POINT(8)
+#undef GGUF_EMBED_ZERO_POINT
 
 // Every format's stored-block struct as X(kernel name token, struct), the token its kQuantFormats name: the quantized
 // formats (GGUF_QUANTIZED_EMBEDDING_FORMATS), whose blocks each hold whole runs of 8 values, then the 16-bit floats.
@@ -401,7 +421,9 @@ GGUF_EMBED_AFFINE(8)
   X(af4g32, GgufEmbedAF4G32) X(af4g64, GgufEmbedAF4G64) X(af4g128, GgufEmbedAF4G128)                               \
   X(af5g32, GgufEmbedAF5G32) X(af5g64, GgufEmbedAF5G64) X(af5g128, GgufEmbedAF5G128)                               \
   X(af6g32, GgufEmbedAF6G32) X(af6g64, GgufEmbedAF6G64) X(af6g128, GgufEmbedAF6G128)                               \
-  X(af8g32, GgufEmbedAF8G32) X(af8g64, GgufEmbedAF8G64) X(af8g128, GgufEmbedAF8G128)
+  X(af8g32, GgufEmbedAF8G32) X(af8g64, GgufEmbedAF8G64) X(af8g128, GgufEmbedAF8G128)                               \
+  X(zp4g32, GgufEmbedZP4G32) X(zp4g64, GgufEmbedZP4G64) X(zp4g128, GgufEmbedZP4G128)                               \
+  X(zp8g32, GgufEmbedZP8G32) X(zp8g64, GgufEmbedZP8G64) X(zp8g128, GgufEmbedZP8G128)
 #define GGUF_EMBEDDING_FORMATS(X)                                                                                  \
   GGUF_QUANTIZED_EMBEDDING_FORMATS(X) X(bf16, GgufEmbedBF16) X(f16, GgufEmbedF16) X(bf1664, GgufEmbedBF16)         \
   X(f1664, GgufEmbedF16)
