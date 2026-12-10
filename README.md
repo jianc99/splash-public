@@ -78,7 +78,8 @@ automatically:
 | Inkling-2-Mini | [`unsloth/Inkling-2-Mini-GGUF:UD-Q4_K_M`](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/tree/main) | [`mlx-community/Inkling-2-Mini-4bit`](https://huggingface.co/mlx-community/Inkling-2-Mini-4bit/tree/main) |
 
 MLX checkpoints support 2-, 3-, 4-, 5-, 6- and 8-bit affine quantization,
-MXFP4, MXFP8 and NVFP4, including mixed precision across layers.
+MXFP4, MXFP8 and NVFP4, including mixed precision across layers, and
+unquantized BF16 or F16 weights.
 
 GGUFs include Unsloth’s 1–8-bit variants, mixed-precision UD, NVFP4 and
 BF16. Choose a variant with `--model OWNER/REPO:VARIANT`. BF16 weights take
