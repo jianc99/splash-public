@@ -462,29 +462,31 @@ class Frontend:
         left some out (pixels_omitted), and their charge against the in-flight
         image budget: what its one retry sends where the engine no longer held
         them (NativeBackend). From the image cache, which decodes again only
-        the images it let go of. Raises what the request would have met with
-        them all: FrameSizeError where they exceed the request frame."""
+        the images it let go of, under a preparation slot as a request
+        prepares. Raises what the request would have met with them all:
+        FrameSizeError where they exceed the request frame."""
         self._check_image_request_size(
             prompt_tokens,
             len(spans),
             sum(span.pixel_bytes for span in spans),
             check_context=False,
         )
-        prepared = self.images.request_batch()
-        for url in urls:
-            remaining_request_time(deadline)
-            try:
-                prepared.append(
-                    self.images.prepare(
-                        image_input.decode_data_url(url), self.max_image_pixels
+        with self.preparation(deadline):
+            prepared = self.images.request_batch()
+            for url in urls:
+                remaining_request_time(deadline)
+                try:
+                    prepared.append(
+                        self.images.prepare(
+                            image_input.decode_data_url(url), self.max_image_pixels
+                        )
                     )
-                )
-            except image_input.ImageCapacityError as error:
-                raise APIError(503, str(error), "frontend_overloaded") from error
-            except image_input.ImageError as error:
-                raise APIError(400, str(error)) from error
-        spans = tuple(replace(span, pixels_omitted=False) for span in spans)
-        return spans, b"".join(image.pixels for image in prepared), prepared
+                except image_input.ImageCapacityError as error:
+                    raise APIError(503, str(error), "frontend_overloaded") from error
+                except image_input.ImageError as error:
+                    raise APIError(400, str(error)) from error
+            spans = tuple(replace(span, pixels_omitted=False) for span in spans)
+            return spans, b"".join(image.pixels for image in prepared), prepared
 
     def _check_image_request_size(
         self,
