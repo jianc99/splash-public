@@ -70,6 +70,16 @@ class SuggestedModelsTests(unittest.TestCase):
         self.assertTrue(models)
         self.assertEqual([model for model in models if model not in suggested], [])
 
+    def test_qwen4_is_suggested_as_a_gguf_only(self):
+        # mlx-community/Qwen4-35B-A3B-4bit, every linear layer 4-bit affine,
+        # ran out of tokens with its thinking open in 72 of 108 runs where
+        # unsloth's UD-Q4_K_M did in 49, and looped verbatim 7 times against
+        # none (#1050): the app and completion offer its GGUFs alone.
+        qwen4 = [row[0] for row in suggested_rows() if row[1] == "Qwen4-35B-A3B"]
+        self.assertTrue(qwen4)
+        variants = [serve_options.split_model_id(model) for model in qwen4]
+        self.assertEqual([repo for repo, variant in variants if variant is None], [])
+
     def test_the_unsupported_model_error_names_each_model_the_readme_lists(self):
         # A user who read a model's name in the README finds it in the
         # engine's refusal of a model it does not serve.
