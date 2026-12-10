@@ -1406,7 +1406,9 @@ permuted slots across a floor chunk and elastic chunks of other, few slots, the 
 bitwise as in one chunk, and refuses floor and elastic chunks one unit short, a malformed chunk list
 or chunks made for another block; `gguf-moe-e512` runs all of it at Qwen3.8-Flash-Next's 512 experts
 and `gguf-moe-sigmoid` at Flint's routing, a sigmoid router's top 6 and two ungated shared slices, on
-8- and 32-row tiles alone;
+8- and 32-row tiles alone (with `SPLASH_TEST_FORMATS=<kQuantFormats names,...>`, `gguf-dequant`,
+`gguf-projection` and the `gguf-moe` suites run those formats' sections alone, so a format's change
+fits one hold of a shared GPU);
 and `expert-store`, streamed experts at four shapes bitwise against the resident ones, in loads
 of every kind, through a release and a restore, in a floor and three smaller elastic chunks,
 beside a size of one block, which the store reads whole into its floor
