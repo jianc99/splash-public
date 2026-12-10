@@ -516,7 +516,7 @@ LinearConfig config(LinearTile tile, uint32_t splits, bool spread = false) {
 std::vector<Fmt> tileFormats(LinearTile tile) {
   std::vector<Fmt> formats;
   for (int f = 0; f < FMT_COUNT; ++f)
-    if ((tile != LinearTile::GgufRegister || quant_register_format(uint32_t(f))) &&
+    if (testedFormat(f) && (tile != LinearTile::GgufRegister || quant_register_format(uint32_t(f))) &&
         (tile != LinearTile::GgufPrefillInt8 || quant_prefill_int8_format(uint32_t(f))))
       formats.push_back(Fmt(f));
   return formats;
@@ -942,7 +942,8 @@ void oneGateUpPass(MetalBackend &backend, const Linear &linear, bool spread) {
   };
   const uint32_t K = decodeInputs(spread);
   constexpr uint32_t kAllLanes[] = {1, 2, 3, 4}, kEndLanes[] = {1, kMaximumLanes};
-  for (int fi = 0; fi < FMT_COUNT; ++fi) pairs(Fmt(fi), 768, K, 768 + kPadding, kAllLanes);
+  for (int fi = 0; fi < FMT_COUNT; ++fi)
+    if (testedFormat(fi)) pairs(Fmt(fi), 768, K, 768 + kPadding, kAllLanes);
   for (const Fmt f : {Q4K, Fmt(GGUF_FMT_AF4G64)}) pairs(f, 17408, 5120, 17408, kEndLanes);
   section(walkName(LinearTile::GgufStaged, spread) + " one-pass gate/up: " + std::to_string(FMT_COUNT) +
           " formats at 768x" + std::to_string(K) + ", 1-4 lanes, and Q4_K and MLX 4-bit at 17408x5120, 1 and 4 lanes, "
@@ -1862,6 +1863,7 @@ void prefillInt8Edges(MetalBackend &backend, const Linear &linear) {
 void leadingInputs(MetalBackend &backend, const Linear &linear) {
   constexpr uint32_t N = 512, K = 1024, kLeading = 512, kChunk = 168;
   for (int fi = 0; fi < FMT_COUNT; ++fi) {
+    if (!testedFormat(fi)) continue;
     const Fmt f = Fmt(fi);
     const Tensor whole = tensor(backend, f, N, K);
     std::vector<uint8_t> leading;
@@ -2115,6 +2117,7 @@ void tokenGather(MetalBackend &backend) {
   constexpr uint32_t kVocabulary = 64, kHidden = 1024;
   const std::vector<uint32_t> tokens{kVocabulary - 1, 0, 17, 17, 42, 3, kVocabulary - 1, 29, 8};
   for (int fi = 0; fi < FMT_COUNT; ++fi) {
+    if (!testedFormat(fi)) continue;
     const Fmt f = Fmt(fi);
     const std::vector<uint8_t> native = makeNative(f, kVocabulary, kHidden, rng);
     const EmbeddingWeights table(kVocabulary, kHidden, StoredRows(upload(backend, native), f));
@@ -2215,7 +2218,8 @@ void stagedGather(MetalBackend &backend) {
       if (resident.halves() != staged.halves()) fail(name + " staged gather differs from the table's");
     }
   };
-  for (int fi = 0; fi < FMT_COUNT; ++fi) check(Fmt(fi), 512);
+  for (int fi = 0; fi < FMT_COUNT; ++fi)
+    if (testedFormat(fi)) check(Fmt(fi), 512);
   for (const Fmt f : {IQ4NL, Q80, BF16, F16}) {
     if (rowBytes(f, 160) != (f == IQ4NL ? 90u : f == Q80 ? 170u : 320u))
       fail(std::string(fmtName(f)) + " PLE rows have another width");

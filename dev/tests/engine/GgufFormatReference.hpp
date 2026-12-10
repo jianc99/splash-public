@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <dlfcn.h>
 #include <iterator>
@@ -35,6 +36,16 @@ enum Fmt { Q4K = GGUF_FMT_Q4K, IQ4XS = GGUF_FMT_IQ4XS, IQ4NL = GGUF_FMT_IQ4NL, Q
            BF16 = GGUF_FMT_BF16, F16 = GGUF_FMT_F16, Q20 = GGUF_FMT_Q20, NVFP464 = GGUF_FMT_NVFP464,
            MXFP8 = GGUF_FMT_MXFP8, BF1664 = GGUF_FMT_BF1664, F1664 = GGUF_FMT_F1664, FMT_COUNT = GGUF_FMT_COUNT };
 inline const char *fmtName(uint32_t f) { return kQuantFormats[f].name; }
+// Whether a run covers format f: every format, or those SPLASH_TEST_FORMATS
+// names (their kQuantFormats names, comma-separated), so that a format's
+// suites fit one hold of a shared GPU.
+inline bool testedFormat(uint32_t f) {
+  static const std::string formats = [] {
+    const char *names = std::getenv("SPLASH_TEST_FORMATS");
+    return names ? "," + std::string(names) + "," : std::string();
+  }();
+  return formats.empty() || formats.find("," + std::string(fmtName(f)) + ",") != std::string::npos;
+}
 // The format of kQuantFormats name `name`, FMT_COUNT for none.
 inline Fmt fmtNamed(const std::string &name) {
   int f = 0;
