@@ -26,6 +26,11 @@ namespace splash::engine {
 // (EngineConfig::weights) or its clocks.
 struct NativeLoopConfig {
   engine::EngineConfig engine;
+  // The GPU share the engine keeps from Ready on (Engine::setGpuShare), until
+  // a GpuShare frame sets another, which one before Ready replaces: the
+  // start's warmup, which measures the decode steps' costs, runs at the whole
+  // share.
+  uint32_t gpuSharePercent = 100;
   // Told true when the engine takes a request while it holds none, and false
   // when its last request ends; the process keeps the Mac from idle sleep in
   // between (main.mm). It must not throw. Empty where nothing needs to know.
@@ -148,6 +153,7 @@ private:
   bool handleMask(const protocol::MaskResponseFrame &mask);
   bool handleStatus(const protocol::StatusRequestFrame &status);
   bool handleRelease(const protocol::ReleaseRequestFrame &release);
+  bool handleGpuShare(const protocol::GpuShareFrame &share);
   bool handleMaskIssue(protocol::ProtocolIssue issue);
   bool handleIssue(protocol::ProtocolIssue issue);
   void requestError(uint64_t requestId, std::string code, std::string message,

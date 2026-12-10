@@ -1317,12 +1317,29 @@ class NativeBackend:
         `restoring`. The next request restores the weights as after the idle
         release.
         """
+        return self._ask_engine(self.runtime.release_weights, timeout)
+
+    def set_gpu_share(self, percent, timeout=5.0):
+        """Sets the share of the time the engine keeps the GPU at work, in
+        percent, from its next command on, and for each engine started after
+        it; returns its status, whose `gpu_share` reports it, or None where
+        the engine has the share but did not answer within `timeout`: it
+        takes it once its command ends."""
+        return self._ask_engine(
+            lambda timeout: self.runtime.set_gpu_share(percent, timeout=timeout),
+            timeout,
+        )
+
+    def _ask_engine(self, ask, timeout):
+        """Asks the engine through `ask`, a runtime call that takes the
+        timeout, and returns the status it answers with (None where `ask`
+        returns None); a 503 where it does not answer in time."""
         with self.lock:
             if self.closing:
                 raise self._closed_error_locked()
         restarts = self.runtime.restart_count
         try:
-            event = self.runtime.release_weights(timeout=timeout)
+            event = ask(timeout=timeout)
         except TimeoutError:
             # The engine answers between commands: it is running a long one.
             raise APIError(
@@ -1336,6 +1353,8 @@ class NativeBackend:
             engine_runtime.RuntimeClosed,
         ) as error:
             raise self.refusal() or self._api_error(error) from None
+        if event is None:
+            return None
         snapshot = self._decode_status_event(event)
         self._cache_status(snapshot, restarts)
         return snapshot
