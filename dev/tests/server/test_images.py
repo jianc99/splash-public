@@ -379,6 +379,38 @@ class PrepareTest(unittest.TestCase):
         malformed = b"Exif\x00\x00not a tiff header"
         self.assertEqual(prepared(stored, malformed), prepared(stored))
 
+    def test_a_jpeg_decoded_reduced_to_a_square_turns_by_its_tag(self):
+        # A JPEG past the source limit decodes reduced: 512x511 at half its
+        # size is 256x256, square where its own sides are not. Turned a
+        # quarter by its tag, its grid turns with its sides, as the upright
+        # photo's does; the square decode hid the turn.
+        from PIL import Image, JpegImagePlugin
+
+        tag = Image.Exif()
+        tag[0x0112] = 6
+        stored = photo_bytes(512, 511, exif=tag.tobytes())
+        upright = photo_bytes(511, 512)
+        self.enterContext(mock.patch.object(images, "MAX_SOURCE_PIXELS", 256 * 256))
+        decoded = []
+        draft = JpegImagePlugin.JpegImageFile.draft
+
+        def drafted(image, *args):
+            result = draft(image, *args)
+            decoded.append(image.size)
+            return result
+
+        with mock.patch.object(JpegImagePlugin.JpegImageFile, "draft", drafted):
+            turned = images.prepare(stored, images.MIN_PIXELS)
+        self.assertEqual(decoded, [(256, 256)])
+        expected = images.prepare(upright, images.MIN_PIXELS)
+        self.assertEqual(
+            (turned.grid_height, turned.grid_width),
+            (expected.grid_height, expected.grid_width),
+        )
+        self.assertEqual(
+            (turned.grid_height, turned.grid_width), (256 // 16, 224 // 16)
+        )
+
     def test_transparent_pixels_are_composited_onto_white(self):
         from PIL import Image
 

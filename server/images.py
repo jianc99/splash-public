@@ -241,15 +241,21 @@ def _open(payload: bytes, size: Callable[[int, int], tuple[int, int]]):
 def _upright(decoded):
     """Turns a decoded image upright in place and reports whether its sides
     swapped. Cameras store the sensor's orientation and an EXIF tag that
-    turns it upright for display; show the model the upright one."""
-    from PIL import ImageOps
+    turns it upright for display; show the model the upright one. The tag
+    tells whether the sides swap (orientations 5 to 8), not the decoded
+    size: a JPEG decoded reduced (_open) can be square where its own sides,
+    which its size is taken from, are not."""
+    from PIL import ExifTags, ImageOps
 
     stored = decoded.size
     try:
+        decoded.load()
+        orientation = decoded.getexif().get(ExifTags.Base.Orientation)
         ImageOps.exif_transpose(decoded, in_place=True)
     except Exception:
-        pass  # A malformed tag leaves the stored orientation.
-    return decoded.size != stored
+        # A malformed tag leaves the stored orientation.
+        return decoded.size != stored
+    return orientation in (5, 6, 7, 8)
 
 
 def _digest(grid_height, grid_width, pixels, content=None):
