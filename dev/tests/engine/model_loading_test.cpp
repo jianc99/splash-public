@@ -1844,27 +1844,43 @@ void testSyntheticFlashNextSixteenBit(MetalBackend &backend, const std::filesyst
             require(stackedTable == expectedTable && fusedTable == expectedTable,
                     "a 16-bit Flash-Next's BF16 table did not load as its shards' rows as stored" + mode + wide);
         }
-        // Streamed: rows across the shards' boundaries, each its shard's as stored.
-        splash::model::WeightImages streamedImages(backend, "sources");
-        splash::model::SafetensorsTargetLoader streaming(
-            backend, streamedImages, checkpoint("fused"), splash::model::safetensorsTargetPlan(target),
-            {.cacheBytes = 1 << 20, .readers = std::make_shared<splash::model::SsdReaders>(splash::model::kSsdReaders)});
-        const Qwen4ExpWeights streamed =
-            splash::model::loadQwen4ExpWeights(backend, target, splash::model::QwenTargetFiles{std::ref(streaming)});
-        require(streamed.streamedTable && streamed.pleFormat == GGUF_FMT_BF16 &&
-                    streamed.streamedTable->table().rowBytes == width * 2,
-                "a 16-bit Flash-Next's BF16 table did not stream as BF16 rows" + wide);
-        const uint32_t rowBytes = width * 2;
-        const std::vector<uint32_t> ids{0, 63, 64, 191, 130};
-        std::vector<uint8_t> read(ids.size() * rowBytes);
-        std::vector<uint32_t> slots(ids.size());
-        streamed.streamedTable->stage(ids, read, slots, splash::model::SparseRowUse::Decode);
-        for (size_t index = 0; index < ids.size(); ++index)
-            require(std::equal(expectedTable.begin() + uint64_t{ids[index]} * rowBytes,
-                               expectedTable.begin() + uint64_t{ids[index] + 1} * rowBytes,
-                               read.begin() + uint64_t{slots[index]} * rowBytes),
-                    "a 16-bit Flash-Next's streamed BF16 row " + std::to_string(ids[index]) +
-                        " is not its shard's as stored" + wide);
+        // Streamed: rows across the shards' boundaries, each its shard's as
+        // stored, with --ple-file-cache off, auto and on. A BF16 row is one
+        // read, as a GGUF's: auto reads it as off, uncached, with no span of
+        // the file cache; on reads the table's spans through it.
+        using splash::model::TableFileCache;
+        for (const TableFileCache fileCache : {TableFileCache::Off, TableFileCache::Auto, TableFileCache::On}) {
+            const std::string named = fileCache == TableFileCache::On     ? ", --ple-file-cache on"
+                                      : fileCache == TableFileCache::Auto ? ", --ple-file-cache auto"
+                                                                          : ", --ple-file-cache off";
+            splash::model::WeightImages streamedImages(backend, "sources");
+            splash::model::SafetensorsTargetLoader streaming(
+                backend, streamedImages, checkpoint("fused"), splash::model::safetensorsTargetPlan(target),
+                {.cacheBytes = 1 << 20,
+                 .readers = std::make_shared<splash::model::SsdReaders>(splash::model::kSsdReaders),
+                 .fileCache = fileCache});
+            const Qwen4ExpWeights streamed = splash::model::loadQwen4ExpWeights(
+                backend, target, splash::model::QwenTargetFiles{std::ref(streaming)});
+            require(streamed.streamedTable && streamed.pleFormat == GGUF_FMT_BF16 &&
+                        streamed.streamedTable->table().rowBytes == width * 2,
+                    "a 16-bit Flash-Next's BF16 table did not stream as BF16 rows" + wide + named);
+            const uint32_t rowBytes = width * 2;
+            const std::vector<uint32_t> ids{0, 63, 64, 191, 130};
+            std::vector<uint8_t> read(ids.size() * rowBytes);
+            std::vector<uint32_t> slots(ids.size());
+            streamed.streamedTable->stage(ids, read, slots, splash::model::SparseRowUse::Decode);
+            for (size_t index = 0; index < ids.size(); ++index)
+                require(std::equal(expectedTable.begin() + uint64_t{ids[index]} * rowBytes,
+                                   expectedTable.begin() + uint64_t{ids[index] + 1} * rowBytes,
+                                   read.begin() + uint64_t{slots[index]} * rowBytes),
+                        "a 16-bit Flash-Next's streamed BF16 row " + std::to_string(ids[index]) +
+                            " is not its shard's as stored" + wide + named);
+            const splash::model::SparseRowStats stats = streamed.streamedTable->stats();
+            require(stats.fileCache.has_value() == (fileCache == TableFileCache::On) &&
+                        (fileCache == TableFileCache::On || !stats.uses[1].cachedReadRows),
+                    "a 16-bit Flash-Next's streamed BF16 table read through the file cache other than its one read a "
+                    "row allows" + wide + named);
+        }
     }
 }
 
