@@ -628,11 +628,11 @@ void checkArenasHoldTheirLanes(const char *name, const model::LoadedModel &loade
 // Flash-Next's decode arena then grows by 131,104 B a row, 8.4 MB at four
 // lanes' 64 rows and 16.8 MB at eight lanes' 128, to its geometry's with the
 // scratch, and its prefill arena is the same. Where the plan with it no
-// longer holds such a context they give it back, and the plan holds 128K at
-// most. Arenas planned with it for --max-context past 128K keep it while the
-// plan holds such a context, and give it back too where it does not, as a
-// relaunch's whose budget shrank; a target without QSA indexers never takes
-// it.
+// longer holds such a context they give it back, and serve 128K at most
+// (contextCapTokens). Arenas planned with it for --max-context past 128K
+// keep it while the plan holds such a context, and give it back too where
+// it does not, as a relaunch's whose budget shrank; a target without QSA
+// indexers never takes it.
 void checkShardedSelectionScratch() {
   static_assert(!ops::BlockIndexer::shardsSelection(131'072) && !ops::BlockIndexer::shardsSelection(131'075) &&
                 ops::BlockIndexer::shardsSelection(131'076) && ops::BlockIndexer::shardsSelection(163'840));
@@ -665,35 +665,34 @@ void checkShardedSelectionScratch() {
                 !whole.target.shardedSelection && without.shardedSelectionBytes == bytes &&
                 with.sharedDecodePlannedAllocatedBytes == decode + bytes && with.shardedSelection,
             "arenas planned with or without sharded selection's scratch are not their geometry's");
-    // None at 128K, asked for or held, and the window as it was.
-    uint32_t window = 262'144;
-    require(!without.holdShardedSelection(0, 131'072, window) &&
-                !without.holdShardedSelection(131'072, 262'144, window) &&
-                !without.holdShardedSelection(262'144, 131'072, window) && !without.shardedSelection &&
-                window == 262'144,
+    // None at 128K, asked for or held, and any context.
+    constexpr uint32_t any = std::numeric_limits<uint32_t>::max();
+    require(!without.holdShardedSelection(0, 131'072) && !without.holdShardedSelection(131'072, 262'144) &&
+                !without.holdShardedSelection(262'144, 131'072) && !without.shardedSelection &&
+                without.contextCapTokens == any,
             "arenas took sharded selection's scratch where a lane's history cannot reach that selection");
     // Past it, asked for and held, once.
-    require(without.holdShardedSelection(163'840, 262'144, window) == (bytes != 0) &&
+    require(without.holdShardedSelection(163'840, 262'144) == (bytes != 0) &&
                 without.shardedSelection == (bytes != 0) &&
                 without.sharedDecodePlannedAllocatedBytes == decode + bytes &&
-                !without.holdShardedSelection(0, 262'144, window) && window == 262'144,
+                !without.holdShardedSelection(0, 262'144) && without.contextCapTokens == any,
             "arenas did not take sharded selection's scratch, once, where a lane's history may reach that selection");
-    // Given back where the plan with it holds 131,057 tokens: the window is
+    // Given back where the plan with it holds 131,057 tokens: they serve
     // 128K, which the plan made again holds without it.
-    require(without.holdShardedSelection(0, 131'057, window) == (bytes != 0) && !without.shardedSelection &&
-                without.sharedDecodePlannedAllocatedBytes == decode && window == (bytes ? 131'072 : 262'144) &&
-                !without.holdShardedSelection(0, 131'072, window) && !without.shardedSelection,
+    require(without.holdShardedSelection(0, 131'057) == (bytes != 0) && !without.shardedSelection &&
+                without.sharedDecodePlannedAllocatedBytes == decode &&
+                without.contextCapTokens == (bytes ? 131'072 : any) && !without.holdShardedSelection(0, 131'072) &&
+                !without.shardedSelection,
             "arenas kept sharded selection's scratch where the plan with it cannot reach that selection");
     // Planned with it, they keep it where the plan holds 160K, and give it
     // back where it holds 131,057 tokens, as a relaunch of --max-context
-    // 160K whose budget shrank: the decode arena 8.4 MB less, the window
-    // 128K.
-    window = 262'144;
-    require(!with.holdShardedSelection(163'840, 163'840, window) && with.shardedSelection && window == 262'144,
+    // 160K whose budget shrank: the decode arena 8.4 MB less, and 128K
+    // served.
+    require(!with.holdShardedSelection(163'840, 163'840) && with.shardedSelection && with.contextCapTokens == any,
             "arenas planned with sharded selection's scratch gave it back where the plan reaches that selection");
-    require(with.shardedSelectionBytes == bytes && with.holdShardedSelection(163'840, 131'057, window) == (bytes != 0) &&
+    require(with.shardedSelectionBytes == bytes && with.holdShardedSelection(163'840, 131'057) == (bytes != 0) &&
                 with.shardedSelection == !bytes && with.sharedDecodePlannedAllocatedBytes == decode &&
-                window == (bytes ? 131'072 : 262'144),
+                with.contextCapTokens == (bytes ? 131'072 : any),
             "arenas planned with sharded selection's scratch kept its " + std::to_string(bytes) +
                 " bytes where the plan with it cannot reach that selection");
     return bytes;

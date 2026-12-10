@@ -5367,7 +5367,7 @@ ModelMemoryPlan plannedRuntimeMemory(const ModelDescriptor &descriptor, const Qw
   return memoryPlanOf(descriptor, stateFormat, geometry(false), geometry(true), shardedSelection, operators);
 }
 
-bool ModelMemoryPlan::holdShardedSelection(uint32_t askedTokens, uint32_t heldTokens, uint32_t &windowTokens) {
+bool ModelMemoryPlan::holdShardedSelection(uint32_t askedTokens, uint32_t heldTokens) {
   const bool reaches =
       ops::BlockIndexer::shardsSelection(askedTokens ? std::min(askedTokens, heldTokens) : heldTokens);
   if (!shardedSelectionBytes || reaches == shardedSelection)
@@ -5375,9 +5375,10 @@ bool ModelMemoryPlan::holdShardedSelection(uint32_t askedTokens, uint32_t heldTo
   shardedSelection = reaches;
   if (reaches) {
     sharedDecodePlannedAllocatedBytes += shardedSelectionBytes;
+    contextCapTokens = std::numeric_limits<uint32_t>::max();
   } else {
     sharedDecodePlannedAllocatedBytes -= shardedSelectionBytes;
-    windowTokens = std::min<uint32_t>(windowTokens, ops::BlockIndexer::kShardedSelectBlocks * BLOCK_INDEXER_BLOCK);
+    contextCapTokens = ops::BlockIndexer::kShardedSelectBlocks * BLOCK_INDEXER_BLOCK;
   }
   return true;
 }

@@ -2039,7 +2039,8 @@ void testThePlanCountsEveryBuffer(const char *metallibPath) {
 // 160K plans the arenas with it from the first, as the stores the plan sizes
 // for it leave the KV of that context alone, where an automatic context's
 // plan takes it in, and an automatic context that reaches 128K without the
-// scratch but not with it serves 128K without it. A relaunch of
+// scratch but not with it serves 128K without it, bound by memory, not the
+// window. A relaunch of
 // --max-context 160K whose budget now holds less than 128K gives it back:
 // its decode arena is a start of 128K's at that budget.
 void testShardedSelectionOnlyWhereTheContextReachesIt(const char *metallibPath) {
@@ -2049,6 +2050,7 @@ void testShardedSelectionOnlyWhereTheContextReachesIt(const char *metallibPath) 
     uint64_t planned = 0, allocated = 0, taken = 0;
     uint32_t context = 0;
     bool sharded = false;
+    ContextBounds bounds;
   };
   // A start asked for `maxContext` (zero: automatic), with its runtime
   // where `runtime`.
@@ -2058,7 +2060,7 @@ void testShardedSelectionOnlyWhereTheContextReachesIt(const char *metallibPath) 
     const EngineMemoryPlan &plan = resources->memoryPlan();
     const model::ModelMemoryPlan &arenas = plan.model().footprint.runtime;
     Started started{plan.breakdown().sharedDecodeBytes, 0, arenas.shardedSelectionBytes, plan.maximumContextTokens(),
-                    arenas.shardedSelection};
+                    arenas.shardedSelection, plan.breakdown().contextBounds};
     if (!runtime)
       return started;
     std::unique_ptr<model::RuntimeModel> model;
@@ -2110,6 +2112,10 @@ void testShardedSelectionOnlyWhereTheContextReachesIt(const char *metallibPath) 
   require(!capped.sharded && capped.context == 131'072,
           "an automatic context that reaches 128K tokens without sharded selection's scratch but not with it "
           "served " + std::to_string(capped.context) + " tokens" + (capped.sharded ? " with it" : ""));
+  require(capped.bounds.bound() == "memory" && capped.bounds.window == automatic.bounds.window,
+          "the context capped at 128K for the scratch memory lacks was bound by " +
+              std::string(capped.bounds.bound()) + ", window " + std::to_string(capped.bounds.window) + " of " +
+              std::to_string(automatic.bounds.window));
 }
 
 // The decode arena holds a step of four lanes of a verify block's 16 rows,
