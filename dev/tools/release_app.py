@@ -291,8 +291,16 @@ def command_line(version, macos_min):
             f"dist/ has no {', '.join(missing)}: make package and make package-bottle"
         )
         return files, formula, problem
-    with tarfile.open(archive) as opened:
-        built = json.load(opened.extractfile(f"{name}/release.json"))
+    # An archive whose release.json is missing or unreadable, as one copied
+    # in by hand or damaged, records no checkout.
+    try:
+        with tarfile.open(archive) as opened:
+            record = opened.extractfile(f"{name}/release.json")
+            built = json.load(record) if record else None
+    except (OSError, tarfile.TarError, KeyError, ValueError):
+        built = None
+    if not isinstance(built, dict):
+        built = {}
     head = subprocess.run(
         ["git", "rev-parse", "HEAD"], cwd=ROOT, capture_output=True, text=True
     ).stdout.strip()
