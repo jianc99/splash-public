@@ -1891,6 +1891,41 @@ class UpstreamTest(unittest.TestCase):
             tokenizer,
         )
 
+    def test_a_tiktoken_target_takes_the_tokenizer_its_family_names_now(self):
+        # A release whose family names another commit of its tokenizer
+        # assembles the installed commit again, from its snapshot, with that
+        # commit's tokenizer files, its own tiktoken tokenizer checked again
+        # against it.
+        borrowing(self)
+        fake = FakeHub(self, self.cache)
+        fake.publish(MODEL, "a" * 40, lambda p: tiktoken_target(p, DENSE))
+        fake.publish(DENSE.draft_repo, DRAFT_COMMIT, lambda p: draft_dir(p, DENSE))
+        fake.publish(RELEASE.repo, RELEASE.revision, tokenizer_release)
+        chosen = selection(self.root)
+        self.prepare(chosen)
+        moved = dataclasses.replace(RELEASE, revision="d" * 40)
+        fake.publish(RELEASE.repo, moved.revision, tokenizer_release)
+        borrowing(self, release=moved)
+        fake.requests.clear(), fake.downloads.clear()
+        output, _ = self.prepare(chosen)
+        self.assertIn(
+            f"Updating {MODEL}: its tokenizer is now {RELEASE.repo}@dddddddddddd's.",
+            output,
+        )
+        self.assertEqual(
+            fake.requests,
+            [(MODEL, None), (DENSE.draft_repo, None), (RELEASE.repo, moved.revision)],
+        )
+        self.assertTrue(all(d.startswith(RELEASE.repo) for d in fake.downloads))
+        record = assembly.verify(chosen.link)
+        self.assertEqual(record["sources"]["tokenizer"], moved.identity())
+        release = fake.snapshot(RELEASE.repo, moved.revision)
+        self.assertEqual(
+            (chosen.link / "tokenizer/tokenizer.json").readlink(),
+            release / "tokenizer-compat/tokenizer.json",
+        )
+        self.assertIn((release, RELEASE.repo), assembly.pins(record))
+
     def test_a_tiktoken_tokenizer_other_than_its_releases_is_refused(self):
         # Another vocabulary, another configuration of the same added tokens
         # (one that splits text otherwise, or names a chat template), or
