@@ -1605,6 +1605,19 @@ one unit, since on the grid they were rounded to a correction below half a unit 
 The rows `t` and those sums are linear scratch of the arenas, sized from the projections' shapes
 (`ProjectionShape::loraValues`).
 
+The vocabulary head's update is added to its fp32 logits in place (`lora_tile_f32`), and the
+draft's head is the target's without it, as the draft runs without the adapter. A GDN layer's modules
+update its packed input's q|k|v and z segments and its output projection, whose A takes a GGUF's
+tiled value-head order (`QwenGdnWeights::outputHeadOrder`). A Qwen4 MoE's shared expert runs inside
+the MoE passes, which have no update; where an adapter names it, the passes read zeros for its
+planes (views of one region of the adapter's buffer, which `loraAdapterBytes` counts) and the target
+runs the shared expert as a dense FFN of its own beside them (`Qwen4ExpTarget::addPrefillExperts`),
+gated by the block's scalar gate, into the branch the combine reads.
+
+Without an adapter none of this runs: the LoRA kernels are instances of their own, the plain
+kernels compile as before (`kernel_identity` compares every one equal to a library without them),
+and a projection's shape, its plans and the arenas are those without updates.
+
 The [Neural Engine split](#neural-engine-prefill) takes updates of one rank on every layer's gate,
 up and down, or none: the program adds gate's and up's `B t` over the ANE's channels as a small FP16
 product beside its int8 one, and down's rotated A runs as int8 rows after down's own, whose products
