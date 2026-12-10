@@ -456,6 +456,9 @@ inline constexpr uint32_t kApple10DecodeInt8FromRows = 16;
 // Apple9 GPUs of up to this many cores (the base M3 and M4) take the 10-core
 // M4's rows, larger ones the 40-core M3 Max's; the boundary is unmeasured.
 inline constexpr uint32_t kApple9SmallGpuCores = 10;
+// Apple9 GPUs of up to this many cores (the M3 and M4 Pro and smaller) keep
+// the 64-column prefill tile (kApple9LargeProjection).
+inline constexpr uint32_t kApple9ProGpuCores = 20;
 
 // Apple9 runs a prefill chunk of 65-128 rows as a decode step of its rows
 // does, on the staged tile's two row groups (stagedRowGroups), where the
@@ -493,7 +496,7 @@ inline constexpr ProjectionCalibration kApple9Projection{
     .prefillDecodeTileRows = kApple9PrefillDecodeTileRows,
     .prefillInt8 = false,
 };
-// Apple9 GPUs of more than kApple9SmallGpuCores cores run a plain prefill
+// Apple9 GPUs of more than kApple9ProGpuCores cores run a plain prefill
 // dispatch of fewer than two threadgroups a core on the narrow tile
 // (prefillColumns), as the 40-core M5 Max does: on an 80-core M3 Ultra, Q8_0
 // at 256 to 2048 rows, Qwen3.8-Flash-Next's hyper-connection down projection
@@ -502,8 +505,10 @@ inline constexpr ProjectionCalibration kApple9Projection{
 // rows, [2560 x 640] and [2560 x 6144] 19-20% less at 256 rows (80
 // threadgroups), and every grid of 160 or more the same time on both tiles;
 // Flash-Next's prefill of 512 tokens took 10.1% less end to end, of 2048
-// 3.3% less, Qwen3.6-35B-A3B's of 512 0.5% less. The 40-core M3 Max and M4
-// Max take it, unmeasured; the 10-core M4 keeps the 64-column tile.
+// 3.3% less, Qwen3.6-35B-A3B's of 512 0.5% less. The 30- to 40-core M3 and
+// M4 Max take it, unmeasured, as the 32-core M5 Max takes the 40-core one's;
+// the M3 and M4 Pro keep the 64-column tile, unmeasured, as the 16- and
+// 20-core M5 Pro do, and so does the 10-core M4.
 inline constexpr uint32_t kApple9LargeNarrowPrefillWaves = 2;
 inline constexpr ProjectionCalibration kApple9LargeProjection = [] {
   ProjectionCalibration row = kApple9Projection;
@@ -856,7 +861,7 @@ inline KernelCalibration KernelCalibration::of(const DeviceCapabilities &device)
                                               : kApple10Projection,
             kApple10FloatTile, kApple10DenseTile, attention, moe, kApple10Draft, kApple10Gdn, kHyperNorm,
             device.memoryBytesPerSecond};
-  return {cores, cores > kApple9SmallGpuCores ? kApple9LargeProjection : kApple9Projection, kApple9FloatTile,
+  return {cores, cores > kApple9ProGpuCores ? kApple9LargeProjection : kApple9Projection, kApple9FloatTile,
           kApple9DenseTile, attention, moe, kApple10Draft, kApple9Gdn, kHyperNorm, device.memoryBytesPerSecond};
 }
 
