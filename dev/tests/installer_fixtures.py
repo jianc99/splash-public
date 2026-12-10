@@ -80,25 +80,38 @@ def mlx_target(root, family, *, changes=None):
 
 
 # A tokenizer release (families.TokenizerRelease) the tests give a family:
-# its repository at a commit, whose tiktoken.model holds TIKTOKEN, and whose
-# tokenizers add the tokens ADDED_TOKENS.
-TIKTOKEN = b"tiktoken"
-RELEASE = families.TokenizerRelease(
-    "someone/release", "c" * 40, hashlib.sha256(TIKTOKEN).hexdigest()
-)
+# its repository at a commit, whose tiktoken tokenizer is TIKTOKEN_FILES, and
+# whose tokenizers add the tokens ADDED_TOKENS.
 ADDED_TOKENS = {"9": {"content": "<|im_end|>", "special": True}}
+TIKTOKEN_FILES = {
+    "tiktoken.model": b"tiktoken",
+    "tokenizer_config.json": json.dumps(
+        {
+            "added_tokens_decoder": ADDED_TOKENS,
+            "auto_map": {"AutoTokenizer": ["x", None]},
+        }
+    ).encode(),
+    "encoding_release.py": b"# renders a chat",
+}
+RELEASE = families.TokenizerRelease(
+    "someone/release",
+    "c" * 40,
+    tuple((name, hashlib.sha256(b).hexdigest()) for name, b in TIKTOKEN_FILES.items()),
+)
+RELEASE_TEMPLATE = "{{ messages }}"
 
 
-def tiktoken_target(root, family, *, tiktoken=TIKTOKEN, added=ADDED_TOKENS):
+def tiktoken_target(root, family, files=None):
     """An MLX repository of family's target that holds only a tiktoken
     tokenizer, as a checkpoint of Qwen4's release that leaves out
-    tokenizer-compat/ does: tiktoken.model, holding tiktoken, and a
-    tokenizer_config.json for its remote code that adds the tokens added."""
+    tokenizer-compat/ does: TIKTOKEN_FILES, but for files (name -> bytes,
+    or None to leave one out)."""
     mlx_target(root, family)
     (root / "tokenizer.json").unlink()
-    config = {"added_tokens_decoder": added, "auto_map": {"AutoTokenizer": ["x", None]}}
-    (root / "tokenizer_config.json").write_text(json.dumps(config))
-    (root / "tiktoken.model").write_bytes(tiktoken)
+    (root / "tokenizer_config.json").unlink()
+    for name, content in (TIKTOKEN_FILES | (files or {})).items():
+        if content is not None:
+            (root / name).write_bytes(content)
     return root
 
 
@@ -107,11 +120,12 @@ def tokenizer_release(root):
     transformers tokenizer, whole, in tokenizer-compat/."""
     compat = root / "tokenizer-compat"
     compat.mkdir(parents=True)
-    (root / "tiktoken.model").write_bytes(TIKTOKEN)
+    for name, content in TIKTOKEN_FILES.items():
+        (root / name).write_bytes(content)
     (compat / "tokenizer.json").write_text('{"model": {}}')
     config = {"added_tokens_decoder": ADDED_TOKENS}
     (compat / "tokenizer_config.json").write_text(json.dumps(config))
-    (compat / "chat_template.jinja").write_text("{{ messages }}")
+    (compat / "chat_template.jinja").write_text(RELEASE_TEMPLATE)
     return root
 
 
