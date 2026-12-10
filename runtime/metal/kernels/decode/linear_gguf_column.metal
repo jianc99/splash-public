@@ -15,8 +15,13 @@
 // one-pass gate/up's bf16(up) * silu(bf16(gate)), or a hyper-connection mix's low step of it (_l); split, it stores
 // its fp32 partials and the last partition to arrive adds them in partition order (kernels/common/split_reduce.h) and
 // stores the sum so.
+//
+// The _lora kernels add a projection's LoRA update B t (ops::LinearLora, metal/abi/Lora.h) to the sums of K partition
+// 0 (column_lora_add): each simdgroup its share of the rank to its own part before the parts meet, so that the update
+// takes no barrier and no kernel after the projection.
 #pragma clang fp reassociate(off)
 #include "metal/abi/Gguf.h"
+#include "metal/abi/Lora.h"
 #include "metal/kernels/common/gguf_column_tile.h"
 #include "metal/kernels/common/gguf_segments.h"
 #include "metal/kernels/common/gguf_tile.h"
@@ -36,11 +41,55 @@ template <bool GateUp> struct Shared {
   float parts[GGUF_COLUMN_SPLITS][GateUp ? 2 : 1][GGUF_COLUMN_ROWS][32];
 };
 
-template <GgufEpilogue Ep, bool GateUp, class Out>
+// A tile's LoRA update (metal/abi/Lora.h): its rows t, the B rows of its tensor's columns (a one-pass gate/up's
+// gate's, then its up's), the parameters, and the term of them its first tensor adds (a gate/up's up the next).
+struct ColumnLora {
+  device const bfloat *t;
+  device const bfloat4 *b[2];
+  GgufLora lora;
+  uint term;
+};
+
+// Adds simdgroup sg's share of each present term's B t, rank values [sg R / S, (sg + 1) R / S) of R (a multiple of
+// GGUF_STAGED_STEP, so a whole number of bfloat4 a simdgroup), to its sums of the live rows of `column`: after its K
+// loop, so that a simdgroup's update overlaps the others' K tails.
+template <ushort Tensors, ushort Rows>
+inline void column_lora_add(ColumnLora m, uint rows, uint column, uint sg, thread float (&sums)[Tensors][Rows]) {
+  const GgufLora l = m.lora;
+  const uint rank4 = l.rank >> 2, share = rank4 / GGUF_COLUMN_SPLITS, q0 = sg * share;
+#pragma unroll
+  for (ushort i = 0; i < Tensors; ++i) {
+    const uint term = m.term + i;
+    if (!((l.flags >> term) & 1u)) continue;
+    device const bfloat4 *b = m.b[i] + ulong(column) * rank4 + q0;
+    device const bfloat *t = m.t + l.t_offset[term] + q0 * 4;
+    float delta[Rows];
+#pragma unroll
+    for (ushort r = 0; r < Rows; ++r) delta[r] = 0.0f;
+    for (uint q = 0; q < share; ++q) {
+      const float4 bv = float4(b[q]);
+#pragma unroll
+      for (ushort r = 0; r < Rows; ++r) {
+        if (r >= rows) break;
+        device const bfloat *tp = t + ulong(r) * l.t_stride + q * 4;
+        delta[r] = fma(float(tp[0]), bv.x, fma(float(tp[1]), bv.y, fma(float(tp[2]), bv.z, fma(float(tp[3]), bv.w, delta[r]))));
+      }
+    }
+#pragma unroll
+    for (ushort r = 0; r < Rows; ++r) {
+      if (r >= rows) break;
+      sums[i][r] += delta[r];
+    }
+  }
+}
+
+// With a ColumnLora (Lora, one or none) the tile adds its update to K partition 0's sums (column_lora_add).
+template <GgufEpilogue Ep, bool GateUp, class Out, class... Lora>
 inline void project(device const bfloat *input, Planes planes, Planes up, device const bfloat *aux,
                     device Out *output, device coherent(device) float *partials, device atomic_uint *counters,
                     const GgufColumnParams p, uint tile, uint split, uint sg, uint lane,
-                    threadgroup Shared<GateUp> &shared) {
+                    threadgroup Shared<GateUp> &shared, Lora... lora) {
+  static_assert(sizeof...(Lora) <= 1, "a column tile adds one LoRA update or none");
   constexpr ushort Rows = GGUF_COLUMN_ROWS, Tensors = GateUp ? 2 : 1;
   const uint tid = sg * 32 + lane, K = p.input_size, groups = K / 32;
   // The partition's groups, then the simdgroup's share of them.
@@ -57,6 +106,9 @@ inline void project(device const bfloat *input, Planes planes, Planes up, device
     if constexpr (GateUp)
       column_dot<F, Rows>(input, p.rows, K, up.w0, up.w1, up.meta, column, first, last, shared.table, sums[1]);
   });
+  // Out of fused_formats(), so that the update is compiled once a kernel, not a format.
+  if constexpr (sizeof...(Lora) != 0)
+    if (split == 0) column_lora_add<Tensors, Rows>(ColumnLora{lora...}, p.rows, column, sg, sums);
 #pragma unroll
   for (ushort t = 0; t < Tensors; ++t)
 #pragma unroll
@@ -214,6 +266,56 @@ kernel void gguf_column_fused(device const bfloat *input [[buffer(0)]], GGUF_SEG
   gguf_column::project<EpNone, false, bfloat>(input, {w0, w1, meta}, {w0, w1, meta}, input, output, partials,
                                               counters, segment, local, group.y, sg, lane, shared);
 }
+// The kernels above with a LoRA update (column_lora_add): bindings theirs, then the rows t, the B rows of the tensor
+// (of a gate/up's gate and up; of a fused projection's segments, one per slot) and GgufMatrixLoraParams (fused:
+// GgufMatrixFusedLoraParams), whose flags name the terms present: the tensor's (0), a gate/up's gate (0) and up (1), a
+// fused projection's segment s (s).
+#define GGUF_COLUMN_LORA_PLAIN(Name, Out)                                                                      \
+  kernel void Name(GGUF_COLUMN_ARGS, device Out *output [[buffer(4)]], GGUF_COLUMN_SPLIT_ARGS(5),              \
+                   device const bfloat *t [[buffer(7)]], device const bfloat4 *lb [[buffer(8)]],               \
+                   constant GgufMatrixLoraParams &q [[buffer(9)]], GGUF_COLUMN_THREAD_ARGS) {                  \
+    threadgroup gguf_column::Shared<false> shared;                                                             \
+    gguf_column::project<EpNone, false, Out>(input, {w0, w1, meta}, {w0, w1, meta}, input, output, partials,   \
+                                             counters, q.base, group.x, group.y, sg, lane, shared,             \
+                                             gguf_column::ColumnLora{t, {lb, lb}, q.lora, 0});                 \
+  }
+GGUF_COLUMN_LORA_PLAIN(gguf_column_lora_a, bfloat)
+GGUF_COLUMN_LORA_PLAIN(gguf_column_lora_a_f32, float)
+kernel void gguf_column_lora_r(GGUF_COLUMN_ARGS, device bfloat *output [[buffer(4)]],
+                               device const bfloat *residual [[buffer(5)]], GGUF_COLUMN_SPLIT_ARGS(6),
+                               device const bfloat *t [[buffer(8)]], device const bfloat4 *lb [[buffer(9)]],
+                               constant GgufMatrixLoraParams &q [[buffer(10)]], GGUF_COLUMN_THREAD_ARGS) {
+  threadgroup gguf_column::Shared<false> shared;
+  gguf_column::project<EpResidual, false, bfloat>(input, {w0, w1, meta}, {w0, w1, meta}, residual, output, partials,
+                                                  counters, q.base, group.x, group.y, sg, lane, shared,
+                                                  gguf_column::ColumnLora{t, {lb, lb}, q.lora, 0});
+}
+kernel void gguf_column_lora_gate_up(GGUF_COLUMN_ARGS, device bfloat *output [[buffer(4)]],
+                                     device uchar *up_w0 [[buffer(5)]], device uchar *up_w1 [[buffer(6)]],
+                                     device uchar *up_meta [[buffer(7)]], GGUF_COLUMN_SPLIT_ARGS(8),
+                                     device const bfloat *t [[buffer(10)]], device const bfloat4 *gate_b [[buffer(11)]],
+                                     device const bfloat4 *up_b [[buffer(12)]],
+                                     constant GgufMatrixLoraParams &q [[buffer(13)]], GGUF_COLUMN_THREAD_ARGS) {
+  threadgroup gguf_column::Shared<true> shared;
+  gguf_column::project<EpNone, true, bfloat>(input, {w0, w1, meta}, {up_w0, up_w1, up_meta}, input, output, partials,
+                                             counters, q.base, group.x, group.y, sg, lane, shared,
+                                             gguf_column::ColumnLora{t, {gate_b, up_b}, q.lora, 0});
+}
+kernel void gguf_column_fused_lora(device const bfloat *input [[buffer(0)]], GGUF_SEGMENTS,
+                                   device bfloat *output [[buffer(10)]], GGUF_COLUMN_SPLIT_ARGS(11),
+                                   device const bfloat *t [[buffer(13)]], device const bfloat4 *lba [[buffer(14)]],
+                                   device const bfloat4 *lbb [[buffer(15)]], device const bfloat4 *lbc [[buffer(16)]],
+                                   constant GgufMatrixFusedLoraParams &q [[buffer(17)]], GGUF_COLUMN_THREAD_ARGS) {
+  threadgroup gguf_column::Shared<false> shared;
+  const GgufColumnFusedParams p = q.base;
+  GGUF_SEGMENT_OF(group.x, p.cols, GGUF_COLUMN_COLUMNS);
+  device const bfloat4 *lb = s == 0 ? lba : s == 1 ? lbb : lbc;
+  const GgufColumnParams segment{p.rows, p.input_size, p.out_stride, p.offset[s], p.fmt[s], p.splits};
+  gguf_column::project<EpNone, false, bfloat>(input, {w0, w1, meta}, {w0, w1, meta}, input, output, partials,
+                                              counters, segment, local, group.y, sg, lane, shared,
+                                              gguf_column::ColumnLora{t, {lb, lb}, q.lora, s});
+}
+#undef GGUF_COLUMN_LORA_PLAIN
 #undef GGUF_COLUMN_PLAIN
 #undef GGUF_COLUMN_THREAD_ARGS
 #undef GGUF_COLUMN_SPLIT_ARGS

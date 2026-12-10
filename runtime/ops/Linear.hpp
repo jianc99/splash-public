@@ -355,10 +355,11 @@ private:
   bool rotated_ = false;
 };
 
-// The corrections a staged decode plan adds to its sums, of its projections'
-// LoRA updates (ProjectionLora; gguf_decode_lora_*, metal/abi/Lora.h), which
-// Linear::add gives the plan: a tensor's own, a gate/up pair's gate and up,
-// or a fused projection's per segment, in that order. t holds bf16 rows of
+// The corrections a decode plan adds to its sums, of its projections' LoRA
+// updates (ProjectionLora; gguf_decode_lora_*, gguf_matrix_lora_*,
+// gguf_column_lora_*, metal/abi/Lora.h), which Linear::add gives a plan that
+// takesLora(): a tensor's own, a gate/up pair's gate and up, or a fused
+// projection's per segment, in that order. t holds bf16 rows of
 // tStride values, the tile's storage rows of them, each correction's
 // t = A x from its tOffset in a row, and b its B as bf16 rows
 // [outputSize][rank]; a correction without b is none.
@@ -426,10 +427,11 @@ public:
   [[nodiscard]] const KernelCalibration &calibration() const noexcept { return calibration_; }
   [[nodiscard]] Int8Activations int8Activations() const noexcept { return int8Activations_; }
 
-  // Whether the plan's tile adds a LoRA update to its sums: the staged decode
-  // tile in bf16 activations over plain rows. Any other plan of an updated
-  // projection writes its sums, and a kernel after it adds the update
-  // (add()).
+  // Whether the plan's tile adds a LoRA update to its sums: the staged,
+  // matrix and column decode tiles in bf16 activations over plain rows, into
+  // bf16 or, the matrix and column tiles' plain projection, fp32. Any other
+  // plan of an updated projection writes its sums, and a kernel after it adds
+  // the update (add()).
   [[nodiscard]] bool takesLora(const LinearPlan &plan) const noexcept;
   [[nodiscard]] LinearPlan plan(LinearWorkload workload) const;
   // The plan of `workload` for the projection, into its destination type; a gate/up plan also runs `gate`. A
