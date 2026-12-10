@@ -1801,7 +1801,9 @@ An adapter is one for the served target's architecture, of one rank up to
 may be:
 
 - an attention layer's `self_attn.q_proj`, `k_proj`, `v_proj` and `o_proj`;
-- a GDN layer's `linear_attn.in_proj_qkv`, `in_proj_z` and `out_proj`;
+- a GDN layer's `linear_attn.in_proj_qkv`, `in_proj_z`, `in_proj_b`,
+  `in_proj_a` and `out_proj` (`in_proj_b` and `in_proj_a` run as one update
+  of their ranks together);
 - a dense FFN's `mlp.gate_proj`, `up_proj` and `down_proj`;
 - on Qwen4-35B-A3B and Qwen3.8-Flash-Next, not looped, a MoE layer's shared
   expert, `mlp.shared_expert.gate_proj`, `up_proj` and `down_proj`, which then

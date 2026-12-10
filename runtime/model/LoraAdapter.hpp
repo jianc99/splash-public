@@ -20,7 +20,7 @@ namespace splash::model {
 // the projection of that name: y = W x + scale B (A x)
 // (ops::ProjectionLora). The modules are those of the Qwen layers' attention
 // (self_attn.q_proj, k_proj, v_proj, o_proj), GDN mixer (linear_attn
-// .in_proj_qkv, in_proj_z, out_proj), dense FFN
+// .in_proj_qkv, in_proj_z, in_proj_b, in_proj_a, out_proj), dense FFN
 // (mlp.gate_proj, up_proj, down_proj) and shared expert, and lm_head. An
 // adapter applies whole or not at all: a tensor of any other name, of
 // another rank than the adapter's, or of another shape than its projection's,
@@ -68,12 +68,15 @@ struct LoraSegment final {
   bool operator==(const LoraSegment &) const = default;
 };
 // What a target gives each module, as rows by inputs of the segment it
-// updates: of each decoder layer, and of the vocabulary head. The shared
-// expert's are none where no external FFN runs it (loraSharedExpert).
+// updates: of each decoder layer, and of the vocabulary head. A GDN's b and a
+// take its input's third segment, a row of each value head, b's first (HF's
+// beta | alpha), and the B of the slot they share holds the rows the loaders
+// may pad that segment to, whole quantized tiles (gguf::tiledRows). The
+// shared expert's are none where no external FFN runs it (loraSharedExpert).
 struct LoraTargetShapes final {
   struct Layer final {
-    LoraSegment query, key, value, attentionOutput, gate, up, down, gdnQkv, gdnZ, gdnOutput, sharedGate, sharedUp,
-        sharedDown;
+    LoraSegment query, key, value, attentionOutput, gate, up, down, gdnQkv, gdnZ, gdnBeta, gdnAlpha, gdnOutput,
+        sharedGate, sharedUp, sharedDown;
     bool operator==(const Layer &) const = default;
   };
   std::vector<Layer> layers;
@@ -85,9 +88,9 @@ struct LoraTargetShapes final {
 // shared expert's where `sharedExpert` (loraSharedExpert).
 [[nodiscard]] LoraTargetShapes loraTargetShapes(const QwenTargetDimensions &dimensions, bool sharedExpert);
 // A target's, from the projections of its loaded layers and its head, the
-// shared expert's where `sharedExternal`.
+// shared expert's where `sharedExternal`, a GDN's b and a of `gdnHeads`.
 [[nodiscard]] LoraTargetShapes loraTargetShapes(std::span<const LoraLayerTargets> layers, const ops::Projection &head,
-                                                bool sharedExternal);
+                                                bool sharedExternal, LoraGdnHeads gdnHeads);
 
 // The bytes attachLoraAdapter allocates for the adapter in `directory`. Read
 // before the target's weights load (ModelSizing), it refuses there the

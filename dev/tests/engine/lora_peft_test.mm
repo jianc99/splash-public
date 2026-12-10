@@ -77,11 +77,12 @@ namespace {
 namespace fs = std::filesystem;
 
 // The layer's shapes: hidden 1024 (a rotation block), an attention of q 512 (with its gate), k and v 128 and o
-// 1024 x 512; an FFN of 768; a GDN of two key heads and four value heads of 64, qkv 512, z 256, b|a 64.
+// 1024 x 512; an FFN of 768; a GDN of four key heads and 16 value heads of 16, qkv 512, z 256, and b|a: b's 16
+// rows and a's 16 padded to a quantized tile's 64, as the loaders pad them (gguf::tiledRows).
 constexpr uint32_t kHidden = 1024, kQuery = 512, kKv = 128, kFfn = 768, kGdnQkv = 512, kGdnZ = 256, kGdnBa = 64,
                    kVocabulary = 2048;
-constexpr model::LoraGdnHeads kGdnHeads{2, 4, 64};
-constexpr uint32_t kGdnValues = 4 * 64;
+constexpr model::LoraGdnHeads kGdnHeads{4, 16, 16};
+constexpr uint32_t kGdnValues = 16 * 16;
 constexpr uint16_t kNaN = 0x7FC0;
 constexpr uint8_t kGuard = 0xA5;
 constexpr uint64_t kGuardBytes = 512;
@@ -585,6 +586,7 @@ model::LoraTargetShapes layerShapes() {
     model::LoraTargetShapes::Layer &gdn = s.layers[layer];
     gdn.gdnQkv = {kGdnQkv, kHidden};
     gdn.gdnZ = {kGdnZ, kHidden};
+    gdn.gdnBeta = gdn.gdnAlpha = {kGdnHeads.valueHeads, kHidden};
     gdn.gdnOutput = {kHidden, kGdnValues};
   }
   s.head = {kVocabulary, kHidden};
@@ -597,8 +599,10 @@ struct Adapter {
   double alpha = 0, scale = 0;
   bool rslora = false;
   Dtype dtype = Dtype::F32;
-  Module q, v, o, gate, up, down, qkv, z, outTiled, outGrouped, head;
-  [[nodiscard]] std::vector<Module> modules() const { return {q, v, o, gate, up, down, qkv, z, outTiled, outGrouped, head}; }
+  Module q, v, o, gate, up, down, qkv, z, beta, gdnAlpha, outTiled, outGrouped, head;
+  [[nodiscard]] std::vector<Module> modules() const {
+    return {q, v, o, gate, up, down, qkv, z, beta, gdnAlpha, outTiled, outGrouped, head};
+  }
 };
 // The rms of W x over inputs of rms `inputRms`.
 double outputRms(const Tensor &t, double inputRms) {
@@ -608,7 +612,12 @@ double outputRms(const Tensor &t, double inputRms) {
 }
 // An adapter whose updates are `fraction` of each projection's own outputs in rms.
 Adapter randomAdapter(const Layer &l, uint32_t rank, double alpha, bool rslora, Dtype d, double fraction) {
-  Adapter a{rank, alpha, alpha / (rslora ? std::sqrt(double(rank)) : double(rank)), rslora, d, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}};
+  Adapter a;
+  a.rank = rank;
+  a.alpha = alpha;
+  a.scale = alpha / (rslora ? std::sqrt(double(rank)) : double(rank));
+  a.rslora = rslora;
+  a.dtype = d;
   const double s = a.scale, x = 1 / std::sqrt(3.0);
   const auto target = [&](const Tensor &t, double inputRms = 1 / std::sqrt(3.0)) {
     return fraction * outputRms(t, inputRms);
@@ -627,6 +636,10 @@ Adapter randomAdapter(const Layer &l, uint32_t rank, double alpha, bool rslora, 
   a.down = randomModule("model.layers.0.mlp.down_proj", kFfn, kHidden, rank, s, target(l.down, h), d, h);
   a.qkv = randomModule("model.layers.1.linear_attn.in_proj_qkv", kHidden, kGdnQkv, rank, s, target(l.qkv), d);
   a.z = randomModule("model.layers.1.linear_attn.in_proj_z", kHidden, kGdnZ, rank, s, target(l.z), d);
+  // b and a: one slot of the b|a segment, of their ranks together.
+  a.beta = randomModule("model.layers.1.linear_attn.in_proj_b", kHidden, kGdnHeads.valueHeads, rank, s, target(l.ba), d);
+  a.gdnAlpha =
+      randomModule("model.layers.1.linear_attn.in_proj_a", kHidden, kGdnHeads.valueHeads, rank, s, target(l.ba), d);
   a.outTiled = randomModule("model.layers.1.linear_attn.out_proj", kGdnValues, kHidden, rank, s, target(l.outTiled), d);
   a.outGrouped =
       randomModule("model.layers.2.linear_attn.out_proj", kGdnValues, kHidden, rank, s, target(l.outGrouped), d);
@@ -635,7 +648,8 @@ Adapter randomAdapter(const Layer &l, uint32_t rank, double alpha, bool rslora, 
 }
 Adapter zeroAdapter(const Adapter &a) {
   Adapter z = a;
-  for (Module *m : {&z.q, &z.v, &z.o, &z.gate, &z.up, &z.down, &z.qkv, &z.z, &z.outTiled, &z.outGrouped, &z.head})
+  for (Module *m : {&z.q, &z.v, &z.o, &z.gate, &z.up, &z.down, &z.qkv, &z.z, &z.beta, &z.gdnAlpha, &z.outTiled,
+                    &z.outGrouped, &z.head})
     *m = zeroModule(*m);
   return z;
 }
@@ -657,7 +671,8 @@ Updated withoutUpdates(const Layer &l) {
 Updated attach(MetalBackend &backend, Layer &l, const Adapter &a, const fs::path &dir, const std::string &label) {
   writeAdapter(dir, a.modules(), a.dtype, adapterConfig(a.rank, a.alpha, a.rslora));
   const model::LoraAdapterLayout layout{a.rank, float(a.scale)};
-  const model::LoraTargetShapes shapes = model::loraTargetShapes(targets(l), l.weights.logitsProjection, false);
+  const model::LoraTargetShapes shapes =
+      model::loraTargetShapes(targets(l), l.weights.logitsProjection, false, kGdnHeads);
   if (!(shapes == layerShapes())) fail(label + ": the layer's projections give other shapes than layerShapes");
   const uint64_t planned = model::loraAdapterBytes(dir, layout, shapes);
   for (Projection *p : {&l.attention, &l.output, &l.gateP, &l.upP, &l.downP, &l.gdnIn, &l.gdnOutTiled,
@@ -711,6 +726,9 @@ References references(const Layer &l, const Adapter &a, uint32_t rows) {
   r.mGdnIn = zeros(gdnColumns);
   update(a.qkv, a.scale, r.x, rows, kHidden, none, 0, gdnColumns, r.dGdnIn, r.mGdnIn);
   update(a.z, a.scale, r.x, rows, kHidden, none, kGdnQkv, gdnColumns, r.dGdnIn, r.mGdnIn);
+  update(a.beta, a.scale, r.x, rows, kHidden, none, kGdnQkv + kGdnZ, gdnColumns, r.dGdnIn, r.mGdnIn);
+  update(a.gdnAlpha, a.scale, r.x, rows, kHidden, none, kGdnQkv + kGdnZ + kGdnHeads.valueHeads, gdnColumns, r.dGdnIn,
+         r.mGdnIn);
   r.outTiled = matmul({&l.outTiled}, r.xGdnOut, rows);
   r.outGrouped = matmul({&l.outGrouped}, r.xGdnOut, rows);
   r.dOutTiled = zeros(kHidden);
@@ -1077,9 +1095,9 @@ void shared(MetalBackend &backend) {
       const fs::path dir = root.path() / name;
       writeAdapter(dir, modules, Dtype::BF16, adapterConfig(16, 32, false));
       const model::LoraAdapterLayout layout{16, float(scale)};
-      rejects(dir, layout, model::loraTargetShapes(t, weights.logitsProjection, false), "shared_expert",
+      rejects(dir, layout, model::loraTargetShapes(t, weights.logitsProjection, false, {}), "shared_expert",
               "a shared expert without an external FFN");
-      const model::LoraTargetShapes shapes = model::loraTargetShapes(t, weights.logitsProjection, true);
+      const model::LoraTargetShapes shapes = model::loraTargetShapes(t, weights.logitsProjection, true, {});
       if (!(shapes.layers.at(0).sharedGate == model::LoraSegment{kShared, kHidden} &&
             shapes.layers[0].sharedDown == model::LoraSegment{kHidden, kShared}))
         fail(name + ": the shared expert's projections give other shapes than its segments'");
@@ -1151,8 +1169,6 @@ void refusals(MetalBackend &backend) {
   named("model.layers.0.mlp.experts.3.gate_proj", kHidden, kFfn, "experts.3", "a routed expert");
   named("model.layers.0.mlp.gate", kHidden, 64, "mlp.gate", "a MoE router");
   named("model.layers.0.mlp.shared_expert_gate", kHidden, 1, "shared_expert_gate", "a shared expert's scalar gate");
-  named("model.layers.1.linear_attn.in_proj_a", kHidden, 32, "in_proj_a", "a GDN's a projection");
-  named("model.layers.1.linear_attn.in_proj_b", kHidden, 32, "in_proj_b", "a GDN's b projection");
   named("mtp.layers.0.self_attn.q_proj", kHidden, kQuery, "mtp.layers.0", "the MTP head's layer");
   named("model.visual.blocks.0.attn.qkv", kHidden, 3 * kHidden, "visual", "a vision tower's block");
   named("model.language_model.mtp.layers.0.mlp.gate_proj", kHidden, kFfn, "mtp.layers.0", "a VL model's MTP layer");
@@ -1216,6 +1232,12 @@ void refusals(MetalBackend &backend) {
     nan.b[5] = std::nanf("");
     attached(nan, "not finite", "a NaN in B", true);
   }
+  // A GDN's b and a: of an attention layer, and of the rows of both.
+  attached(randomModule("model.layers.0.linear_attn.in_proj_b", kHidden, kGdnHeads.valueHeads, 16, 2, 0.5, Dtype::F32),
+           "in_proj_b", "a GDN's b of an attention layer");
+  attached(randomModule("model.layers.1.linear_attn.in_proj_a", kHidden, 2 * kGdnHeads.valueHeads, 16, 2, 0.5,
+                        Dtype::F32),
+           "in_proj_a", "a GDN's a of the rows of b and a");
   section("refusals by name and shape");
 }
 
@@ -1250,6 +1272,8 @@ void plan(const char *metallib) {
         } else {
           add(at + "linear_attn.in_proj_qkv", h, t.convolutionDimension);
           add(at + "linear_attn.in_proj_z", h, values);
+          add(at + "linear_attn.in_proj_b", h, t.gdnValueHeads);
+          add(at + "linear_attn.in_proj_a", h, t.gdnValueHeads);
           add(at + "linear_attn.out_proj", values, h);
         }
         add(at + "mlp.gate_proj", h, t.intermediateSize);
@@ -1285,7 +1309,10 @@ void plan(const char *metallib) {
          std::to_string(with.planned) + "), prefill " + std::to_string(with.budget.sharedPrefillBytes) +
          ", decode " + std::to_string(with.budget.sharedDecodeBytes) + ", unclassified " +
          std::to_string(with.audit.backendUnclassifiedBytes) + " bytes; " + with.audit.describe());
-    if (with.budget.targetWeightsBytes != without.budget.targetWeightsBytes + with.planned)
+    // The target's actual bytes: the adapter's buffer, whose MTLResource.allocatedSize rounds it up to the
+    // device's pages (as attach checks it).
+    if (with.budget.targetWeightsBytes < without.budget.targetWeightsBytes + with.planned ||
+        with.budget.targetWeightsBytes > without.budget.targetWeightsBytes + with.planned + 16384)
       fail("the plan counts " + std::to_string(with.budget.targetWeightsBytes - without.budget.targetWeightsBytes) +
            " target bytes more with the adapter, which allocates " + std::to_string(with.planned));
     if (with.budget.sharedPrefillBytes <= without.budget.sharedPrefillBytes ||
