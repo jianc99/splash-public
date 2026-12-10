@@ -37,21 +37,47 @@ enum Fmt { Q4K = GGUF_FMT_Q4K, IQ4XS = GGUF_FMT_IQ4XS, IQ4NL = GGUF_FMT_IQ4NL, Q
            MXFP8 = GGUF_FMT_MXFP8, BF1664 = GGUF_FMT_BF1664, F1664 = GGUF_FMT_F1664, FP8128 = GGUF_FMT_FP8128,
            FMT_COUNT = GGUF_FMT_COUNT };
 inline const char *fmtName(uint32_t f) { return kQuantFormats[f].name; }
-// Whether a run covers format f: every format, or those SPLASH_TEST_FORMATS
-// names (their kQuantFormats names, comma-separated), so that a format's
-// suites fit one hold of a shared GPU.
-inline bool testedFormat(uint32_t f) {
-  static const std::string formats = [] {
-    const char *names = std::getenv("SPLASH_TEST_FORMATS");
-    return names ? "," + std::string(names) + "," : std::string();
-  }();
-  return formats.empty() || formats.find("," + std::string(fmtName(f)) + ",") != std::string::npos;
-}
 // The format of kQuantFormats name `name`, FMT_COUNT for none.
 inline Fmt fmtNamed(const std::string &name) {
   int f = 0;
   while (f < FMT_COUNT && name != fmtName(f)) ++f;
   return Fmt(f);
+}
+// Whether a run covers format f: every format, or those SPLASH_TEST_FORMATS
+// names (their kQuantFormats names, comma-separated, spaces around each
+// ignored), so that a format's suites fit one hold of a shared GPU. An empty
+// list covers every format; a name of no format throws, so that a mistyped
+// list never passes having run none.
+inline bool testedFormat(uint32_t f) {
+  static const std::vector<bool> tested = [] {
+    const char *names = std::getenv("SPLASH_TEST_FORMATS");
+    const std::string list = names ? names : "";
+    if (list.find_first_not_of(" ,") == std::string::npos) return std::vector<bool>(FMT_COUNT, true);
+    std::vector<bool> named(FMT_COUNT, false);
+    for (size_t at = 0; at <= list.size();) {
+      const size_t end = std::min(list.find(',', at), list.size());
+      const size_t first = list.find_first_not_of(' ', at), last = list.find_last_not_of(' ', end - 1);
+      const std::string name = first < end ? list.substr(first, last - first + 1) : std::string();
+      at = end + 1;
+      if (name.empty()) continue;
+      const Fmt format = fmtNamed(name);
+      if (format == FMT_COUNT) throw std::invalid_argument("SPLASH_TEST_FORMATS names no format: '" + name + "'");
+      named[format] = true;
+    }
+    return named;
+  }();
+  return tested[f];
+}
+// How many of `all` formats a run covers, as a section says it: "55", or "3 of 55" where SPLASH_TEST_FORMATS names
+// some of them.
+inline std::string formatCount(size_t covered, size_t all) {
+  return covered == all ? std::to_string(all) : std::to_string(covered) + " of " + std::to_string(all);
+}
+// How many of every format a run covers (formatCount).
+inline std::string formatCount() {
+  size_t covered = 0;
+  for (int f = 0; f < FMT_COUNT; ++f) covered += testedFormat(f);
+  return formatCount(covered, FMT_COUNT);
 }
 inline uint16_t f2h(float f) { __fp16 h = (__fp16)f; uint16_t u; memcpy(&u, &h, 2); return u; }
 inline float h2f(uint16_t u) { __fp16 h; memcpy(&h, &u, 2); return (float)h; }
