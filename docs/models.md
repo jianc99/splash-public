@@ -1196,7 +1196,12 @@ BF16. The processor configuration (MLX `preprocessor_config.json`, or the
 `image_processor` object of `processor_config.json`, where newer Transformers
 releases save it; the GGUF's `clip.vision` metadata) must describe the
 preprocessing Splash implements for the family's tower (`server/images.py`);
-it is checked before any weight download and not installed. The models of a
+it is checked before any weight download and not installed. The tower's
+precision is checked then too: a tower that keeps a quantized module's scales
+(MLX's `.scales`, Model Optimizer's `.weight_scale`), as MLX-LM's exports keep
+theirs under `visual.*` (`ukisai/Swift-1.5-4bit-MLX`), is refused, as
+preparation reads BF16, F16 or F32 vision weights, and `--language-only`
+installs the text without its shards. The models of a
 family without a vision tower (Flint; `vision` in `install/families.py`) serve
 text only: their installation reads no projector, with or without
 `--language-only`.
