@@ -212,7 +212,8 @@ a prompt reuses and keeps is that salt's.
 HTTP request bodies need a `Content-Length` and are limited to 128 MiB;
 `serve --max-request-size 256M` overrides this. Concurrent input bytes share a
 budget of at least 512 MiB (or twice the request limit), including retained
-generation inputs. This is an input-byte budget, not a process RSS limit: large
+generation inputs and the images a request that leaves their pixels out holds
+until its output begins. This is an input-byte budget, not a process RSS limit: large
 ASCII/base64 strings can use roughly twice their encoded size during JSON
 parsing alone. Decoded images and object-heavy JSON need additional memory.
 Oversized requests return 413; exhausted ingress capacity returns 503. Image and
