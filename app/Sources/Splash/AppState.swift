@@ -205,11 +205,18 @@ final class AppState {
         }
     }
 
-    /// What runs, in a sentence: VoiceOver announces it, and the Chat's composer says it while a
-    /// model starts, stops or fails.
-    var status: String {
+    /// What runs, in a sentence: the Chat's composer says it while a model starts, stops or fails.
+    var status: String { sentence(serverStatus.phrase) }
+
+    /// `status` as VoiceOver announces it, at each change (`MainView`): a start's step as
+    /// `Server.announcedStep` words it.
+    var announcement: String {
+        sentence(server.phase == .starting ? server.announcedStep : serverStatus.phrase)
+    }
+
+    private func sentence(_ phrase: String) -> String {
         guard server.phase != .stopped, let model = server.model else { return "No model running" }
-        return "\(displayName(of: model)) · \(serverStatus.phrase)"
+        return "\(displayName(of: model)) · \(phrase)"
     }
 
     /// What the installer does, a download, a check or a deletion, in the words the menus use.
