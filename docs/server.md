@@ -637,11 +637,11 @@ size with a warning.
   that read rows (`read_stages`), those of them that read any through the
   file cache (`cached_stages`) and the rows read so (`cached_read_rows`), and
   stage latency (`stage_ms`); the reads' bytes, retries, errors and latency
-  (`read_ms`); the prefetches; with `--ple-file-cache on` or `auto`,
-  `file_cache`: the bytes of the table's files it reads, whether they read
-  through the file cache as last sampled, the samples of the host and the
-  drops of their pages under pressure (`null` otherwise); and `poisoned` with
-  the `failure`. A latency is
+  (`read_ms`); the prefetches; with `--ple-file-cache on`, or `auto` where
+  it reads so, `file_cache`: the bytes of the table's files it reads,
+  whether they read through the file cache as last sampled, the samples of
+  the host and the drops of their pages under pressure (`null` otherwise);
+  and `poisoned` with the `failure`. A latency is
   a histogram in milliseconds: `p50`, `p95` and `p99` (within a factor of
   two), `max`, `total` and `samples`.
 
