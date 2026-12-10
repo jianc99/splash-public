@@ -822,6 +822,28 @@ void testConfigurationCheck(const std::filesystem::path &fixtures) {
               check("gguf", "none", kLargeMoeGgufConfig, ggufHeaders(model::kQwen3_5_122BLayout), largeMoe.draft) ==
                   "Qwen3.5-122B-A10B",
           "a Qwen3.5-122B-A10B's configuration was not found to be its family");
+  // Qwen's release of it (release-config.json: Qwen/Qwen3.5-122B-A10B's
+  // config.json at dc4d348443bc), of BF16 weights, states
+  // tie_word_embeddings at its top level alone, where transformers'
+  // composite config keeps it: the text model's keys a text_config leaves
+  // out are read there, and held to the family's alike; one a text_config
+  // states is its own.
+  SourceModel release = largeMoe;
+  release.config = text(fixtures / "qwen3.5-122b-a10b" / "release-config.json");
+  require(check("mlx-affine", "none", release.config, std::nullopt, largeMoe.draft) == "Qwen3.5-122B-A10B",
+          "Qwen's Qwen3.5-122B-A10B release config was not found to be its family");
+  rejects([&] {
+    static_cast<void>(check(
+        "mlx-affine", "none",
+        release.with(&SourceModel::config, R"("tie_word_embeddings": false)", R"("tie_word_embeddings": true)").config,
+        std::nullopt, largeMoe.draft));
+  }, "text config tie_word_embeddings must be false", "a release's tied head at its top level was accepted");
+  require(check("mlx-affine", "none",
+                moe.with(&SourceModel::config, R"("architectures": [)",
+                         R"("tie_word_embeddings": true, "architectures": [)")
+                    .config,
+                std::nullopt, moe.draft) == "Qwen3.6-35B-A3B",
+          "a text_config's own tie_word_embeddings did not stand over its config's");
   rejects([&] { static_cast<void>(check("mlx-affine", "none", moe.config, std::nullopt, largeMoe.draft)); },
           "draft config hidden_size mismatch: checkpoint 3072, runtime 2048", "a larger family's draft was accepted");
   rejects([&] { static_cast<void>(check("mlx-affine", "none", largeMoe.config, std::nullopt, moe.draft)); },
@@ -1191,6 +1213,11 @@ void testInkling2(const std::filesystem::path &fixtures) {
   refuses(derived.with(&SourceModel::config, R"("num_experts": 128, "eos_token_id": 200006)",
                        R"("num_experts": 128, "eos_token_id": 200007)"),
           "text config eos_token_id mismatch", "another stop token was accepted");
+  // The release states its stop token at its config's top level alone,
+  // which its text model's keys are read from where a text_config leaves
+  // them out.
+  refuses(release.with(&SourceModel::config, R"("eos_token_id": 200006)", R"("eos_token_id": 200007)"),
+          "text config eos_token_id mismatch", "the release's other stop token was accepted");
   refuses(release.with(&SourceModel::config, R"("qk_l2_clip_threshold": 22.627416997969522)",
                        R"("qk_l2_clip_threshold": 22.7)"),
           "text config qk_l2_clip_threshold mismatch", "another query clip was accepted");
