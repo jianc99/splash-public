@@ -2625,7 +2625,9 @@ void checkQwen4Transformers(const std::filesystem::path &directory) {
       bfloat16(l + "conv1d.weight", {g.convolutionDimension, 1, model::kGdnConvolutionTaps});
       bfloat16(l + "A_log", {g.gdnValueHeads});
       bfloat16(l + "dt_bias", {g.gdnValueHeads});
-      bfloat16(l + "norm.weight", {g.gdnHeadDimension});
+      // Layer 0's gated norm F32, as Qwen's GPTQ release keeps them.
+      if (layer == 0) tensors.push_back({l + "norm.weight", "F32", {g.gdnHeadDimension}});
+      else bfloat16(l + "norm.weight", {g.gdnHeadDimension});
       bfloat16(l + "out_proj.weight", {hidden, g.attentionWidth});
     }
     hyper(p + "mlp_hyper_connection.", true);
@@ -2676,6 +2678,9 @@ void checkQwen4Transformers(const std::filesystem::path &directory) {
     }
     check(images.size() == g.layers + 3,
           "planner makes Qwen4's transformers layers, head, embedding and table images" + mode);
+    const model::gguf::Copy *gated = copyOf(images[0], language + "layers.0.linear_attn.norm.weight");
+    check(gated && gated->source.type == model::ggml::kF32 && gated->conversion == model::gguf::Conversion::None,
+          "planner keeps an F32 gated norm as stored in images of F32 norms" + mode);
     const model::gguf::Copy *gdn = copyOf(images[0], language + "layers.0.linear_attn.conv1d.weight");
     const model::gguf::Copy *ple = copyOf(images[0], language + "layers.0.ple.conv1d.weight");
     check(gdn && gdn->conversion == model::gguf::Conversion::None &&

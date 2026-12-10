@@ -594,11 +594,15 @@ private:
     image_.copy(rows(name, tensor, ggml::kBF16, 1, tensor.bytes));
   }
 
-  // A norm's bf16 weight, as stored or converted as `conversion` says.
+  // A norm's bf16 weight, as stored or converted as `conversion` says; in
+  // images of F32 norms (a conversion to F32), an F32 weight too, as stored
+  // where it widens (Qwen's GPTQ release keeps its GDN gated norms in F32).
   void normWeight(const std::string &name, uint64_t elements, Conversion conversion) {
     if (conversion == Conversion::None) return stored(name + ".weight", {"BF16"}, {elements});
-    const SourceTensor &tensor = require(name + ".weight", {"BF16"}, {elements});
-    image_.copy(rows(name + ".weight", tensor, ggml::kBF16, 1, tensor.bytes), conversion);
+    const SourceTensor &tensor = require(name + ".weight", {"BF16", "F32"}, {elements});
+    const bool float32 = tensor.dtype == "F32";
+    image_.copy(rows(name + ".weight", tensor, float32 ? ggml::kF32 : ggml::kBF16, 1, tensor.bytes),
+                float32 && conversion == Conversion::WidenToFloat32 ? Conversion::None : conversion);
   }
 
   // The rows a projection's planes take of a module of `experts` [rows,
