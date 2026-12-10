@@ -95,11 +95,17 @@ final class Server {
     /// warm-up is once it says.
     var stepPhrase: String {
         if step == .adapter, let adapterDownload {
-            return "Downloading the Loop adapter · \(adapterDownload.fraction.formatted(.percent.precision(.fractionLength(0))))"
+            return "\(Self.downloadingAdapter) · \(adapterDownload.fraction.formatted(.percent.precision(.fractionLength(0))))"
         }
         guard step == .warming, let warmup else { return "\(step.rawValue)…" }
         return "\(step.rawValue) · \(warmup.steps_done) of \(warmup.steps)"
     }
+    /// `stepPhrase` as VoiceOver announces it, at each change: the adapter's download once, not at
+    /// each percent of it, which on a slow network would be a hundred announcements.
+    var announcedStep: String {
+        step == .adapter && adapterDownload != nil ? Self.downloadingAdapter : stepPhrase
+    }
+    private static let downloadingAdapter = "Downloading the Loop adapter"
     /// The model starting, served or last failed.
     private(set) var model: String?
     /// The start to make once the model stopping has stopped.

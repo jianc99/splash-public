@@ -1222,8 +1222,9 @@ struct ServerTests {
     }
 
     /// A start with Loop gets the adapter into the Hugging Face cache first, saying how far its
-    /// download is, then serves offline, as every start does; a fetch that fails fails the start,
-    /// saying why, and one stopped stops the start: nothing serves after either.
+    /// download is, which VoiceOver announces once, not at each percent, then serves offline, as
+    /// every start does; a fetch that fails fails the start, saying why, and one stopped stops the
+    /// start: nothing serves after either.
     @MainActor @Test func aStartWithLoopGetsTheAdapterThenServesOffline() async throws {
         let root = FileManager.default.temporaryDirectory.appending(path: "splash-loop-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: root) }
@@ -1256,6 +1257,7 @@ struct ServerTests {
         try python("exit 0")
         server.start("a/b", settings: settings)
         try await waitFor(server.stepPhrase == half, "the download")
+        #expect(server.announcedStep == "Downloading the Loop adapter")
         FileManager.default.createFile(atPath: go, contents: nil)
         try await waitFor(!server.running, "the end")
         let serve = settings.serveArguments(model: "a/b")
