@@ -1,6 +1,8 @@
 #include "TestChecks.hpp"
+#include "model/QwenTarget.hpp"
 #include "ops/ExecutionPlans.hpp"
 #include "ops/LaneRows.hpp"
+#include "ops/Lora.hpp"
 #include "TestFamilies.hpp"
 
 #include <algorithm>
@@ -580,6 +582,74 @@ void draftGateUpScratch() {
           "Inkling-2-Mini's draft at one lane on an M5 of 10 cores left its gate scratch's 16 rows");
 }
 
+// The DFlash2 draft runs its target's vocabulary head with the head's LoRA
+// update, as the target's logits take it, over the whole vocabulary or over a
+// view of the rows of its subset or narrower subset (DFlashDraft), so the
+// target's geometry plans those views with the update
+// (QwenTargetGeometry::finish): a draft step's plans of them hold the
+// update's rows t in the decode scratch, and no plan is of the head without
+// its update, which no step runs. Without an update the head and its views
+// are planned as before updates.
+void draftHeadTakesTheHeadsUpdate() {
+  constexpr uint32_t hidden = 2048, vocabulary = 248320, rank = 64;
+  constexpr DraftVocabulary subset = model::kQwenDraftVocabulary, narrow = model::kQwenNarrowDraftVocabulary;
+  const auto tensor = [](uint32_t rows) { return QuantizedSegment::planes(GGUF_FMT_Q80, rows, hidden, {}, {}, {}); };
+  // The head's view of a subset's rows as Projection::rows makes it: a
+  // segment of each range's rows, each with its rows of the update's B on
+  // the head's A.
+  const auto view = [&](const Projection &head, DraftVocabulary of) {
+    BlockWeights weights;
+    ProjectionLora update = head.lora;
+    update.segments.clear();
+    uint32_t columns = 0;
+    for (const Projection::RowRange range : of.rows(vocabulary)) {
+      QuantizedSegment segment = tensor(range.count);
+      segment.columnOffset = columns;
+      columns += range.count;
+      weights.segments.push_back(segment);
+      if (head.lora) update.segments.push_back({});
+    }
+    Projection result(columns, hidden, std::move(weights));
+    result.destination = head.destination;
+    result.lora = std::move(update);
+    return result;
+  };
+  for (const bool updated : {false, true}) {
+    const std::string what = updated ? "a head with a LoRA update: " : "a head without an update: ";
+    Projection head(vocabulary, hidden, BlockWeights{{tensor(vocabulary)}});
+    head.destination = FloatOutput::Float32;
+    if (updated) head.lora = {.rank = rank, .slots = 1, .segments = {ProjectionLora::Segment{}}};
+    model::QwenTargetGeometry geometry;
+    geometry.hiddenSize = hidden;
+    geometry.vocabularySize = vocabulary;
+    geometry.draftVocabulary = subset;
+    geometry.narrowDraftVocabulary = narrow;
+    geometry.finish({}, head);
+    const ProjectionShape whole = head.shape(), wide = view(head, subset).shape(),
+                          narrower = view(head, narrow).plannedAs(wide.outputSize).shape();
+    std::vector<ProjectionShape> planned{whole, wide, narrower};
+    std::sort(planned.begin(), planned.end());
+    require(geometry.decodeProjections == planned,
+            what + "the geometry plans other head shapes than the head's and its views' the draft runs");
+    for (const ProjectionShape &shape : planned)
+      require(shape.loraValues == (updated ? rank : 0) && shape.float32Output == updated,
+              what + "a view of the head's rows is planned without the head's update");
+    for (const uint32_t family : {9U, 10U, 11U}) {
+      const ExecutionPlans plans(device(family), Int8Activations::On);
+      for (uint32_t lanes = 1; lanes <= SPLASH_MAXIMUM_BATCH_WIDTH; ++lanes) {
+        const uint32_t rows = lanes * SPLASH_DRAFT_QUERY_ROWS;
+        for (const ProjectionShape &shape : {wide, narrower}) {
+          const LinearScratchSize scratch = plans.decodeLinear().scratchSize(shape, rows);
+          require(updated ? scratch.loraDown >= lora::rowsBytes(rows, rank) : !scratch.loraDown,
+                  what + "the decode scratch of a draft step of " + std::to_string(lanes) + " lanes on Apple" +
+                      std::to_string(family) + " does not hold the rows t of the head's update");
+          require(!scratch.loraRows, what + "an fp32 head's view plans its sums before the update");
+        }
+      }
+    }
+  }
+}
+
 // The start's precision line (activationsDescription) names, of each family
 // the goldens know on Apple9, Apple10 and Apple11 rows, only what its plans
 // select: no projection path before a plan took one; the prefill clause once
@@ -676,9 +746,11 @@ int main() {
     prefillSplitsFollowTheDeviceRow();
     workspaceBounds();
     draftGateUpScratch();
+    draftHeadTakesTheHeadsUpdate();
     invalidLookupsAndContextEdges();
     std::cout << "PASS execution plans: device policies, int8 activations on and off, the draft's bf16 prefill, "
-                 "device MoE tiles, memory rates, B1-B4 and prefill workspace bounds (CPU only)\n";
+                 "device MoE tiles, memory rates, B1-B4 and prefill workspace bounds, the draft head's LoRA update "
+                 "(CPU only)\n";
     return 0;
   } catch (const std::exception &error) {
     std::cerr << "FAIL execution plans: " << error.what() << '\n';

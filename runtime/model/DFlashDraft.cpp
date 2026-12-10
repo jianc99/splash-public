@@ -374,10 +374,10 @@ void DFlashDraft::addHead(metal::CommandGraph &graph, const DFlashDecodeBuffers 
   const ops::LinearScratch &scratch = buffers.linearScratch;
   // The final norm feeds the shared vocabulary head and then the selector;
   // the selector reuses whatever table the head leaves when the layouts match.
-  // The head is the target's weights, so it runs on the target's plans of a
-  // decode step, as its storage and scratch are sized (draftStepLanes,
-  // DecodeArena::linearScratchSize): only the draft's own projections keep
-  // bf16 activations.
+  // The head is the target's weights, its LoRA update among them, so it runs
+  // on the target's plans of a decode step, as its storage and scratch are
+  // sized (draftStepLanes, DecodeArena::linearScratchSize): only the draft's
+  // own projections keep bf16 activations.
   const ops::Linear &target = operators_.decodeLinear();
   const ops::Projection &vocabularyProjection = head(step.vocabulary);
   const ops::LinearPlan headPlan = target.plan(vocabularyProjection, rows);

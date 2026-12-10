@@ -274,14 +274,16 @@ struct DFlashDraftStep final {
 // Builds the draft layer graph and its proposal selection
 // (ops::DraftSelector) from batch buffers and persistent context; the
 // target's sampling and acceptance policy remain outside the model. Its
-// logits are its target's vocabulary head's, `head`, over the whole
+// logits are its target's vocabulary head's, `head`, with the head's LoRA
+// update where it has one, as the target's logits take it, over the whole
 // vocabulary or over `subset` (QwenTargetDimensions::draftVocabulary), a view
-// of the head's rows that reads that share of its weights, with the head's
-// finish, `finish` (QwenTargetDimensions::logitFinish): no candidate of the
-// rows past its tokens, which a head padded past them drafts over its whole
-// vocabulary to leave out, and its softcap on each candidate's score after
-// the selector's edge, as DFlash2 trains a draft of a softcapped head. Its
-// trees end at its target's stop tokens, `stopTokens` (ops::DraftSelector).
+// of the head's rows that reads that share of its weights and of its update's
+// B, with the head's finish, `finish` (QwenTargetDimensions::logitFinish): no
+// candidate of the rows past its tokens, which a head padded past them drafts
+// over its whole vocabulary to leave out, and its softcap on each candidate's
+// score after the selector's edge, as DFlash2 trains a draft of a softcapped
+// head. Its trees end at its target's stop tokens, `stopTokens`
+// (ops::DraftSelector).
 class DFlashDraft final {
 public:
   DFlashDraft(const DFlashDraftWeights &weights, metal::MetalBackend &backend,
