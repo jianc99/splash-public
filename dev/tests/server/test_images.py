@@ -338,6 +338,25 @@ class PrepareTest(unittest.TestCase):
                     self.assertEqual(str(refused.exception), images.UNPROCESSABLE)
                     self.assertEqual(load.called, decodes)
 
+    def test_a_multi_picture_jpeg_past_the_source_limit_decodes_as_its_picture(self):
+        # A phone's Ultra HDR photo is a multi-picture JPEG (MPO), which
+        # Pillow opens as such: its picture, and a gain map after it. Past
+        # MAX_SOURCE_PIXELS it decodes reduced as a JPEG of its picture does,
+        # to the same grid and pixels.
+        from PIL import Image
+
+        with Image.open(io.BytesIO(photo_bytes(8000, 6000))) as decoded:
+            picture = decoded.convert("RGB")
+        jpeg, mpo = io.BytesIO(), io.BytesIO()
+        picture.save(jpeg, "JPEG", quality=90)
+        gain_map = picture.resize((500, 375))
+        picture.save(mpo, "MPO", quality=90, save_all=True, append_images=[gain_map])
+        with Image.open(mpo) as opened:
+            self.assertEqual((opened.format, opened.n_frames), ("MPO", 2))
+        for prepare in (images.prepare, images.prepare_inkling):
+            with self.subTest(prepare=prepare.__name__):
+                self.assertEqual(prepare(mpo.getvalue()), prepare(jpeg.getvalue()))
+
     def test_exif_orientation_is_applied_before_resizing(self):
         from PIL import Image
 
