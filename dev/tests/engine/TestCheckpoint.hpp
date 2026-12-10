@@ -77,6 +77,16 @@ inline void writeSyntheticShard(const std::filesystem::path &path,
   require(bool(file), "unable to write a synthetic safetensors shard's data");
 }
 
+// The shard of tensors (writeSyntheticShard) cut at the end of its header, as
+// the installer copies a checkpoint's shards before any download
+// (model::SourceContents::Headers).
+inline void writeSyntheticHeader(const std::filesystem::path &path, const std::vector<SyntheticTensor> &tensors) {
+  writeSyntheticShard(path, tensors);
+  uint64_t length = 0;
+  std::ifstream(path, std::ios::binary).read(reinterpret_cast<char *>(&length), sizeof length);
+  std::filesystem::resize_file(path, sizeof length + length);
+}
+
 // The tensors of a DFlash2 draft of layout as its repository releases them,
 // every one BF16, which model/DraftCheckpoint.cpp reads.
 inline std::vector<SyntheticTensor> draftTensors(const model::DFlashDraftLayout &layout) {

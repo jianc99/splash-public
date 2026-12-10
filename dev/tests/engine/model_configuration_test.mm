@@ -24,7 +24,6 @@
 #include <bit>
 #include <cmath>
 #include <filesystem>
-#include <fstream>
 #include <initializer_list>
 #include <iostream>
 #include <optional>
@@ -831,10 +830,7 @@ void testConfigurationCheck(const std::filesystem::path &fixtures) {
     const std::filesystem::path root = directory.path() / std::to_string(++checks), target = root / "target";
     std::filesystem::create_directories(target);
     test::writeFile(root / "config.json", dense.config);
-    test::writeSyntheticShard(target / "model.safetensors", tensors);
-    uint64_t length = 0;
-    std::ifstream(target / "model.safetensors", std::ios::binary).read(reinterpret_cast<char *>(&length), sizeof length);
-    std::filesystem::resize_file(target / "model.safetensors", sizeof length + length);
+    test::writeSyntheticHeader(target / "model.safetensors", tensors);
     weights.reset();
     return std::string(
         model::inspectSourceConfiguration("mlx-affine", "none", root / "config.json", target, std::nullopt, &weights));
