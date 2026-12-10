@@ -183,10 +183,44 @@ jobs:
           MODEL=unsloth/Qwen3.6-35B-A3B-GGUF:UD-Q4_K_M
           REVISION=a483e9e6cbd595906af30beda3187c2663a1118c
           PRESSURE_ARGS="--max-memory 18G"
-      - name: Preserve release reports
+      # Everything the gate wrote: the next dispatch's checkout cleans build/,
+      # and a failure is explained by the pressure run's events, status, notes
+      # and server log and each benchmark round's log.
+      - name: Preserve release results
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: runtime-release-${{ runner.name }}-${{ strategy.job-index }}-${{ github.sha }}
-          path: build/release/**/*.json
+          path: build/release/
           if-no-files-found: ignore
+
+  # The weight images do not depend on the GPU, so each model's weights.json
+  # must be identical on every Mac (docs/validate.md, Release check). A runner
+  # compares its images with its baseline's alone, and under
+  # expect_image_change only reports a difference: this compares the runners'
+  # records with one another, and like each model's step it runs after a
+  # failure too.
+  release-weights:
+    name: Release gate (weight images on every Mac)
+    needs: release-hardware
+    if: ${{ !cancelled() && needs.release-hardware.result != 'skipped' }}
+    runs-on: blacksmith-6vcpu-macos-27
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: runtime-release-*
+          path: release
+      - name: Compare each model's weights.json across the runners
+        run: |
+          shopt -s nullglob
+          status=0
+          for model in $(printf '%s\n' release/*/*/weights.json | cut -d/ -f3 | sort -u); do
+            set -- release/*/"$model"/weights.json
+            first=$1
+            shift
+            for file; do
+              diff -u "$first" "$file" || status=1
+            done
+          done
+          exit "$status"
