@@ -124,10 +124,10 @@ class ServerMainTests(unittest.TestCase):
             [*command, "--relaunch-context", "61433"],
         )
         # And the GPU share POST /v1/gpu-share set last.
-        runtime.gpu_share = 40
+        runtime.gpu_share = 75
         self.assertEqual(
             relaunch_command(engine_ready(61433)),
-            [*command, "--gpu-share", "40", "--relaunch-context", "61433"],
+            [*command, "--gpu-share", "75", "--relaunch-context", "61433"],
         )
         backend_type.assert_called_once_with(
             runtime,

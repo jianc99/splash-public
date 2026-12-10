@@ -1389,11 +1389,11 @@ void testTheGpuShareTakesEffectAtReadyAndByItsFrame() {
     LoopFixture fixture(config);
     engine::NativeRuntime &loop = fixture.loop;
     if (frameBeforeReady)
-      require(loop.receive(protocol::peer::serialize(protocol::GpuShareFrame{76, 40})),
+      require(loop.receive(protocol::peer::serialize(protocol::GpuShareFrame{76, 50})),
               "the GPU share frame before Ready failed");
     require(loop.statusSnapshot().gpuSharePercent == 100, "the GPU share took effect before Ready");
     loop.announceReady(protocol::peer::kTestReady);
-    require(loop.statusSnapshot().gpuSharePercent == (frameBeforeReady ? 40U : 60U),
+    require(loop.statusSnapshot().gpuSharePercent == (frameBeforeReady ? 50U : 60U),
             "the GPU share did not take effect at Ready");
     if (frameBeforeReady)
       continue;

@@ -505,6 +505,24 @@ class ProtocolPythonTests(unittest.TestCase):
         )
         self.assertEqual(decode_event(native_peer.serialize_event(done)), done)
 
+    def test_a_gpu_share_from_50_to_100_is_encoded(self):
+        # Below 50 or above 100 names no request: it fails the stream, as
+        # the engine reads it (protocol_test's GpuShareFrame range).
+        for percent in (49, 10, 101):
+            with self.subTest(percent=percent):
+                self.assert_protocol_error(
+                    p.FailureClass.PROTOCOL_FATAL,
+                    p.IssueCode.LIMIT_EXCEEDED,
+                    lambda: p.serialize_message(p.GpuShareFrame(808, percent)),
+                )
+        for percent in (50, 75, 100):
+            with self.subTest(percent=percent):
+                wire = p.serialize_message(p.GpuShareFrame(808, percent))
+                self.assertEqual(
+                    struct.unpack_from("<QI", wire, p.FRAME_HEADER_BYTES),
+                    (808, percent),
+                )
+
     def test_penalty_and_min_p_ranges_are_refused_by_the_encoder(self):
         request = example_request()
         wire = p.serialize_message(request)

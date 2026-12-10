@@ -31,9 +31,9 @@ MAX_SCORE_TOKENS = 255
 MAX_THINKING_END_TOKENS = 64
 MAX_THINKING_START_TOKENS = 8
 # The least share of the time the engine keeps the GPU at work, in percent
-# (Types.hpp's kLeastGpuSharePercent): at 10 each command waits nine times its
-# own time.
-LEAST_GPU_SHARE_PERCENT = 10
+# (Types.hpp's kLeastGpuSharePercent): at 50 each command waits as long as it
+# ran.
+LEAST_GPU_SHARE_PERCENT = 50
 # Patches per image, the most the vision encoder takes; the server's pixel
 # cap may allow fewer.
 MAX_IMAGE_PATCHES = 16384

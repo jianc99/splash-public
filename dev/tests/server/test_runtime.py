@@ -1244,12 +1244,12 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual(status.json, READY_STATUS)
         self.assertEqual(runtime.gpu_share, 60)
         answering.clear()
-        self.assertIsNone(runtime.set_gpu_share(30, timeout=0.02))
+        self.assertIsNone(runtime.set_gpu_share(50, timeout=0.02))
         self.assertEqual(
             [share.percent for share in process.stdin.messages(wire.GpuShareFrame)],
-            [60, 30],
+            [60, 50],
         )
-        self.assertEqual(runtime.gpu_share, 30)
+        self.assertEqual(runtime.gpu_share, 50)
 
     def test_racing_gpu_shares_keep_the_one_written_last(self):
         # Two shares set at once are kept in the order their frames reach the
@@ -1294,7 +1294,7 @@ class RuntimeTests(unittest.TestCase):
             runtime, "_write_bytes", side_effect=TimeoutError("write timed out")
         ):
             with self.assertRaises(TimeoutError):
-                runtime.set_gpu_share(30, timeout=0.5)
+                runtime.set_gpu_share(50, timeout=0.5)
         self.assertEqual(runtime.gpu_share, 60)
 
     @fast_liveness_probe

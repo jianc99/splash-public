@@ -1,5 +1,5 @@
 """POST /v1/gpu-share over HTTP: a request sets the share of the time the
-engine keeps the GPU at work, a whole percent from 10 to 100, and the answer
+engine keeps the GPU at work, a whole percent from 50 to 100, and the answer
 is the engine's report of it."""
 
 import http.client
@@ -30,20 +30,21 @@ class GpuShareTests(HarnessTestCase):
     def test_a_share_reaches_the_engine_and_its_report_answers(self):
         runtime = FakeRuntime()
         harness = self.harness(runtime)
-        for percent in (10, 60, 100):
+        for percent in (50, 75, 100, 60):
             with self.subTest(percent=percent):
                 self.assertEqual(
                     self.post(harness, {"percent": percent}),
                     (200, {"gpu_share": {"percent": percent, "paused_ms": 0.0}}),
                 )
-        self.assertEqual(runtime.gpu_shares, [10, 60, 100])
+        self.assertEqual(runtime.gpu_shares, [50, 75, 100, 60])
 
     def test_a_share_outside_the_range_or_another_field_is_refused_first(self):
         runtime = FakeRuntime()
         harness = self.harness(runtime)
         for body in (
             {},
-            {"percent": 9},
+            {"percent": 49},
+            {"percent": 10},
             {"percent": 101},
             {"percent": 60.5},
             {"percent": "60"},
@@ -55,6 +56,16 @@ class GpuShareTests(HarnessTestCase):
                 self.assertEqual(
                     (status, payload["error"]["type"]), (400, "invalid_request_error")
                 )
+        self.assertEqual(runtime.gpu_shares, [])
+
+    def test_a_share_below_half_is_refused_with_the_range(self):
+        runtime = FakeRuntime()
+        harness = self.harness(runtime)
+        status, payload = self.post(harness, {"percent": 49})
+        self.assertEqual(
+            (status, payload["error"]["message"]),
+            (400, "percent must be a whole number from 50 to 100"),
+        )
         self.assertEqual(runtime.gpu_shares, [])
 
     def test_an_engine_that_does_not_answer_or_fails_is_unavailable(self):
@@ -79,8 +90,8 @@ class GpuShareTests(HarnessTestCase):
         harness = self.harness(runtime)
         with mock.patch.object(runtime, "set_gpu_share", return_value=None):
             self.assertEqual(
-                self.post(harness, {"percent": 40}),
-                (202, {"gpu_share": {"percent": 40}}),
+                self.post(harness, {"percent": 75}),
+                (202, {"gpu_share": {"percent": 75}}),
             )
 
     def test_a_share_needs_the_api_key(self):

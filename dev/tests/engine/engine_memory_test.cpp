@@ -1345,14 +1345,20 @@ void testAdmissionWaitsOutEarlierLanes() {
 // Below a whole GPU share a pause holds the working lane's next command; a
 // request that waits for memory behind it does not reach its limit through the
 // pauses, as it does not at 100 while the lane works, and once the lane ends,
-// its wait runs to the limit as before. At 10, each 50 ms command owes 450 ms.
+// its wait runs to the limit as before. At 50, the least share, each 150 ms
+// command owes 150 ms, longer than the 100 ms limit; at 75, 50 ms.
 void testAGpuSharePauseKeepsAWaitBehindItsLanes() {
-  for (const uint32_t percent : {100u, 50u, 10u}) {
+  for (const uint32_t percent : {100u, 75u, 50u}) {
     test::TestKvStorage storage(32, 4096, 4);
     KvPool pool(storage, 0);
     engine::Cache resources(pool, nullptr, nullptr);
     Executor executor;
     executor.decodeFinishes = false;
+    double now = 1;
+    executor.clock = [&now] { return now; };
+    executor.commandTimes = [](const BatchPlan &, std::span<const ModelBatchItem>) {
+      return test::CommandTimes{.wallMilliseconds = 150.0};
+    };
     Events events;
     EngineConfig config = test::engineConfig();
     config.resourceWaitTimeoutMilliseconds = 100.0;
@@ -1363,13 +1369,12 @@ void testAGpuSharePauseKeepsAWaitBehindItsLanes() {
     running.maxNewTokens = 100000;
     running.deadlineMilliseconds = 1e9;
     engine.submit(std::move(running));
-    static_cast<void>(engine.tick(1));
+    static_cast<void>(engine.tick(now));
     executor.beginAllocationFailure = metal::AllocationFailure::HostPressure;
     executor.beginGrowthBlocked = [] { return true; };
     auto waiting = request(311, {311});
     waiting.deadlineMilliseconds = 1e9;
     engine.submit(std::move(waiting));
-    double now = 1;
     while (now < 3000 && !events.failedCount)
       static_cast<void>(engine.tick(now += 50));
     require(events.failedCount == 0 && (percent == 100) == (engine.snapshot().pausedMilliseconds == 0.0),

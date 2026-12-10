@@ -1280,11 +1280,10 @@ void testUnnamedRequestFailuresAreFatal() {
   const auto fits = decodeClient(peer::serialize(MaskResponseFrame{91, 7, {1}, {0, 5, 1, 6}}), oneToken);
   const std::vector<uint32_t> forced{0, 5, 1, 6};
   CHECK(test, fits && std::get<MaskResponseFrame>(*fits.value).forcedTokens == forced);
-  // A GPU share outside 10 to 100 percent names no request.
-  expect(GpuShareFrame{808, splash::engine::kLeastGpuSharePercent - 1}, IssueCode::LimitExceeded,
-         FailureClass::ProtocolFatal);
-  expect(GpuShareFrame{808, 101}, IssueCode::LimitExceeded, FailureClass::ProtocolFatal);
-  for (const uint32_t percent : {splash::engine::kLeastGpuSharePercent, 100U}) {
+  // A GPU share outside 50 to 100 percent names no request.
+  for (const uint32_t percent : {49U, 10U, 101U})
+    expect(GpuShareFrame{808, percent}, IssueCode::LimitExceeded, FailureClass::ProtocolFatal);
+  for (const uint32_t percent : {50U, 75U, 100U}) {
     const auto share = decodeClient(peer::serialize(GpuShareFrame{808, percent}), kLimits);
     CHECK(test, share && std::get<GpuShareFrame>(*share.value).percent == percent);
   }

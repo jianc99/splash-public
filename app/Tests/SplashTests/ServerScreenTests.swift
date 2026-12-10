@@ -181,19 +181,19 @@ extension ServerScreenTests {
         try await waitFor(sent() == "100", "Full sent")
         #expect(state.server.settings["--gpu-share"] == nil && !state.optionsChanged)
         try signal("busy-gpu-share")
-        state.options["--gpu-share"] = "60"
-        try await waitFor(sent() == "60", "a busy server asked again")
-        #expect(state.server.settings["--gpu-share"] == "60" && !state.optionsChanged)
+        state.options["--gpu-share"] = "75"
+        try await waitFor(sent() == "75", "a busy server asked again")
+        #expect(state.server.settings["--gpu-share"] == "75" && !state.optionsChanged)
         try signal("later-gpu-share")
-        state.options["--gpu-share"] = "40"
-        try await waitFor(sent() == "40", "taken once the command ends")
-        #expect(state.server.settings["--gpu-share"] == "40" && !state.optionsChanged)
+        state.options["--gpu-share"] = "50"
+        try await waitFor(sent() == "50", "taken once the command ends")
+        #expect(state.server.settings["--gpu-share"] == "50" && !state.optionsChanged)
         try signal("refuse-gpu-share")
         state.options["--gpu-share"] = "75"
-        state.options["--gpu-share"] = "50"
-        try await waitFor(state.server.settings["--gpu-share"] == "40", "the refused shares undone")
+        state.options["--gpu-share"] = nil
+        try await waitFor(state.server.settings["--gpu-share"] == "50", "the refused shares undone")
         try await Task.sleep(for: .milliseconds(300))
-        #expect(sent() == "40" && state.server.settings["--gpu-share"] == "40" && state.optionsChanged)
+        #expect(sent() == "50" && state.server.settings["--gpu-share"] == "50" && state.optionsChanged)
     }
 
     /// The server's line for its own failure of a request the engine took names the request, as

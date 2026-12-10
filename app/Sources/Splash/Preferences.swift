@@ -57,10 +57,12 @@ struct ServeSettings: Equatable {
     var port: Int { values["--port"].flatMap(Int.init) ?? Self.defaultPort }
 
     /// The options UserDefaults keeps, of the flags the app offers and values they take; no key.
-    /// Finish thinking was a switch before 1.8.1: one kept on is Always.
+    /// Finish thinking was a switch before 1.8.1: one kept on is Always. GPU use took a percent
+    /// typed in before it offered its presets alone: one kept is the preset at or above it.
     static func current(_ defaults: UserDefaults) -> ServeSettings {
         var kept = defaults.dictionary(forKey: Preference.launchOptions) as? [String: String] ?? [:]
         if kept["--strict-thinking"] == "true" { kept["--strict-thinking"] = "on" }
+        if let share = kept["--gpu-share"] { kept["--gpu-share"] = GpuShare.preset(share) }
         return ServeSettings(values: kept.filter { flag, value in LaunchOption.all.contains { $0.flag == flag && $0.accepts(value) } })
     }
 
@@ -461,11 +463,9 @@ extension LaunchOption {
             kind: .choice(standard: "4", choices: [1, 2, 3, 5, 6, 7, 8].map { (String($0), String($0)) }, custom: nil)),
         LaunchOption(
             flag: "--gpu-share", title: "GPU use",
-            help: "How much of the time the model may keep the GPU busy: Balanced three quarters of it, Quiet half. Less makes the GPU draw less power and the fans quieter, and answers come about that much slower: on a 48 GB M5 Pro MacBook Pro with Qwen4-35B-A3B, Balanced answered at three quarters of the speed with the GPU at 18 W instead of 24 W and the fans near 5,000-5,300 rpm instead of 7,500, and Quiet at half with 12 W and the fans at their lowest for 3 minutes, then near 4,100-4,300 rpm. A change applies at once.",
+            help: "How much of the time the model may keep the GPU busy: Full all of it, Balanced three quarters, Quiet half. Less makes the GPU draw less power and the fans quieter, and answers come about that much slower: on a 48 GB M5 Pro MacBook Pro with Qwen4-35B-A3B, Balanced answered at three quarters of the speed with the GPU at 18 W instead of 24 W and the fans near 5,000-5,300 rpm instead of 7,500, and Quiet at half with 12 W and the fans at their lowest for 3 minutes, then near 4,100-4,300 rpm. A change applies at once.",
             section: .main,
-            kind: .choice(standard: "Full", choices: [("75", "Balanced"), ("50", "Quiet")],
-                          custom: Value(prompt: "60", message: "A percentage of the time, \(GpuShare.least) to 100.",
-                                        parse: GpuShare.parse, title: { "\($0)%" }))),
+            kind: .choice(standard: "Full", choices: GpuShare.presets, custom: nil)),
         LaunchOption(
             flag: "--idle-release", title: "Free memory when idle",
             help: "An idle model frees its memory and loads again with the next message.",
@@ -817,16 +817,17 @@ enum Sampling {
 }
 
 /// How much of the time the model may keep the GPU busy, in percent (`--gpu-share`), which the
-/// model running takes at once (`Server.share`): `least` is serve's LEAST_GPU_SHARE_PERCENT, which a
-/// test holds it to (ServeSettingsTests).
+/// model running takes at once (`Server.share`): Full, 100, the default, or one of `presets`, the
+/// last `least`, serve's LEAST_GPU_SHARE_PERCENT, which a test holds it to (ServeSettingsTests).
 enum GpuShare {
-    static let least = 10
+    static let least = 50
+    static let presets = [(value: "75", title: "Balanced"), (value: String(least), title: "Quiet")]
 
-    /// The percent typed, as `--gpu-share` takes it: a whole one from `least` to 100, a % sign
-    /// after it or not.
-    @Sendable static func parse(_ text: String) -> String? {
-        Int(text.trimmingCharacters(in: .whitespaces).replacing(/\s*%$/, with: ""))
-            .flatMap { (least...100).contains($0) ? String($0) : nil }
+    /// The preset at or above `percent`, a share kept as a percent typed in, from 10 to 100: nil,
+    /// Full, above Balanced or for no whole percent.
+    static func preset(_ percent: String) -> String? {
+        guard let percent = Int(percent) else { return nil }
+        return presets.last { Int($0.value)! >= percent }?.value
     }
 }
 

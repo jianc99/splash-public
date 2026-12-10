@@ -1402,16 +1402,16 @@ struct PacedHarness final {
 };
 
 // Below a whole share each command, prefill or decode, of one lane or two,
-// owes a pause of its own time times 100 / share - 1: 1.5 times at 40%. The
-// commands run back to back until they owe the least pause, and then the next
-// waits for all they owe, however long the pause before them was, so that the
-// pauses do not compound and the GPU works 40% of the time. The model's
+// owes a pause of its own time times 100 / share - 1: its own time at 50%, the
+// least share. The commands run back to back until they owe the least pause,
+// and then the next waits for all they owe, however long the pause before them
+// was, so that the pauses do not compound and the GPU works 50% of the time. The model's
 // commands start at the pauses' ends, so that its cost samples, from each
 // submission to its results, hold no pause; the engine's own time for each
 // command (batchCompleted's cycle) holds none either, and the pauses' sum is
 // reported apart.
 void testAGpuShareOwesEachCommandsOwnTime() {
-  PacedHarness paced(40);
+  PacedHarness paced(50);
   const auto &commands = paced.harness.commands();
   require(std::ranges::any_of(commands, [](const auto &command) { return command.lanes.size() == 2; }) &&
               std::ranges::count_if(commands, [](const auto &command) { return command.kind == WorkKind::Prefill; }) ==
@@ -1421,7 +1421,7 @@ void testAGpuShareOwesEachCommandsOwnTime() {
   size_t pauses = 0;
   for (size_t index = 1; index < commands.size(); ++index) {
     busy += commands[index - 1].wallMilliseconds;
-    owed += 1.5 * commands[index - 1].wallMilliseconds;
+    owed += commands[index - 1].wallMilliseconds;
     const double gap = paced.gapBefore(index);
     if (owed < kPacedLeastPauseMilliseconds) {
       require(gap == 0.0, "command " + std::to_string(index) + " waited " + std::to_string(gap) +
@@ -1435,10 +1435,10 @@ void testAGpuShareOwesEachCommandsOwnTime() {
     busyToLastPause = busy;
     ++pauses;
   }
-  require(pauses >= 4 && std::abs(busyToLastPause / (busyToLastPause + paused) - 0.4) < 1e-9,
-          "the GPU did not work 40% of the time");
+  require(pauses >= 4 && std::abs(busyToLastPause / (busyToLastPause + paused) - 0.5) < 1e-9,
+          "the GPU did not work 50% of the time");
   require(std::abs(paced.harness.engine.snapshot().pausedMilliseconds - paused) < 1e-9 &&
-              paced.harness.engine.snapshot().gpuSharePercent == 40,
+              paced.harness.engine.snapshot().gpuSharePercent == 50,
           "the pauses' time or the share was reported otherwise");
   const std::vector<std::pair<WorkKind, double>> &cycles = paced.harness.events.cycles;
   for (size_t index = 0; index < cycles.size(); ++index)
@@ -1451,7 +1451,7 @@ void testAGpuShareOwesEachCommandsOwnTime() {
 // GPU still works the share of the time.
 void testALatePauseLeavesItsLatenessAsCredit() {
   for (const double late : {7.0, 400.0}) {
-    PacedHarness paced(40);
+    PacedHarness paced(50);
     test::EngineHarness &harness = paced.harness;
     paced.runUntilPaused();
     harness.advanceTo(*harness.engine.nextWakeupMilliseconds() + late);
@@ -1460,7 +1460,7 @@ void testALatePauseLeavesItsLatenessAsCredit() {
     const auto &commands = harness.commands();
     double owed = 0.0;
     for (size_t index = resumed; index < commands.size(); ++index)
-      owed += 1.5 * commands[index].wallMilliseconds;
+      owed += commands[index].wallMilliseconds;
     const double credit = std::min(late, kPacedLeastPauseMilliseconds);
     require(std::abs(*harness.engine.nextWakeupMilliseconds() - harness.now() - (owed - credit)) < 1e-9,
             "a pause " + std::to_string(late) + " ms late was not followed by one " + std::to_string(credit) +
@@ -1534,15 +1534,15 @@ void testAWholeGpuShareNeverWaits() {
 
 // A change of the share ends the pause in effect, which the share before set,
 // and counts the time it held: the next command starts at once at a whole
-// share. The share in effect set again changes nothing. A share outside 10 to
+// share. The share in effect set again changes nothing. A share outside 50 to
 // 100 percent is refused.
 void testAGpuShareChangeEndsThePause() {
-  PacedHarness paced(25);
+  PacedHarness paced(50);
   test::EngineHarness &harness = paced.harness;
   paced.runUntilPaused();
   const size_t retired = harness.commands().size();
   const double until = *harness.engine.nextWakeupMilliseconds();
-  harness.engine.setGpuShare(25, harness.now());
+  harness.engine.setGpuShare(50, harness.now());
   require(harness.engine.nextWakeupMilliseconds() == until && !harness.tick() && harness.commands().size() == retired,
           "the share in effect set again ended its pause");
   const double paused = harness.engine.snapshot().pausedMilliseconds;
@@ -1553,9 +1553,9 @@ void testAGpuShareChangeEndsThePause() {
   require(harness.tick() && harness.commands().size() == retired + 1 &&
               harness.commands().back().startMilliseconds == harness.now(),
           "the next command waited out the pause a share before the change set");
-  for (const uint32_t percent : {kLeastGpuSharePercent - 1, 101U, 0U})
+  for (const uint32_t percent : {49U, 10U, 101U, 0U})
     test::rejects([&] { harness.engine.setGpuShare(percent, harness.now()); },
-                  "the GPU share must be from 10 to 100 percent", "a GPU share outside 10 to 100 percent was taken");
+                  "the GPU share must be from 50 to 100 percent", "a GPU share outside 50 to 100 percent was taken");
 }
 
 } // namespace
