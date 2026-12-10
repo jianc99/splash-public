@@ -66,8 +66,13 @@ Modules indexModules(const SafetensorsCheckpoint &checkpoint, const LoraAdapterL
     // "lm_head" alone or after a dot: a module of another name that ends so is
     // none Splash applies.
     const bool lmHead = stem == "lm_head" || stem.ends_with(".lm_head");
+    // The decoder's layers: "layers." first or after the text model's
+    // "model." (PEFT's base_model.model.model. or a VL model's
+    // model.language_model.); another module's layers (Qwen's MTP head,
+    // mtp.layers.0, a tower's) are none of the target's.
     const size_t layers = lmHead ? std::string_view::npos : stem.rfind("layers.");
-    const bool layerBoundary = layers != std::string_view::npos && (layers == 0 || stem[layers - 1] == '.');
+    const bool layerBoundary =
+        layers != std::string_view::npos && (layers == 0 || stem.substr(0, layers).ends_with("model."));
     const size_t dot = layerBoundary ? stem.find('.', layers + 7) : std::string_view::npos;
     uint32_t layer = 0;
     Module module = Module::LmHead;

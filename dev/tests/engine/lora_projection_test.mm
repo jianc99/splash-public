@@ -801,6 +801,23 @@ void adapter(MetalBackend &backend) {
     // lm_head alone or after a dot.
     shard[0].name = "base_model.model.not_lm_head.lora_A.weight";
     refused(shard, "names no module Splash applies", "a module whose name ends in lm_head was accepted");
+    // The layers of another module than the decoder's: Qwen's MTP head, a vision tower.
+    for (const char *name : {"base_model.model.mtp.layers.0.mlp.down_proj.lora_A.weight",
+                             "base_model.model.model.visual.layers.0.mlp.down_proj.lora_A.weight"}) {
+      shard[0].name = name;
+      refused(shard, "names no module Splash applies", std::string("a module of ") + name + " was accepted");
+    }
+    // The decoder's layers as PEFT names them on a causal LM, on a VL model and on the bare model.
+    for (const char *name : {"base_model.model.model.layers.0.mlp.down_proj", "base_model.model.model.language_model."
+                             "layers.0.mlp.down_proj", "layers.0.mlp.down_proj"}) {
+      std::vector<test::SyntheticTensor> named = tensors({module("0.mlp.down_proj", "F32", 256, 512, rank)}, rank);
+      named[0].name = std::string(name) + ".lora_A.weight";
+      named[1].name = std::string(name) + ".lora_B.weight";
+      Layers fresh(backend);
+      model::QwenTargetWeightsBase w;
+      static_cast<void>(attached(named, fresh, w));
+      if (!fresh.down.lora) fail(std::string("the decoder's layers named ") + name + " take no update");
+    }
   }
   // A target that runs no shared expert outside its MoE passes refuses a shared expert's module before its weights
   // load (ModelSizing reads loraAdapterBytes), as the attach does.
