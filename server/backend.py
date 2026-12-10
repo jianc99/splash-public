@@ -1775,12 +1775,24 @@ class NativeBackend:
         if resend:
             # The refused run never started, and its images' pixels may take
             # decoding again: not on this thread, which ends every request.
-            threading.Thread(
-                target=self._resend_images,
-                args=(state,),
-                name="splash-image-resend",
-                daemon=True,
-            ).start()
+            # A thread that cannot start (the process is out of threads or
+            # memory) ends the request with its refusal, which a retry with
+            # every image's pixels answers, and this thread goes on.
+            try:
+                threading.Thread(
+                    target=self._resend_images,
+                    args=(state,),
+                    name="splash-image-resend",
+                    daemon=True,
+                ).start()
+            except Exception:
+                with self.lock:
+                    taken = self.resending.pop(job.request_id, None) is state
+                    if taken:
+                        self._detach_locked(state)
+                if taken:
+                    job.resend_images = None
+                    self._end_parked([state], error)
             return
         if result is not None and result.reason == "cancelled" and job.ended_by:
             result, error = None, job.ended_by

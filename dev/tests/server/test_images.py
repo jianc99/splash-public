@@ -1124,6 +1124,48 @@ class ImageRequestTest(HarnessTestCase):
                 self.assertEqual(len(runtime.requests), sent + 1)
                 self.assertEqual(harness.backend.active, {})
 
+    def test_a_resend_that_cannot_start_ends_its_request_alone(self):
+        # The thread that would send a refused request again cannot start
+        # (the process is out of threads): the request ends with its refusal,
+        # which a retry with every image's pixels answers, and the thread
+        # that ends every request goes on ending the others.
+        needed = api.engine_runtime.RequestFailed(
+            2, b"image_pixels_needed", b"no pixels", retryable=True
+        )
+        runtime = FakeRuntime()
+        harness, first, second = self.screenshot_turns(runtime)
+        self.enterContext(
+            mock.patch.object(native_wire, "MAX_FRAME_PAYLOAD_BYTES", 1 << 20)
+        )
+        harness.request("POST", "/v1/chat/completions", chat_body(messages=first))
+        thread = threading.Thread
+
+        class Exhausted(thread):
+            def start(self):
+                if self.name == "splash-image-resend":
+                    raise RuntimeError("can't start new thread")
+                super().start()
+
+        runtime.plans[:] = [Plan(exception=needed)]
+        with mock.patch("server.backend.threading.Thread", Exhausted):
+            job = harness.app.prepare(chat_body(messages=second), deadline=FOREVER)
+            harness.backend.submit(job)
+            kind, error = job.events.get(timeout=5)
+            if kind == "start":
+                kind, error = job.events.get(timeout=5)
+        self.assertEqual(
+            (kind, error.status, error.code), ("error", 503, "image_pixels_needed")
+        )
+        self.assertEqual(len(runtime.requests), 2)
+        self.assertEqual(harness.backend.resending, {})
+        self.assertEqual(harness.backend.active, {})
+        self.assertIsNone(job.resend_images)
+        self.assertTrue(harness.backend.finalizer.is_alive())
+        status, _, payload = harness.request(
+            "POST", "/v1/chat/completions", chat_body()
+        )
+        self.assertEqual(status, 200, payload)
+
     def test_only_the_engine_running_now_under_the_salt_was_sent_an_image(self):
         # A request of another cache salt, one after the engine restarted and
         # one after a cancelled request carry the image's pixels.
