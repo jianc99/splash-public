@@ -126,9 +126,21 @@ def _base_url(port):
 _LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "0.0.0.0")
 
 
+class _RefuseRedirects(urllib.request.HTTPRedirectHandler):
+    """A redirect is the error it reports, not followed: the server never
+    redirects, and a request that followed one would take the server's key
+    to wherever it pointed."""
+
+    def redirect_request(self, request, response, code, message, headers, url):
+        return None
+
+
 # The server is on this Mac's loopback: requests to it connect directly, so
-# no proxy, the environment's or the system's, receives the server's key.
-_DIRECT = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+# no proxy, the environment's or the system's, receives the server's key, nor
+# any address a redirect names.
+_DIRECT = urllib.request.build_opener(
+    urllib.request.ProxyHandler({}), _RefuseRedirects()
+)
 
 
 def _request_json(path, timeout=2, *, port=serve_options.DEFAULT_PORT):
