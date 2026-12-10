@@ -1166,6 +1166,44 @@ class ImageRequestTest(HarnessTestCase):
         )
         self.assertEqual(status, 200, payload)
 
+    def test_a_resend_waits_for_a_preparation_slot(self):
+        # Sending a refused request again prepares its images, decoding those
+        # the image cache let go of, as a request does: under a preparation
+        # slot, which bounds how many prepare at once. It waits while every
+        # slot is held, and goes once one is free.
+        needed = api.engine_runtime.RequestFailed(
+            2, b"image_pixels_needed", b"no pixels", retryable=True
+        )
+        runtime = FakeRuntime()
+        harness, first, second = self.screenshot_turns(runtime)
+        self.enterContext(
+            mock.patch.object(native_wire, "MAX_FRAME_PAYLOAD_BYTES", 1 << 20)
+        )
+        harness.request("POST", "/v1/chat/completions", chat_body(messages=first))
+        app = harness.app
+        job = app.prepare(chat_body(messages=second), deadline=FOREVER)
+        held = 0
+        while app.preparation_slots.acquire(blocking=False):
+            held += 1
+        self.assertGreater(held, 0)
+        runtime.plans[:] = [Plan(exception=needed)]
+        harness.backend.submit(job)
+        for _ in range(500):
+            if app.preparation_waiting:
+                break
+            threading.Event().wait(0.01)
+        self.assertEqual(app.preparation_waiting, 1)
+        threading.Event().wait(0.2)
+        self.assertEqual(len(runtime.requests), 2)
+        for _ in range(held):
+            app.preparation_slots.release()
+        kinds = []
+        while not kinds or kinds[-1] not in ("done", "error"):
+            kinds.append(job.events.get(timeout=5)[0])
+        self.assertEqual(kinds[-1], "done")
+        self.assertEqual(len(runtime.requests), 3)
+        self.assertEqual(app.preparation_active, 0)
+
     def test_only_the_engine_running_now_under_the_salt_was_sent_an_image(self):
         # A request of another cache salt, one after the engine restarted and
         # one after a cancelled request carry the image's pixels.
