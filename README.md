@@ -80,9 +80,8 @@ automatically:
 MLX checkpoints support 2-, 3-, 4-, 5-, 6- and 8-bit affine quantization,
 MXFP4, MXFP8 and NVFP4, including mixed precision across layers.
 
-GGUFs include Unsloth’s 1–8-bit variants, mixed-precision UD and NVFP4.
-Choose a quantized variant with `--model OWNER/REPO:VARIANT`. GGUFs with
-more floating-point than quantized weight values are unsupported.
+GGUFs include Unsloth’s 1–8-bit variants, mixed-precision UD, NVFP4 and
+BF16. Choose a variant with `--model OWNER/REPO:VARIANT`.
 
 Splash also supports NVFP4 checkpoints from NVIDIA, RadixArk and Unsloth,
 and Ternary Bonsai 2 and 2.5 with vision.
