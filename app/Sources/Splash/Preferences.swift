@@ -57,8 +57,7 @@ struct ServeSettings: Equatable {
     var port: Int { values["--port"].flatMap(Int.init) ?? Self.defaultPort }
 
     /// The options UserDefaults keeps, of the flags the app offers and values they take; no key.
-    /// Finish thinking was a switch before 1.8.1: one kept on is Always; off kept nothing, which
-    /// is now its default, Agent Turns.
+    /// Finish thinking was a switch before 1.8.1: one kept on is Always.
     static func current(_ defaults: UserDefaults) -> ServeSettings {
         var kept = defaults.dictionary(forKey: Preference.launchOptions) as? [String: String] ?? [:]
         if kept["--strict-thinking"] == "true" { kept["--strict-thinking"] = "on" }
@@ -615,7 +614,7 @@ extension LaunchOption {
             flag: "--strict-thinking", title: "Finish thinking",
             help: "The model can’t end a reply while it is still thinking. Some models stop mid-thought, which leaves a coding agent a reply of reasoning alone. Agent Turns does this only for requests that offer tools, as an agent’s do.",
             section: .api,
-            kind: .choice(standard: "Agent Turns", choices: [("on", "Always"), ("off", "Never")], custom: nil)),
+            kind: .choice(standard: "Off", choices: [("auto", "Agent Turns"), ("on", "Always")], custom: nil)),
         LaunchOption(
             flag: "--served-model-name", title: "Served model names",
             help: "More names requests may give the model, such as gpt-4o for an app that asks for it.",

@@ -515,12 +515,12 @@ class ServeOptionsTests(unittest.TestCase):
         self.assertEqual(serve_options.serve_environment(defaults), {})
 
     def test_each_strict_thinking_mode_reaches_the_server(self):
-        # The flag alone, the app's --strict-thinking on or off, and the
-        # environment's spellings; auto, the default, travels as nothing.
+        # The flag alone, the app's --strict-thinking auto or on, and the
+        # environment's spellings; off, the default, travels as nothing.
         for arguments, environment, argv, mode in (
-            ([], {}, [], "auto"),
+            ([], {}, [], "off"),
             (["--strict-thinking"], {}, ["--strict-thinking=on"], "on"),
-            (["--strict-thinking", "off"], {}, ["--strict-thinking=off"], "off"),
+            (["--strict-thinking", "auto"], {}, ["--strict-thinking=auto"], "auto"),
             (
                 ["--strict-thinking", "auto"],
                 {"SPLASH_STRICT_THINKING": "1"},

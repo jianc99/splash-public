@@ -520,7 +520,7 @@ struct ServeSettingsTests {
     }
 
     /// Finish thinking was a switch before 1.8.1: one kept on reads as Always, and a start passes
-    /// nothing at its default, Agent Turns, which the server takes for auto.
+    /// nothing at its default, Off.
     @Test func finishThinkingKeptOnReadsAsAlways() throws {
         let folder = FileManager.default.temporaryDirectory.appending(path: "splash-options-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: folder) }
@@ -529,7 +529,7 @@ struct ServeSettingsTests {
         #expect(ServeSettings.current(defaults).values == ["--strict-thinking": "on", "--port": "9000"])
         let start = ["serve", "--model", "a/b", "--port", "8000", "--offline"]
         #expect(ServeSettings().serveArguments(model: "a/b") == start)
-        for value in ["on", "off"] {
+        for value in ["auto", "on"] {
             let settings = ServeSettings(values: ["--strict-thinking": value])
             #expect(settings.usable(by: Self.moe).serveArguments(model: "a/b") == start + ["--strict-thinking", value])
             // Flint and Inkling 2 open their own reasoning, on which it acts in neither.
