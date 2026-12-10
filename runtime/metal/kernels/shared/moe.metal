@@ -476,6 +476,53 @@ kernel void moe_combine(
       bfloat(moe_combine_value(expert_output, route_rows, routing_weights, residual, params, row, dimension));
 }
 
+// A decode step's combine with its shared expert's LoRA update of down (MoeCombineLoraParams,
+// ops::MoeConfig::sharedUpdate), threadgroup `row` of MOE_COMBINE_LORA_THREADS threads: t = A_d h of the row's shared
+// route's intermediate h in fp32, each simdgroup a value of t at a time, then each dimension moe_combine's value plus
+// the shared route's routing weight times B_d t, in fp32, rounded once.
+kernel void moe_combine_lora(
+    device const bfloat *expert_output [[buffer(0)]], device const uint *route_rows [[buffer(1)]],
+    device const float *routing_weights [[buffer(2)]], device const bfloat *residual [[buffer(3)]],
+    device bfloat *output [[buffer(4)]], device const bfloat *intermediate [[buffer(5)]],
+    device const bfloat *a [[buffer(6)]], device const bfloat *b [[buffer(7)]],
+    constant MoeCombineLoraParams &params [[buffer(8)]], uint row [[threadgroup_position_in_grid]],
+    uint thread_index [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
+    uint simd_group [[simdgroup_index_in_threadgroup]]) {
+  constexpr uint kSimdgroups = MOE_COMBINE_LORA_THREADS / 32;
+  threadgroup float t[MOE_COMBINE_LORA_MAX_RANK];
+  constant MoeCombineParams &c = params.combine;
+  if (row >= c.rows) return;
+  const ulong route = ulong(row) * c.routes_per_row + params.shared_slot;
+  const uint grouped = route_rows[route];
+  // A row whose shared route a verified grouping left out adds nothing.
+  const bool updated = grouped != ~0u;
+  if (updated) {
+    device const bfloat *h = intermediate + ulong(grouped) * params.intermediate_size;
+    for (uint j = simd_group; j < params.rank; j += kSimdgroups) {
+      device const bfloat *weights = a + ulong(j) * params.intermediate_size;
+      float sum = 0.0f;
+      for (uint i = lane; i < params.intermediate_size; i += 32) sum += float(weights[i]) * float(h[i]);
+      sum = simd_sum(sum);
+      if (lane == 0) t[j] = sum;
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const float weight = updated ? routing_weights[route] : 0.0f;
+  for (uint dimension = thread_index; dimension < c.hidden_size; dimension += MOE_COMBINE_LORA_THREADS) {
+    float value = moe_combine_value(expert_output, route_rows, routing_weights, residual, c, row, dimension);
+    if (updated) {
+      device const bfloat4 *weights = reinterpret_cast<device const bfloat4 *>(b + ulong(dimension) * params.rank);
+      float delta = 0.0f;
+      for (uint j = 0; j < params.rank; j += 4)
+        delta += dot(float4(weights[j / 4]), float4(t[j], t[j + 1], t[j + 2], t[j + 3]));
+      delta *= weight;
+      // A B of zeros leaves every bit of moe_combine's value.
+      if (delta != 0.0f) value += delta;
+    }
+    output[ulong(row) * c.hidden_size + dimension] = bfloat(value);
+  }
+}
+
 // Vectorized MoE combine for 256-aligned hidden widths: one 32-thread
 // simdgroup per 256-element tile (8 bf16 values = 16 bytes per thread),
 // broadcasting each route's row and weight across the simdgroup while keeping

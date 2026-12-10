@@ -297,6 +297,33 @@ struct MoeGgufChainedParams {
 static_assert(sizeof(MoeGgufChainedParams) == 84,
               "MoE GGUF chained parameters are 84 bytes on both sides");
 
+// A decode step's LoRA update of its shared expert's gate and up inside the
+// gate/up pass (ops::MoeConfig::sharedUpdate; the _lora instances of
+// moe_expert_gguf_m<rows>_gate_up and _chained): a shared tile's up writes
+// Act(up + B_u t_u, gate + B_g t_g), t the bf16 rows t = A x of the step's
+// rows (ops::lora::addDown), t_stride values a row, each update's rank values
+// from its offset; B_g and B_u bf16 rows [column][rank]. A rank of 0: no
+// update of that projection.
+struct MoeSharedLoraParams {
+  uint32_t t_stride;
+  uint32_t gate_offset;
+  uint32_t up_offset;
+  uint32_t gate_rank;
+  uint32_t up_rank;
+};
+struct MoeGgufGateUpLoraParams {
+  struct MoeGgufGateUpParams base;
+  struct MoeSharedLoraParams lora;
+};
+static_assert(sizeof(MoeGgufGateUpLoraParams) == 68,
+              "MoE GGUF gate/up LoRA parameters are 68 bytes on both sides");
+struct MoeGgufChainedLoraParams {
+  struct MoeGgufChainedParams base;
+  struct MoeSharedLoraParams lora;
+};
+static_assert(sizeof(MoeGgufChainedLoraParams) == 104,
+              "MoE GGUF chained LoRA parameters are 104 bytes on both sides");
+
 // One projection (gate, up or down) of the experts a load writes into their
 // slots (moe_expert_load, model/ExpertStore.cpp): rows x columns in `format`,
 // job j's rows staged from wherever the job's sources name, and its plane0,
@@ -349,6 +376,26 @@ struct MoeCombineParams {
 
 static_assert(sizeof(MoeCombineParams) == 12,
               "MoE combine parameters are 12 bytes on both sides");
+
+// A decode step's combine with its shared expert's LoRA update of down
+// (moe_combine_lora, ops::MoeConfig::sharedUpdate): a row's combined value
+// plus its shared route's routing weight times B_d (A_d h), h the shared
+// route's intermediate (its route shared_slot, ops::MoeShape::expertsPerToken)
+// of intermediate_size values, A_d bf16 rows [rank][intermediate_size] and
+// B_d bf16 rows [hidden_size][rank], A_d h summed once a row in fp32. A row
+// whose shared route a verified grouping left out adds nothing. A threadgroup
+// of MOE_COMBINE_LORA_THREADS threads a row; rank at most
+// MOE_COMBINE_LORA_MAX_RANK, a multiple of 4.
+#define MOE_COMBINE_LORA_THREADS 512u
+#define MOE_COMBINE_LORA_MAX_RANK 512u
+struct MoeCombineLoraParams {
+  struct MoeCombineParams combine;
+  uint32_t intermediate_size;
+  uint32_t shared_slot;
+  uint32_t rank;
+};
+static_assert(sizeof(MoeCombineLoraParams) == 24,
+              "MoE combine LoRA parameters are 24 bytes on both sides");
 
 // A verify step's combine with the short convolution of its rows
 // (moe_combine_convolution, ops::MoeCombineConvolution): the combine's, and
