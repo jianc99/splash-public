@@ -319,7 +319,7 @@ class GgufMetadataTests(unittest.TestCase):
             scratch = directory / "scratch"
             scratch.mkdir()
             # The engine's model check runs in a process of its own.
-            with mock.patch.object(upstream, "check_model", return_value=MOE):
+            with mock.patch.object(upstream, "check_headers", return_value=MOE):
                 tracemalloc.start()
                 try:
                     upstream.gguf_target(repo, names, scratch)
@@ -875,8 +875,16 @@ class GgufMetadataTests(unittest.TestCase):
             fake.publish(repo, "a" * 40, build)
             with self.subTest(kind=kind):
                 chosen = selection(self.root, f"{repo}:{kind}", language_only=True)
-                output = self.prepare(chosen)
+                # On a Mac of 64 GB, which holds them only as Q8_0.
+                with mock.patch.object(upstream, "physical_memory", lambda: 64 * 2**30):
+                    output = self.prepare(chosen)
                 self.assertIn(f"Selected 2 split files {names[0]} ...", output)
+                self.assertRegex(
+                    output,
+                    r"Its weights take [\d.]+ GiB as stored [(]--weights original, the "
+                    r"default[)], more than this Mac's 64 GiB of memory, and [\d.]+ GiB "
+                    r"under --weights auto",
+                )
                 record = assembly.verify(chosen.link, full=True)
                 self.assertEqual(record["family"], MOE.name)
                 self.assertIs(record["quantizable_weights"], True)
