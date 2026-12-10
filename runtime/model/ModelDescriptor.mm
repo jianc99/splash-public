@@ -1449,13 +1449,31 @@ LoraAdapterLayout describeLoraAdapter(NSDictionary *config) {
     if ([value respondsToSelector:@selector(count)]) return [value count] != 0;
     return true;
   };
+  // Every such key the adapter sets, named at once; PEFT's target_parameters
+  // are the routed experts' fused weights (a MoE's mlp.experts), on which
+  // Splash runs no update.
+  std::string variants;
   for (NSString *key in @[@"use_dora", @"bias", @"lora_bias", @"fan_in_fan_out",
                          @"modules_to_save", @"layers_pattern", @"use_qalora", @"trainable_token_indices",
                          @"layer_replication", @"alora_invocation_tokens", @"target_parameters", @"arrow_config",
                          @"use_bdlora", @"megatron_config"])
-    if (set(key))
-      throw std::invalid_argument("the LoRA adapter sets " + std::string(key.UTF8String) +
-                                  ", which Splash does not apply");
+    if (set(key)) {
+      std::string named = key.UTF8String;
+      if ([key isEqualToString:@"target_parameters"]) {
+        id parameters = config[key];
+        std::string list;
+        if ([parameters isKindOfClass:[NSArray class]])
+          for (id parameter in (NSArray *)parameters)
+            if ([parameter isKindOfClass:[NSString class]]) list += (list.empty() ? "" : ", ") + std::string([parameter UTF8String]);
+        named += " (" + (list.empty() ? std::string("parameters") : list) +
+                 ": LoRA of routed experts, which Splash runs none of; it applies lm_head and the decoder layers' "
+                 "self_attn q_proj, k_proj, v_proj and o_proj, linear_attn in_proj_qkv, in_proj_z, in_proj_b, "
+                 "in_proj_a and out_proj, mlp gate_proj, up_proj and down_proj, and mlp.shared_expert's)";
+      }
+      variants += (variants.empty() ? "" : ", ") + named;
+    }
+  if (!variants.empty())
+    throw std::invalid_argument("the LoRA adapter sets " + variants + ", which Splash does not apply");
   const double rank = requireNumber(config[@"r"], label + " r").doubleValue;
   const double alpha = requireNumber(config[@"lora_alpha"], label + " lora_alpha").doubleValue;
   if (rank < 1 || rank > LoraAdapterLayout::kMaximumRank || rank != std::floor(rank) || !std::isfinite(alpha) ||

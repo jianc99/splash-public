@@ -1224,6 +1224,19 @@ void refusals(MetalBackend &backend) {
   raw({"base_model.model.model.layers.0.self_attn.k_proj.lora_A.weight", "F32", {8, kHidden},
        std::vector<uint8_t>(8 * kHidden * 4)},
       "k_proj", "an A of another rank");
+  {  // Tensors of no module: the refusal names each, a decoder layer's of one name once with its layers.
+    const fs::path dir = root.path() / std::to_string(case_++);
+    std::vector<Module> modules = {randomModule("model.layers.0.self_attn.q_proj", kHidden, kQuery, 16, 2, 0.5, Dtype::F32),
+                                   randomModule("model.layers.0.mlp.shared_expert_gate", kHidden, 32, 16, 2, 0.5, Dtype::F32)};
+    for (const uint32_t layer : {0u, 1u, 2u, 5u})
+      modules.push_back(randomModule("model.layers." + std::to_string(layer) + ".mlp.gate", kHidden, 64, 16, 2, 0.5,
+                                     Dtype::F32));
+    writeAdapter(dir, modules, Dtype::F32, adapterConfig(16, 32, false));
+    for (const std::string name : {"10 tensors that are no A or B of a module Splash applies",
+                                   "base_model.model.model.layers.N.mlp.gate.lora_A|B.weight (layers 0-2 5)",
+                                   "base_model.model.model.layers.N.mlp.shared_expert_gate.lora_A|B.weight (layers 0)"})
+      rejects(dir, layout, layerShapes(), name, "a router's and a shared expert gate's modules");
+  }
   {  // An A without its B.
     const fs::path dir = root.path() / std::to_string(case_++);
     Module q = randomModule("model.layers.0.self_attn.q_proj", kHidden, kQuery, 16, 2, 0.5, Dtype::F32);

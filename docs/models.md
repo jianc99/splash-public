@@ -1816,12 +1816,14 @@ run at the largest rank among them. Its modules may be:
   Qwen3.8-Flash-Next);
 - the vocabulary head, `lm_head`.
 
-A MoE layer's routed experts take none, and neither do the other families'
-shared experts, Inkling 2's layers or a vision tower. An adapter applies
-whole or not at all: the engine refuses it at startup, before the target's
-weights load, for a tensor of any other name, a module of a layer that has
-no such projection, a module that does not match its projection, and a
-configuration that changes what a module computes: DoRA, a bias,
+A MoE layer's routed experts take none (PEFT's `target_parameters`, which
+trains them), and neither do the other families' shared experts, Inkling 2's
+layers or a vision tower. An adapter applies whole or not at all: the engine
+refuses it at startup, before the target's weights load, naming every
+tensor and setting it refuses, for a tensor of any other name, a module of a
+layer that has no such projection, a module that does not match its
+projection, and a configuration that changes what a module computes: DoRA, a
+bias,
 `modules_to_save` and `fan_in_fan_out`. rsLoRA's scale, `alpha / sqrt(r)`, is
 applied. An adapter trained on the unquantized model runs on any quantization
 of it, GGUF or MLX: a GGUF keeps the GDN output in llama.cpp's order of value

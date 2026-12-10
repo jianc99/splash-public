@@ -1707,6 +1707,20 @@ void testLoraAdapter(const std::filesystem::path &fixtures) {
     rejects([&] { static_cast<void>(inspect(dense, with(from, to))); },
             "the LoRA adapter sets " + std::string(key) + ", which Splash does not apply",
             "an adapter with " + std::string(key) + " was accepted");
+  // Every such key at once; routed experts' target_parameters with the modules Splash applies.
+  rejects([&] {
+            static_cast<void>(inspect(dense, with(R"("use_dora":false,"use_rslora":false,"bias":"none",)",
+                                                  R"("use_dora":true,"use_rslora":false,"bias":"all",)")));
+          },
+          "the LoRA adapter sets use_dora, bias, which Splash does not apply", "an adapter of two variants was accepted");
+  rejects([&] {
+            static_cast<void>(inspect(
+                dense, with(R"("modules_to_save":null,)",
+                            R"("modules_to_save":null,"target_parameters":["mlp.experts.gate_up_proj","mlp.experts.down_proj"],)")));
+          },
+          "the LoRA adapter sets target_parameters (mlp.experts.gate_up_proj, mlp.experts.down_proj: LoRA of routed "
+          "experts, which Splash runs none of; it applies lm_head and the decoder layers' self_attn q_proj",
+          "an adapter of routed experts was accepted");
   rejects([&] { static_cast<void>(inspect(dense, with(R"("peft_type":"LORA")", R"("peft_type":"LOHA")"))); },
           "is not a PEFT LoRA", "an adapter of another kind was accepted");
   for (const std::string_view rank : {R"("r":0,)", R"("r":257,)", R"("r":1.5,)"})
