@@ -418,9 +418,9 @@ struct ServeSettingsTests {
         }
         func problem(_ failure: ServeRecord.Failure) -> String { Server.problem(failure, port: 8000) }
         #expect(problem(failure("memory_budget", "max_memory", required: 10_858_659_840, budget: 1_073_741_824))
-            == "It needs 10.1 GB of memory but the memory limit is 1 GB. Raise the memory limit in Launch Options.")
+            == "It needs \(10.1.formatted()) GB of memory but the memory limit is 1 GB. Raise the memory limit in Launch Options.")
         #expect(problem(failure("memory_budget", "device_memory", required: 10_858_659_840, budget: 1_073_741_824))
-            == "It needs 10.1 GB of memory but this Mac can give it 1 GB. Choose a smaller model.")
+            == "It needs \(10.1.formatted()) GB of memory but this Mac can give it 1 GB. Choose a smaller model.")
         #expect(problem(failure("context_budget", "device_memory", plan: 73728))
             == "Its context fits up to 72K tokens on this Mac. Choose a shorter context length, or Auto.")
         #expect(problem(failure("context_budget", "max_memory", plan: 73721))
@@ -1055,7 +1055,7 @@ struct ServerTests {
         #expect(record.pid == 4242 && record.phase == .failed)
         let failure = try #require(record.failure)
         #expect(Server.problem(failure, port: 8000)
-            == "It needs 10.1 GB of memory but the memory limit is 1 GB. Raise the memory limit in Launch Options.")
+            == "It needs \(10.1.formatted()) GB of memory but the memory limit is 1 GB. Raise the memory limit in Launch Options.")
         // A warm-up, with its steps done of all.
         let warming = try JSONDecoder().decode(ServeRecord.self, from: Data(contentsOf: Self.goldens.appending(
             path: "server/serve_record_warming_golden.json")))
@@ -1085,7 +1085,7 @@ struct ServerTests {
             try JSONDecoder().decode(ServeRecord.self, from: Data(contentsOf: Self.goldens.appending(path: "server/\(name)")))
         }
         let record = try golden("serve_record_golden.json")
-        let words = "It needs 10.1 GB of memory but the memory limit is 1 GB. Raise the memory limit in Launch Options."
+        let words = "It needs \(10.1.formatted()) GB of memory but the memory limit is 1 GB. Raise the memory limit in Launch Options."
         func problem(_ record: ServeRecord?, pid: pid_t, holder: pid_t? = nil) -> String {
             Server.exitProblem(record: record, pid: pid, port: 8000, holder: holder)
         }
@@ -1758,9 +1758,9 @@ struct OutputTests {
         // repository downloading (the draft, first) and the cache's path for the log: what it
         // needs and how much more than is free, which read apart even where what is free rounds
         // to what it needs.
-        for (needed, available, said) in [(3_870_000_000, 310_000_000, "It needs 3.9 GB of disk space, 3.6 GB more than is free."),
-                                           (4_040_000_000, 3_960_000_000, "It needs 4.0 GB of disk space, 80 MB more than is free."),
-                                           (25_400_000_000, 24_600_000_000, "It needs 25 GB of disk space, 800 MB more than is free.")] {
+        for (needed, available, said) in [(3_870_000_000, 310_000_000, "It needs \(3.9.formatted()) GB of disk space, \(3.6.formatted()) GB more than is free."),
+                                           (4_040_000_000, 3_960_000_000, "It needs \(4.0.formatted(.number.precision(.fractionLength(1)))) GB of disk space, \(Format.size(80_000_000)) more than is free."),
+                                           (25_400_000_000, 24_600_000_000, "It needs 25 GB of disk space, \(Format.size(800_000_000)) more than is free.")] {
             let disk = try #require(Installer.Failure(line: #"{"event": "error", "kind": "disk", "needed": \#(needed), "#
                 + #""available": \#(available), "message": "not enough disk space for incoai/b-DFlash2: the installation "#
                 + #"needs more than is available in /Users/x/.cache/huggingface/hub"}"#))
@@ -1812,22 +1812,22 @@ struct OutputTests {
     }
 
     @Test func formatsFiguresAndTimes() {
-        #expect(Format.seconds(9.84) == "9.8s" && Format.seconds(24.4) == "24s" && Format.seconds(84) == "1m 24s")
-        #expect(Format.latency(.milliseconds(136)) == ("136", "ms") && Format.latency(.milliseconds(1440)) == ("1.4", "s"))
+        #expect(Format.seconds(9.84) == "\(9.8.formatted())s" && Format.seconds(24.4) == "24s" && Format.seconds(84) == "1m 24s")
+        #expect(Format.latency(.milliseconds(136)) == ("136", "ms") && Format.latency(.milliseconds(1440)) == (1.4.formatted(), "s"))
         #expect(Format.parts("4.3 GB") == ("4.3", "GB") && Format.parts("12") == ("12", nil))
         #expect(Format.whole(36.8) == "37")
     }
 
     @Test func formatsSizes() {
-        #expect(Format.size(120_000_000) == "120 MB")
-        #expect(Format.size(6_730_000_000) == "6.7 GB")
+        #expect(Format.size(120_000_000) == Int64(120_000_000).formatted(.byteCount(style: .file)))
+        #expect(Format.size(6_730_000_000) == "\(6.7.formatted()) GB")
         #expect(Format.size(10_980_000_000) == "11 GB")
         #expect(Format.size(21_250_000_000) == "21 GB")
         #expect(Format.size(Format.gigabytes(24)) == "24 GB")
         // Memory counts as the memory limit does: a 16 GB limit is 16 GiB.
         #expect(Format.memory(16 << 30) == "16 GB")
-        #expect(Format.memory(18_467_000_000) == "17.2 GB")
-        #expect(Format.memory(512 << 20) == "512 MB")
+        #expect(Format.memory(18_467_000_000) == "\(17.2.formatted()) GB")
+        #expect(Format.memory(512 << 20) == Int64(512 << 20).formatted(.byteCount(style: .memory)))
     }
 }
 
