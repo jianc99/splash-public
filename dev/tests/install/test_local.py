@@ -279,6 +279,14 @@ class LocalModelTest(unittest.TestCase):
             (prepared / "tokenizer/config.json").readlink(), target / "config.json"
         )
         self.assertEqual(pins(self.cache), [RELEASE.revision])
+        # One that is not the release's is refused for that, before its draft
+        # is looked for: none is cached, and none given.
+        other = tiktoken_target(self.root / "other", DENSE, {"tiktoken.model": b"x"})
+        with self.assertRaisesRegex(
+            models.ModelError,
+            f"{other}'s tiktoken.model is not {RELEASE.repo}'s",
+        ):
+            self.prepare(other, language_only=True)
 
     def test_a_draft_the_family_named_before_stands_in_for_its_own(self):
         """Qwen4-35B-A3B's draft is incoai's; where the Hub cache lacks it,
