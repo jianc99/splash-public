@@ -209,7 +209,10 @@ class Job:
     # Where its spans leave some images' pixels out (pixels_omitted): what
     # returns its spans and pixels with every image's, and their charge, for
     # its one retry where the engine no longer held them (image_pixels_needed);
-    # it raises the APIError a request of them all would meet.
+    # it raises the APIError a request of them all would meet. It holds the
+    # images' sources, which the job lets go of once that retry is taken or
+    # its output begins, as it lets go of its pixels once the frame is
+    # written.
     resend_images: Callable[[], tuple] | None = None
     public_id: str = ""
     created_at: int = field(default_factory=lambda: int(time.time()))
@@ -1472,6 +1475,9 @@ class NativeBackend:
                 return
             if isinstance(event, wire.TokensEvent):
                 state.output_began = True
+                # Its images go again no more (_resend_locked): the job lets
+                # go of their sources, as submit let go of their pixels.
+                state.job.resend_images = None
             if state.call is None:
                 state.call = call
             cancel = state.job.cancelled.is_set() or self.closing
@@ -1782,7 +1788,10 @@ class NativeBackend:
         owner = None
         taken = False
         try:
-            spans, pixels, owner = job.resend_images()
+            # The request goes again once: the job lets go of its images'
+            # sources as this run takes them.
+            resend, job.resend_images = job.resend_images, None
+            spans, pixels, owner = resend()
             request = self._generation_request(job)
             frame = replace(request.frame, image_spans=spans, image_pixels=pixels)
             with self.lock:

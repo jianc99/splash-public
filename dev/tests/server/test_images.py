@@ -766,6 +766,37 @@ class ImageRequestTest(HarnessTestCase):
             [False, False],
         )
 
+    def test_a_request_lets_go_of_its_images_once_they_cannot_go_again(self):
+        # What sends a request again holds its images' sources, its data
+        # URLs: the job lets go of them once it is sent again or its output
+        # begins, as it lets go of its pixels once its frame is written,
+        # rather than hold them while it decodes.
+        needed = api.engine_runtime.RequestFailed(
+            2, b"image_pixels_needed", b"no pixels", retryable=True
+        )
+        runtime = FakeRuntime()
+        harness, first, second = self.screenshot_turns(runtime)
+        self.enterContext(
+            mock.patch.object(native_wire, "MAX_FRAME_PAYLOAD_BYTES", 1 << 20)
+        )
+        harness.request("POST", "/v1/chat/completions", chat_body(messages=first))
+        for plans in (
+            [Plan([[4]], block=True)],
+            [Plan(exception=needed), Plan([[4]], block=True)],
+        ):
+            runtime.plans[:] = plans
+            job = harness.app.prepare(chat_body(messages=second), deadline=FOREVER)
+            harness.backend.submit(job)
+            self.assertTrue(plans[-1].started.wait(5))
+            # A run that started without output may still be refused them.
+            self.assertEqual(job.resend_images is None, len(plans) == 2)
+            plans[-1].release.set()
+            kinds = []
+            while not kinds or kinds[-1] not in ("done", "error"):
+                kinds.append(job.events.get(timeout=5)[0])
+            self.assertEqual(kinds[-1], "done")
+            self.assertIsNone(job.resend_images)
+
     def test_a_request_waiting_for_its_pixels_ends_with_what_ends_it(self):
         # A resend whose images fail ends the request with that error; one
         # its client cancels while it waits, and one the server closes over,
