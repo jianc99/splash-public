@@ -8,6 +8,7 @@
 #include "model/WeightStore.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <array>
 #include <initializer_list>
@@ -104,20 +105,20 @@ public:
                                                : std::vector<uint64_t>{channels, 1, taps};
   }
 
-  // The GDN convolution's taps of every channel, as stored: q and k
-  // channels, then the value channels grouped by key head.
+  // The GDN convolution's taps of every channel, as bf16 values
+  // (bfloat16Values): q and k channels, then the value channels grouped by
+  // key head.
   void convolution(const std::string &name) {
-    stored(name + ".weight", {"BF16"}, depthwise(geometry_.convolutionDimension, kGdnConvolutionTaps));
+    bfloat16Values(name + ".weight", depthwise(geometry_.convolutionDimension, kGdnConvolutionTaps));
   }
 
-  // The bf16 GDN time-step bias of every value head, as stored.
-  void timeBias(const std::string &name) { stored(name, {"BF16"}, {geometry_.gdnValueHeads}); }
+  // The GDN time-step bias of every value head, as bf16 values.
+  void timeBias(const std::string &name) { bfloat16Values(name, {geometry_.gdnValueHeads}); }
 
   // The F32 GDN decay -exp(A_log) of every value head.
   void decay(const std::string &name) {
-    const SourceTensor &tensor = require(name, {"BF16", "F32"}, {geometry_.gdnValueHeads});
-    image_.copy(rows(name, tensor, tensor.dtype == "BF16" ? ggml::kBF16 : ggml::kF32, 1, tensor.bytes),
-                Conversion::Decay);
+    const SourceTensor &tensor = require(name, {"BF16", "F16", "F32"}, {geometry_.gdnValueHeads});
+    image_.copy(rows(name, tensor, floatType(tensor), 1, tensor.bytes), Conversion::Decay);
   }
 
   // A quantized [rows, windows * columns] tensor, its planes: of windows
@@ -214,9 +215,8 @@ public:
       image_.copy(std::move(*source));
       return;
     }
-    const SourceTensor &weight = require(module + ".weight", {"BF16", "F32"}, {allRows, columns});
-    TensorRows part =
-        this->rows(module, weight, weight.dtype == "BF16" ? ggml::kBF16 : ggml::kF32, allRows, weight.bytes / allRows);
+    const SourceTensor &weight = require(module + ".weight", {"BF16", "F16", "F32"}, {allRows, columns});
+    TensorRows part = this->rows(module, weight, floatType(weight), allRows, weight.bytes / allRows);
     part.first = first;
     part.rows = rows;
     floatKernelRows(weight, part, rows, columns, module);
@@ -228,9 +228,15 @@ public:
   // descriptor, in the type the kernel reads them in (gguf::floatKernelType):
   // BF16 as stored, and F32 as BF16 rows where every value of the tensor is a
   // BF16 value (lossless, half the bytes, the same outputs bit for bit), else
-  // as stored; `narrows` false keeps F32 as stored (a widened source).
+  // as stored; `narrows` false keeps F32 as stored (a widened source). F16
+  // rows, which no float kernel reads, load as the F32 values they equal.
   void floatKernelRows(const SourceTensor &tensor, const TensorRows &part, uint64_t rows, uint64_t columns,
                        const std::string &name, bool narrows = true) {
+    if (part.type == ggml::kF16) {
+      image_.descriptor(ggml::kF32, rows, columns, {}, {rows * columns * 4, 0, 0}, name);
+      image_.copy(part, Conversion::WidenToFloat32);
+      return;
+    }
     const uint32_t type =
         narrows ? gguf::floatKernelType(part.type, options_, *tensor.file, tensor.offset, tensor.bytes / sizeof(float))
                 : part.type;
@@ -335,12 +341,13 @@ public:
   // mlx-community/flint-mixed-3-4bit, Qwen3.8-Flash-Next-4bit and -OptiQ-2bit,
   // RadixArk/Qwen4-35B-A3B-NVFP4).
   void floatVector(const std::string &name, std::vector<uint64_t> shape) {
-    const SourceTensor &tensor = require(name, {"BF16"}, shape);
-    image_.copy(rows(name, tensor, ggml::kBF16, 1, tensor.bytes), Conversion::WidenToFloat32);
+    const SourceTensor &tensor = require(name, {"BF16", "F16"}, shape);
+    image_.copy(rows(name, tensor, floatType(tensor), 1, tensor.bytes), Conversion::WidenToFloat32);
   }
 
   // The token table's rows, which the embedding kernel gathers: native rows
-  // of its quantized format, or its bf16 rows as stored.
+  // of its quantized format, or its bf16 or F16 rows as stored (a GGUF's F16
+  // table's, which the gathers round to bf16).
   void embedding(const std::string &module) {
     const uint64_t vocabulary = geometry_.vocabularySize, hidden = geometry_.hiddenSize;
     if (const std::optional<TensorRows> source = quantized(module, vocabulary, hidden)) {
@@ -348,9 +355,9 @@ public:
       image_.copy(*source);
       return;
     }
-    const SourceTensor &table = require(module + ".weight", {"BF16"}, {vocabulary, hidden});
-    image_.descriptor(ggml::kBF16, vocabulary, hidden, {}, {table.bytes, 0, 0}, module);
-    image_.copy(rows(module + ".weight", table, ggml::kBF16, vocabulary, table.bytes / vocabulary));
+    const SourceTensor &table = require(module + ".weight", {"BF16", "F16"}, {vocabulary, hidden});
+    image_.descriptor(floatType(table), vocabulary, hidden, {}, {table.bytes, 0, 0}, module);
+    image_.copy(rows(module + ".weight", table, floatType(table), vocabulary, table.bytes / vocabulary));
   }
 
   // A section of a family's images from its sources (planTargetImages), in
@@ -588,14 +595,29 @@ private:
   }
 
   // A norm's bf16 weight, as stored or converted as `conversion` says; in
-  // images of F32 norms (a conversion to F32), an F32 weight too, as stored
-  // where it widens (Qwen's GPTQ release keeps its GDN gated norms in F32).
+  // images of F32 norms (a conversion to F32), an F16 or F32 weight too, an
+  // F32 one as stored where it widens (Qwen's GPTQ release keeps its GDN
+  // gated norms in F32, AWQ's and GPTQ's F16 checkpoints every norm in F16).
   void normWeight(const std::string &name, uint64_t elements, Conversion conversion) {
     if (conversion == Conversion::None) return stored(name + ".weight", {"BF16"}, {elements});
-    const SourceTensor &tensor = require(name + ".weight", {"BF16", "F32"}, {elements});
-    const bool float32 = tensor.dtype == "F32";
-    image_.copy(rows(name + ".weight", tensor, float32 ? ggml::kF32 : ggml::kBF16, 1, tensor.bytes),
-                float32 && conversion == Conversion::WidenToFloat32 ? Conversion::None : conversion);
+    const SourceTensor &tensor = require(name + ".weight", {"BF16", "F16", "F32"}, {elements});
+    const uint32_t type = floatType(tensor);
+    image_.copy(rows(name + ".weight", tensor, type, 1, tensor.bytes),
+                type == ggml::kF32 && conversion == Conversion::WidenToFloat32 ? Conversion::None : conversion);
+  }
+
+  // A tensor's bf16 values, which the kernels read: a BF16 tensor as stored,
+  // an F16 one's values, each exactly a bf16 value (AWQ's and GPTQ's F16
+  // checkpoints cast bf16 weights), else refused.
+  void bfloat16Values(const std::string &name, std::vector<uint64_t> shape) {
+    const SourceTensor &tensor = require(name, {"BF16", "F16"}, std::move(shape));
+    if (tensor.dtype == "BF16") return image_.copy(rows(name, tensor, ggml::kBF16, 1, tensor.bytes));
+    image_.copy(rows(name, tensor, ggml::kF16, 1, tensor.bytes), Conversion::NarrowToBfloat16);
+  }
+
+  // The ggml type of a BF16, F16 or F32 tensor.
+  static uint32_t floatType(const SourceTensor &tensor) {
+    return tensor.dtype == "BF16" ? ggml::kBF16 : tensor.dtype == "F16" ? ggml::kF16 : ggml::kF32;
   }
 
   // The rows a projection's planes take of a module of `experts` [rows,
@@ -835,19 +857,17 @@ private:
   }
 
   // The F32 values of a [rows, columns] module at `destination`: its
-  // quantization's values, or its bf16 or F32 weight.
+  // quantization's values, or its bf16, F16 or F32 weight.
   void floatRows(const Source &module, uint64_t rows, uint64_t columns, uint64_t destination) {
     const uint64_t all = module.moduleRows ? module.moduleRows : rows;
     if (const std::optional<TensorRows> source = quantized(module.module, all, columns)) {
       image_.copyAt(destination, sliced(*source, module, rows), Conversion::DequantizeToFloat32);
       return;
     }
-    const SourceTensor &weight = require(module.module + ".weight", {"BF16", "F32"}, {all, columns});
-    const bool bfloat16 = weight.dtype == "BF16";
-    image_.copyAt(destination,
-                  sliced(this->rows(module.module, weight, bfloat16 ? ggml::kBF16 : ggml::kF32, all, weight.bytes / all),
-                         module, rows),
-                  bfloat16 ? Conversion::WidenToFloat32 : Conversion::None);
+    const SourceTensor &weight = require(module.module + ".weight", {"BF16", "F16", "F32"}, {all, columns});
+    const uint32_t type = floatType(weight);
+    image_.copyAt(destination, sliced(this->rows(module.module, weight, type, all, weight.bytes / all), module, rows),
+                  type == ggml::kF32 ? Conversion::None : Conversion::WidenToFloat32);
   }
 
   // The `rows` rows of `all`, a module's rows, that `source` takes: all of
@@ -1042,11 +1062,13 @@ NormStorage normStorage(const SafetensorsCheckpoint &checkpoint, const QwenTarge
     for (const char *norm : {"self_attn.q_norm.weight", "self_attn.k_norm.weight"}) {
       const std::string name = layerPrefix(names, layer) + norm;
       const SourceTensor *tensor = checkpoint.find(name);
-      if (!tensor || tensor->dtype != "BF16" || tensor->bytes != uint64_t{geometry.attentionHeadDimension} * 2)
+      if (!tensor || (tensor->dtype != "BF16" && tensor->dtype != "F16") ||
+          tensor->bytes != uint64_t{geometry.attentionHeadDimension} * 2)
         throw WeightStoreError("source tensor type or shape does not match: " + name);
       std::vector<uint16_t> values(geometry.attentionHeadDimension);
       tensor->read(0, {reinterpret_cast<uint8_t *>(values.data()), values.size() * sizeof(uint16_t)});
-      for (const uint16_t value : values) sum += widenBfloat16(value);
+      for (const uint16_t value : values)
+        sum += tensor->dtype == "F16" ? static_cast<float>(std::bit_cast<__fp16>(value)) : widenBfloat16(value);
       count += values.size();
     }
   }

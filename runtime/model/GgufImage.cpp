@@ -1063,10 +1063,10 @@ bool mxfp8Block(std::span<const float, 32> values, std::span<uint8_t, 33> block)
 
 uint64_t convertedBytes(const TensorRows &source, Conversion conversion, uint64_t sourceBytes) {
   switch (conversion) {
-  case Conversion::NarrowToBfloat16: return sourceBytes / 2;
+  case Conversion::NarrowToBfloat16: return source.type == ggml::kF16 ? sourceBytes : sourceBytes / 2;
   case Conversion::WidenToFloat32: return sourceBytes * 2;
   case Conversion::CenteredNorm: case Conversion::TransposeToFloat32: case Conversion::Decay:
-    return source.type == ggml::kBF16 ? sourceBytes * 2 : sourceBytes;
+    return source.type == ggml::kBF16 || source.type == ggml::kF16 ? sourceBytes * 2 : sourceBytes;
   case Conversion::DequantizeToFloat32: {
     const uint64_t columns = decodedColumns(source);
     if (sourceBytes % source.rowBytes) throw GgufError("decoded bytes are not whole rows: " + source.name);

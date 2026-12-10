@@ -2564,7 +2564,12 @@ void checkFloat16Weights(const std::filesystem::path &directory) {
 // the indexer's queries and key the bf16 rows of index_qk_proj as float
 // segments, and the table the shards' rows back to back as bf16 rows in
 // 64-element blocks, each value g e4m3 rounded once, loaded or streamed.
-void checkQwen4Transformers(const std::filesystem::path &directory) {
+// With float16, every unquantized tensor F16, as AWQ's and GPTQ's F16
+// checkpoints hold them (cyankiwi/Qwen3.6-35B-A3B-AWQ-4bit): the norms load
+// as their F32 1 + w, the convolution and time bias as the bf16 values they
+// equal, the router, gate and indexer as F32 rows and the token table as
+// stored.
+void checkQwen4Transformers(const std::filesystem::path &directory, bool float16 = false) {
   model::QwenTargetDimensions g = qwen4ExpGeometry();
   g.ffnKind = model::QwenFfnKind::SparseMoe;
   g.experts = 4;
@@ -2577,7 +2582,7 @@ void checkQwen4Transformers(const std::filesystem::path &directory) {
   const uint64_t hidden = g.hiddenSize, streams = g.streamWidth(), columns = g.pleHeadDimension;
   std::vector<splash::test::SyntheticTensor> tensors;
   const auto bfloat16 = [&](const std::string &name, std::vector<uint64_t> shape, std::vector<uint8_t> data = {}) {
-    tensors.push_back({name, "BF16", std::move(shape), std::move(data)});
+    tensors.push_back({name, float16 ? "F16" : "BF16", std::move(shape), std::move(data)});
   };
   const auto nvfp4 = [&](const std::string &module, uint64_t rows, uint64_t inputs) {
     tensors.push_back({module + ".weight", "U8", {rows, inputs / 2}});
@@ -2592,7 +2597,8 @@ void checkQwen4Transformers(const std::filesystem::path &directory) {
     if (inject) bfloat16(stem + "block_inject_weight.weight", {g.hyperConnections, streams});
   };
   std::vector<uint8_t> half;
-  for (uint32_t at = 0; at < g.attentionHeadDimension; ++at) half.insert(half.end(), {0x00, 0x3F});
+  for (uint32_t at = 0; at < g.attentionHeadDimension; ++at)
+    half.insert(half.end(), {0x00, uint8_t(float16 ? 0x38 : 0x3F)});   // 0.5
   // The table's E4M3 values, any but the NaNs 0x7F and 0xFF.
   std::mt19937 rng(4135);
   std::vector<uint8_t> table(kShards * kShardRows * columns);
@@ -2661,13 +2667,13 @@ void checkQwen4Transformers(const std::filesystem::path &directory) {
   hyper(language + "hyper_connection_mixer.", false);
   bfloat16("lm_head.weight", {g.vocabularySize, hidden});
   bfloat16(language + "embed_tokens.weight", {g.vocabularySize, hidden});
-  const std::filesystem::path root = directory / "qwen4-transformers";
+  const std::filesystem::path root = directory / (float16 ? "qwen4-transformers-f16" : "qwen4-transformers");
   splash::test::writeSyntheticShard(root / "model.safetensors", tensors);
   const model::SafetensorsCheckpoint checkpoint(root);
   check(model::safetensors::normStorage(checkpoint, g) == model::safetensors::NormStorage::BelowMultipliers,
         "planner reads Qwen4's transformers norms as stored below their multipliers");
   for (const bool stream : {false, true}) {
-    const std::string mode = stream ? " (table streamed)" : "";
+    const std::string mode = std::string(stream ? " (table streamed)" : "") + (float16 ? " (F16)" : "");
     std::vector<model::gguf::Image> images;
     try {
       images = model::safetensors::planImages(checkpoint, g, model::safetensors::NormStorage::BelowMultipliers,
@@ -2683,7 +2689,8 @@ void checkQwen4Transformers(const std::filesystem::path &directory) {
           "planner keeps an F32 gated norm as stored in images of F32 norms" + mode);
     const model::gguf::Copy *gdn = copyOf(images[0], language + "layers.0.linear_attn.conv1d.weight");
     const model::gguf::Copy *ple = copyOf(images[0], language + "layers.0.ple.conv1d.weight");
-    check(gdn && gdn->conversion == model::gguf::Conversion::None &&
+    check(gdn &&
+              gdn->conversion == (float16 ? model::gguf::Conversion::NarrowToBfloat16 : model::gguf::Conversion::None) &&
               gdn->source.rowBytes == g.convolutionDimension * model::kGdnConvolutionTaps * 2 && ple &&
               ple->conversion == model::gguf::Conversion::WidenToFloat32 &&
               ple->source.rowBytes == streams * g.pleConvolutionTaps * 2,
@@ -2692,11 +2699,25 @@ void checkQwen4Transformers(const std::filesystem::path &directory) {
     const uint64_t queries = uint64_t{g.indexerHeads} * g.indexerHeadDimension;
     std::vector<std::pair<uint64_t, uint64_t>> indexer;
     for (const model::gguf::Copy &copy : images[1].copies)
-      if (copy.source.name == qk && copy.source.type == model::ggml::kBF16 &&
-          copy.conversion == model::gguf::Conversion::None)
+      if (copy.source.name == qk &&
+          copy.source.type == (float16 ? model::ggml::kF16 : model::ggml::kBF16) &&
+          copy.conversion == (float16 ? model::gguf::Conversion::WidenToFloat32 : model::gguf::Conversion::None))
         indexer.emplace_back(copy.source.first, copy.source.rows);
     check(indexer == std::vector<std::pair<uint64_t, uint64_t>>{{0, queries}, {queries, g.indexerHeadDimension}},
           "planner takes Qwen4's bf16 indexer queries and key as index_qk_proj's rows" + mode);
+    if (float16) {
+      const model::gguf::Copy *norm = copyOf(images[0], language + "layers.0.mlp_hyper_connection.hc_norm.weight");
+      const model::gguf::Copy *bias = copyOf(images[0], language + "layers.0.linear_attn.dt_bias");
+      const model::gguf::Copy *router = copyOf(images[0], language + "layers.0.mlp.gate");
+      const model::gguf::Copy *table = copyOf(images[g.layers + 1], language + "embed_tokens.weight");
+      check(norm && norm->source.type == model::ggml::kF16 &&
+                norm->conversion == model::gguf::Conversion::CenteredNorm && bias &&
+                bias->conversion == model::gguf::Conversion::NarrowToBfloat16 && router &&
+                router->conversion == model::gguf::Conversion::WidenToFloat32 && table &&
+                table->source.type == model::ggml::kF16 && table->conversion == model::gguf::Conversion::None,
+            "planner loads F16 norms as 1 + w, the time bias as bf16, the router as F32 and the table as stored" +
+                mode);
+    }
     const model::gguf::Image &plan = images.back();
     model::gguf::Repack rows;
     rows.format = GGUF_FMT_BF1664;
@@ -2754,6 +2775,8 @@ int main() {
     guarded("planner on integer checkpoints and MX floats", [&] { checkSafetensorsIntegers(directory.path()); });
     guarded("planner on 16-bit weights under --weights", [&] { checkFloat16Weights(directory.path()); });
     guarded("planner on Qwen4's transformers layout", [&] { checkQwen4Transformers(directory.path()); });
+    guarded("planner on Qwen4's transformers layout in F16",
+            [&] { checkQwen4Transformers(directory.path(), true); });
     std::printf("%s (%d failures)\n", failures ? "GGUF planner tests FAILED" : "GGUF planner tests passed", failures);
     return failures ? 1 : 0;
   }
