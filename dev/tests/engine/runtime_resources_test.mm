@@ -276,6 +276,66 @@ void testAToolsStoreIsItsSize(const RuntimeResourcesConfig &config) {
               " of its " + std::to_string(store.capBytes));
 }
 
+// A tool that plans its streamed parts (decode-profile, teacher-logits:
+// tools::planStreamedParts) with `config`'s --expert-memory and --ple-memory
+// holds what splash serve's start of `config` holds without an SSD cache,
+// under its --max-memory: each part loaded whole where the start loads it
+// so, and otherwise streamed through the start's store, the routed experts'
+// of its cap, all of it its floor from the load on. Returns the start.
+StreamedStart requireAToolsStoresAreTheStarts(const RuntimeResourcesConfig &config, const std::string &budget) {
+  const StreamedStart start = startStreamed(config);
+  metal::MetalBackend backend(config.metallibPath.string());
+  const ops::ExecutionPlans operators(backend.capabilities(),
+                                      config.int8Activations.value_or(config.model.activations()));
+  model::ModelLoadOptions options{.readers = std::make_shared<model::SsdReaders>(model::kSsdReaders),
+                                  .weights = config.weights};
+  tools::planStreamedParts(backend, config.modelRoot, config.model, operators, config.kvFormat, config.stateFormat,
+                           config.lanes, config.maximumMemoryBytes, {config.expertMemory, config.pleMemory}, options);
+  const model::LoadedModel loaded = model::loadModel(backend, config.modelRoot, config.model, options);
+  const model::ExpertStore *experts = loaded.expertStore();
+  const uint64_t table = loaded.streamedTable() ? loaded.streamedTable()->committedBytes() : 0;
+  require((experts != nullptr) == start.experts.has_value() && table == start.table &&
+              (!experts || (experts->stats().capBytes == start.experts->capBytes &&
+                            experts->stats().floorBytes == experts->stats().capBytes)),
+          config.buildId + " under " + budget + ": a tool that plans its stores streamed " +
+              (experts ? std::to_string(experts->stats().capBytes) : std::string("no")) + " bytes of experts and " +
+              std::to_string(table) + " of its table, where the start streams " +
+              (start.experts ? std::to_string(start.experts->capBytes) : std::string("no")) + " and " +
+              std::to_string(start.table));
+  return start;
+}
+
+// The MoE model's routed experts load whole under a roomy budget and stream
+// under budgets a byte short of every expert beside the floors and the KV
+// kept resident, and short of that by the arenas too; Flash-Next's table
+// loads whole under a roomy budget and streams under one short of half of it
+// above its smallest, and loads whole under --ple-memory off: in each, a
+// tool that plans its stores loads what the start does, at serve's default,
+// auto, for each part, and off.
+void testAToolsStoresAreTheStarts(RuntimeResourcesConfig moe, const char *metallibPath) {
+  const StreamedStart whole = requireAToolsStoresAreTheStarts(moe, "no limit");
+  require(!whole.experts, "the MoE model's experts did not load whole under a roomy budget");
+  const uint64_t holdsEvery = whole.minimumRequired + residentAllowanceBytes(moe);
+  for (const uint64_t limit : {holdsEvery - 1, holdsEvery - whole.arenaBytes - 1}) {
+    moe.maximumMemoryBytes = limit;
+    require(requireAToolsStoresAreTheStarts(moe, std::to_string(limit) + " bytes").experts.has_value(),
+            "the MoE model's experts did not stream under a budget short of them");
+  }
+  const test::TemporaryDirectory root("splash-tool-table");
+  RuntimeResourcesConfig flash = flashNextConfig(metallibPath, root.path(), 491'520);
+  const model::StreamableWeights weights =
+      model::streamableWeights(flash.modelRoot, flash.model, {.streamExperts = true, .streamTable = true});
+  const StreamedStart roomy = requireAToolsStoresAreTheStarts(flash, "no limit");
+  require(!roomy.table, "Flash-Next's table did not load whole under a roomy budget");
+  flash.maximumMemoryBytes = roomy.minimumRequired + residentAllowanceBytes(flash) -
+                             (weights.tableBytes - weights.tableMinimumBytes) / 2;
+  require(requireAToolsStoresAreTheStarts(flash, std::to_string(flash.maximumMemoryBytes) + " bytes").table != 0,
+          "Flash-Next's table did not stream under a budget short of it");
+  flash.pleMemory = {StreamedSetting::Mode::Off, 0};
+  flash.maximumMemoryBytes = 0;
+  require(!requireAToolsStoresAreTheStarts(flash, "--ple-memory off").table, "--ple-memory off streamed the table");
+}
+
 // --expert-memory auto loads a MoE target's routed experts where the plan
 // holds them, and otherwise streams them through a store of all that the
 // first 64K tokens of KV leave: in one load either way, as the plan, its
@@ -2626,6 +2686,7 @@ int main(int argc, char **argv) {
         const RuntimeResourcesConfig moe = moeConfig(argv[1], root.path());
         testStreamableWeightsAreWhatLoads(moe);
         testAToolsStoreIsItsSize(moe);
+        testAToolsStoresAreTheStarts(moe, argv[1]);
         testAutomaticExpertMemory(moe);
         testVerifyRows(argv[1], moe);
         testStreamedRuntimeBoundary(moe);
