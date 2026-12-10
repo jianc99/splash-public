@@ -266,7 +266,10 @@ MXFP8 releases) or integers (`pack-quantized`, [below](#integer-targets)),
 each the one its scheme names in a `mixed-precision` checkpoint whose groups
 name no format, and in their stored column order (no `actorder` `group`),
 floats symmetric; anything else is refused before any weight download, naming
-the group. A projection no
+the group. So is a `transform_config` rotation (QuIP's, SpinQuant's) applied at
+inference, at a module's `input` or `output` or attention's `q_attn` or
+`k_cache`; one at a weight's input or output (`weight_input`,
+`weight_output`) is in the values stored. A projection no
 group quantizes, or one an `ignore` entry names, such as the BF16 head of
 RedHatAI's checkpoints, loads as an MLX target's does ([16-bit
 weights](#16-bit-weights)). An

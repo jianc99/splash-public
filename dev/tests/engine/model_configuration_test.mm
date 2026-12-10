@@ -683,6 +683,37 @@ void testQuantization(const std::filesystem::path &fixtures) {
        })
     refuses(compressedTensors(refused.model, refused.groups, refused.ignore), refused.error,
             "a compressed-tensors quantization was accepted with " + refused.groups);
+  // Its transforms (QuIP's and SpinQuant's Hadamard rotations): one at a weight's input or output is in the values
+  // stored; one at a module's input or output, or at attention's queries or keys, runs at inference, which Splash
+  // does not, so it is refused. compressed-tensors 0.17 writes an empty transform_config into every config.
+  const auto transformed = [&](std::string_view transform) {
+    return withQuantizationConfig(
+        dense, R"({"quant_method": "compressed-tensors", "format": "pack-quantized", "config_groups": {)" +
+                   integerGroup(R"("group_size": 128, "num_bits": 4, "strategy": "group", "symmetric": true, )"
+                                R"("type": "int")") +
+                   R"(}, "ignore": ["lm_head"], "sparsity_config": {}, "transform_config": )" +
+                   std::string(transform) + "}");
+  };
+  for (const std::string_view accepted :
+       {R"({})", R"(null)",
+        R"({"config_groups": {"u": {"type": "hadamard", "apply": [{"targets": ["Linear"], "location": )"
+        R"("weight_input", "inverse": true}, {"targets": ["Linear"], "location": "weight_output"}]}}})"})
+    static_cast<void>(inspect(transformed(accepted)));
+  for (const auto &[transform, error] : std::initializer_list<std::pair<std::string_view, std::string_view>>{
+           {R"({"config_groups": {"v": {"type": "hadamard", "apply": [{"targets": ["re:.*down_proj$"], )"
+            R"("location": "weight_input"}, {"targets": ["re:.*down_proj$"], "location": "input", )"
+            R"("inverse": true}]}}})",
+            "quantization_config transform_config config_groups v is a hadamard transform at input; Splash loads "
+            "transforms at a weight's input or output (weight_input, weight_output), which its stored values hold"},
+           {R"({"config_groups": {"r3": {"type": "random-hadamard", "apply": [{"targets": ["re:.*self_attn$"], )"
+            R"("location": "q_attn"}]}}})",
+            "quantization_config transform_config config_groups r3 is a random-hadamard transform at q_attn"},
+           {R"({"config_groups": {"u": {"type": "hadamard", "apply": [{"targets": ["Linear"]}]}}})",
+            "quantization_config transform_config config_groups u apply location"},
+           {R"([1])", "quantization_config transform_config must be an object"},
+       })
+    refuses(transformed(transform), error,
+            "a compressed-tensors quantization was accepted with transform_config " + std::string(transform));
   // transformers' fine-grained FP8, as Qwen's FP8 releases state it: E4M3 in
   // 128 x 128 blocks, its scales float or ue8m0, the block size stated or
   // not (transformers' default) or null (a scale per tensor). Another block
