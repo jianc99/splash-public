@@ -190,8 +190,9 @@ void addExperts(metal::CommandGraph &graph, const MoeBuffers &buffers, const Blo
       passFormats<4>({gate.routed.formatId, gate.shared.formatId, up.routed.formatId, up.shared.formatId});
   const std::array<uint32_t, 2> downFormats = passFormats<2>({down.routed.formatId, down.shared.formatId});
   // The chained passes: their grid the gate/up and down column tiles of every live tile, their counters past the
-  // tile count, which the grouping zeroed (groupParams), their formats the gate/up pass's then the down pass's.
-  if (plan.configuration().chainedPasses && range == MOE_TILES_ALL) {
+  // tile count, which the grouping zeroed where it chains (groupParams), their formats the gate/up pass's then the
+  // down pass's.
+  if (group.chained && range == MOE_TILES_ALL) {
     std::array<uint32_t, 6> formats{};
     std::copy(gateUpFormats.begin(), gateUpFormats.end(), formats.begin());
     std::copy(downFormats.begin(), downFormats.end(), formats.begin() + 4);
