@@ -250,6 +250,13 @@ StateAdmission admitIdleLane(const QwenStateStorage &states, uint32_t lanes,
   return {{}, StateFailure::ConcurrencyLimit};
 }
 
+// `head` without its LoRA update (Impl::draftHead).
+ops::Projection withoutLora(const ops::Projection &head) {
+  ops::Projection result = head;
+  result.lora = {};
+  return result;
+}
+
 // A prefill arena's linear scratch. Prefill plans read plain bf16 rows; the
 // int8 prefill tile quantizes them into the table and sums.
 ops::LinearScratch prefillScratch(const PrefillArena &arena) {
@@ -585,6 +592,11 @@ struct Runtime::Impl {
   }
   ops::Sampling sampling;
   std::unique_ptr<QwenTarget> targetModel;
+  // The vocabulary head the draft runs where the target's has a LoRA update:
+  // the target's without it, as the draft runs without the adapter (its
+  // layers have no modules an adapter names). Unused without an update,
+  // where the draft runs the target's head itself.
+  ops::Projection draftHead;
   DFlashDraft draftModel;
   // The acceptance model and costs a decode cycle's rows follow
   // (--verify-rows auto): its step's rows, by the costs the start measures
@@ -809,7 +821,9 @@ struct Runtime::Impl {
                                                 geometry.prefillChunks);
                         },
                         value.model.target)),
-        draftModel(value.model.draft, value.backend, operators, targetModel->vocabularyProjection(),
+        draftHead(withoutLora(targetModel->vocabularyProjection())),
+        draftModel(value.model.draft, value.backend, operators,
+                   targetModel->vocabularyProjection().lora ? draftHead : targetModel->vocabularyProjection(),
                    geometry.target.draftVocabulary, geometry.target.logitFinish(), geometry.target.stopTokens,
                    geometry.target.narrowDraftVocabulary),
         aneFfn(value.aneFfn), blockCache(value.blockCache), historyStream(value.historyStream),
