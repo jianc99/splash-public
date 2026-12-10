@@ -544,7 +544,8 @@ of quantized rows, each row read as its codes, scales and biases; a Model
 Optimizer checkpoint's, such as RadixArk's, its shards
 `ple.ple_embedding.ngram_embedding.shard_N` of E4M3 values, each row built
 as it is read into the bf16 of its values times the table's `weight_scale`,
-256 bytes a row)
+256 bytes a row, as Qwen4-35B-A3B's FP8 release's is; Qwen3.8-Flash-Next-FP8's,
+of rows of 160 values, BF16 rows as stored)
 is read by a handful of rows per token: 16 per position, eight heads each of
 the 2- and 3-gram hashes of the token and the tokens before it. With
 `--ple-memory auto`, the default ([memory and context](#memory-and-context)),
@@ -715,7 +716,8 @@ off` loads every expert, as a SIZE that holds them all does.
   them: each projection's codes, scales and biases, nine ranges an expert,
   and the repack kernel builds the slot's planes from them, bitwise those of
   the expert loaded whole. Experts a checkpoint stores otherwise (NVFP4 or FP8
-  with a tensor scale, FP8 with block scales, rows the image permutes) are
+  with a tensor scale, FP8 with block scales, integer codes with zero points,
+  16-bit rows loaded in another format, rows the image permutes) are
   built on the CPU. At the
   engine's 32 readers an SSD reads these ranges by their bytes: one range an
   expert reads within 3-12% of nine on a 48 GB M5 Pro and a 24 GB M6, so an

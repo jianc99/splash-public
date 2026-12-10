@@ -323,9 +323,10 @@ weights, and its quantized tensors of a float projection (Inkling 2's
 message gates, which its fused gate kernels read as F32 rows, and its sink
 projections), which the GPU decodes as GGML does.
 In the second conversion, a
-Model Optimizer, compressed-tensors or fine-grained FP8 target's RMSNorm
-weight `w`, stored 1
-below the weight the norm multiplies by, loads as
+safetensors target's RMSNorm weight `w` stored 1 below the weight the norm
+multiplies by, as transformers' checkpoints store theirs (Model Optimizer's,
+compressed-tensors', fine-grained FP8's, GPTQ's, AWQ's, AutoRound's and the
+16-bit releases', which a start tells by its q and k norms' mean), loads as
 the F32 `1 + w` ([Model Optimizer targets](models.md#model-optimizer-targets)), which
 can round where `|w| < 2^-16` or `|w| >= 2^24`. Loading rounds the draft's
 projections only as MLX's affine quantization does ([Drafts](models.md#drafts)). A
