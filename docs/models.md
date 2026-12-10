@@ -255,10 +255,11 @@ the router and shared-expert gate, the vision tower, and in Qwen4-35B-A3B and
 Qwen3.8-Flash-Next every projection but the experts') in BF16, which loads as
 an MLX target's 16-bit weights do ([16-bit weights](#16-bit-weights)). Qwen4's
 FP8 PLE table, E4M3 under one `ngram_embedding.weight_scale`, loads as
-RadixArk's does ([Model Optimizer targets](#model-optimizer-targets));
+RadixArk's does ([Model Optimizer targets](#model-optimizer-targets)), and
 Qwen3.8-Flash-Next-FP8's, of rows of 160 values, no whole 64-value BF16 block,
-is refused, naming the table, as is any checkpoint whose rows are not whole
-128-value blocks.
+as those BF16 rows as stored, as a 16-bit table of that width loads. A
+checkpoint whose rows are not whole 128-value blocks is refused, naming the
+module.
 
 ## Inkling 2's checkpoints
 

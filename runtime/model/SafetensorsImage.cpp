@@ -268,11 +268,12 @@ public:
   // Qwen4-35B-A3B release's 128 values a row, Qwen3.8-Flash-Next's 160), as
   // a GGUF's table of them loads, which the gather reads as stored, so the
   // scale must be 1 (unitScale); or modules of E4M3 values, Model
-  // Optimizer's FP8 table of that per-tensor scale g (RadixArk's
-  // Qwen4-35B-A3B checkpoint's, of 128 values a row, which no FP8 row of
-  // whole 256-value blocks holds), as the BF16 rows of g e4m3 that the
-  // gather of FP8 rows rounds them to, in BF16's form of 64-element blocks
-  // (TensorRows::float8RowBytes). With `stream`, rows that stream from the
+  // Optimizer's or fine-grained FP8's table of that per-tensor scale g
+  // (RadixArk's and Qwen's FP8 releases of Qwen4-35B-A3B, of 128 values a
+  // row, which no FP8 row of whole 256-value blocks holds, and
+  // Qwen3.8-Flash-Next's of 160), as the BF16 rows of g e4m3 that the gather
+  // of FP8 rows rounds them to (TensorRows::float8RowBytes). With `stream`,
+  // rows that stream from the
   // checkpoint instead (gguf::Image::streamedRows), the copies naming where
   // each module's are.
   void table(const std::vector<std::string> &modules, const std::string &scale, uint64_t columns, bool stream) {
@@ -311,13 +312,16 @@ public:
 
   // A table module's E4M3 values [rows, columns] as the BF16 rows the writer
   // builds of them, each value g e4m3 for the F32 or BF16 g `scale` holds (of
-  // shape [] or [1]; none is 1).
+  // shape [] or [1]; none is 1): in BF16's form of 64-element blocks, or, for
+  // rows that are not whole 64-value blocks (Qwen3.8-Flash-Next's 160), as
+  // BF16 rows as stored, at any width, as a 16-bit table's load. Both hold
+  // the same bytes, 2 a value.
   TensorRows scaledFloat8Rows(const std::string &module, uint64_t rows, uint64_t columns,
                               const std::string &scale) const {
     const SourceTensor &values = require(module + ".weight", {"F8_E4M3"}, {rows, columns});
-    requireWholeBlocks(module, GGUF_FMT_BF1664, columns);
-    const QuantFormat &format = kQuantFormats[GGUF_FMT_BF1664];
-    TensorRows result = this->rows(module, values, format.ggml_type, rows, ggufRowBytes(format, columns));
+    const QuantFormat &blocks = kQuantFormats[GGUF_FMT_BF1664];
+    TensorRows result = this->rows(module, values, columns % blocks.block_elements ? ggml::kBF16 : blocks.ggml_type,
+                                   rows, columns * 2);
     result.float8RowBytes = columns;
     if (checkpoint_.find(scale)) {
       const SourceTensor &g = scalar(scale, {"F32", "BF16"});
