@@ -4,6 +4,7 @@
 // past 4 GiB, a restore of released images, the writer's chunk order, a load
 // that fails mid-image, the target loader's reading of a GGUF, llama.cpp's
 // NVFP4 tensors, the quantized tensors of MLX, Model Optimizer and
+// compressed-tensors and the integer tensors of GPTQ, AWQ and
 // compressed-tensors read from a safetensors checkpoint, and Inkling-2-Mini's
 // checkpoints in its release's and its MLX converters' names and layouts,
 // whose images are its GGUF's.
@@ -1532,6 +1533,93 @@ void checkFloatSources(MetalBackend &backend, const std::filesystem::path &direc
   check(got == expected, "an F32 RMSNorm weight read as the F32 1 + w");
 }
 
+// An integer tensor in each layout that stores one (model/GgufImage.hpp
+// IntegerLayout: compressed-tensors' codes along its rows, GPTQ's and AWQ's
+// along its columns), its codes and zero points random and its F16 scales a
+// model's, through the production writer: its 96 rows' planes in whole plane
+// tiles, the native rows the token gather reads and the F32 values its
+// dequantization writes, against the CPU reference's of the native rows the
+// loader builds of it (readRepackRows), each weight of which the planner
+// checks is its method's own value (gguf-planner).
+void checkIntegerSources(MetalBackend &backend, const std::filesystem::path &directory) {
+  using model::gguf::IntegerLayout;
+  std::mt19937 rng(11);
+  constexpr uint32_t rows = 96, K = 1280, group = 128, groups = K / group;
+  constexpr uint32_t tiled = (rows + QUANT_TILE_ROWS - 1) / QUANT_TILE_ROWS * QUANT_TILE_ROWS;
+  const char *names[] = {"compressed-tensors", "GPTQ", "AWQ"};
+  for (const IntegerLayout layout : {IntegerLayout::Rows, IntegerLayout::Gptq, IntegerLayout::Awq})
+    for (const uint32_t bits : {4u, 8u}) {
+      if (layout == IntegerLayout::Awq && bits == 8) continue;   // AWQ packs 4 bits alone
+      const Fmt f = Fmt(quant_zero_point_format_of(bits, group));
+      const uint64_t perWord = 32 / bits, stride = rowBytes(f, K);
+      const bool byRows = layout == IntegerLayout::Rows, awq = layout == IntegerLayout::Awq;
+      const auto random = [&](const std::vector<uint64_t> &shape) {
+        std::vector<uint8_t> data(4 * shape[0] * shape[1]);
+        for (uint8_t &byte : data) byte = uint8_t(rng());
+        return data;
+      };
+      std::vector<uint8_t> scales(2 * rows * groups);
+      for (size_t at = 0; at < scales.size(); at += 2) {
+        const uint16_t scale = f2h(std::uniform_real_distribution<float>(0.002F, 0.02F)(rng));
+        std::memcpy(scales.data() + at, &scale, 2);
+      }
+      const std::vector<uint64_t> codeShape = byRows ? std::vector<uint64_t>{rows, K / perWord}
+                                              : awq  ? std::vector<uint64_t>{K, rows / perWord}
+                                                     : std::vector<uint64_t>{K / perWord, rows};
+      const std::vector<uint64_t> scaleShape = byRows ? std::vector<uint64_t>{rows, groups}
+                                                      : std::vector<uint64_t>{groups, rows};
+      const std::vector<uint64_t> zeroShape = byRows ? std::vector<uint64_t>{rows / perWord, groups}
+                                                     : std::vector<uint64_t>{groups, rows / perWord};
+      const auto root = directory / (std::string("integer-") + names[int(layout)] + "-" + fmtName(f));
+      splash::test::writeSyntheticShard(root / "model.safetensors", {{"m.codes", "I32", codeShape, random(codeShape)},
+                                                                     {"m.scales", "F16", scaleShape, scales},
+                                                                     {"m.zeros", "I32", zeroShape, random(zeroShape)}});
+      const model::SafetensorsCheckpoint checkpoint(root);
+      const model::SourceTensor &codes = checkpoint.require("m.codes");
+      model::gguf::TensorRows source{"m", kQuantFormats[f].ggml_type, 0, rows, stride, {}, codes.file,
+                                     {&codes, &checkpoint.require("m.scales")}};
+      source.safetensors.zeros = &checkpoint.require("m.zeros");
+      source.safetensors.layout = layout;
+      source.safetensors.group = group;
+      // The loader's native rows, and the CPU reference's planes and values of them.
+      model::gguf::Repack whole;
+      whole.format = f;
+      whole.rows = rows;
+      whole.columns = K;
+      whole.sources = {source};
+      std::vector<uint8_t> native(rows * stride);
+      model::readRepackRows(whole, 0, rows, native.data());
+      std::vector<uint8_t> tile = native;
+      tile.resize(size_t(tiled) * stride, 0);
+      std::vector<float> values;
+      const Packed expected = repack(f, tile, tiled, K, &values);
+
+      model::gguf::ImageBuilder builder("integer.bin", 0, 0);
+      model::gguf::Repack planes = builder.planes(f, tiled, K, "m");
+      planes.sources.push_back(source);
+      const model::gguf::Repack step = planes;
+      builder.repack(std::move(planes));
+      const uint64_t nativeAt = builder.section(native.size());
+      builder.copyAt(nativeAt, source, model::gguf::Conversion::None);
+      const uint64_t valuesAt = builder.section(uint64_t(rows) * K * 4);
+      builder.copyAt(valuesAt, source, model::gguf::Conversion::DequantizeToFloat32);
+      const model::gguf::Image plan = builder.finish();
+      const auto image = backend.allocateBuffer(plan.bytes, splash::metal::BufferStorage::Shared, "integer-image");
+      model::writeGgufImage(backend, image, plan);
+      const auto actual = model::contentsOf(image);
+      const auto holds = [&](uint64_t at, const void *bytes, uint64_t size) {
+        return at + size <= actual.size() && !std::memcmp(actual.data() + at, bytes, size);
+      };
+      const std::string name = std::string(names[int(layout)]) + " " + fmtName(f);
+      check(holds(step.plane0, expected.w0.data(), expected.w0.size()) &&
+                (!kQuantFormats[f].plane1_bytes || holds(step.plane1, expected.w1.data(), expected.w1.size())) &&
+                holds(step.meta, expected.meta.data(), expected.meta.size()),
+            name + ": planes from its codes, scales and zero points");
+      check(holds(nativeAt, native.data(), native.size()), name + ": the token gather's native rows");
+      check(holds(valuesAt, values.data(), uint64_t(rows) * K * 4), name + ": dequantized to the reference's F32 values");
+    }
+}
+
 // llama.cpp's NVFP4 (ggml type 40) prepares into NVFP4's native rows: a
 // token table of block_nvfp4 whose scales take every byte reads as llama.cpp
 // reads it (blockNvfp4Values), and projections made from reference native
@@ -2271,6 +2359,7 @@ int main(int argc, char **argv) {
     guarded("MLX sources", [&] { checkMlxSources(backend, directory.path(), argv[3]); });
     guarded("NVFP4 and FP8 sources", [&] { checkFloatSources(backend, directory.path()); });
     guarded("block-scaled FP8 sources", [&] { checkBlockFp8Sources(backend, directory.path()); });
+    guarded("integer sources", [&] { checkIntegerSources(backend, directory.path()); });
     guarded("Inkling-2-Mini's checkpoints", [&] { checkInkling2Checkpoints(backend, directory.path()); });
     std::printf("%s (%d failures)\n", failures ? "GGUF preparation tests FAILED" : "GGUF preparation tests passed",
                 failures);
