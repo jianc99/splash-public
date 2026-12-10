@@ -81,8 +81,9 @@ void writeGgufImage(metal::MetalBackend &backend, const metal::MetalBuffer &imag
 }
 
 // Rows [first, first + count) of a repack (its sources' rows in order), whole
-// and back to back into `to`, count * ggufRowBytes(format, columns) bytes:
-// the native rows the GPU repacks into those rows' planes. A streamed
+// and back to back into `to`, count * quant_stored_row_bytes(format, columns)
+// bytes: the native rows the GPU repacks into those rows' planes, or a
+// streamed table's rows as stored (BF16's or F16's of any width). A streamed
 // expert's rows are read with it (model/ExpertStore.hpp), from any thread,
 // and a streamed table's a row at a time, each piece of a row as the aligned
 // blocks it lies in (SourceRead::Blocks: an MLX table's codes, scales and
