@@ -357,7 +357,7 @@ weight's groups would need permuted (GPTQ's `desc_act` without
 config before any download and by the loader otherwise. A module's bits and
 group size are read from its tensors' shapes, so GPTQModel's `dynamic` and
 AutoRound's `extra_config` overrides load as they state, each checked for the
-bits and groups served; a module left unquantized loads as an MLX target's
+bits, groups and act order served; a module left unquantized loads as an MLX target's
 does ([16-bit weights](#16-bit-weights)). The codes stored along a weight's
 columns (GPTQ, AWQ) are read as whole rows of their tensor, every row of a
 repack chunk at once. Many of these checkpoints keep their unquantized
