@@ -9,20 +9,33 @@ runs the engine's own check on it, `model-check` (`build/splash model-check`
 in a checkout, `engine/splash model-check` in a packaged installation), which
 holds it to the rules every start applies to the installation
 (`inspectSourceConfiguration` in `ModelDescriptor.mm`) and names the family
-it describes. For a GGUF the check also takes the headers of its files,
-which the installer copies as it reads them, and plans the target from them
-as every start plans the file (`gguf::planImages`): its metadata (sizes, RoPE
-base, dimensions and scaling, RMS epsilon, GDN sizes, FFN widths, experts and
-a family's arrays) and each tensor's presence, type and shape. The target's
+it describes. The check also takes the headers of the target's files, which
+the installer copies as it reads them, and plans the target from them as
+every start plans it: a GGUF's (`gguf::planImages`), its metadata (sizes,
+RoPE base, dimensions and scaling, RMS epsilon, GDN sizes, FFN widths,
+experts and a family's arrays) and each tensor's presence, type and shape;
+a safetensors checkpoint's, each of its target shards' 8-byte length and
+JSON header, one HTTP range request of its first 64 KiB (a second for a
+longer header), eight shards at a time (`upstream.safetensors_headers`; 3.6 s for the 131 of
+`Qwen/Qwen3.8-Flash-Next`, 12-10), every tensor the family's images read by
+name, dtype and shape (`safetensorsTargetPlan`, of a
+`SafetensorsCheckpoint` of headers alone). Of a checkpoint's values the plan
+reads none: what they decide at a start (whether its norms are stored as
+their multipliers or 1 below them, a table's scale of 1, an MLX NVFP4
+expert's global scales) the start reads, as it reads a 16-bit expert's
+values to tell whether they are MXFP8's. The target's
 text configuration is checked before its vision tower (a GGUF's projector, an
 MLX target's processor and the shards holding its tower) and the tower's
 configuration, so a model of no family Splash serves is told so whatever its
 tower, and the check runs again with the draft's `config.json` once the
 family's draft is chosen.
 A model the engine refuses is refused with its reason, and no weight file is
-downloaded for it. An MLX
-target's tensor shapes are checked only when the model loads; an MLX vision
-tower's weights, which must not be quantized (`VisionLoader.cpp`), once its
+downloaded for it: a checkpoint lacking a tensor the images read, or
+holding one of a type or shape they do not, as `safetensors weights this
+build cannot load: missing source tensor: NAME` (or `source tensor type or
+shape does not match: NAME`), where 1.8.0 said so at its first start, after
+the download. An MLX vision tower's weights,
+which must not be quantized (`VisionLoader.cpp`), are checked once its
 files have downloaded ([Vision](#vision)) and at every load.
 `families.FAMILIES` names the draft trained for each family (incoai's;
 `incoai/Qwen4-35B-A3B-DFlash2` is a fine-tune of RadixArk's
@@ -1691,7 +1704,7 @@ or have no use.
   directory by default ([files Splash writes](server.md#files-splash-writes)).
 
 The files are checked as a download is, by the engine's `model-check` on their
-metadata and a GGUF's headers ([Upstream model
+metadata and headers, a GGUF's or a checkpoint's shards' ([Upstream model
 loading](#upstream-model-loading)) and its `vision-check` on a vision tower's
 weights ([Vision](#vision)). When Splash cannot serve them without a
 download (a missing file or split part, an unsupported format, a draft of

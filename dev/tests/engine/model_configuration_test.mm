@@ -10,6 +10,7 @@
 //   model-configuration FIXTURES
 
 #include "GgufFixtures.hpp"
+#include "TestCheckpoint.hpp"
 #include "TestChecks.hpp"
 #include "TestDrafts.hpp"
 #include "TestFiles.hpp"
@@ -23,6 +24,7 @@
 #include <bit>
 #include <cmath>
 #include <filesystem>
+#include <fstream>
 #include <initializer_list>
 #include <iostream>
 #include <optional>
@@ -985,6 +987,43 @@ void testConfigurationCheck(const std::filesystem::path &fixtures) {
           "a GGUF with a BF16 head was not found to load otherwise under --weights auto");
   require(check("mlx-affine", "none", moe.config, std::nullopt, std::nullopt) == "Qwen3.6-35B-A3B" && !quantizable,
           "a checkpoint's check named what --weights auto does to weights it did not read");
+  // A safetensors target with its shards' headers alone, as the installer
+  // reads them before any download: an MLX Qwen3.8-27B 4-bit in groups of 64
+  // (test::mlxTargetTensors), planned as every start plans its checkpoint,
+  // which loads the same under either --weights, or with its head BF16 does
+  // not; one that lacks a tensor is refused, naming it, as its start would
+  // refuse it.
+  const auto shards = [&](const std::vector<test::SyntheticTensor> &tensors) {
+    const std::filesystem::path root = directory.path() / std::to_string(++checks), target = root / "target";
+    std::filesystem::create_directories(target);
+    test::writeFile(root / "config.json", dense.config);
+    test::writeSyntheticShard(target / "model.safetensors", tensors);
+    uint64_t length = 0;
+    std::ifstream(target / "model.safetensors", std::ios::binary).read(reinterpret_cast<char *>(&length), sizeof length);
+    std::filesystem::resize_file(target / "model.safetensors", sizeof length + length);
+    quantizable.reset();
+    return std::string(
+        model::inspectSourceConfiguration("mlx-affine", "none", root / "config.json", target, std::nullopt, &quantizable));
+  };
+  const auto fourBit = [](const std::string &) { return std::pair{4u, 64u}; };
+  std::vector<test::SyntheticTensor> checkpoint = test::mlxTargetTensors(model::Qwen3_8Layout{}, fourBit);
+  require(shards(checkpoint) == "Qwen3.8-27B" && quantizable == false,
+          "a checkpoint's headers were not found to plan as its family's");
+  std::vector<test::SyntheticTensor> bf16Head;
+  for (const test::SyntheticTensor &tensor : checkpoint)
+    if (!tensor.name.starts_with("language_model.lm_head."))
+      bf16Head.push_back(tensor);
+    else if (tensor.name.ends_with(".weight"))
+      bf16Head.push_back({tensor.name, "BF16", {tensor.shape[0], tensor.shape[1] * 8}});
+  require(shards(bf16Head) == "Qwen3.8-27B" && quantizable == true,
+          "a checkpoint with a BF16 head was not found to load otherwise under --weights auto");
+  std::erase_if(checkpoint, [](const test::SyntheticTensor &tensor) {
+    return tensor.name.starts_with("language_model.model.layers.3.self_attn.o_proj.");
+  });
+  rejects([&] { static_cast<void>(shards(checkpoint)); },
+          "safetensors weights this build cannot load: missing source tensor: "
+          "language_model.model.layers.3.self_attn.o_proj.weight",
+          "a checkpoint's headers lacking a projection were accepted");
   // A split GGUF's headers, each part's under its name; a part alone is not
   // the target.
   require(check("gguf", "none", kMoeGgufConfig, moeHeaders.split(3), std::nullopt) == "Qwen3.6-35B-A3B",

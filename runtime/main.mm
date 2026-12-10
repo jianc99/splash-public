@@ -441,8 +441,7 @@ int checkModel(int argc, char **argv) {
   const std::string_view family = model::inspectSourceConfiguration(
       argv[2], argv[3], argv[4], draftIndex == 6 ? path(5) : std::nullopt, path(draftIndex), &quantizable);
   // quantizable_weights: whether --weights auto loads any weight of the
-  // target in another format; absent where its headers were not given or do
-  // not plan.
+  // target in another format; absent where its headers were not given.
   json::Writer w;
   w.object([&] {
     w.field("family", family);

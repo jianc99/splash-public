@@ -394,13 +394,11 @@ class GgufMetadataTests(unittest.TestCase):
                 metadata = gguf.Metadata(header)
                 path.write_bytes(models.json_bytes(gguf.model_config(metadata)))
                 if refusal is None:
-                    family = upstream.check_model(
-                        "gguf", "none", path, gguf_headers=headers
-                    )
+                    family = upstream.check_model("gguf", "none", path, headers=headers)
                     self.assertEqual(family.name, "Qwen3.6-35B-A3B")
                     continue
                 with self.assertRaisesRegex(models.ModelError, refusal):
-                    upstream.check_model("gguf", "none", path, gguf_headers=headers)
+                    upstream.check_model("gguf", "none", path, headers=headers)
 
     def test_config_uses_metadata_and_subtracts_only_mtp_layers(self):
         values = fixture()
