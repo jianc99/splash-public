@@ -298,6 +298,20 @@ void checkPlan(MetalBackend &backend, const Linear &linear, const LinearPlan &pl
   const std::vector<uint16_t> plain = run(backend, linear, plan, withoutUpdate(p), x, residual, label);
   const std::vector<uint16_t> updated = run(backend, linear, plan, p, x, residual, label);
   checkUpdate(plain, updated, corrections(p, update, x, w.rows), residual, w.rows, p.outputSize, label);
+  // The rows in reverse order take the same values: a row's result depends on no other row's place in the step.
+  if (w.rows < 2) return;
+  const auto reversed = [&](const std::vector<float> &v, uint32_t width) {
+    std::vector<float> r(v.size());
+    for (uint32_t row = 0; row < w.rows && !v.empty(); ++row)
+      std::copy_n(v.begin() + uint64_t{row} * width, width, r.begin() + uint64_t{w.rows - 1 - row} * width);
+    return r;
+  };
+  const std::vector<uint16_t> back =
+      run(backend, linear, plan, p, reversed(x, p.inputSize), reversed(residual, p.outputSize), label);
+  for (uint32_t row = 0; row < w.rows; ++row)
+    if (!std::equal(updated.begin() + uint64_t{row} * p.outputSize, updated.begin() + uint64_t{row + 1} * p.outputSize,
+                    back.begin() + uint64_t{w.rows - 1 - row} * p.outputSize))
+      fail(label + ": row " + std::to_string(row) + " takes other values in row " + std::to_string(w.rows - 1 - row));
 }
 
 LinearConfig config(LinearTile tile, uint32_t splits) {
