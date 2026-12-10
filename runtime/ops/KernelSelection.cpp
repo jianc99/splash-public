@@ -593,6 +593,17 @@ MoeConfig selectMoe(const KernelCalibration &calibration, Int8Activations int8Ac
                          shape.hiddenSize / GGUF_TILE_COLUMNS <= MOE_CHAINED_MAX_DOWN_COLUMNS;
   if (chainable) config.gateUpPartitions = config.downPartitions;
   config.chainedPasses = chainable;
+  // A decode step runs the shared expert a runtime LoRA adapter updates in its
+  // passes, with the updates (MoeConfig::sharedUpdate): the gate's and up's
+  // B t in the gate/up pass, down's B (A h) in the combine, after one A x of
+  // the gate and up for the step, where a prefill chunk runs it as a dense
+  // FFN beside them. Outside the passes it took 5 dispatches a layer and an
+  // A x for each projection; on the 35B UD-Q4_K_M with a rank-16 adapter of
+  // the attention, GDN and shared expert projections, it was 60-70% of the
+  // adapter's time a cycle on a 16-core M5 Pro.
+  config.sharedUpdate = shape.sharedLora && step == StepKind::Decode && !config.int8Passes &&
+                        config.expertTile != MoeExpertTile::M64 &&
+                        shape.compiledRouting() == &kCompiledMoeRoutings.front();
   return config;
 }
 

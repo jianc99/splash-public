@@ -97,6 +97,10 @@ struct MoeShape final {
   // (kernels/common/softcapped_swiglu.h); 0 for silu(gate) * up.
   uint32_t gateSoftcap = 0;
   uint32_t upSoftcap = 0;
+  // Whether a runtime LoRA adapter updates the blocks' shared expert
+  // (BlockMoeWeights::sharedLora): a decode step's plan then runs the update
+  // in its passes (MoeConfig::sharedUpdate).
+  bool sharedLora = false;
 
   [[nodiscard]] constexpr bool valid() const noexcept {
     // Experts of an intermediate width that fills 64-column tiles, and a
@@ -266,8 +270,10 @@ struct BlockMoeWeights final {
   metal::MetalBuffer selectionBias = {};
   // The shared expert as dense projections (gate, up, down; the scalar
   // gate stays its F32 segment), present only where a runtime LoRA adapter
-  // updates the shared expert (model/LoraAdapter): the MoE passes then read
-  // zeroed shared segments and the target runs this FFN beside them.
+  // updates the shared expert (model/LoraAdapter): the passes of a plan
+  // without MoeConfig::sharedUpdate then read zeroed shared segments and the
+  // target runs this FFN beside them; a plan's with it read the projections'
+  // segments and add their updates themselves.
   Projection sharedGateProjection = {}, sharedUpProjection = {}, sharedDownProjection = {};
   bool sharedLora = false;
 };
@@ -430,6 +436,17 @@ struct MoeConfig final {
   // one K partition count for both passes and at most
   // MOE_CHAINED_MAX_DOWN_COLUMNS down column tiles (selectMoe).
   bool chainedPasses = false;
+  // A decode step's passes run the shared expert a runtime LoRA adapter
+  // updates (MoeShape::sharedLora) with its updates, on the planes of its
+  // dense projections (BlockMoeWeights::sharedGateProjection, up, down): the
+  // gate/up pass adds B t of the gate and up, t = A x the rows
+  // MoeBuffers::sharedLora holds, to the shared tiles' bf16 values before
+  // their activation, and the combine adds the shared route's weight times
+  // B (A h) of down, h its intermediate (moe_combine_lora); every other plan
+  // reads the zeroed shared segments beside the target's dense FFN. On the
+  // decode tiles (8 rows in one or two K partitions, 16 or 32 in one) of the
+  // routing of one gated shared slice and SiLU (selectMoe).
+  bool sharedUpdate = false;
   bool operator==(const MoeConfig &) const = default;
 };
 
@@ -486,6 +503,10 @@ struct MoeBuffers final {
   // prompt chunk has no lanes: every row routes.
   uint32_t lanes = 0;
   metal::MetalBuffer laneRows;
+  // A plan with MoeConfig::sharedUpdate: the rows t = A x of the step's input
+  // rows of the shared expert's gate and up updates, as lora::addDown of
+  // (gate, up) writes them, before the routing.
+  metal::MetalBuffer sharedLora;
 };
 
 // What a MoE block's combine reads (kernels/shared/moe.metal moe_combine):

@@ -755,6 +755,38 @@ void chainedMoeSteps() {
   }
 }
 
+// A MoE decode step of a block whose shared expert a runtime LoRA adapter
+// updates (MoeShape::sharedLora) runs the update in its passes
+// (MoeConfig::sharedUpdate) wherever its routing is the one of a gated shared
+// slice and SiLU the _lora passes are compiled for, at every row count; a
+// prefill chunk runs the shared expert as a dense FFN beside them, and a
+// block no adapter updates neither.
+void sharedLoraMoeSteps() {
+  for (const auto [family, cores] : kDevices) {
+    const ExecutionPlans plans(device(family, cores), Int8Activations::On);
+    model::forEachFamily([&](const auto &f) {
+      if (f.ffnKind != model::QwenFfnKind::SparseMoe) return;
+      MoeShape shape = f.moeBlockShape();
+      const bool compiled = shape.compiledRouting() == &kCompiledMoeRoutings.front();
+      for (const bool adapted : {false, true}) {
+        shape.sharedLora = adapted;
+        for (uint32_t rows = 1; rows <= SPLASH_PREFILL_TOKEN_BUDGET; rows += rows < 128 ? 1 : 61)
+          for (const StepKind step : {StepKind::Decode, StepKind::Prefill}) {
+            if (step == StepKind::Decode && rows > 128) continue;
+            const bool updates = adapted && compiled && step == StepKind::Decode;
+            const MoeConfig c = plans.moe(shape, QuantizedSegment::kFloat32, rows, step).configuration();
+            test::require(c.sharedUpdate == updates,
+                          std::to_string(family) + "," + std::to_string(cores) + " " + std::string(f.family) +
+                              (adapted ? " with" : " without") + " a shared-expert adapter: a " +
+                              (step == StepKind::Decode ? "decode step" : "prefill chunk") + " of " +
+                              std::to_string(rows) + " rows " + (c.sharedUpdate ? "runs" : "does not run") +
+                              " the update in its passes");
+          }
+      }
+    });
+  }
+}
+
 std::string describe(const MoePlan &plan) {
   const MoeConfig c = plan.configuration();
   std::ostringstream line;
@@ -1707,6 +1739,10 @@ int main(int argc, char **argv) {
     chainedMoeSteps();
     std::cout << "PASS kernel selection: a MoE decode step of up to 64 rows chains its passes in one K partition "
                  "count, the down pass's where the law splits them differently, on 8-row tiles up to 32 rows, on "
+              << std::size(kDevices) << " devices\n";
+    sharedLoraMoeSteps();
+    std::cout << "PASS kernel selection: a MoE decode step of a shared expert a LoRA adapter updates runs the update "
+                 "in its passes at every row count, a prefill chunk beside them, on "
               << std::size(kDevices) << " devices\n";
     std::vector<std::string> misses;
     for (const auto [family, cores] : kDevices)
