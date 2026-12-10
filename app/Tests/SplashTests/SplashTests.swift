@@ -1930,9 +1930,10 @@ struct ChatTests {
 
     /// What the model can't take stays in the draft, which says why: a kind it doesn't take, a PDF
     /// over its bytes or pages, PDFs over their bytes together, an image over its bytes, more
-    /// images and pages than a request takes, or more bytes than it takes once encoded; the PDFs'
-    /// bytes, the images and pages, and the encoded bytes also with the attachments of the chat's
-    /// earlier messages, which each message sends again, as the chat's.
+    /// images and pages than a request takes, PDFs over their pages together, which a request
+    /// takes fewer of than images, or more bytes than it takes once encoded; the PDFs' bytes, the
+    /// images and pages, the PDFs' pages, and the encoded bytes also with the attachments of the
+    /// chat's earlier messages, which each message sends again, as the chat's.
     @Test func attachmentsTheModelCannotTakeSayWhy() {
         let limits = Server.Limits(request_bytes: 800, images: 4, image_bytes: 300, pdf_bytes: 400, pdf_pages: 3)
         func pdf(_ name: String, bytes: Int = 100, pages: Int? = 1) -> Splash.Attachment {
@@ -1957,6 +1958,7 @@ struct ChatTests {
             == "These PDFs are larger together than the model’s \(Format.size(400)) limit")
         #expect(problem([Splash.Attachment(kind: .image, type: "image/png", bytes: 301)]) == "An image is larger than the model’s \(Format.size(300)) limit")
         #expect(problem([image, image, pdf("a.pdf", pages: 3)]) == "The images and PDF pages are more than the model’s 4")
+        #expect(problem([pdf("a.pdf", pages: 2), pdf("b.pdf", pages: 2)]) == "These PDFs have more pages together than the model’s 3")
         // Sent as base64, a third larger: 700 bytes are 936.
         #expect(problem([image, image, image, pdf("a.pdf", bytes: 400)]) == "The attachments are larger than one message to the model takes")
         // With the chat's earlier attachments, which a new chat leaves behind; the draft's own
@@ -1966,6 +1968,8 @@ struct ChatTests {
             == "This chat’s PDFs are larger together than the model’s \(Format.size(400)) limit. Start a new chat to attach more.")
         #expect(problem([pdf("b.pdf", pages: 3)], earlier: [image, pdf("a.pdf")])
             == "This chat’s images and PDF pages are more than the model’s 4. Start a new chat to attach more.")
+        #expect(problem([pdf("b.pdf", pages: 2)], earlier: [pdf("a.pdf", pages: 2)])
+            == "This chat’s PDFs have more pages together than the model’s 3. Start a new chat to attach more.")
         #expect(problem([image, image, image], earlier: [pdf("a.pdf", bytes: 400)])
             == "This chat’s attachments are larger than one message to the model takes. Start a new chat to attach more.")
         #expect(problem([image, image, pdf("a.pdf", pages: 3)], earlier: [image]) == "The images and PDF pages are more than the model’s 4")

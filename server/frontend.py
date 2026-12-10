@@ -434,7 +434,7 @@ class Frontend:
             + 4 * (wire.MAX_THINKING_END_TOKENS + len(self.chat_format.think_start_ids))
         )
         if frame_bytes > wire.MAX_FRAME_PAYLOAD_BYTES:
-            raise FrameSizeError()
+            raise FrameSizeError(frame_bytes, wire.MAX_FRAME_PAYLOAD_BYTES)
 
     @staticmethod
     def _image_token_count(prompt_tokens, prepared):

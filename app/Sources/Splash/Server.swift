@@ -114,8 +114,8 @@ final class Server {
     private(set) var limits: Limits?
 
     /// What a request may carry (`/v1/models`' `limits`): its bytes, its images, a PDF's pages
-    /// counted among them, an image's bytes, and a PDF's bytes, which a request's PDFs share, and
-    /// pages.
+    /// counted among them, an image's bytes, and a PDF's bytes and pages, which a request's PDFs
+    /// share.
     struct Limits: Decodable, Equatable, Sendable {
         let request_bytes: Int
         let images: Int

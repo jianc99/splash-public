@@ -513,9 +513,10 @@ final class AppState {
         let pdfs = attachments.filter { $0.kind == .pdf }
         guard vision else { return pdfs.isEmpty ? "This model can’t see images" : "This model can’t read PDFs" }
         guard let limits else { return nil }
-        // What a request takes of attachments together: their PDFs' bytes; images, each of a PDF's
-        // pages one; and their bytes, sent as base64, a third larger.
+        // What a request takes of attachments together: their PDFs' bytes and pages; images, each of
+        // a PDF's pages one; and their bytes, sent as base64, a third larger.
         let pdfBytes = { (all: [Attachment]) in all.reduce(0) { $0 + ($1.kind == .pdf ? $1.bytes : 0) } }
+        let pdfPages = { (all: [Attachment]) in all.reduce(0) { $0 + ($1.kind == .pdf ? $1.pages ?? 1 : 0) } }
         let images = { (all: [Attachment]) in all.reduce(0) { $0 + ($1.kind == .pdf ? $1.pages ?? 1 : 1) } }
         let encoded = { (all: [Attachment]) in (all.reduce(0) { $0 + $1.bytes } + 2) / 3 * 4 }
         if let pdf = pdfs.first(where: { $0.bytes > limits.pdf_bytes }) {
@@ -533,6 +534,9 @@ final class AppState {
         if images(attachments) > limits.images {
             return "The images and PDF pages are more than the model’s \(limits.images)"
         }
+        if pdfPages(attachments) > limits.pdf_pages {
+            return "These PDFs have more pages together than the model’s \(limits.pdf_pages)"
+        }
         if encoded(attachments) > limits.request_bytes {
             return "The attachments are larger than one message to the model takes"
         }
@@ -543,6 +547,9 @@ final class AppState {
         }
         if images(carried) > limits.images {
             return "This chat’s images and PDF pages are more than the model’s \(limits.images). Start a new chat to attach more."
+        }
+        if pdfPages(carried) > limits.pdf_pages {
+            return "This chat’s PDFs have more pages together than the model’s \(limits.pdf_pages). Start a new chat to attach more."
         }
         if encoded(carried) > limits.request_bytes {
             return "This chat’s attachments are larger than one message to the model takes. Start a new chat to attach more."
