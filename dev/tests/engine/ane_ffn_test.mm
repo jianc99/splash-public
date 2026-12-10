@@ -325,7 +325,7 @@ uint32_t joined(MetalBackend &backend, const MetalBuffer &output, const std::vec
   const MetalBuffer status = filled(backend, sizeof(uint32_t), 0);
   CommandGraph graph;
   graph.add("ane_ffn_join", {output, upload(backend, partial), upload(backend, tokenScale), status},
-            AneFfnJoinParams{kHidden, stride, rows, kHidden},
+            AneFfnJoinParams{kHidden, stride, rows},
             {(rows + ANE_FFN_TILE - 1) / ANE_FFN_TILE, kHidden / ANE_FFN_TILE, 1},
             {ANE_FFN_TILE, ANE_FFN_TILE_ROWS, 1});
   run(backend, graph);

@@ -66,10 +66,17 @@ struct AneFfnWeightParams {
   uint32_t rows;
 };
 
-// output[t][c] += partial[c][t] * partial[scale_row][t] * token_scale[t], in
+// output[t][c] += partial[c][t] * partial[hidden][t] * token_scale[t], in
 // fp32, for rows t < rows, setting a status word if one of those values is
 // not finite; stride halves per channel of the partial.
 struct AneFfnJoinParams {
+  uint32_t hidden;
+  uint32_t stride;
+  uint32_t rows;
+};
+// ane_ffn_join_lora's: the intermediate scales are the partial's row
+// scale_row, after down's rows and its rotated A's (hidden + rank).
+struct AneFfnJoinLoraParams {
   uint32_t hidden;
   uint32_t stride;
   uint32_t rows;
@@ -129,4 +136,5 @@ static_assert(sizeof(AneFfnLoraDownParams) == 20, "ANE FFN LoRA down parameters 
 static_assert(sizeof(AneFfnRotateParams) == 4, "ANE FFN rotate parameters are 4 bytes");
 static_assert(sizeof(AneFfnPackParams) == 12, "ANE FFN pack parameters are 12 bytes");
 static_assert(sizeof(AneFfnWeightParams) == 32, "ANE FFN weight parameters are 32 bytes");
-static_assert(sizeof(AneFfnJoinParams) == 16, "ANE FFN join parameters are 16 bytes");
+static_assert(sizeof(AneFfnJoinParams) == 12, "ANE FFN join parameters are 12 bytes");
+static_assert(sizeof(AneFfnJoinLoraParams) == 16, "ANE FFN LoRA join parameters are 16 bytes");
