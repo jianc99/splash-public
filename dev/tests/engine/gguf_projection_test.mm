@@ -31,13 +31,14 @@
 // - split visibility: two projections that share the split scratch, at every pair of K splits either tile's policy
 //   picks for 8-80 cores (the register tile's for Flash-Next's hyper-connection pair too), independent of poisoned
 //   partials;
-// - narrow inputs: Q8_0, MXFP4 and Q4_0 at K 320 and 640, whole 64-input spans but no multiple of 256 (the
+// - narrow inputs: Q8_0, MXFP4, Q4_0 and zp4g32 at K 320 and 640, whole 64-input spans but no multiple of 256 (the
 //   hyper-connection projections of Qwen3.8-Flash-Next take 320 inputs in Q8_0), decoded on both tiles and walks at
 //   every K split each tile takes there, and prefilled; and Q8_0 decoded at K 192, three of the register tile's
 //   64-input coefficient units, which two partitions split into one and two;
-// - groups of 128: the MLX affine groups of 128 and PQ2_0 at K 384, 640 and 896, an odd number of 128-input blocks
-//   (Qwen3.8-Flash-Next's MLX shared-expert down projection takes 640 in af8g128), and at 128, on the staged tile,
-//   its spread walk, the column tile and the prefill tile, and Apple9's policy never registering them.
+// - groups of 128: the MLX affine and zero-point groups of 128 and PQ2_0 at K 384, 640 and 896, an odd number of
+//   128-input blocks (Qwen3.8-Flash-Next's MLX shared-expert down projection takes 640 in af8g128), and at 128, on
+//   the staged tile, its spread walk, the column tile and the prefill tile, and Apple9's policy never registering
+//   them.
 // Every run leaves the padding columns past its segments, the guard bands past its buffers and its counters as they
 // were. The token gather (ops::Embedding) of every format's rows as stored is checked here too.
 #include "GgufFormatReference.hpp"
@@ -2378,14 +2379,16 @@ int main(int argc, char **argv) {
                 "8-80 cores, independent of poisoned partials and within fp64");
       }
       // Narrow inputs, in formats of 32-input blocks: K 320 and 640, and on the decode tiles 192.
-      const std::vector<Fmt> narrow{Q80, MXFP4, Q40};
+      const std::vector<Fmt> narrow{Q80, MXFP4, Q40, fmtNamed("zp4g32")};
       // Rows of an odd number of 128-input blocks, no whole 256-input superblock, in formats of four groups per
-      // meta unit: the MLX affine groups of 128 and PQ2_0, K 384, 640 (Qwen3.8-Flash-Next's MLX shared-expert down
-      // projection, af8g128, issue #872) and 896, and on the decode tiles 128, one meta unit, on the staged tile,
-      // its spread walk, the column tile and the prefill tile. The register tile takes whole 256-input units of
-      // such a format (quant_register_tensor), so Apple9's policy stages them, which policyStagesGroups128 checks.
+      // meta unit: the MLX affine and zero-point groups of 128 and PQ2_0, K 384, 640 (Qwen3.8-Flash-Next's MLX
+      // shared-expert down projection, af8g128, issue #872) and 896, and on the decode tiles 128, one meta unit, on
+      // the staged tile, its spread walk, the column tile and the prefill tile. The register tile takes whole
+      // 256-input units of such a format (quant_register_tensor), so Apple9's policy stages them, which
+      // policyStagesGroups128 checks.
       const std::vector<Fmt> groups128{fmtNamed("af2g128"), fmtNamed("af3g128"), fmtNamed("af4g128"),
-                                       fmtNamed("af5g128"), fmtNamed("af6g128"), fmtNamed("af8g128"), PQ20};
+                                       fmtNamed("af5g128"), fmtNamed("af6g128"), fmtNamed("af8g128"),
+                                       fmtNamed("zp4g128"), fmtNamed("zp8g128"), PQ20};
       if (wants("narrow")) {
         for (const uint32_t K : {320u, 640u}) {
           for (const LinearTile tile : {LinearTile::GgufRegister, LinearTile::GgufStaged})
