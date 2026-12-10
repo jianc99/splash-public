@@ -472,7 +472,8 @@ any download (unsloth's `BF16` of Qwen3.6-35B-A3B, Qwen4-35B-A3B,
 Qwen3.8-27B, Qwen3.8-Flash-Next, Flint and Ornith-1.5-122B, 12-10). An F32
 projection, routed expert or
 head, as a whole-F32 file holds, is a type the planes do not hold, which the
-model check refuses by name before any download.
+model check refuses by name before any download, naming the repository's BF16
+variant, which holds a BF16 release's values in half the bytes.
 
 Routed experts of BF16 or F16 values load as MXFP8 where every 32 of their
 values are exactly an MXFP8 block's (an E8M0 power of two times E4M3 values),

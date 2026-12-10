@@ -822,7 +822,9 @@ class GgufMetadataTests(unittest.TestCase):
                     {},
                     retyped(lambda n, k: GGML["F32"]),
                     "GGUF tensors this build cannot load: "
-                    "attn_qkv.weight [(]F32[)] in 30 layers",
+                    "attn_qkv.weight [(]F32[)] in 30 layers, .*; projections, "
+                    "experts and heads load quantized or as BF16 or F16, not F32: "
+                    "take the repository's BF16 variant$",
                 ),
             )
         ):
