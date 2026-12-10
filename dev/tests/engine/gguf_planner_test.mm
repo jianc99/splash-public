@@ -21,10 +21,12 @@
 #include "model/SafetensorsTarget.hpp"
 #include "model/WeightStore.hpp"
 
+#include <dlfcn.h>
 #include <fcntl.h>
 #include <unistd.h>
 
 #include <array>
+#include <atomic>
 #include <bit>
 #include <chrono>
 #include <cstring>
@@ -39,6 +41,21 @@
 #include <utility>
 
 using namespace gguf_fixtures;
+
+// The preads taken while gCountReads is set, and those of them that do not
+// start on a 4 KiB block: the engine's library, linked in, reads its sources
+// with pread, which this definition takes before the system's.
+static std::atomic<bool> gCountReads{false};
+static std::atomic<uint64_t> gReads{0}, gUnalignedReads{0};
+extern "C" ssize_t pread(int descriptor, void *buffer, size_t bytes, off_t offset) {
+  using Pread = ssize_t (*)(int, void *, size_t, off_t);
+  static const Pread system = reinterpret_cast<Pread>(dlsym(RTLD_NEXT, "pread"));
+  if (gCountReads.load(std::memory_order_relaxed)) {
+    ++gReads;
+    if (offset % 4096) ++gUnalignedReads;
+  }
+  return system(descriptor, buffer, bytes, offset);
+}
 
 namespace {
 
@@ -2829,6 +2846,18 @@ void checkQwen4Transformers(const std::filesystem::path &directory, uint32_t tab
     }
     check(differing == 0, "planner's Qwen4 FP8 table rows are each value g e4m3 rounded once to bf16 (" +
                               std::to_string(differing) + " differ)" + mode);
+    if (!stream) continue;
+    // A streamed table's row, its E4M3 values and its scale, reads as the
+    // 4 KiB blocks each lies in (SourceRead::Blocks), as a step reads it.
+    std::vector<uint8_t> row(columns * 2);
+    gReads = 0;
+    gUnalignedReads = 0;
+    gCountReads = true;
+    for (uint64_t r = 0; r < rows.rows; ++r) model::readRepackRows(rows, r, 1, row.data(), model::SourceRead::Blocks);
+    gCountReads = false;
+    check(gReads >= rows.rows && gUnalignedReads == 0,
+          "planner's streamed Qwen4 FP8 table reads a row's values and scale as the blocks they lie in (" +
+              std::to_string(gUnalignedReads.load()) + " of " + std::to_string(gReads.load()) + " reads not)" + mode);
   }
   // Its shards' headers alone plan the images its files plan, loaded or
   // streamed, without reading a value; and so do those of the table as MLX's
