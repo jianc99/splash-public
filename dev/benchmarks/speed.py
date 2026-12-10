@@ -299,9 +299,18 @@ def table(lines: list) -> str:
     return "\n".join(out)
 
 
-def notes(lines: list, thinking: str) -> list:
+def notes(lines: list, thinking: str, long_tokens: int = 0) -> list:
     found = []
     for line in lines:
+        # A server that cuts a prompt to its context counts far fewer tokens
+        # than the long prompt's.
+        counted = line["prompt_tokens"]
+        if line["case"] == "long" and counted and counted < long_tokens / 2:
+            found.append(
+                f"{line['engine']} long: the server counted {counted:,.0f} prompt "
+                f"tokens of about {long_tokens:,} sent: it may have cut the prompt "
+                "to its context, and its prefill rate is then the cut prompt's"
+            )
         if line["counted"]:
             found.append(
                 f"{line['engine']} sent no usage: ~ counts its streamed chunks, an "
@@ -455,7 +464,10 @@ def main(argv=None) -> int:
             if len({json.dumps(run[key], sort_keys=True) for run in runs}) > 1:
                 print(f"- the runs differ in their {key}: see their JSON")
         for run in runs:
-            for note in notes(run["summary"], run["settings"]["thinking"]):
+            settings = run["settings"]
+            for note in notes(
+                run["summary"], settings["thinking"], settings.get("long_tokens", 0)
+            ):
                 print("- " + note)
         return 0
     prompts = [item["text"] for item in json.loads(args.prompts.read_text())["prompts"]]
@@ -487,7 +499,7 @@ def main(argv=None) -> int:
         run["engines"].append({key: engine[key] for key in ("label", "url", "model")})
         write(run, rows, args)
     print(table(run["summary"]))
-    for note in notes(run["summary"], args.thinking):
+    for note in notes(run["summary"], args.thinking, args.long_tokens):
         print("- " + note)
     print(f"wrote {args.out}")
     return 0

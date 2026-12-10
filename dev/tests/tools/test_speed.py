@@ -320,6 +320,30 @@ class MainTests(unittest.TestCase):
                 self.assertEqual({row["engine"] for row in run["requests"]}, {"fake"})
                 self.assertEqual([line["ok"] for line in run["summary"]], [2])
 
+    def test_a_long_prompt_the_server_counted_far_shorter_is_noted(self):
+        # A server that cuts a prompt to its context (Ollama's num_ctx) counts
+        # fewer prompt tokens than the run sent: its prefill rate is not the
+        # long prompt's. This one counts 100 of each prompt.
+        server = FakeServer([(0, chunk("a")), (0, USAGE)])
+        self.addCleanup(server.close)
+        directory = self.directory()
+        out = directory / "run.json"
+        argv = ["--engine", "fake", server.url, "--warmup", "0", "--long-repeats", "1"]
+        for tokens, noted in ((1000, True), (150, False)):
+            with self.subTest(long_tokens=tokens):
+                more = ["--long-tokens", str(tokens), "--out", str(out)]
+                with contextlib.redirect_stdout(io.StringIO()) as printed:
+                    self.assertEqual(speed.main(argv + more), 0)
+                with contextlib.redirect_stdout(io.StringIO()) as reported:
+                    self.assertEqual(speed.main(["--report", str(out)]), 0)
+                note = (
+                    f"fake long: the server counted 100 prompt tokens of about "
+                    f"{tokens:,} sent"
+                )
+                for output in (printed.getvalue(), reported.getvalue()):
+                    self.assertEqual(note in output, noted, output)
+                    self.assertNotIn("fake short: the server counted", output)
+
     def test_each_concurrency_sends_prompts_no_earlier_pass_sent(self):
         # Without --nonce, the run at 2 does not send the prompts the run at 1
         # left in the server's prefix cache, nor a second pass the first's.
