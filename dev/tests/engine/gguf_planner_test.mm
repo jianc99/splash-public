@@ -3012,6 +3012,61 @@ void checkFineGrainedFp8(const std::filesystem::path &directory) {
   planned(model::Qwen3_6MoeLayout{}, "moe");
 }
 
+// A checkpoint that keeps every tensor it does not quantize in F16, as
+// AutoAWQ's and GPTQ's casts do (cyankiwi's AWQ of Qwen3.6-35B-A3B, an
+// F16 input_layernorm among 131 F16 norms), plans from its shards' headers
+// alone, as the model check plans it before any download, the tensors it
+// plans from its files. Headers tell no norm storage, so their plan holds
+// the norms as stored, where the files' holds them 1 below as F32.
+void checkSixteenBitNorms(const std::filesystem::path &directory) {
+  const auto fp8 = [](const std::string &) -> uint32_t { return GGUF_FMT_FP8; };
+  const auto sources = [](const std::vector<model::gguf::Image> &images) {
+    std::set<std::string> names;
+    for (const model::gguf::Image &image : images) {
+      for (const model::gguf::Copy &copy : image.copies) names.insert(copy.source.name);
+      for (const model::gguf::Repack &repack : image.repacks)
+        for (const model::gguf::TensorRows &rows : repack.sources) names.insert(rows.name);
+      if (image.experts)
+        for (const model::gguf::Repack &repack : image.experts->projections)
+          for (const model::gguf::TensorRows &rows : repack.sources) names.insert(rows.name);
+    }
+    return names;
+  };
+  const auto planned = [&](const auto &layout, const std::string &name) {
+    std::vector<splash::test::SyntheticTensor> tensors =
+        splash::test::floatTargetTensors(layout, fp8, splash::test::FloatCheckpoint::ModelOptimizer);
+    for (splash::test::SyntheticTensor &tensor : tensors) {
+      if (tensor.dtype != "BF16") continue;
+      tensor.dtype = "F16";
+      for (size_t at = 0; at < tensor.data.size(); at += 2) {
+        const uint16_t value = uint16_t(tensor.data[at] | tensor.data[at + 1] << 8);
+        const uint16_t half = std::bit_cast<uint16_t>(static_cast<__fp16>(std::bit_cast<float>(uint32_t{value} << 16)));
+        tensor.data[at] = uint8_t(half), tensor.data[at + 1] = uint8_t(half >> 8);
+      }
+    }
+    const std::filesystem::path files = directory / ("sixteen-bit-norms-files-" + name),
+                                headers = directory / ("sixteen-bit-norms-headers-" + name);
+    splash::test::writeSyntheticShard(files / "model.safetensors", tensors);
+    splash::test::writeSyntheticHeader(headers / "model.safetensors", tensors);
+    std::set<std::string> fromFiles, fromHeaders;
+    std::string refused;
+    try {
+      const model::SafetensorsCheckpoint whole(files), header(headers, model::SourceContents::Headers);
+      fromFiles = sources(
+          model::safetensors::planImages(whole, layout, model::safetensors::normStorage(whole, layout)));
+      fromHeaders = sources(
+          model::safetensors::planImages(header, layout, model::safetensors::normStorage(header, layout)));
+    } catch (const std::exception &error) {
+      refused = error.what();
+    }
+    check(refused.empty() && !fromFiles.empty() && fromHeaders == fromFiles,
+          "a checkpoint of F16 norms plans from its headers the tensors it plans from its files: " + name +
+              (refused.empty() ? "" : ": " + refused));
+  };
+  planned(model::Qwen3_8Layout{}, "dense");
+  planned(model::Qwen3_6MoeLayout{}, "moe");
+}
+
 // What an image's plan writes, short of the GPU's repacks: its bytes with its
 // fills and every copy written as stored in place, each converted copy's
 // destination, conversion and rows as stored after them, then each repack's
@@ -3459,6 +3514,7 @@ int main() {
     });
     guarded("planner on a safetensors checkpoint's headers", [&] { checkSafetensorsHeaders(directory.path()); });
     guarded("planner on a fine-grained FP8 checkpoint", [&] { checkFineGrainedFp8(directory.path()); });
+    guarded("planner on a checkpoint of F16 norms", [&] { checkSixteenBitNorms(directory.path()); });
     guarded("planner on a checkpoint's expert layouts", [&] { checkSafetensorsExpertLayouts(directory.path()); });
     guarded("planner on a checkpoint's 16-bit tables", [&] { checkSafetensorsFloat16Tables(directory.path()); });
     guarded("planner on a checkpoint's F32 norms", [&] { checkSafetensorsFloat32Norms(directory.path()); });
