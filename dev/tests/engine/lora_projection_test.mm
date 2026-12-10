@@ -798,6 +798,9 @@ void adapter(MetalBackend &backend) {
     refused(shard, "names no module Splash applies", "non-boundary layers. prefix was accepted");
     shard[0].name = "base_model.layers.99999999999999999999.mlp.down_proj.lora_A.weight";
     refused(shard, "names no module Splash applies", "overflowing layer index was accepted");
+    // lm_head alone or after a dot.
+    shard[0].name = "base_model.model.not_lm_head.lora_A.weight";
+    refused(shard, "names no module Splash applies", "a module whose name ends in lm_head was accepted");
   }
   section("adapter: a tensor that is no module's, a module without its B, of another shape or rank, or of a layer "
           "without its projection is refused by name");

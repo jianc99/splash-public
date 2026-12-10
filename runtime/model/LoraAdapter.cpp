@@ -63,7 +63,9 @@ Modules indexModules(const SafetensorsCheckpoint &checkpoint, const LoraAdapterL
     if (!isA && !name.ends_with(kB))
       throw WeightStoreError("LoRA adapter tensor is not a module's A or B: " + std::string(name));
     const std::string_view stem = name.substr(0, name.size() - kA.size());
-    const bool lmHead = stem.ends_with("lm_head");
+    // "lm_head" alone or after a dot: a module of another name that ends so is
+    // none Splash applies.
+    const bool lmHead = stem == "lm_head" || stem.ends_with(".lm_head");
     const size_t layers = lmHead ? std::string_view::npos : stem.rfind("layers.");
     const bool layerBoundary = layers != std::string_view::npos && (layers == 0 || stem[layers - 1] == '.');
     const size_t dot = layerBoundary ? stem.find('.', layers + 7) : std::string_view::npos;
