@@ -11,6 +11,7 @@ import zlib
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from dataclasses import replace
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -969,6 +970,81 @@ class ImageRequestTest(HarnessTestCase):
             message,
         )
         self.assertEqual(harness.app.images.stats()["request_bytes"], 0)
+
+    def test_a_messages_turn_holds_its_data_urls_for_a_resend_not_its_messages(
+        self,
+    ):
+        # What sends a Messages turn again holds its images' data URLs, which
+        # it decodes, and where its oldest image lies, which a refusal past
+        # the frame names; not the turn's messages, whose image blocks hold
+        # every image's base64 again, until its output begins.
+        runtime = FakeRuntime()
+        harness, first, second = self.screenshot_turns(runtime)
+        self.enterContext(
+            mock.patch.object(native_wire, "MAX_FRAME_PAYLOAD_BYTES", 1 << 20)
+        )
+
+        def blocks(messages):
+            converted = []
+            for message in messages:
+                if isinstance(message["content"], str):
+                    converted.append(message)
+                    continue
+                content = []
+                for part in message["content"]:
+                    if part["type"] != "image_url":
+                        content.append(part)
+                        continue
+                    url = part["image_url"]["url"]
+                    media_type, _, data = url.partition(";base64,")
+                    source = {
+                        "type": "base64",
+                        "media_type": media_type.removeprefix("data:"),
+                        "data": data,
+                    }
+                    content.append({"type": "image", "source": source})
+                converted.append({"role": message["role"], "content": content})
+            return converted
+
+        status, _, payload = harness.request(
+            "POST", "/v1/messages", anthropic_body(messages=blocks(first))
+        )
+        self.assertEqual(status, 200, payload)
+        blocked = Plan([[4]], block=True)
+        runtime.plans[:] = [blocked]
+        answered = {}
+
+        def turn():
+            answered["status"] = harness.request(
+                "POST", "/v1/messages", anthropic_body(messages=blocks(second))
+            )[0]
+
+        sending = threading.Thread(target=turn)
+        sending.start()
+        self.assertTrue(blocked.started.wait(5))
+        (state,) = harness.backend.active.values()
+        held, pending, seen = set(), [state.job.resend_images], set()
+        while pending:
+            value = pending.pop()
+            if id(value) in seen:
+                continue
+            seen.add(id(value))
+            if isinstance(value, str):
+                held.add(value)
+            elif isinstance(value, partial):
+                pending += [*value.args, *value.keywords.values()]
+            elif isinstance(value, dict):
+                pending += [*value.keys(), *value.values()]
+            elif isinstance(value, (list, tuple)):
+                pending += value
+        blocked.release.set()
+        sending.join(5)
+        self.assertEqual(answered["status"], 200)
+        urls = [message["content"][-1]["image_url"]["url"] for message in second[::2]]
+        self.assertLessEqual(set(urls), held)
+        self.assertIn("messages.0.content.1.image", held)
+        for url in urls:
+            self.assertNotIn(url.partition(";base64,")[2], held)
 
     def test_a_turn_s_last_image_goes_again_with_the_next_turn(self):
         # The engine keeps a prompt's state at its last whole KV page before
