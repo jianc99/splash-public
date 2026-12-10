@@ -26,6 +26,7 @@ from dev.tests.installer_fixtures import (
     draft_dir,
     family_config,
     fixture,
+    mlx_shards,
     mlx_target,
     pins,
     prepared_towers,
@@ -353,16 +354,10 @@ class LocalModelTest(unittest.TestCase):
         family = families.named("Inkling-2-Mini")
         shards = {
             "model.vision_tower.layers.0.lambda_1": "model-00001-of-00002.safetensors",
-            "model.language_model.embed_tokens.weight": "model-00001-of-00002.safetensors",
-            "lm_head.weight": "model-00002-of-00002.safetensors",
+            "model.llm.embed.weight": "model-00001-of-00002.safetensors",
         }
         target = mlx_target(self.root / "Inkling-2-Mini-4bit", family)
-        (target / "model.safetensors").unlink()
-        (target / "model.safetensors.index.json").write_text(
-            json.dumps({"weight_map": shards})
-        )
-        for name in set(shards.values()):
-            (target / name).write_text(name)
+        mlx_shards(target, family, shards, "model-00002-of-00002.safetensors")
         draft = draft_dir(self.root / "draft", family)
         prepared = self.prepare(target, draft)
         record = assembly.verify(prepared, full=True)
@@ -440,15 +435,11 @@ class LocalModelTest(unittest.TestCase):
         # The engine's own check (its vision-check) binds the tower's
         # tensors, of which this checkpoint holds one.
         family = families.named("Inkling-2-Mini")
-        shards = {
-            "model.vision_tower.embeddings.patch_embedding.weight": "vision.safetensors",
-            "model.language_model.embed_tokens.weight": "text.safetensors",
+        tower = {
+            "model.vision_tower.embeddings.patch_embedding.weight": "vision.safetensors"
         }
         target = mlx_target(self.root / "Inkling-2-Mini-4bit", family)
-        (target / "model.safetensors").unlink()
-        (target / "model.safetensors.index.json").write_text(
-            json.dumps({"weight_map": shards})
-        )
+        mlx_shards(target, family, tower, "text.safetensors")
         write_safetensors(
             target / "vision.safetensors",
             {
@@ -459,7 +450,6 @@ class LocalModelTest(unittest.TestCase):
                 )
             },
         )
-        (target / "text.safetensors").write_text("text")
         draft = draft_dir(self.root / "draft", family)
         with (
             mock.patch.object(upstream, "check_vision", CHECK_VISION),
@@ -506,12 +496,7 @@ class LocalModelTest(unittest.TestCase):
             "language_model.lm_head.weight": "model-00002-of-00002.safetensors",
         }
         target = mlx_target(self.root / "Qwen3.8-27B-4bit", DENSE)
-        (target / "model.safetensors").unlink()
-        (target / "model.safetensors.index.json").write_text(
-            json.dumps({"weight_map": shards})
-        )
-        for name in set(shards.values()):
-            (target / name).write_text(name)
+        mlx_shards(target, DENSE, shards, "model-00002-of-00002.safetensors")
         draft = draft_dir(self.root / "draft", DENSE)
         with self.assertRaisesRegex(
             models.ModelError,

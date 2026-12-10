@@ -22,6 +22,7 @@ import json
 import os
 import re
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -88,9 +89,10 @@ class Target:
     # The configuration the engine reads, the assembly's config.json: the MLX
     # repository's, or the one derived from the GGUF's metadata.
     config: Path
-    # The directory of a GGUF's headers, which the engine plans the target
-    # from as it plans the GGUF at every start (check_model); None for MLX.
-    gguf_headers: Path | None
+    # The directory of the target's headers, a GGUF's or a safetensors
+    # checkpoint's shards', which the engine plans the target from as every
+    # start plans it (check_model).
+    headers: Path
     # The family the engine finds the configuration to describe.
     family: families.ModelFamily
     # Assembly path -> repository file, for every path a repository file
@@ -560,17 +562,18 @@ def read_projector(repo, name):
     return header, precision, f"{architecture}: {', '.join(sorted(types))}"
 
 
-def check_model(target_format, vision_format, config, *, gguf_headers=None, draft=None):
+def check_model(target_format, vision_format, config, *, headers=None, draft=None):
     """The family the engine finds a model's configuration to describe, by
     the rules it holds the model's assembly to at every start (its
     model-check command): config, the target's configuration, with the
-    source formats the record names; gguf_headers, the directory of a GGUF
-    target's headers (gguf_target), each tensor of which it plans as it
-    loads it; and draft, its draft's config.json once chosen. A ModelError
-    gives the engine's reason when it refuses them."""
+    source formats the record names; headers, the directory of the target's
+    headers (a GGUF's, gguf_target, or its shards', safetensors_headers),
+    each tensor of which it plans as it loads it; and draft, its draft's
+    config.json once chosen. A ModelError gives the engine's reason when it
+    refuses them."""
     arguments = ["model-check", target_format, vision_format, str(config)]
-    if gguf_headers is not None:
-        arguments.append(str(gguf_headers))
+    if headers is not None:
+        arguments.append(str(headers))
     if draft is not None:
         arguments.append(str(draft))
     name = json.loads(models.run_engine(arguments, "model check"))["family"]
@@ -597,7 +600,7 @@ def inspect_target(repo, variant, language_only, scratch):
             n.endswith(".safetensors") for n in repo.files
         ):
             return _gguf_target(repo, variant, text_only, into)
-        return mlx_target(repo, text_only)
+        return mlx_target(repo, text_only, into)
 
     try:
         return with_text_fallback(inspect, language_only)
@@ -725,7 +728,7 @@ def gguf_target(repo, names, scratch, *, projector=None):
         first = first or header
     config = scratch / "config.json"
     config.write_bytes(models.json_bytes(gguf.model_config(first)))
-    family = check_model("gguf", "none", config, gguf_headers=target)
+    family = check_model("gguf", "none", config, headers=target)
     vision_format = "none"
     if projector is not None and family.vision:
         name, vision_header = projector(repo, family)
@@ -738,7 +741,7 @@ def gguf_target(repo, names, scratch, *, projector=None):
         # The engine's refusal refuses the projector; an engine that cannot
         # run the check fails the inspection, as check_vision's does.
         try:
-            check_model("gguf", "gguf", config, gguf_headers=target)
+            check_model("gguf", "gguf", config, headers=target)
         except models.EngineRefusal as error:
             raise models.VisionError(f"vision projector {name}: {error}") from None
         files[assembly.GGUF_VISION] = name
@@ -746,14 +749,17 @@ def gguf_target(repo, names, scratch, *, projector=None):
     return Target("gguf", vision_format, config, target, family, files)
 
 
-def mlx_target(repo, language_only):
+def mlx_target(repo, language_only, scratch):
     """The MLX target in repo, which serves images unless language_only or
     its family has no vision tower (family.vision), as _gguf_target's. Its
     tokenizer files are all its root's or, where only TOKENIZER_COMPAT holds
     a tokenizer.json, all that directory's: one tokenizer's files. One that
     holds neither but a tiktoken tokenizer (TIKTOKEN_MODEL) is served its
     family's release's (Target.tokenizer), but for a chat template of its
-    own, and refused for a family without one."""
+    own, and refused for a family without one. Once its configuration
+    passed, its shards' headers are written into a directory of scratch, and
+    the engine plans the target from them as every start plans its
+    checkpoint, before any download."""
     compat = TOKENIZER_COMPAT + "tokenizer.json" in repo.files
     tokenizer = (
         TOKENIZER_COMPAT if compat and "tokenizer.json" not in repo.files else ""
@@ -789,6 +795,12 @@ def mlx_target(repo, language_only):
             f"({TIKTOKEN_MODEL}), which Splash does not load, and no tokenizer.json "
             f"at its root or in {TOKENIZER_COMPAT}"
         )
+    # The target's shards: those holding a tensor other than the tower's. A
+    # tower in a shard of its own is not the target's (an OptiQ checkpoint
+    # keeps it in a subdirectory).
+    shards = _weight_files(repo, exclude=VISION_TOWER)
+    headers = safetensors_headers(repo, shards, scratch)
+    check_model("mlx-affine", "none", config, headers=headers)
     # Serving text only drops the processor requirement and no other; so does
     # a family without a vision tower, which serves text only.
     vision = not language_only and family.vision
@@ -802,10 +814,7 @@ def mlx_target(repo, language_only):
     files |= {
         "tokenizer/" + n: tokenizer + n for n in names if tokenizer + n in repo.files
     }
-    # The target's shards: those holding a tensor other than the tower's. A
-    # tower in a shard of its own is not the target's (an OptiQ checkpoint
-    # keeps it in a subdirectory).
-    files |= {"target/" + n: n for n in _weight_files(repo, exclude=VISION_TOWER)}
+    files |= {"target/" + n: n for n in shards}
     vision_format = "none"
     if vision:
         # The text passed, so a refusal of the tower's processor, shards or
@@ -833,7 +842,7 @@ def mlx_target(repo, language_only):
         "mlx-affine",
         vision_format,
         config,
-        None,
+        headers,
         family,
         files,
         tokenizer=family.tokenizer_release if tiktoken else None,
@@ -972,23 +981,53 @@ def _weight_files(repo, prefix="", exclude=None):
     return names
 
 
-def _safetensors_tensors(repo, name):
-    """The tensor names in a safetensors file's header: its length (8 bytes,
-    little-endian), then a JSON object, read on demand, without a download."""
-    with repo.open(name) as stream:
-        size = int.from_bytes(stream.read(8), "little")
+def _safetensors_header(repo, name):
+    """A safetensors file's header, read on demand, without a download: its
+    bytes, its length (8 bytes, little-endian) and the JSON object after it,
+    and that object. A header is tens of kilobytes, which one range request
+    of its length and 64 KiB more reads, and a second the rest of a longer
+    one."""
+    with repo.open(name, block_size=1 << 16) as stream:
+        prefix = stream.read(8)
+        size = int.from_bytes(prefix, "little")
         # The native checkpoint reader's bound on one header, the safetensors
         # format's own.
-        if not 2 <= size <= 100_000_000:
+        if len(prefix) != 8 or not 2 <= size <= 100_000_000:
             raise models.ModelError(f"invalid safetensors header in {name}")
+        text = stream.read(size)
         try:
-            header = json.loads(stream.read(size))
+            header = json.loads(text)
         except (ValueError, RecursionError) as error:
             # Not UTF-8 or not JSON, or past the reader's bounds (read_json).
             raise models.ModelError(f"invalid safetensors header in {name}") from error
-    if not isinstance(header, dict):
+    if len(text) != size or not isinstance(header, dict):
         raise models.ModelError(f"invalid safetensors header in {name}")
-    return set(header) - {"__metadata__"}
+    return prefix + text, header
+
+
+def _safetensors_tensors(repo, name):
+    """The tensor names in a safetensors file's header (_safetensors_header)."""
+    return set(_safetensors_header(repo, name)[1]) - {"__metadata__"}
+
+
+# The shards' headers safetensors_headers reads at once.
+HEADER_READERS = 8
+
+
+def safetensors_headers(repo, shards, scratch):
+    """A new directory of scratch holding each of the shards of repo's
+    checkpoint as its header alone (_safetensors_header), under its name:
+    what the engine's model check plans the target from before any download,
+    as it plans a GGUF from its headers (check_model)."""
+    directory = Path(tempfile.mkdtemp(prefix="headers-", dir=scratch))
+    names = sorted(shards)
+    # The Hub answers a few range requests at once as fast as one.
+    with ThreadPoolExecutor(HEADER_READERS) as pool:
+        for name, (header, _) in zip(
+            names, pool.map(lambda n: _safetensors_header(repo, n), names)
+        ):
+            (directory / name).write_bytes(header)
+    return directory
 
 
 def _validate_processor(config, family):
@@ -1925,7 +1964,7 @@ def draft_files(repo, target, following=0):
             target.format,
             target.vision_format,
             target.config,
-            gguf_headers=target.gguf_headers,
+            headers=target.headers,
             draft=config,
         )
     except models.ModelError as error:
