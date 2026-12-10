@@ -1567,7 +1567,11 @@ may be:
 - a GDN layer's `linear_attn.in_proj_qkv`, `in_proj_z` and `out_proj`;
 - a dense FFN's `mlp.gate_proj`, `up_proj` and `down_proj`;
 - on Qwen4-35B-A3B and Qwen3.8-Flash-Next, not looped, a MoE layer's shared
-  expert, `mlp.shared_expert.gate_proj`, `up_proj` and `down_proj`;
+  expert, `mlp.shared_expert.gate_proj`, `up_proj` and `down_proj`, which then
+  runs as an FFN of its own beside the routed experts: its extra BF16
+  roundings change the output even where B is zero, by about what
+  `--activations auto` changes (a KL of 0.0006-0.006 a token on
+  Qwen3.8-Flash-Next);
 - the vocabulary head, `lm_head`.
 
 A MoE layer's routed experts take none, and neither do the other families'
@@ -1589,11 +1593,13 @@ checked by the adapted target as always, so the output is the adapted
 model's; where the adapter moves the target's choices, fewer of them are
 accepted.
 
-An adapter costs its own size in memory at BF16, about 300 MB at rank 32 on
-every module of Qwen3.8-27B, with about 170 MB more of scratch and of the
-Neural Engine split's own rows, and some speed: on a 20-core M5 Pro with
-Qwen3.8-27B MLX 4-bit and that adapter a decode cycle takes 1-3% longer and a
-9K-token prompt prefills 6% slower
+An adapter costs its own size in memory at BF16 with its rank rounded up to
+a multiple of 32 (a rank-8 adapter takes four times its own BF16 size), about
+300 MB at rank 32 on every module of Qwen3.8-27B, with about 170 MB more of
+scratch and of the Neural Engine split's own rows, and some speed: with a
+rank-16 adapter on every module and `lm_head`, a decode step of Qwen3.6-35B-A3B
+or Qwen3.8-27B GGUF takes 5-7% longer on an M6 and 5-10% longer on an M5
+Max at 1 to 16 rows, up to 12% at four lanes of Qwen3.8-27B
 ([how it runs](internals.md#lora-updates)).
 
 ## Splash packages
