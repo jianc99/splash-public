@@ -667,6 +667,7 @@ void includeFamilyProjections(QwenTargetGeometry &geometry, const Qwen4ExpWeight
     // beside the MoE passes (addPrefillExperts); register them like the
     // hyper mixes so their plans calibrate.
     if (layer.ffn.sharedLora) {
+      geometry.sharedExpertLora = true;
       geometry.include(layer.ffn.sharedGateProjection);
       geometry.include(layer.ffn.sharedUpProjection);
       geometry.include(layer.ffn.sharedDownProjection);

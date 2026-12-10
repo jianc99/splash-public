@@ -275,7 +275,7 @@ kernel void ane_ffn_join(device bfloat *output [[buffer(0)]],
     staged[j][position.x] = float(value);
   }
   if (position.y == 0) {
-    const half intermediate = partial[params.scale_row * params.stride + token], input = token_scale[token];
+    const half intermediate = partial[params.hidden * params.stride + token], input = token_scale[token];
     finite &= !(chunk && (ane_ffn_not_finite(intermediate) || ane_ffn_not_finite(input)));
     scale[position.x] = float(intermediate) * float(input);
   }
@@ -346,7 +346,7 @@ kernel void ane_ffn_join_lora(device bfloat *output [[buffer(0)]],
                               device const half *token_scale [[buffer(2)]],
                               device atomic_uint *status [[buffer(3)]],
                               device const bfloat *delta [[buffer(4)]],
-                              constant AneFfnJoinParams &params [[buffer(5)]],
+                              constant AneFfnJoinLoraParams &params [[buffer(5)]],
                               uint2 tile [[threadgroup_position_in_grid]],
                               uint2 position [[thread_position_in_threadgroup]]) {
   threadgroup float staged[ANE_FFN_TILE][ANE_FFN_TILE + 1];
