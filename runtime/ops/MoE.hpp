@@ -268,7 +268,7 @@ struct BlockMoeWeights final {
   // gate stays its F32 segment), present only where a runtime LoRA adapter
   // updates the shared expert (model/LoraAdapter): the MoE passes then read
   // zeroed shared segments and the target runs this FFN beside them.
-  Projection sharedGateProjection, sharedUpProjection, sharedDownProjection;
+  Projection sharedGateProjection = {}, sharedUpProjection = {}, sharedDownProjection = {};
   bool sharedLora = false;
 };
 // The one chunk of a block whose routed segments hold all its `slots`
