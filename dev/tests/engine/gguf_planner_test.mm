@@ -2580,10 +2580,9 @@ void checkSafetensorsExpertLayouts(const std::filesystem::path &directory) {
 
   // The small MoE target: MLX's names and stacked experts, transformers'
   // names (the convolution [channels, 1, taps]) with fused or per-expert
-  // tensors, and its GGUF.
-  SmallTarget target = smallTarget(true);
-  const model::QwenTargetDimensions &g = target.geometry;
-  const uint64_t experts = g.experts, width = g.expertIntermediateSize, hidden = g.hiddenSize;
+  // tensors, and its GGUF; its experts 256 wide, and 384 (down's rows of no
+  // whole 256-value block, BF16's form of 64-element blocks as stored, as
+  // Qwen3.8-Flash-Next's 640).
   const std::string mlx = "language_model.model.layers.0.mlp.", hf = "model.language_model.layers.0.mlp.";
   const std::array<std::string, 3> projections{"gate_proj", "up_proj", "down_proj"};
   const auto transformersName = [](std::string name) {
@@ -2591,74 +2590,92 @@ void checkSafetensorsExpertLayouts(const std::filesystem::path &directory) {
     if (name.starts_with("language_model.lm_head.")) return name.substr(15);
     return name;
   };
-  for (const Values kind : {Values::Other, Values::Mxfp8, Values::AllButOneMxfp8}) {
-    // gate, up [experts, width, hidden] and down [experts, hidden, width].
-    std::array<std::vector<uint8_t>, 3> bits;
-    for (size_t p = 0; p < 3; ++p) bits[p] = bitsOf(experts * width * hidden, experts, kind, 3100 + uint32_t(p));
-    const uint64_t matrix = width * hidden * 2; // bytes of an expert's matrix
-    Tensors stacked, fused, perExpert;
-    for (splash::test::SyntheticTensor &tensor : splash::test::mlxTargetTensors(g, plain)) {
-      if (tensor.name.find(".switch_mlp.") != std::string::npos) continue;
-      splash::test::SyntheticTensor renamed = tensor;
-      renamed.name = transformersName(tensor.name);
-      if (tensor.name.ends_with("conv1d.weight")) renamed.shape = {tensor.shape[0], 1, tensor.shape[1]};
-      stacked.push_back(std::move(tensor));
-      fused.push_back(renamed);
-      perExpert.push_back(std::move(renamed));
+  for (const uint32_t expertWidth : {256u, 384u}) {
+    SmallTarget target = smallTarget(true);
+    model::QwenTargetDimensions &g = target.geometry;
+    if (g.expertIntermediateSize != expertWidth) {
+      // Its tensors of that width, in their types, of zeros: the experts take
+      // their values below, and no other tensor's values are compared.
+      TensorTypes types;
+      for (const Tensor &tensor : target.tensors) types[tensor.name] = tensor.type;
+      g.expertIntermediateSize = expertWidth;
+      target.tensors = targetTensors(g, types);
     }
-    std::vector<uint8_t> gateUp;
-    for (uint64_t e = 0; e < experts; ++e)
-      for (size_t p = 0; p < 2; ++p)
-        gateUp.insert(gateUp.end(), bits[p].begin() + e * matrix, bits[p].begin() + (e + 1) * matrix);
-    fused.push_back({hf + "experts.gate_up_proj", "BF16", {experts, 2 * width, hidden}, gateUp});
-    fused.push_back({hf + "experts.down_proj", "BF16", {experts, hidden, width}, bits[2]});
-    for (size_t p = 0; p < 3; ++p) {
-      const std::vector<uint64_t> shape = p == 2 ? std::vector<uint64_t>{hidden, width}
-                                                 : std::vector<uint64_t>{width, hidden};
-      stacked.push_back({mlx + "switch_mlp." + projections[p] + ".weight", "BF16",
-                         {experts, shape[0], shape[1]}, bits[p]});
+    const uint64_t experts = g.experts, width = g.expertIntermediateSize, hidden = g.hiddenSize;
+    const std::string wide = " (experts " + std::to_string(width) + " wide)";
+    for (const Values kind : {Values::Other, Values::Mxfp8, Values::AllButOneMxfp8}) {
+      // gate, up [experts, width, hidden] and down [experts, hidden, width].
+      std::array<std::vector<uint8_t>, 3> bits;
+      for (size_t p = 0; p < 3; ++p) bits[p] = bitsOf(experts * width * hidden, experts, kind, 3100 + uint32_t(p));
+      const uint64_t matrix = width * hidden * 2; // bytes of an expert's matrix
+      Tensors stacked, fused, perExpert;
+      for (splash::test::SyntheticTensor &tensor : splash::test::mlxTargetTensors(g, plain)) {
+        if (tensor.name.find(".switch_mlp.") != std::string::npos) continue;
+        splash::test::SyntheticTensor renamed = tensor;
+        renamed.name = transformersName(tensor.name);
+        if (tensor.name.ends_with("conv1d.weight")) renamed.shape = {tensor.shape[0], 1, tensor.shape[1]};
+        stacked.push_back(std::move(tensor));
+        fused.push_back(renamed);
+        perExpert.push_back(std::move(renamed));
+      }
+      std::vector<uint8_t> gateUp;
       for (uint64_t e = 0; e < experts; ++e)
-        perExpert.push_back({hf + "experts." + std::to_string(e) + "." + projections[p] + ".weight", "BF16", shape,
-                             {bits[p].begin() + e * matrix, bits[p].begin() + (e + 1) * matrix}});
-    }
-    std::vector<Tensor> gguf = target.tensors;
-    for (const auto &[name, p] : {std::pair{"blk.0.ffn_gate_exps.weight", 0}, std::pair{"blk.0.ffn_up_exps.weight", 1},
-                                  std::pair{"blk.0.ffn_down_exps.weight", 2}}) {
-      Tensor &tensor = tensorNamed(gguf, name);
-      tensor.type = model::ggml::kBF16;
-      tensor.data = test_gguf::Bytes(bits[p].begin(), bits[p].end());
-    }
-    const auto ggufPath = directory / "expert-layouts.gguf";
-    writeGguf(ggufPath, gguf, g);
-    const std::string values = kind == Values::Other ? "other values"
-                               : kind == Values::Mxfp8 ? "MXFP8's values"
-                                                       : "MXFP8's values but one expert's";
-    for (const Float16Weights weights : {Float16Weights::Q8_0, Float16Weights::Published}) {
-      const std::string mode = weights == Float16Weights::Q8_0 ? " under q8" : " as published";
-      const auto norms = model::safetensors::NormStorage::Multipliers;
-      std::string error;
-      const auto mlxImages = plannedOrError("mlx", stacked, g, norms, weights, error);
-      const auto fusedImages = plannedOrError("fused", fused, g, norms, weights, error);
-      const auto perExpertImages = plannedOrError("per-expert", perExpert, g, norms, weights, error);
-      check(error.empty() && !mlxImages.empty() && mlxImages == fusedImages && mlxImages == perExpertImages,
-            "a checkpoint's BF16 experts of " + values + " write the same images stacked, fused and per expert" +
-                mode + (error.empty() ? "" : ": " + error));
-      // The plans read their files, which they hold open.
-      model::WeightSource source(ggufPath);
-      const model::GgufFile file(source);
-      const std::vector<model::gguf::Image> ggufPlan = model::gguf::planImages(
-          file, architecture(g), g, {.weights = weights, .exactlyMxfp8 = model::exactlyMxfp8});
-      const model::SafetensorsCheckpoint checkpoint(directory / "expert-layouts-fused");
-      const std::vector<model::gguf::Image> fusedPlan = model::safetensors::planImages(
-          checkpoint, g, norms, {.weights = weights, .exactlyMxfp8 = model::exactlyMxfp8});
-      const uint32_t format = kind == Values::Mxfp8                  ? GGUF_FMT_MXFP8
-                              : weights == Float16Weights::Q8_0 ? GGUF_FMT_Q80
-                                                                       : GGUF_FMT_BF16;
-      const auto ours = repackRows(fusedPlan[0], ".mlp.experts.");
-      const bool same = ours.size() == 3 && ours == repackRows(ggufPlan[0], "_exps.") &&
-                        std::ranges::all_of(ours, [&](const std::vector<uint8_t> &r) { return r.back() == format; });
-      check(same, "a checkpoint's fused BF16 experts of " + values + " are its GGUF's expert rows in " +
-                      kQuantFormats[format].name + mode);
+        for (size_t p = 0; p < 2; ++p)
+          gateUp.insert(gateUp.end(), bits[p].begin() + e * matrix, bits[p].begin() + (e + 1) * matrix);
+      fused.push_back({hf + "experts.gate_up_proj", "BF16", {experts, 2 * width, hidden}, gateUp});
+      fused.push_back({hf + "experts.down_proj", "BF16", {experts, hidden, width}, bits[2]});
+      for (size_t p = 0; p < 3; ++p) {
+        const std::vector<uint64_t> shape = p == 2 ? std::vector<uint64_t>{hidden, width}
+                                                   : std::vector<uint64_t>{width, hidden};
+        stacked.push_back({mlx + "switch_mlp." + projections[p] + ".weight", "BF16",
+                           {experts, shape[0], shape[1]}, bits[p]});
+        for (uint64_t e = 0; e < experts; ++e)
+          perExpert.push_back({hf + "experts." + std::to_string(e) + "." + projections[p] + ".weight", "BF16", shape,
+                               {bits[p].begin() + e * matrix, bits[p].begin() + (e + 1) * matrix}});
+      }
+      std::vector<Tensor> gguf = target.tensors;
+      for (const auto &[name, p] : {std::pair{"blk.0.ffn_gate_exps.weight", 0},
+                                    std::pair{"blk.0.ffn_up_exps.weight", 1},
+                                    std::pair{"blk.0.ffn_down_exps.weight", 2}}) {
+        Tensor &tensor = tensorNamed(gguf, name);
+        tensor.type = model::ggml::kBF16;
+        tensor.data = test_gguf::Bytes(bits[p].begin(), bits[p].end());
+      }
+      const auto ggufPath = directory / "expert-layouts.gguf";
+      writeGguf(ggufPath, gguf, g);
+      const std::string values = kind == Values::Other ? "other values"
+                                 : kind == Values::Mxfp8 ? "MXFP8's values"
+                                                         : "MXFP8's values but one expert's";
+      for (const Float16Weights weights : {Float16Weights::Q8_0, Float16Weights::Published}) {
+        const std::string mode = weights == Float16Weights::Q8_0 ? " under q8" : " as published";
+        const auto norms = model::safetensors::NormStorage::Multipliers;
+        std::string error;
+        const auto mlxImages = plannedOrError("mlx", stacked, g, norms, weights, error);
+        const auto fusedImages = plannedOrError("fused", fused, g, norms, weights, error);
+        const auto perExpertImages = plannedOrError("per-expert", perExpert, g, norms, weights, error);
+        check(error.empty() && !mlxImages.empty() && mlxImages == fusedImages && mlxImages == perExpertImages,
+              "a checkpoint's BF16 experts of " + values + " write the same images stacked, fused and per expert" +
+                  mode + wide + (error.empty() ? "" : ": " + error));
+        // The plans read their files, which they hold open.
+        model::WeightSource source(ggufPath);
+        const model::GgufFile file(source);
+        const std::vector<model::gguf::Image> ggufPlan = model::gguf::planImages(
+            file, architecture(g), g, {.weights = weights, .exactlyMxfp8 = model::exactlyMxfp8});
+        const model::SafetensorsCheckpoint checkpoint(directory / "expert-layouts-fused");
+        const std::vector<model::gguf::Image> fusedPlan = model::safetensors::planImages(
+            checkpoint, g, norms, {.weights = weights, .exactlyMxfp8 = model::exactlyMxfp8});
+        // Gate's and up's rows of hidden values, down's of width.
+        const auto formatOf = [&](uint64_t columns) {
+          if (kind == Values::Mxfp8) return uint32_t{GGUF_FMT_MXFP8};
+          return weights == Float16Weights::Q8_0 ? uint32_t{GGUF_FMT_Q80} : quant_float16_form(GGUF_FMT_BF16, columns);
+        };
+        const std::array<uint32_t, 3> formats{formatOf(hidden), formatOf(hidden), formatOf(width)};
+        const auto ours = repackRows(fusedPlan[0], ".mlp.experts.");
+        const bool same = ours.size() == 3 && ours == repackRows(ggufPlan[0], "_exps.") &&
+                          ours[0].back() == formats[0] && ours[1].back() == formats[1] && ours[2].back() == formats[2];
+        check(same, "a checkpoint's fused BF16 experts of " + values + " are its GGUF's expert rows in " +
+                        kQuantFormats[formats[0]].name + ", down's in " + kQuantFormats[formats[2]].name + mode + wide);
+      }
     }
   }
 
