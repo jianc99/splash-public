@@ -703,7 +703,8 @@ off` loads every expert, as a SIZE that holds them all does.
   them: each projection's codes, scales and biases, nine ranges an expert,
   and the repack kernel builds the slot's planes from them, bitwise those of
   the expert loaded whole. Experts a checkpoint stores otherwise (NVFP4 or FP8
-  with a tensor scale, rows the image permutes) are built on the CPU. At the
+  with a tensor scale, FP8 with block scales, rows the image permutes) are
+  built on the CPU. At the
   engine's 32 readers an SSD reads these ranges by their bytes: one range an
   expert reads within 3-12% of nine on a 48 GB M5 Pro and a 24 GB M6, so an
   MLX target streams at its experts' bytes, 3.1 MB an expert for

@@ -303,14 +303,15 @@ in the BF16 values of an Inkling projector's Q8_0 tensors that are not a project
 in two conversions: the GDN decay above and the RMSNorm weights below. The first are a safetensors
 target's quantized shared-expert gate, and its quantized GDN alpha
 or beta beside one of another format or an unquantized one, an MLX target's
-([MLX targets](models.md#mlx-targets)) or a Model Optimizer or compressed-tensors
-target's in NVFP4 or FP8, and a GGUF's quantized alpha or beta beside one of
+([MLX targets](models.md#mlx-targets)) or a Model Optimizer, compressed-tensors
+or fine-grained FP8 target's in NVFP4 or FP8, and a GGUF's quantized alpha or beta beside one of
 another type, its quantized shared-expert gate and hyper-connection injection
 weights, and its quantized tensors of a float projection (Inkling 2's
 message gates, which its fused gate kernels read as F32 rows, and its sink
 projections), which the GPU decodes as GGML does.
 In the second conversion, a
-Model Optimizer or compressed-tensors target's RMSNorm weight `w`, stored 1
+Model Optimizer, compressed-tensors or fine-grained FP8 target's RMSNorm
+weight `w`, stored 1
 below the weight the norm multiplies by, loads as
 the F32 `1 + w` ([Model Optimizer targets](models.md#model-optimizer-targets)), which
 can round where `|w| < 2^-16` or `|w| >= 2^24`. Loading rounds the draft's

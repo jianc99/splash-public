@@ -235,14 +235,17 @@ transformers' fine-grained FP8 checkpoints (`quantization_config` with
 quantized weights are E4M3 values (`fmt` `e4m3` where stated) under one scale
 per 128 × 128 block (`weight_block_size` `[128, 128]`, transformers' default;
 `null` scales each tensor as a whole), F32 or BF16 multipliers of `scale_fmt`
-`float` or `ue8m0` (powers of two, which those types hold exactly); any other
-block size or value or scale format is refused before any weight download, and
-`activation_scheme` plays no part. A weight is `g * e4m3` for its E4M3 value
-(`.weight`, F8_E4M3) and the scale of its block, `.weight_scale_inv` `[ceil(rows
-/ 128), columns / 128]` (F32 in Qwen4-35B-A3B-FP8's experts, BF16 in the
-others), as transformers' `Fp8Dequantize` and llama.cpp's converter read it:
-row `r`'s value in column `c` takes the scale of block `(r / 128, c / 128)`, a
-module's last block of rows only part of one. Such rows load as FP8's form of
+`float` or `ue8m0` (powers of two, which those types hold exactly; the
+F8_E8M0 grids transformers itself saves for `ue8m0` are a dtype Splash
+refuses); any other block size or value or scale format is refused before any
+weight download, and `activation_scheme` plays no part. A weight is `g * e4m3`
+for its E4M3 value (`.weight`, F8_E4M3) and the scale of its block,
+`.weight_scale_inv` `[ceil(rows / 128), columns / 128]` (F32 in
+Qwen4-35B-A3B-FP8's experts, BF16 in the others), as llama.cpp's converter
+(`dequant_simple`) and the block FP8 kernels of vLLM and SGLang read it: row
+`r`'s value in column `c` takes the scale of block `(r / 128, c / 128)`, a
+module's last block of rows only part of one (transformers' `Fp8Dequantize`
+reads a grid of whole blocks alike). Such rows load as FP8's form of
 128-element blocks (`fp8128`, 8.25 bits a weight), whose meta unit, four groups
 wide, holds the `g` of its 128 values, so the kernels read every scale of a row
 exactly, as stored, and the decode, prefill, MoE and gather tiles run it
