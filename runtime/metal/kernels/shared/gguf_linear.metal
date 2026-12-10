@@ -914,12 +914,14 @@ GGUF_DECODE_FUSED_LORA(64)
 // the value that depends on the sum is rounded. Grid (32-column tiles of the update's segment, kLoraTileRows-row
 // tiles of the rows), one simdgroup each; the rows t hold whole tiles of rows.
 constant constexpr ushort kLoraTileRows = 32;
-// A dither of one unit of `base`'s bf16 rounding, a hash of the value's place and the seed, so that it repeats.
+// A dither of one unit of `base`'s bf16 rounding, a hash of the column, the values and the seed, so that it repeats
+// for a row wherever the step puts it.
 // Uses exact IEEE exponent bits instead of fast-math log2/exp2.
-inline float lora_dither(float base, ulong at, uint seed) {
+inline float lora_dither(float base, float delta, uint column, uint seed) {
   const uint exp_bits = (as_type<uint>(fabs(base)) >> 23) & 0xFFu;
   const float unit = exp_bits > 8u ? as_type<float>((exp_bits - 7u) << 23) : 0x1p-126f;
-  uint h = (uint(at) + 0x9E3779B9u) ^ (seed * 0x85EBCA6Bu);
+  uint h = (column + 0x9E3779B9u) ^ (seed * 0x85EBCA6Bu) ^ (as_type<uint>(base) * 0xC2B2AE35u) ^
+           (as_type<uint>(delta) * 0x27D4EB2Fu);
   h ^= h >> 16;
   h *= 0x7FEB352Du;
   h ^= h >> 15;
@@ -950,12 +952,13 @@ kernel void lora_tile(device const bfloat *sums [[buffer(0)]], device const bflo
     const auto index = acc.get_multidimensional_index(i);
     const uint row = row0 + index[1];
     if (row >= p.rows) continue;
-    const ulong at = ulong(row) * p.row_stride + p.column + origin + index[0];
+    const uint column = p.column + origin + index[0];
+    const ulong at = ulong(row) * p.row_stride + column;
     const float base = float(sums[at]);
     const float delta = float(acc[i]);
     float sum = base + delta;
     if (p.flags & LORA_TILE_RESIDUAL) sum += float(residual[at]);
-    if ((p.flags & LORA_TILE_DITHER) && delta != 0.0f) sum += lora_dither(base, at, p.seed);
+    if ((p.flags & LORA_TILE_DITHER) && delta != 0.0f) sum += lora_dither(base, delta, column, p.seed);
     y[at] = bfloat(sum);
   }
 }
