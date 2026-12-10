@@ -563,7 +563,7 @@ struct ServeSettingsTests {
         #expect(ServeSettings.current(defaults).values == ["--kv-format": "bf16"])
     }
 
-    /// Finish thinking was a switch before 1.8.1: one kept on reads as Always, and a start passes
+    /// Finish thinking was a switch in earlier versions: one kept on reads as Always, and a start passes
     /// nothing at its default, Off.
     @Test func finishThinkingKeptOnReadsAsAlways() throws {
         let folder = FileManager.default.temporaryDirectory.appending(path: "splash-options-\(UUID().uuidString)")

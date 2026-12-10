@@ -560,7 +560,7 @@ final class Server {
     /// it), at once, one change after another. Its settings take the value as it is sent, so that it
     /// asks no restart. The server takes it with a 200, or a 202 where its engine takes it once the
     /// command it runs ends; one busy (503) or out of reach is asked again while the value is still
-    /// the one wanted. Where the server refuses it, as one before 1.8.1 does, or never takes it, the
+    /// the one wanted. Where the server refuses it, as an earlier version's does, or never takes it, the
     /// settings go back to the share it last took, and a restart then applies the value.
     func share(_ percent: String?) {
         guard phase == .ready else { return }
