@@ -48,7 +48,8 @@ using TargetWeights =
 // Streamed weights read on `readers`, the engine's one pool of SSD readers,
 // which KV reads share. The target's 16-bit projections load as `weights`
 // says (gguf::float16Planes, --weights). A streamed table reads its rows as
-// tableFileCache says (SparseRowStoreOptions::fileCache, --ple-file-cache).
+// tableFileCache asks of its format on this Mac (tableFileCacheOf,
+// SparseRowStoreOptions::fileCache, --ple-file-cache).
 struct ModelLoadOptions final {
   uint64_t streamedTableBytes = 0;
   TableFileCache tableFileCache = TableFileCache::Off;
