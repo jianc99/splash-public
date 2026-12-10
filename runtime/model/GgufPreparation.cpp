@@ -993,7 +993,7 @@ void readRepackRows(const gguf::Repack &repack, uint64_t first, uint64_t count, 
   uint64_t sourceRows = 0;
   for (const gguf::TensorRows &tensor : repack.sources) sourceRows += tensor.rows;
   if (first > sourceRows || count > sourceRows - first) throw GgufError("repack rows are out of bounds");
-  const uint64_t rowBytes = ggufRowBytes(kQuantFormats[repack.format], repack.columns);
+  const uint64_t rowBytes = quant_stored_row_bytes(repack.format, repack.columns);
   uint64_t start = 0;
   for (const gguf::TensorRows &tensor : repack.sources) {
     const uint64_t begin = std::max(first, start), end = std::min(first + count, start + tensor.rows);

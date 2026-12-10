@@ -786,6 +786,10 @@ its ID, such as `unsloth/Qwen3.6-35B-A3B-GGUF:BF16` or
 `mlx-community/Qwen3.6-35B-A3B-bf16`, and `--weights` stays `original` by
 default.
 
+A safetensors checkpoint's BF16 or F16 PLE table loads as stored at any
+width, loaded or streamed, as a GGUF's does: Qwen4-35B-A3B's release keeps
+rows of 128 values, Qwen3.8-Flash-Next's of 160.
+
 What the mode costs, on Inkling-2-Mini's release
 (thinkingmachines/Inkling-2-Mini, BF16 attention projections and head) on a
 16-core M5 Pro, 48 GB: teacher-forced over 1,933 positions of five prompts on

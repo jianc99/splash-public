@@ -18,7 +18,8 @@ namespace {
 // rows in order (the copies of its image), as one file of rows back to back
 // that SparseRowStore reads: each read builds whole rows (readRepackRows)
 // from their codes, scales and biases, or from E4M3 values and the table's
-// scale, each piece read as the aligned blocks it lies in (SourceRead).
+// scale, or reads BF16 or F16 rows as stored, each piece read as the aligned
+// blocks it lies in (SourceRead).
 //
 // With --ple-file-cache on or auto (SparseRowStoreOptions::fileCache), every
 // piece of a row reads through the file cache (WeightReads::Cached) as the
@@ -35,7 +36,7 @@ public:
   TableReader(gguf::Repack table, std::shared_ptr<const void> planned, const SafetensorsCheckpoint &checkpoint,
               TableFileCache fileCache)
       : table_(std::move(table)), planned_(std::move(planned)), checkpoint_(checkpoint),
-        rowBytes_(ggufRowBytes(kQuantFormats[table_.format], table_.columns)),
+        rowBytes_(quant_stored_row_bytes(table_.format, table_.columns)),
         planes_(fileCache == TableFileCache::Off ? nullptr : std::make_unique<Planes>(table_, fileCache)) {}
   WeightReads read(uint64_t offset, std::span<uint8_t> bytes) override {
     if (offset % rowBytes_ || bytes.size() % rowBytes_)
@@ -141,11 +142,10 @@ std::optional<TargetImages::StreamedTable> SafetensorsTargetLoader::streamTable(
   const gguf::Image *plan = tablePlan();
   if (!plan || !plan->streamedRows) return std::nullopt;
   const gguf::StreamedRows &rows = *plan->streamedRows;
-  const QuantFormat &format = kQuantFormats[rows.format];
   gguf::Repack table;
   table.format = rows.format;
   table.rows = rows.rows;
-  table.columns = rows.rowBytes / format.block_bytes * format.block_elements;
+  table.columns = rows.columns;
   for (const gguf::Copy &copy : plan->copies) table.sources.push_back(copy.source);
   planned_->checkpoint.checkUnchanged();
   return StreamedTable{

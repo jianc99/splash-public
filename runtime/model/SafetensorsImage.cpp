@@ -270,22 +270,33 @@ public:
   // share in order (pleTableModules), back to back after their descriptor,
   // and the scale the checkpoint may state for every value of it (`scale`,
   // one F32 or BF16 value; none is 1): quantized modules as their format's
-  // native rows, which the gather reads as stored, so the scale must be 1
-  // (unitScale); or modules of E4M3 values, Model Optimizer's FP8 table of
-  // that per-tensor scale g (RadixArk's Qwen4-35B-A3B checkpoint's, of 128
-  // values a row, which no FP8 row of whole 256-value blocks holds), as the
-  // BF16 rows of g e4m3 that the gather of FP8 rows rounds them to, in BF16's
-  // form of 64-element blocks (TensorRows::float8RowBytes). With `stream`,
-  // rows that stream from the checkpoint instead (gguf::Image::streamedRows),
-  // the copies naming where each module's are.
+  // native rows, or BF16 or F16 ones as stored, at any width (Qwen's
+  // Qwen4-35B-A3B release's 128 values a row, Qwen3.8-Flash-Next's 160), as
+  // a GGUF's table of them loads, which the gather reads as stored, so the
+  // scale must be 1 (unitScale); or modules of E4M3 values, Model
+  // Optimizer's FP8 table of that per-tensor scale g (RadixArk's
+  // Qwen4-35B-A3B checkpoint's, of 128 values a row, which no FP8 row of
+  // whole 256-value blocks holds), as the BF16 rows of g e4m3 that the
+  // gather of FP8 rows rounds them to, in BF16's form of 64-element blocks
+  // (TensorRows::float8RowBytes). With `stream`, rows that stream from the
+  // checkpoint instead (gguf::Image::streamedRows), the copies naming where
+  // each module's are.
   void table(const std::vector<std::string> &modules, const std::string &scale, uint64_t columns, bool stream) {
     if (modules.empty()) throw WeightStoreError("the checkpoint holds no table modules");
     std::vector<TensorRows> parts;
     for (const std::string &module : modules) {
       const SourceTensor &codes = checkpoint_.require(module + ".weight");
       if (codes.shape.empty()) throw WeightStoreError("source tensor type or shape does not match: " + module);
-      parts.push_back(codes.dtype == "F8_E4M3" ? scaledFloat8Rows(module, codes.shape.front(), columns, scale)
-                                               : requireQuantized(module, codes.shape.front(), columns));
+      const uint64_t rows = codes.shape.front();
+      if (codes.dtype == "F8_E4M3") {
+        parts.push_back(scaledFloat8Rows(module, rows, columns, scale));
+      } else if (const std::optional<TensorRows> quantizedRows = quantized(module, rows, columns)) {
+        parts.push_back(*quantizedRows);
+      } else {
+        const SourceTensor &values = require(module + ".weight", {"BF16", "F16"}, {rows, columns});
+        parts.push_back(this->rows(module, values, values.dtype == "BF16" ? ggml::kBF16 : ggml::kF16, rows,
+                                   columns * 2));
+      }
       if (parts.back().type != parts.front().type)
         throw WeightStoreError(module + " is in another format than the table's first module");
     }
@@ -301,7 +312,7 @@ public:
     }
     if (stream)
       streamedRows_ = gguf::StreamedRows{modules.front(), 0, 0, rows, static_cast<uint32_t>(rowBytes),
-                                         gguf_format_of(parts.front().type)};
+                                         gguf_format_of(parts.front().type), columns};
   }
 
   // A table module's E4M3 values [rows, columns] as the BF16 rows the writer
@@ -649,13 +660,6 @@ private:
                                                   width, routed, options_);
     requireWholeBlocks(module, gguf_format_of(source.type), width);
     return source;
-  }
-
-  // The module's native rows, which must be quantized.
-  TensorRows requireQuantized(const std::string &module, uint64_t rows, uint64_t columns) const {
-    const std::optional<TensorRows> source = quantized(module, rows, columns);
-    if (!source) throw WeightStoreError(module + " is unquantized; Splash loads quantized projections");
-    return *source;
   }
 
   // The module's native rows when the checkpoint holds it quantized, in the

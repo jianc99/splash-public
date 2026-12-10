@@ -286,7 +286,10 @@ AutoRound and compressed-tensors load into the zero-point formats
 scales and zero points (`readIntegerRows`: a GPTQ or AWQ tensor's codes,
 stored along the columns, read as whole rows of it for a repack chunk's rows
 at once) and whose kernels share the MLX affine formats' planes ([Integer
-targets](models.md#integer-targets)). Every MoE layer's image holds its routed
+targets](models.md#integer-targets)).
+A checkpoint's 16-bit n-gram table is its rows as stored, at any width, as a
+GGUF's is, which a streamed table reads as `readRepackRows` reads rows as
+stored (`quant_stored_row_bytes`). Every MoE layer's image holds its routed
 experts' scales after them, F32 [3][experts] (`ImageBuilder::expertScales`):
 a GGUF experts tensor's `.scale` as stored, whatever its type, and 1 for
 experts without one, which the expert passes multiply their sums by

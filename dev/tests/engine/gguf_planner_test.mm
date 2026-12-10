@@ -2583,25 +2583,10 @@ void checkFloat16Weights(const std::filesystem::path &directory) {
 
 // The small qwen4exp target made a MoE (qwen4ExpGeometry: layer 0 a GDN layer
 // that feeds the PLE, layer 1 full attention) in transformers' names, as
-// RadixArk's NVFP4 checkpoint of Qwen4-35B-A3B lays it out (Model Optimizer):
-// each routed expert's projections NVFP4 modules of their own; the
-// hyper-connection mixes (block_inject_weight beside input_mix_weight_down),
-// attention, its QSA indexer's index_qk_proj, GDN, router, shared expert and
-// its gate, PLE projections, head and token table bf16; both convolutions
-// [channels, 1, taps]; the attention q and k norms 0.5, nearer the 0.49 of
-// norms stored 1 below the family's 1.49 than 1.49 itself; and the PLE table
-// FP8, rows of E4M3 values in shards ngram_embedding.shard_S under one
-// per-tensor ngram_embedding.weight_scale (RadixArk's 0.005126953125). Every
-// tensor plans: the convolutions as the MLX shape of their bytes holds them,
-// the indexer's queries and key the bf16 rows of index_qk_proj as float
-// segments, and the table the shards' rows back to back as bf16 rows in
-// 64-element blocks, each value g e4m3 rounded once, loaded or streamed.
-// With float16, every unquantized tensor F16, as AWQ's and GPTQ's F16
-// checkpoints hold them (cyankiwi/Qwen3.6-35B-A3B-AWQ-4bit): the norms load
-// as their F32 1 + w, the convolution and time bias as the bf16 values they
-// equal, the router, gate and indexer as F32 rows and the token table as
-// stored.
-void checkQwen4Transformers(const std::filesystem::path &directory, bool float16 = false) {
+// RadixArk's NVFP4 checkpoint of Qwen4-35B-A3B lays it out
+// (checkQwen4Transformers), its PLE table the tensors `table` adds under its
+// stem ...ple.ple_embedding.ngram_embedding.
+model::QwenTargetDimensions qwen4TransformersGeometry() {
   model::QwenTargetDimensions g = qwen4ExpGeometry();
   g.ffnKind = model::QwenFfnKind::SparseMoe;
   g.experts = 4;
@@ -2609,9 +2594,14 @@ void checkQwen4Transformers(const std::filesystem::path &directory, bool float16
   g.expertIntermediateSize = 128;
   g.float32NormsOnly = true;
   g.attentionNormMean = 1.49F;
-  constexpr uint64_t kShards = 4, kShardRows = 5;
-  constexpr float kScale = 0.005126953125F;
-  const uint64_t hidden = g.hiddenSize, streams = g.streamWidth(), columns = g.pleHeadDimension;
+  return g;
+}
+std::vector<splash::test::SyntheticTensor>
+qwen4TransformersTensors(const model::QwenTargetDimensions &g,
+                         const std::function<void(std::vector<splash::test::SyntheticTensor> &, const std::string &)>
+                             &table,
+                         bool float16 = false) {
+  const uint64_t hidden = g.hiddenSize, streams = g.streamWidth();
   std::vector<splash::test::SyntheticTensor> tensors;
   const auto bfloat16 = [&](const std::string &name, std::vector<uint64_t> shape, std::vector<uint8_t> data = {}) {
     tensors.push_back({name, float16 ? "F16" : "BF16", std::move(shape), std::move(data)});
@@ -2631,13 +2621,6 @@ void checkQwen4Transformers(const std::filesystem::path &directory, bool float16
   std::vector<uint8_t> half;
   for (uint32_t at = 0; at < g.attentionHeadDimension; ++at)
     half.insert(half.end(), {0x00, uint8_t(float16 ? 0x38 : 0x3F)});   // 0.5
-  // The table's E4M3 values, any but the NaNs 0x7F and 0xFF.
-  std::mt19937 rng(4135);
-  std::vector<uint8_t> table(kShards * kShardRows * columns);
-  for (uint8_t &value : table) {
-    value = static_cast<uint8_t>(rng());
-    if ((value & 0x7F) == 0x7F) value ^= 1;
-  }
   const std::string language = "model.language_model.";
   for (uint32_t layer = 0; layer < g.layers; ++layer) {
     const std::string p = language + "layers." + std::to_string(layer) + ".";
@@ -2687,18 +2670,59 @@ void checkQwen4Transformers(const std::filesystem::path &directory, bool float16
     bfloat16(e + "value_proj.weight", {hidden, g.pleWidth()});
     for (const char *norm : {"norm_key", "norm_query", "norm_conv"}) bfloat16(e + norm + ".weight", {streams});
     bfloat16(e + "conv1d.weight", {streams, 1, g.pleConvolutionTaps});
-    for (uint64_t shard = 0; shard < kShards; ++shard) {
-      const auto rows = table.begin() + shard * kShardRows * columns;
-      tensors.push_back({e + "ple_embedding.ngram_embedding.shard_" + std::to_string(shard) + ".weight", "F8_E4M3",
-                         {kShardRows, columns}, std::vector<uint8_t>(rows, rows + kShardRows * columns)});
-    }
-    std::vector<uint8_t> scale(sizeof kScale);
-    std::memcpy(scale.data(), &kScale, sizeof kScale);
-    tensors.push_back({e + "ple_embedding.ngram_embedding.weight_scale", "F32", {1}, std::move(scale)});
+    table(tensors, e + "ple_embedding.ngram_embedding.");
   }
   hyper(language + "hyper_connection_mixer.", false);
   bfloat16("lm_head.weight", {g.vocabularySize, hidden});
   bfloat16(language + "embed_tokens.weight", {g.vocabularySize, hidden});
+  return tensors;
+}
+
+// The small qwen4exp target made a MoE (qwen4ExpGeometry: layer 0 a GDN layer
+// that feeds the PLE, layer 1 full attention) in transformers' names, as
+// RadixArk's NVFP4 checkpoint of Qwen4-35B-A3B lays it out (Model Optimizer):
+// each routed expert's projections NVFP4 modules of their own; the
+// hyper-connection mixes (block_inject_weight beside input_mix_weight_down),
+// attention, its QSA indexer's index_qk_proj, GDN, router, shared expert and
+// its gate, PLE projections, head and token table bf16; both convolutions
+// [channels, 1, taps]; the attention q and k norms 0.5, nearer the 0.49 of
+// norms stored 1 below the family's 1.49 than 1.49 itself; and the PLE table
+// FP8, rows of E4M3 values in shards ngram_embedding.shard_S under one
+// per-tensor ngram_embedding.weight_scale (RadixArk's 0.005126953125). Every
+// tensor plans: the convolutions as the MLX shape of their bytes holds them,
+// the indexer's queries and key the bf16 rows of index_qk_proj as float
+// segments, and the table the shards' rows back to back as bf16 rows in
+// 64-element blocks, each value g e4m3 rounded once, loaded or streamed.
+// With float16, every unquantized tensor F16, as AWQ's and GPTQ's F16
+// checkpoints hold them (cyankiwi/Qwen3.6-35B-A3B-AWQ-4bit): the norms load
+// as their F32 1 + w, the convolution and time bias as the bf16 values they
+// equal, the router, gate and indexer as F32 rows and the token table as
+// stored.
+void checkQwen4Transformers(const std::filesystem::path &directory, bool float16 = false) {
+  const model::QwenTargetDimensions g = qwen4TransformersGeometry();
+  constexpr uint64_t kShards = 4, kShardRows = 5;
+  constexpr float kScale = 0.005126953125F;
+  const uint64_t streams = g.streamWidth(), columns = g.pleHeadDimension;
+  const std::string language = "model.language_model.";
+  // The table's E4M3 values, any but the NaNs 0x7F and 0xFF.
+  std::mt19937 rng(4135);
+  std::vector<uint8_t> table(kShards * kShardRows * columns);
+  for (uint8_t &value : table) {
+    value = static_cast<uint8_t>(rng());
+    if ((value & 0x7F) == 0x7F) value ^= 1;
+  }
+  const std::vector<splash::test::SyntheticTensor> tensors =
+      qwen4TransformersTensors(g, [&](std::vector<splash::test::SyntheticTensor> &out, const std::string &stem) {
+        for (uint64_t shard = 0; shard < kShards; ++shard) {
+          const auto rows = table.begin() + shard * kShardRows * columns;
+          out.push_back({stem + "shard_" + std::to_string(shard) + ".weight", "F8_E4M3", {kShardRows, columns},
+                         std::vector<uint8_t>(rows, rows + kShardRows * columns)});
+        }
+        std::vector<uint8_t> scale(sizeof kScale);
+        std::memcpy(scale.data(), &kScale, sizeof kScale);
+        out.push_back({stem + "weight_scale", "F32", {1}, std::move(scale)});
+      },
+      float16);
   const std::filesystem::path root = directory / (float16 ? "qwen4-transformers-f16" : "qwen4-transformers");
   splash::test::writeSyntheticShard(root / "model.safetensors", tensors);
   const model::SafetensorsCheckpoint checkpoint(root);
@@ -2923,6 +2947,144 @@ void checkSafetensorsHeaders(const std::filesystem::path &directory) {
   planned(model::Qwen3_6MoeLayout{}, "moe-nvfp4-experts", withNvfp4Experts);
 }
 
+// What an image's plan writes, short of the GPU's repacks: its bytes with its
+// fills and every copy written as stored in place, each converted copy's
+// destination, conversion and rows as stored after them, then each repack's
+// format, shape, planes and native rows (readRepackRows), from which the GPU
+// writes the planes alike. Two plans the same here write the same image.
+std::vector<uint8_t> written(const model::gguf::Image &image) {
+  std::vector<uint8_t> bytes(image.bytes);
+  const auto append = [&](const void *data, size_t size) {
+    const auto *at = static_cast<const uint8_t *>(data);
+    bytes.insert(bytes.end(), at, at + size);
+  };
+  // A source's rows: as stored, read in place, or the native rows a repack
+  // of them alone builds.
+  const auto storedRows = [](const model::gguf::TensorRows &rows) {
+    std::vector<uint8_t> out(rows.rows * rows.imageRowBytes());
+    if (!rows.safetensors.codes && !rows.safetensors.bfloat16 && !rows.ggufNvfp4RowBytes && !rows.float16RowBytes &&
+        !rows.float8RowBytes) {
+      if (rows.windows != 1 || rows.order.from != UINT64_MAX || rows.order.reversed)
+        throw std::runtime_error("written() reads rows as stored in order alone: " + rows.name);
+      rows.file->readData(rows.offset + rows.first * rows.rowBytes, out);
+      return out;
+    }
+    model::gguf::Repack alone;
+    alone.format = gguf_format_of(rows.type);
+    alone.rows = rows.rows;
+    alone.columns = model::gguf::decodedColumns(rows);
+    alone.sources = {rows};
+    model::readRepackRows(alone, 0, rows.rows, out.data());
+    return out;
+  };
+  std::vector<uint8_t> converted;
+  for (const model::gguf::Fill &fill : image.fills)
+    std::memcpy(bytes.data() + fill.offset, fill.bytes.data(), fill.bytes.size());
+  for (const model::gguf::Copy &copy : image.copies) {
+    const std::vector<uint8_t> rows = storedRows(copy.source);
+    if (copy.conversion == model::gguf::Conversion::None) {
+      std::memcpy(bytes.data() + copy.destination, rows.data(), rows.size());
+      continue;
+    }
+    append(&copy.destination, sizeof copy.destination);
+    append(&copy.conversion, sizeof copy.conversion);
+    append(&copy.source.type, sizeof copy.source.type);
+    append(rows.data(), rows.size());
+  }
+  std::vector<const model::gguf::Repack *> repacks;
+  for (const model::gguf::Repack &repack : image.repacks) repacks.push_back(&repack);
+  if (image.experts)
+    for (const model::gguf::Repack &repack : image.experts->projections) repacks.push_back(&repack);
+  for (const model::gguf::Repack *repack : repacks) {
+    uint64_t sourceRows = 0;
+    for (const model::gguf::TensorRows &source : repack->sources) sourceRows += source.rows;
+    for (const uint64_t value : {uint64_t{repack->format}, repack->rows, repack->columns, repack->plane0,
+                                 repack->plane1, repack->meta, sourceRows})
+      append(&value, sizeof value);
+    std::vector<uint8_t> rows(sourceRows * quant_stored_row_bytes(repack->format, repack->columns));
+    model::readRepackRows(*repack, 0, sourceRows, rows.data());
+    append(rows.data(), rows.size());
+  }
+  return bytes;
+}
+
+// A checkpoint's PLE n-gram table of BF16 or F16 shards loads as stored, at
+// any width, as a GGUF's table of those values does: Qwen's Qwen4-35B-A3B
+// release's 128 values a row (rows of BF16's 256-value blocks would be no
+// whole one) and Qwen3.8-Flash-Next's 160. The table image is the bytes the
+// GGUF's writes (written); streamed, its rows are where its shards hold them,
+// of the table's width (StreamedRows::columns), which the streamed table
+// reads as its rows as stored (readRepackRows over the image's copies, as
+// SafetensorsTargetLoader::streamTable reads them).
+void checkSafetensorsFloat16Tables(const std::filesystem::path &directory) {
+  constexpr uint64_t kShards = 4, kShardRows = 5;
+  for (const uint64_t columns : {128, 160})
+    for (const uint32_t type : {model::ggml::kBF16, model::ggml::kF16}) {
+      const std::string name = model::ggmlTypeName(type) + " table of " + std::to_string(columns) + " values";
+      model::QwenTargetDimensions g = qwen4TransformersGeometry();
+      g.pleHeadDimension = uint32_t(columns);
+      std::mt19937 rng(4200 + uint32_t(columns) + type);
+      std::vector<uint8_t> table(kShards * kShardRows * columns * 2);
+      for (uint8_t &byte : table) byte = uint8_t(rng());
+      const std::filesystem::path root = directory / ("float16-table-" + std::to_string(columns) + "-" +
+                                                      model::ggmlTypeName(type));
+      splash::test::writeSyntheticShard(
+          root / "model.safetensors",
+          qwen4TransformersTensors(g, [&](std::vector<splash::test::SyntheticTensor> &out, const std::string &stem) {
+            const uint64_t shardBytes = kShardRows * columns * 2;
+            for (uint64_t shard = 0; shard < kShards; ++shard)
+              out.push_back({stem + "shard_" + std::to_string(shard) + ".weight", type == model::ggml::kBF16 ? "BF16" : "F16",
+                             {kShardRows, columns},
+                             {table.begin() + shard * shardBytes, table.begin() + (shard + 1) * shardBytes}});
+          }));
+      // The GGUF of the dense target with that table.
+      model::QwenTargetDimensions dense = qwen4ExpGeometry();
+      dense.pleHeadDimension = uint32_t(columns);
+      TensorTypes types = qwen4ExpTypes();
+      for (const char *hyper : {"hc_attn_down.weight", "hc_attn_up.weight", "hc_ffn_down.weight", "hc_ffn_up.weight",
+                                "output_hc_down.weight", "output_hc_up.weight"})
+        types[hyper] = kQ8_0;
+      types["per_layer_token_embd.weight"] = type;
+      std::vector<Tensor> ggufTensors = targetTensors(dense, types, kShards * kShardRows);
+      tensorNamed(ggufTensors, "per_layer_token_embd.weight").data = test_gguf::Bytes(table.begin(), table.end());
+      const auto path = directory / "float16-table.gguf";
+      writeGguf(path, ggufTensors, dense);
+      model::WeightSource source(path);
+      const model::GgufFile gguf(source);
+      const model::SafetensorsCheckpoint checkpoint(root);
+      for (const bool stream : {false, true}) {
+        const std::string mode = stream ? " (streamed)" : "";
+        std::string error;
+        std::vector<model::gguf::Image> ours, theirs;
+        try {
+          ours = model::safetensors::planImages(checkpoint, g, model::safetensors::NormStorage::BelowMultipliers,
+                                                {.streamTable = stream});
+          theirs = model::gguf::planImages(gguf, architecture(dense), dense, {.streamTable = stream});
+        } catch (const std::exception &refusal) {
+          error = refusal.what();
+        }
+        check(error.empty() && ours.back().name == "ple.bin" && theirs.back().name == "ple.bin" &&
+                  written(ours.back()) == written(theirs.back()),
+              "planner loads a checkpoint's " + name + " as the image its GGUF's writes" + mode +
+                  (error.empty() ? "" : ": " + error));
+        if (!error.empty() || !stream) continue;
+        const std::optional<model::gguf::StreamedRows> &rows = ours.back().streamedRows;
+        model::gguf::Repack streamed;
+        if (rows) {
+          streamed.format = rows->format;
+          streamed.rows = rows->rows;
+          streamed.columns = rows->columns;
+          for (const model::gguf::Copy &copy : ours.back().copies) streamed.sources.push_back(copy.source);
+        }
+        std::vector<uint8_t> read(table.size());
+        if (rows && rows->rows * rows->rowBytes == read.size()) model::readRepackRows(streamed, 0, rows->rows, read.data());
+        check(rows && rows->format == gguf_format_of(type) && rows->rows == kShards * kShardRows &&
+                  rows->rowBytes == columns * 2 && rows->columns == columns && read == table,
+              "planner streams a checkpoint's " + name + " as its shards' rows as stored");
+      }
+    }
+}
+
 } // namespace
 
 int main() {
@@ -2953,6 +3115,7 @@ int main() {
     guarded("planner on Qwen4's transformers layout in F16",
             [&] { checkQwen4Transformers(directory.path(), true); });
     guarded("planner on a safetensors checkpoint's headers", [&] { checkSafetensorsHeaders(directory.path()); });
+    guarded("planner on a checkpoint's 16-bit tables", [&] { checkSafetensorsFloat16Tables(directory.path()); });
     std::printf("%s (%d failures)\n", failures ? "GGUF planner tests FAILED" : "GGUF planner tests passed", failures);
     return failures ? 1 : 0;
   }
