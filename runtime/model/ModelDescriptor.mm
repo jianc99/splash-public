@@ -1011,6 +1011,17 @@ ModelDescriptor describeSourceModel(std::string name, std::string_view targetFor
   // install/gguf.py names a GGUF's checkpoint by the same rule).
   const std::string type = text[@"model_type"] ? requireString(text, @"model_type", "text model type")
                                                : requireString(config, @"model_type", "model type") + "_text";
+  // The rest of the text model's keys: text_config's, and where it states
+  // none, the config's own, where transformers' composite configs keep the
+  // keys their model reads beside its text model (its head's
+  // tie_word_embeddings, its generation's eos_token_id): the releases of
+  // Qwen3.5-122B-A10B state tie_word_embeddings, and Inkling 2's
+  // eos_token_id, at their top level alone.
+  if (!flat) {
+    NSMutableDictionary *keys = [config mutableCopy];
+    [keys addEntriesFromDictionary:text];
+    text = keys;
+  }
   TargetSource targetSource;
   // "mlx-affine" names every safetensors target, as installations record it.
   if (targetFormat == "mlx-affine") targetSource = TargetSource::Safetensors;
