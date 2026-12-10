@@ -96,6 +96,20 @@ deleting it in the app removes every installation of the model.
 
 ## MLX targets
 
+A safetensors target's config names its quantization: MLX's `quantization`
+object (below), or a transformers `quantization_config` of a `quant_method`
+the images load, `modelopt` ([Model Optimizer
+targets](#model-optimizer-targets)) or `compressed-tensors`
+([Compressed-tensors targets](#compressed-tensors-targets)), one list in the
+engine (`kQuantizationMethods`, `ModelDescriptor.mm`) that both the check and
+its refusal of any other method (`bitsandbytes`, `hqq`, ...) read, by name. A
+config that states neither, or states `null`, is a checkpoint of unquantized
+weights, as each family's release and MLX's bf16 conversions are: its
+projections, experts and head load as [16-bit weights](#16-bit-weights) and
+its other tensors as an MLX target's unquantized ones do, each by the dtype
+its header gives it; a config's `dtype` or `torch_dtype`, which Qwen's
+releases state in `text_config` and Flint's at the top, plays no part.
+
 An MLX target's `quantization` gives a mode, bits and group size, and may give
 a module its own, as mlx-lm writes it; a module's entry wins, and its mode
 defaults to affine. The engine loads affine 2, 3, 4, 5, 6 or 8 bits in groups

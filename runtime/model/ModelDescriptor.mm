@@ -702,23 +702,44 @@ void requireCompressedTensorsQuantization(NSDictionary *quantization) {
   }
 }
 
-// A safetensors target's quantization: MLX's "quantization" object, or the
-// quantization_config of Model Optimizer or compressed-tensors. A checkpoint
-// with none of them holds BF16 weights, or another method's that a
-// transformers quantization_config states (GPTQ, AWQ, ...).
+// The quantization methods of a transformers quantization_config whose
+// weights the images load, each with the check of its configuration: the one
+// list both the check and its refusal of any other method read.
+struct QuantizationMethod final {
+  std::string_view name;
+  void (*check)(NSDictionary *);
+};
+constexpr QuantizationMethod kQuantizationMethods[]{
+    {"modelopt", requireModelOptimizerQuantization},
+    {"compressed-tensors", requireCompressedTensorsQuantization},
+};
+
+// A safetensors target's quantization: MLX's "quantization" object, or a
+// transformers quantization_config of a method the images load
+// (kQuantizationMethods). A checkpoint that states neither (or states null,
+// as a config saved from Python may) holds its weights unquantized, as the
+// releases of every family do: the images load them as 16-bit weights and
+// refuse a tensor of another type by name, which its dtype keys do not tell
+// (Qwen's releases state theirs in text_config, Flint's as torch_dtype).
 void requireQuantization(NSDictionary *config) {
   NSDictionary *mlxQuantization = config[@"quantization"];
   if ([mlxQuantization isKindOfClass:[NSDictionary class]]) return requireMlxQuantization(mlxQuantization);
-  NSDictionary *quantization = config[@"quantization_config"];
-  if ([quantization isKindOfClass:[NSDictionary class]]) {
-    if ([quantization[@"quant_method"] isEqual:@"modelopt"]) return requireModelOptimizerQuantization(quantization);
-    if ([quantization[@"quant_method"] isEqual:@"compressed-tensors"])
-      return requireCompressedTensorsQuantization(quantization);
-  }
-  throw std::invalid_argument("this model requires an MLX checkpoint (" + std::string(safetensors::kMlxAffineFormats) +
-                              ", " + std::string(safetensors::kMlxFloatFormats) +
-                              "), an NVFP4 or FP8 checkpoint of Model Optimizer or compressed-tensors, or a supported "
-                              "GGUF");
+  id quantization = stated(config, @"quantization_config");
+  if (!quantization) return;
+  if (![quantization isKindOfClass:[NSDictionary class]])
+    throw std::invalid_argument("quantization_config must be an object");
+  const std::string method = requireString(quantization, @"quant_method", "quantization_config quant_method");
+  for (const QuantizationMethod &known : kQuantizationMethods)
+    if (method == known.name) return known.check(quantization);
+  std::string methods;
+  for (const QuantizationMethod &known : kQuantizationMethods)
+    methods += (methods.empty() ? "" : &known == std::end(kQuantizationMethods) - 1 ? " or " : ", ") +
+               std::string(known.name);
+  throw std::invalid_argument("quantization_config quant_method " + method +
+                              " is no method Splash loads: it loads checkpoints of quant_method " + methods +
+                              ", MLX checkpoints (" + std::string(safetensors::kMlxAffineFormats) + ", " +
+                              std::string(safetensors::kMlxFloatFormats) +
+                              "), unquantized BF16 or F16 checkpoints and supported GGUFs");
 }
 
 // A DFlash2 checkpoint's config: the draft's layout. Its attention heads
