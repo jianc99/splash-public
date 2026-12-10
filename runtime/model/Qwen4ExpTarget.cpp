@@ -171,7 +171,8 @@ ops::PreparedInput Qwen4ExpTarget::addMix(PrefillStep &step, const Qwen4HyperWei
   const ops::Linear &linear = this->linear(step);
   const ops::HyperShape hs = hyperShape(geometry_);
   ops::HyperConnection::addNorm(step.graph, h.streams, hyper.norm, hyper.inject, h.normalized, h.weights, hs,
-                                step.rows, combines ? h.branch : metal::MetalBuffer{});
+                                step.rows, combines ? h.branch : metal::MetalBuffer{},
+                                {h.normPartials, h.normCounters}, operators_.hyperNormGroupRows(step.rows));
   // The down projection's plan runs the low step as its epilogue where its
   // tile takes it and the up projection reads the low rows plain: the low
   // step of its own took 1.0 us a mix at 16 rows on a 16-core M5 Pro, its
