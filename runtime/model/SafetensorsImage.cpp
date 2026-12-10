@@ -703,14 +703,20 @@ private:
             {}, codes.file, {&codes, &scales}};
   }
 
-  // A module's native rows in NVFP4 or FP8 as Model Optimizer and
-  // compressed-tensors store them. NVFP4: U8 codes [rows, columns / 2]
+  // A module's native rows in NVFP4, FP8, MXFP4 or MXFP8 as Model Optimizer
+  // and compressed-tensors store them. NVFP4: U8 codes [rows, columns / 2]
   // (element e in bits 4 (e % 2) of byte e / 2) and F8_E4M3 scales [rows,
   // columns / 16] beside the tensor scale g, Model Optimizer's .weight with g
   // its F32 weight_scale_2, compressed-tensors' .weight_packed with g the
   // reciprocal of its F32 weight_global_scale. FP8: F8_E4M3 values [rows,
   // columns] with an F32 or BF16 weight_scale g, the tensor's or (the
-  // channel strategy of compressed-tensors) each row's. Input scales, which
+  // channel strategy of compressed-tensors) each row's. MXFP4 and MXFP8
+  // (compressed-tensors' mxfp4-pack-quantized and mxfp8-quantized, Model
+  // Optimizer's MXFP8): compressed-tensors' U8 .weight_packed codes, as
+  // NVFP4's, or FP8's F8_E4M3 values with a U8 weight_scale [rows, columns /
+  // 32] of E8M0 exponents e, each 32 values'
+  // scale 2^(e - 127) (compressed-tensors' decompress_mx_scale), as MLX's
+  // mxfp4 and mxfp8 hold them, codes and exponents alike. Input scales, which
   // scale activations, play no part in weights-only kernels.
   TensorRows floatQuantized(const std::string &module, uint64_t rows, uint64_t columns) const {
     const bool packed = checkpoint_.find(module + ".weight_packed") != nullptr;
@@ -720,6 +726,15 @@ private:
     const SourceTensor *scale = nullptr;
     bool perRow = false;
     uint32_t format;
+    const bool mxfp4 = packed && weight.dtype == "U8", mxfp8 = !packed && weight.dtype == "F8_E4M3";
+    if ((mxfp4 || mxfp8) && checkpoint_.require(module + ".weight_scale").dtype == "U8") {
+      format = mxfp4 ? GGUF_FMT_MXFP4 : GGUF_FMT_MXFP8;
+      require(codes, {weight.dtype}, {rows, mxfp4 ? columns / 2 : columns});
+      source.scales = &require(module + ".weight_scale", {"U8"}, {rows, columns / 32});
+      requireWholeBlocks(module, format, columns);
+      return {module, kQuantFormats[format].ggml_type, 0, rows, ggufRowBytes(kQuantFormats[format], columns), {},
+              weight.file, source};
+    }
     if (weight.dtype == "U8") {
       format = nvfp4Form(columns);
       require(codes, {"U8"}, {rows, columns / 2});

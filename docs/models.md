@@ -158,7 +158,10 @@ NVIDIA's Model Optimizer checkpoints (`quantization_config` with
 `nvidia/Qwen3.6-35B-A3B-NVFP4`, load as safetensors targets beside MLX's. Each
 layer they quantize, by `quantized_layers` or else by `quant_algo` for every
 layer the `ignore` patterns leave, must hold NVFP4 in groups of 16 (`NVFP4`,
-`W4A16_NVFP4`) or FP8 with one scale per tensor (`FP8`); any other algorithm
+`W4A16_NVFP4`), FP8 with one scale per tensor (`FP8`) or MXFP8 in groups of
+32 (`MXFP8`), with the scales Model Optimizer writes by default (a layer of
+another `weight_scale_encoding`, such as local-inference-lab's `csf` NVFP4
+experts, is refused); any other algorithm
 is refused before any weight download, naming the layer, and a projection or
 the head they leave unquantized loads as an MLX target's does ([16-bit
 weights](#16-bit-weights)). An
@@ -166,7 +169,10 @@ NVFP4 weight is `g * e4m3 * e2m1`: its
 E2M1 code (two per byte of `.weight`, U8), its 16 elements' E4M3 scale
 (`.weight_scale`, F8_E4M3) and the tensor's FP32 `.weight_scale_2`; an FP8
 weight is `g * e4m3`, its E4M3 value (`.weight`, F8_E4M3) and the tensor's
-FP32 `.weight_scale`. The kernels read them weights-only, as NVFP4 and FP8 rows
+FP32 `.weight_scale`; an MXFP8 weight is `2^(e - 127) * e4m3`, its E4M3 value
+(`.weight`) and its 32 values' E8M0 exponent (`.weight_scale`, U8 `[rows,
+columns / 32]`), which load as MLX's mxfp8 of the same bytes does, the same
+native rows bit for bit. The kernels read them weights-only, as NVFP4 and FP8 rows
 of `runtime/metal/abi/QuantFormat.h` whose meta unit holds `g` beside the
 E4M3 scales, so every kernel decodes them through the format table alone;
 `.input_scale` and the KV cache quantization, which scale activations on
@@ -207,10 +213,14 @@ llm-compressor's checkpoints (`quantization_config` with `quant_method`
 `unsloth/Qwen3.6-35B-A3B-NVFP4`, load as Model Optimizer's do. Each config
 group's weights must be NVFP4 (`nvfp4-pack-quantized`: float 4-bit by
 `tensor_group` in groups of 16), FP8 (`float-quantized`: float 8-bit by
-`channel` or `tensor`) or integers (`pack-quantized`,
-[below](#integer-targets)), in their stored column order (no `actorder`
-`group`), floats symmetric; anything else is refused before any weight
-download, naming the group. A projection no
+`channel` or `tensor`), MXFP4 or MXFP8 (`mxfp4-pack-quantized`,
+`mxfp8-quantized`: float 4- or 8-bit by `group` in groups of 32, such as
+`RedHatAI/Qwen3.8-27B-MXFP4` and intel-ai's AutoRound MXFP8 releases) or
+integers (`pack-quantized`, [below](#integer-targets)), each the one its
+scheme names in a `mixed-precision` checkpoint whose groups name no format,
+and in their stored column order (no `actorder` `group`), floats symmetric;
+anything else is refused before any weight download, naming the group. A
+projection no
 group quantizes, or one an `ignore` entry names, such as the BF16 head of
 RedHatAI's checkpoints, loads as an MLX target's does ([16-bit
 weights](#16-bit-weights)). An
@@ -218,7 +228,11 @@ NVFP4
 weight's codes are
 `.weight_packed`, its `g` the reciprocal of the F32 `.weight_global_scale`;
 an FP8 weight's F32 or BF16 `.weight_scale` is the tensor's `g` or, `[rows,
-1]`, each row's, which that row's meta units hold.
+1]`, each row's, which that row's meta units hold. An MXFP4 weight's codes
+are `.weight_packed` (U8, two a byte, the low nibble first) and an MXFP8
+weight's values `.weight` (F8_E4M3), each 32 under the U8 E8M0 exponent `e`
+of `.weight_scale` (`2^(e - 127)`, compressed-tensors' `decompress_mx_scale`):
+the bytes MLX's mxfp4 and mxfp8 hold, which they load as, bit for bit.
 
 ## Integer targets
 
