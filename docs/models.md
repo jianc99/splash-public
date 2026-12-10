@@ -35,8 +35,10 @@ holding one of a type or shape they do not, as `safetensors weights this
 build cannot load: missing source tensor: NAME` (or `source tensor type or
 shape does not match: NAME`), where 1.8.0 said so at its first start, after
 the download. An MLX vision tower's weights,
-which must not be quantized (`VisionLoader.cpp`), are checked once its
-files have downloaded ([Vision](#vision)) and at every load.
+which must not be quantized (`VisionLoader.cpp`), are refused before the
+download where their names keep a quantized module's scales, and their
+types are checked once its files have downloaded ([Vision](#vision)) and at
+every load.
 `families.FAMILIES` names the draft trained for each family (incoai's;
 `incoai/Qwen4-35B-A3B-DFlash2` is a fine-tune of RadixArk's
 `RadixArk/Qwen4-35B-A3B-Dflash2`); repository names and model-card `base_model`
@@ -809,7 +811,9 @@ every expert's values are MXFP8's. A BF16 or F16 PLE table loads as stored at
 any width, loaded or streamed, as a GGUF's does: Qwen4-35B-A3B's release keeps
 rows of 128 values, Qwen3.8-Flash-Next's of 160. A norm a checkpoint keeps in
 F32 (Qwen3.5-122B-A10B's release keeps its GDN gated norms so) loads as the
-values its BF16 form would.
+values its BF16 form would: where the image holds its norms as stored, in
+BF16, a start refuses one whose values BF16 does not hold exactly (`NAME is
+not bf16-exact`).
 
 What the mode costs, on Inkling-2-Mini's release
 (thinkingmachines/Inkling-2-Mini, BF16 attention projections and head) on a
