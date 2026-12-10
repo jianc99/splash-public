@@ -1250,10 +1250,12 @@ struct ServerTests {
         let settings = ServeSettings(values: ["--port": "0", "--loop-adapter": "o/looped:mlx/default_t2"])
         var lines: [Substring] { ((try? String(contentsOf: log, encoding: .utf8)) ?? "").split(separator: "\n") }
         let prefix = "-I -B -u \(root.path(percentEncoded: false))/install/"
+        // Half the download, as the app words it in the Mac's locale ("50 %" in a German region).
+        let half = "Downloading the Loop adapter · \(0.5.formatted(.percent.precision(.fractionLength(0))))"
 
         try python("exit 0")
         server.start("a/b", settings: settings)
-        try await waitFor(server.stepPhrase == "Downloading the Loop adapter · 50%", "the download")
+        try await waitFor(server.stepPhrase == half, "the download")
         FileManager.default.createFile(atPath: go, contents: nil)
         try await waitFor(!server.running, "the end")
         let serve = settings.serveArguments(model: "a/b")
@@ -1274,7 +1276,7 @@ struct ServerTests {
         go = root.appending(path: "never").path(percentEncoded: false)
         try python("exit 0")
         server.start("a/b", settings: settings)
-        try await waitFor(server.stepPhrase == "Downloading the Loop adapter · 50%", "the download")
+        try await waitFor(server.stepPhrase == half, "the download")
         server.stop()
         try await waitFor(!server.running, "the stop")
         #expect(server.phase == .stopped)
