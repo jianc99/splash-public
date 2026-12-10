@@ -800,7 +800,7 @@ final class AppState {
     /// The models installed text only, Text only off, whose family serves images: installations
     /// made before Splash served them (Inkling-2-Mini's before 1.7.3). A check for updates takes
     /// the vision tower in, as a start that reaches the Hub does (`_lacks_tower` in
-    /// `install/upstream.py`); the app's starts ask the Hub nothing (`--offline`).
+    /// `install/upstream.py`); the app's starts ask the Hub nothing about the model (`--offline`).
     var awaitingVision: [InstalledModel] {
         installed.filter { model in
             model.towerless && !model.textOnly && !settings(for: model.id).textOnly
@@ -812,7 +812,7 @@ final class AppState {
     /// named before its own (`former_drafts` in `install/families.py`), as Splash before 1.8.0
     /// installed Qwen4-35B-A3B's. A check for updates, which names that option as set, installs the
     /// family's own there, as a start that reaches the Hub does (`_resolve_draft` in
-    /// `install/upstream.py`); the app's starts ask the Hub nothing (`--offline`).
+    /// `install/upstream.py`); the app's starts ask the Hub nothing about the model (`--offline`).
     var awaitingDraft: [InstalledModel] {
         installed.filter { model in
             let textOnly = settings(for: model.id).textOnly
