@@ -918,11 +918,16 @@ int main(int argc, char **argv) {
               kv::kPageTokens +
           2;
       // Whole extents of the largest size the pool rule picks, as a large
-      // pool's would be.
+      // pool's would be, and at least the startup runway of the runtime's
+      // lanes, as the engine's KV pool holds it: a start's warmups
+      // (--warmups on) run on its pages from page 0, a block's base page and
+      // its window unit's (ExecutionLimits::runwayPages), more than a short
+      // prompt's lanes take of a windowed layout's.
       const kv::Layout kvLayout = model.targetKvLayout(format);
       const uint32_t extentPages = kvLayout.maximumExtentPages();
       const uint32_t pageCount =
-          (pagesPerLane * kvLayout.blockPages() * widths + extentPages - 1) / extentPages * extentPages;
+          std::max((pagesPerLane * kvLayout.blockPages() * widths + extentPages - 1) / extentPages * extentPages,
+                   model::ExecutionLimits::runwayPages(extentPages, runtimeLanes, kvLayout.blockPages()));
       MemoryGovernor governor(
           backend, backend.capabilities().recommendedMaxWorkingSetBytes, 1, 1,
           queryHostMemory, 0);
