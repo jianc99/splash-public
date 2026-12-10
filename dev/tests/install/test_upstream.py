@@ -3735,6 +3735,35 @@ class UpstreamTest(unittest.TestCase):
             {"repo": DENSE.draft_repo, "revision": DRAFT_COMMIT},
         )
 
+    def test_a_tiktoken_target_s_tokenizer_check_is_not_its_branch_s_record(self):
+        """The tokenizer files a tiktoken target's check reads of a new commit
+        of its branch, refused here, are no download of its weights: the Hub
+        cache's record of the branch keeps naming the commit it holds whole,
+        which a new selection installs without the Hub."""
+        borrowing(self)
+        fake = FakeHub(self, self.cache)
+        fake.publish(MODEL, "a" * 40, lambda p: tiktoken_target(p, DENSE))
+        fake.publish(DENSE.draft_repo, DRAFT_COMMIT, lambda p: draft_dir(p, DENSE))
+        fake.publish(RELEASE.repo, RELEASE.revision, tokenizer_release)
+        self.prepare(selection(self.root / "one"))
+        fake.publish(
+            MODEL,
+            "b" * 40,
+            lambda p: tiktoken_target(p, DENSE, {"tiktoken.model": b"other"}),
+        )
+        with self.assertRaisesRegex(models.ModelError, "tiktoken.model is not"):
+            self.prepare(selection(self.root / "two"))
+        self.assertIn("tiktoken.model", listing(fake.snapshot(MODEL, "b" * 40)))
+        refs = self.cache / hub.folder_name(MODEL) / "refs"
+        self.assertEqual((refs / "main").read_text(), "a" * 40)
+        offline = selection(self.root / "three")
+        with mock.patch("huggingface_hub.constants.HF_HUB_OFFLINE", True):
+            self.prepare(offline)
+        self.assertEqual(
+            assembly.verify(offline.link)["sources"]["target"],
+            {"repo": MODEL, "revision": "a" * 40},
+        )
+
     def test_offline_rebuild_uses_the_recorded_or_pinned_snapshot(self):
         fake = fake_hub(self, self.cache)
         chosen = selection(self.root)

@@ -920,7 +920,11 @@ def borrowed_tokenizer(repo, release, resolve):
             f"{repo.name} holds no {', '.join(missing)} of {release.repo}'s "
             "tiktoken tokenizer" + unserved
         )
-    own = repo.download(set(pinned) | ({CHAT_TEMPLATE} & repo.files))
+    # File by file, as the draft's configuration is read (_draft): a check of
+    # a few small files is no download of the commit's, which would record
+    # it as the default branch's (hub._record_default_branch) before its
+    # weights, or a refused tokenizer's commit that has none.
+    own = {n: repo.file(n) for n in set(pinned) | ({CHAT_TEMPLATE} & repo.files)}
     if changed := sorted(n for n in pinned if models.sha256(own[n]) != pinned[n]):
         raise models.ModelError(
             f"{repo.name}'s {', '.join(changed)} "
