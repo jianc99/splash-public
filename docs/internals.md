@@ -377,7 +377,7 @@ Flint GGUF, whose RoPE rotates whole heads, need not state,
 and plans the `MDGG0001` layout. A Flint GGUF's family keys hold its window,
 leading dense layers, shared expert's slices, sigmoid router and normalized,
 unscaled routing weights (`expert_weights_scale` 1) and its two layer
-patterns to the family's, and a router bias (`ffn_exp_probs_b`), which its
+patterns to the family's, and a router bias (`exp_probs_b`), which its
 blocks would not add, is refused. A family whose layer images are not one for
 each layer the runtime runs plans through its own `ggufTargetPlan`
 (`GgufTarget.hpp`): the count of its layer images, its metadata checked key by
