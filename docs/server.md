@@ -227,7 +227,7 @@ paths for `--model-dir`, `--draft-model` and `--mmproj`.
 | `--default-reasoning-effort` | `SPLASH_DEFAULT_REASONING_EFFORT` or the template's | Effort of Chat and Responses requests that set none. See [default reasoning effort](#default-reasoning-effort). The desktop app's Thinking menu offers the efforts the installed model's own chat template tells apart, with its default named, as its installation recorded them (`reasoning` in its `model.json`, what `/v1/models` reports). |
 | `--thinking-token-budget` | `SPLASH_THINKING_TOKEN_BUDGET` or none | Thinking tokens of a request that sets no budget. See [thinking token budget](#thinking-token-budget). |
 | `--thinking-end-text` | `SPLASH_THINKING_END_TEXT` or the template's close | Text that ends thinking where a budget runs out, `</think>` its last token, which stands for Inkling 2's `<|end_message|>`; unset, the close the chat template writes after a reasoning. See [thinking token budget](#thinking-token-budget). |
-| `--strict-thinking` | `SPLASH_STRICT_THINKING` or `auto` | While a request's thinking is open, never end its output on a stop token: `auto`, a request that may call a tool, as an agent's turn does; `on` (the flag alone), every one; `off`, none. See [strict thinking](#strict-thinking). |
+| `--strict-thinking` | `SPLASH_STRICT_THINKING` or off | While a request's thinking is open, never end its output on a stop token: `auto`, only a request that offers tools, as an agent's turn does; `on` (the flag alone), every one; `off`, none. See [strict thinking](#strict-thinking). |
 | `--chat-template-file` | The model's own | A Jinja chat template to render every request with, in place of the model's. See [custom chat templates](models.md#custom-chat-templates). |
 | `--max-request-size` | `128M` | Largest HTTP request body. See [request limits](api.md#request-limits-and-timeouts). |
 | `--max-image-pixels` | `4194304` | Maximum resized pixels per image. An image's vision scratch grows with its patches (pixels / 256), to about 600 MiB at the default for Qwen's tower and about 500 MiB for Inkling 2's. For Inkling 2, which pads an image rather than resize it, pixels / 256 is the most 20-pixel patches an image keeps its size within: 16,384 at the default, which is 4,096 tokens or about 6.5 megapixels ([Vision](models.md#vision)). |
@@ -1689,11 +1689,12 @@ at a call's opening: in its place it selects the token the model ranks or draws
 next, so the model goes on thinking and closes the block itself.
 `--strict-thinking` (or `SPLASH_STRICT_THINKING`) says which requests it holds:
 
-- `auto`, the default: those that may call a tool, as an agent's turns do:
-  tools offered under a `tool_choice` other than `none`, in Chat, Responses and
-  Messages alike. A request without tools ends as the model ends it.
-- `on`, the flag alone (`1` or `true` in the variable): every one.
-- `off` (`0` or `false`): none.
+- `off` (`0` or `false` in the variable), the default: none, so every
+  request ends as the model ends it.
+- `auto`: only those that offer tools, as an agent's turns do: tools offered
+  under a `tool_choice` other than `none`, in Chat, Responses and Messages
+  alike. A request without tools ends as the model ends it.
+- `on`, the flag alone (`1` or `true`): every one.
 
 Output under a grammar (a required or named tool, `parallel_tool_calls` false,
 a strict tool, a response format, `tool_choice` `none`) ends no thinking on a
@@ -1705,15 +1706,15 @@ step of speculative decoding keeps no token past the close, whose next tokens
 are selected again with the stop tokens. Pair it with an output limit or a
 [thinking budget](#thinking-token-budget): thinking that would have stopped goes
 on until it closes, up to the context's end for a client that sets no limit.
-The desktop app's Finish thinking offers Agent Turns (`auto`), Always and Never;
-a switch kept on by an earlier version reads as Always.
+The desktop app's Finish thinking offers Off, the default, Agent Turns (`auto`)
+and Always (`on`); a switch kept on by an earlier version reads as Always.
 
 `/status` `strict_thinking` names the mode and counts, since the server
-started, the `requests` it held, and, of every request, those the output limit
-ended inside their thinking (`thinking_open_at_length`), whose reply is
-reasoning alone though strict thinking held it; their Done lines end with
-`strict thinking` and `thinking open at length`. The stop tokens it kept from
-ending a request are not counted.
+started, the `requests` it held, and, of every request in any mode, those the
+output limit ended inside their thinking (`thinking_open_at_length`), whose
+reply is reasoning alone too; their Done lines end with `strict thinking` and
+`thinking open at length`. The stop tokens it kept from ending a request are
+not counted.
 
 ## Agent launchers
 

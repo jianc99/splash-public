@@ -41,43 +41,42 @@ class StrictThinkingTests(fixtures.HarnessTestCase):
         for path, body in requests:
             harness.request("POST", path, body)
 
-    def test_the_servers_start_with_auto(self):
+    def test_the_servers_start_with_it_off(self):
+        # Off unless asked: a default does not change what the model writes.
         self.assertEqual(
-            api.parse_args(["model", "--model", "owner/repo"]).strict_thinking, "auto"
+            api.parse_args(["model", "--model", "owner/repo"]).strict_thinking, "off"
         )
-        self.assertEqual(fixtures.main_args().strict_thinking, "auto")
+        self.assertEqual(fixtures.main_args().strict_thinking, "off")
 
     def test_auto_holds_a_thinking_turn_that_may_call_a_tool_in_each_api(self):
-        runtime = fixtures.FakeRuntime()
-        harness = self.harness(runtime)
-        self.send(
-            harness,
-            [
-                (
-                    "/v1/chat/completions",
-                    fixtures.chat_body(max_tokens=32, tools=[CHAT_TOOL]),
+        requests = [
+            (
+                "/v1/chat/completions",
+                fixtures.chat_body(max_tokens=32, tools=[CHAT_TOOL]),
+            ),
+            (
+                "/v1/responses",
+                fixtures.responses_body(max_output_tokens=32, tools=[RESPONSES_TOOL]),
+            ),
+            (
+                "/v1/messages",
+                fixtures.anthropic_body(
+                    max_tokens=32,
+                    tools=[MESSAGES_TOOL],
+                    thinking={"type": "adaptive"},
                 ),
-                (
-                    "/v1/responses",
-                    fixtures.responses_body(
-                        max_output_tokens=32, tools=[RESPONSES_TOOL]
-                    ),
-                ),
-                (
-                    "/v1/messages",
-                    fixtures.anthropic_body(
-                        max_tokens=32,
-                        tools=[MESSAGES_TOOL],
-                        thinking={"type": "adaptive"},
-                    ),
-                ),
-            ],
-        )
-        self.assertEqual(self.flags(runtime), [True, True, True])
+            ),
+        ]
+        # The default, off, holds none of them.
+        for options, expected in (({"strict_thinking": "auto"}, True), ({}, False)):
+            with self.subTest(options=options):
+                runtime = fixtures.FakeRuntime()
+                self.send(self.harness(runtime, **options), requests)
+                self.assertEqual(self.flags(runtime), [expected] * 3)
 
     def test_auto_leaves_a_turn_that_calls_no_tool_as_the_model_ends_it(self):
         runtime = fixtures.FakeRuntime()
-        harness = self.harness(runtime)
+        harness = self.harness(runtime, strict_thinking="auto")
         self.send(
             harness,
             [
@@ -201,7 +200,10 @@ class StrictThinkingTests(fixtures.HarnessTestCase):
             fixtures.Plan([[1]]),
         )
         harness = self.harness(
-            runtime, chat_format=CHAT_FORMAT, request_logger=records.append
+            runtime,
+            chat_format=CHAT_FORMAT,
+            request_logger=records.append,
+            strict_thinking="auto",
         )
         tools = fixtures.chat_body(max_tokens=32, tools=[CHAT_TOOL])
         self.send(

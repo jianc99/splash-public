@@ -518,8 +518,8 @@ back as written. A grammar constrains the output when any of these holds:
   only prevents calls.
 
 A grammar's output ends no thinking on a stop token. Without one, a request
-that may call a tool ends its thinking only at its close under
-`--strict-thinking auto`, the default, or `on` ([strict
+that offers tools ends its thinking only at its close under
+`--strict-thinking auto` or `on`, which are off by default ([strict
 thinking](server.md#strict-thinking)).
 
 The grammar holds each call to the template's layout and an offered tool's
