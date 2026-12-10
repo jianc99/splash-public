@@ -706,9 +706,9 @@ void requireIntegerWeights(id bits, id groupSize, const std::string &label) {
 // channel, symmetric or not, requireIntegerWeights), each the one its scheme
 // names in a mixed-precision checkpoint, whose groups state none (a group's
 // null format is the checkpoint's, as AutoRound's writes it); all in their
-// stored column order (no actorder "group", whose columns' groups are
-// permuted); a projection no group quantizes loads as Q8_0 or as stored, as
-// --weights says (model/SafetensorsImage.hpp). Its activation and KV cache schemes play no
+// stored column order (no actorder "group", or its alias "dynamic", whose
+// columns' groups are permuted); a projection no group quantizes loads as
+// Q8_0 or as stored, as --weights says (model/SafetensorsImage.hpp). Its activation and KV cache schemes play no
 // part.
 void requireCompressedTensorsQuantization(NSDictionary *quantization) {
   NSDictionary *groups = quantization[@"config_groups"];
@@ -756,7 +756,7 @@ void requireCompressedTensorsQuantization(NSDictionary *quantization) {
     if (integer) requireIntegerWeights(weights[@"num_bits"], strategy == "channel" ? @(-1) : weights[@"group_size"],
                                        label + " weights");
     if ((!integer && [weights[@"symmetric"] isEqual:@NO]) || [weights[@"actorder"] isEqual:@"group"] ||
-        [weights[@"actorder"] isEqual:@YES])
+        [weights[@"actorder"] isEqual:@"dynamic"] || [weights[@"actorder"] isEqual:@YES])
       throw std::invalid_argument(label + " is asymmetric or ordered by activation groups; Splash loads "
                                   "compressed-tensors weights in their stored column order, asymmetric ones as "
                                   "integers");

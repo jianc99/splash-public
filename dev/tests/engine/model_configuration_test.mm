@@ -653,6 +653,9 @@ void testQuantization(const std::filesystem::path &fixtures) {
             "quantization_config config_groups group_0 is float-quantized: float 8-bit by block; compressed-tensors "
             "weights load as NVFP4 (nvfp4-pack-quantized: float 4-bit by tensor_group in groups of 16), FP8 "
             "(float-quantized: float 8-bit by channel, tensor or block of [128, 128]), MXFP4 or MXFP8"},
+           // compressed-tensors' alias of actorder group.
+           {dense, nvfp4Group(R"(["Linear"])", R"("group_size": 16, "actorder": "dynamic")"), "[]",
+            "quantization_config config_groups group_1 is asymmetric or ordered by activation groups"},
        })
     refuses(compressedTensors(refused.model, refused.groups, refused.ignore), refused.error,
             "a compressed-tensors quantization was accepted with " + refused.groups);
