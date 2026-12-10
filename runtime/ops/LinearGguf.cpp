@@ -754,6 +754,69 @@ bool Linear::takesHyperMix(const LinearPlan &plan, const Projection &p) noexcept
          p.outputSize % (HYPER_CONNECTION_MAXIMUM_STREAMS * GGUF_TILE_COLUMNS) == 0;
 }
 
+uint32_t Linear::hyperColumnSplits(const LinearPlan &downPlan, const Projection &down, const LinearPlan &upPlan,
+                                   const Projection &up, uint32_t hidden) noexcept {
+  constexpr uint32_t streams = HYPER_CONNECTION_MAXIMUM_STREAMS;
+  const LinearConfig &own = downPlan.configuration();
+  if (own.tile != LinearTile::GgufColumn || upPlan.configuration().tile != LinearTile::GgufColumn ||
+      !takesHyperLow(downPlan, down) || !takesHyperMix(upPlan, up) ||
+      down.blocks().segments.size() != 1 || down.planeInputs())
+    return 0;
+  const uint32_t inputs = down.inputSize, rank = down.outputSize;
+  if (inputs != streams * hidden || rank % GGUF_COLUMN_COLUMNS || rank / GGUF_COLUMN_COLUMNS > GGUF_HYPER_TILES ||
+      up.inputSize != rank || up.outputSize != inputs)
+    return 0;
+  const uint32_t splits = std::max(own.splits, streams), partition = inputs / splits;
+  // Each simdgroup stages whole 4-input chunks of its share of a partition.
+  return splits % streams == 0 && splits <= GGUF_HYPER_SPLITS && (inputs / 32) % splits == 0 &&
+                 partition <= GGUF_HYPER_PARTITION && hidden % partition == 0 &&
+                 (partition / GGUF_COLUMN_SPLITS) % 4 == 0
+             ? splits
+             : 0;
+}
+
+void Linear::addHyperColumnMix(metal::CommandGraph &graph, const HyperColumnMix &m, const Projection &down,
+                               const Projection &up, uint32_t rows, uint32_t splits,
+                               const LinearScratch &scratch) const {
+  constexpr uint32_t streams = HYPER_CONNECTION_MAXIMUM_STREAMS;
+  if (!rows || rows > GGUF_COLUMN_ROWS || !splits || splits % streams || splits > GGUF_HYPER_SPLITS ||
+      down.blocks().segments.size() != 1 || up.blocks().segments.size() != 1)
+    throw std::invalid_argument("invalid hyper-connection column mix");
+  const QuantizedSegment &d = down.blocks().segments.front(), &u = up.blocks().segments.front();
+  const uint32_t inputs = down.inputSize, rank = down.outputSize, tiles = rank / GGUF_COLUMN_COLUMNS;
+  const bool combines = static_cast<bool>(m.branch), injects = static_cast<bool>(m.inject);
+  requireBytes(m.streams, uint64_t{rows} * inputs * sizeof(float), "hyper column mix streams");
+  requireBytes(m.norm, uint64_t{inputs} * sizeof(float), "hyper column mix norm");
+  if (injects) {
+    requireBytes(m.inject, uint64_t{streams} * inputs * sizeof(float), "hyper column mix injection");
+    requireBytes(m.weightsOut, uint64_t{rows} * streams * sizeof(float), "hyper column mix weights out");
+  }
+  if (combines) {
+    requireBytes(m.branch, uint64_t{rows} * m.hidden * sizeof(uint16_t), "hyper column mix branch");
+    requireBytes(m.weightsIn, uint64_t{rows} * streams * sizeof(float), "hyper column mix weights in");
+  }
+  requireBytes(m.low, uint64_t{rows} * rank * sizeof(uint16_t), "hyper column mix low");
+  requireBytes(m.output, uint64_t{rows} * m.hidden * sizeof(uint16_t), "hyper column mix output");
+  requireBytes(m.scratch, uint64_t{GGUF_HYPER_SCRATCH_FLOATS} * sizeof(float), "hyper column mix scratch");
+  requireBytes(scratch.partials, uint64_t{splits} * rows * rank * sizeof(float), "hyper column mix partials");
+  requireBytes(scratch.counters, uint64_t{tiles} * sizeof(uint32_t), "hyper column mix counters");
+  const uint32_t flags = (combines ? GGUF_HYPER_COMBINES : 0u) | (injects ? GGUF_HYPER_INJECTS : 0u);
+  // A mix binds its norm in the slots it does not use.
+  const auto or_norm = [&](const metal::MetalBuffer &buffer) { return buffer ? buffer : m.norm; };
+  graph.add("gguf_column_hl",
+            {m.streams, d.plane0, d.plane1Slot(), d.meta, m.low, scratch.partials, scratch.counters, m.norm,
+             or_norm(m.inject), or_norm(m.weightsIn), or_norm(m.branch), m.scratch},
+            GgufHyperColumnParams{{rows, inputs, rank, 0, d.formatId, splits}, m.hidden, flags, 0},
+            {tiles, splits, 1}, {GGUF_COLUMN_THREADS, 1, 1});
+  specializeFormats(graph, std::array{&d});
+  graph.add("gguf_column_hu",
+            {m.low, u.plane0, u.plane1Slot(), u.meta, m.output, m.streams, m.norm, or_norm(m.weightsIn),
+             or_norm(m.branch), or_norm(m.weightsOut), m.scratch},
+            GgufHyperColumnParams{{rows, rank, inputs, 0, u.formatId, 1}, m.hidden, flags, splits},
+            {m.hidden / GGUF_COLUMN_COLUMNS, 1, 1}, {GGUF_COLUMN_THREADS, 1, 1});
+  specializeFormats(graph, std::array{&u});
+}
+
 FloatTile Linear::ggufFloatTile(uint32_t rows, uint32_t outputSize, uint32_t formatId) const noexcept {
   return selectFloatTile(calibration_, rows, outputSize, formatId);
 }

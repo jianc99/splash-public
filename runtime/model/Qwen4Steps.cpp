@@ -115,6 +115,7 @@ std::vector<Tensor> tensors(const QwenTargetGeometry &g, uint64_t pleRowBytes, b
       {&Qwen4Scratch::low, bytesFor<uint16_t>(g.hyperRank), 0, false},
       {&Qwen4Scratch::gate, bytesFor<uint16_t>(g.streamWidth()), 0, false},
       {&Qwen4Scratch::weights, bytesFor<float>(g.hyperConnections), 0, true},
+      {&Qwen4Scratch::weightsNext, bytesFor<float>(g.hyperConnections), 0, true},
       {&Qwen4Scratch::normPartials, 0, ops::HyperNormScratch::kPartialsBytes, false},
       {&Qwen4Scratch::normCounters, 0, ops::HyperNormScratch::kCountersBytes, false},
       {&Qwen4Scratch::branch, bytesFor<uint16_t>(g.hiddenSize), 0, false},

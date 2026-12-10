@@ -163,13 +163,44 @@ std::vector<metal::MetalBuffer> Qwen4ExpTarget::addPrefill(metal::CommandGraph &
   return addPrefillLayers(std::span(steps), *this, layers);
 }
 
+static_assert(ops::HyperNormScratch::kPartialsBytes >= GGUF_HYPER_SCRATCH_FLOATS * sizeof(float),
+              "a column mix's scratch is the mix norm's injection parts");
+
 ops::PreparedInput Qwen4ExpTarget::addMix(PrefillStep &step, const Qwen4HyperWeights &hyper,
                                           metal::MetalBuffer output, bool combines,
                                           const ops::Projection *next) const {
-  const Qwen4Scratch &h = step.scratch;
+  Qwen4Scratch &h = step.scratch;
   const ops::LinearScratch scratch = step.buffers.linearScratch;
   const ops::Linear &linear = this->linear(step);
   const ops::HyperShape hs = hyperShape(geometry_);
+  const ops::LinearPlan downPlan = linear.plan(hyper.down, step.rows), upPlan = linear.plan(hyper.up, step.rows);
+  const ops::LinearInput nextInput = next ? linear.plan(*next, step.rows).input() : ops::LinearInput::Plain;
+  // One or two rows on the column tile run the mix's norm inside its
+  // projections (ops::HyperColumnMix), whose up projection writes the
+  // injection weights apart from those its down projection reads. The
+  // 35B's 81 mixes, Q8_0, in one command took these ms less than as the
+  // norm, the down and the up projection apart, at one and two rows: 0.23
+  // and 0.18 on a 10-core M4, 0.01 and 0.06 on a 12-core M6, 0.19 and 0.17
+  // on a 16-core M5 Pro, 0.18 and 0.14 on a 32-core M5 Max.
+  if (const uint32_t splits = nextInput == ops::LinearInput::Plain && hyper.norm.float32
+                                  ? ops::Linear::hyperColumnSplits(downPlan, hyper.down, upPlan, hyper.up,
+                                                                   geometry_.hiddenSize)
+                                  : 0) {
+    linear.addHyperColumnMix(step.graph,
+                             {.streams = h.streams,
+                              .norm = hyper.norm.buffer,
+                              .inject = hyper.inject,
+                              .weightsIn = h.weights,
+                              .weightsOut = h.weightsNext,
+                              .branch = combines ? h.branch : metal::MetalBuffer{},
+                              .low = h.low,
+                              .output = std::move(output),
+                              .scratch = h.normPartials,
+                              .hidden = geometry_.hiddenSize},
+                             hyper.down, hyper.up, step.rows, splits, scratch);
+    if (hyper.inject) std::swap(h.weights, h.weightsNext);
+    return {};
+  }
   ops::HyperConnection::addNorm(step.graph, h.streams, hyper.norm, hyper.inject, h.normalized, h.weights, hs,
                                 step.rows, combines ? h.branch : metal::MetalBuffer{},
                                 {h.normPartials, h.normCounters}, operators_.hyperNormGroupRows(step.rows));
@@ -178,7 +209,6 @@ ops::PreparedInput Qwen4ExpTarget::addMix(PrefillStep &step, const Qwen4HyperWei
   // step of its own took 1.0 us a mix at 16 rows on a 16-core M5 Pro, its
   // dispatch. Else it runs apart, into the up projection's table where that
   // reads one.
-  const ops::LinearPlan downPlan = linear.plan(hyper.down, step.rows), upPlan = linear.plan(hyper.up, step.rows);
   const bool lowInDown =
       upPlan.input() == ops::LinearInput::Plain && ops::Linear::takesHyperLow(downPlan, hyper.down);
   linear.add(step.graph, {.input = h.normalized, .output = h.low, .scratch = scratch}, hyper.down,
@@ -186,7 +216,6 @@ ops::PreparedInput Qwen4ExpTarget::addMix(PrefillStep &step, const Qwen4HyperWei
   ops::PreparedInput prepared =
       lowInDown ? ops::PreparedInput{}
                 : ops::HyperConnection::addLow(step.graph, h.low, hs, step.rows, scratch, upPlan.input());
-  const ops::LinearInput nextInput = next ? linear.plan(*next, step.rows).input() : ops::LinearInput::Plain;
   if (nextInput == ops::LinearInput::Plain && ops::Linear::takesHyperMix(upPlan, hyper.up)) {
     linear.add(step.graph,
                {.input = h.low, .output = std::move(output), .residual = h.normalized, .scratch = scratch,

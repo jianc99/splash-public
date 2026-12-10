@@ -746,6 +746,140 @@ void hyperMixUpTest(MetalBackend &backend, bool exact) {
                                " on the prefill tile");
 }
 
+// A mix of one or two rows with its norm inside its column-tile projections (ops::Linear::addHyperColumnMix)
+// against the mix norm, the down projection with the low step and the up projection with the mix on the column tile,
+// from the same streams, over both families' shapes in three formats, at the partitions the plans fold at and every
+// other count the kernels take, combining and injecting or not: the combined streams equal; the injection weights
+// within 1e-5 relative; each block input value within 1/8 of its row's RMS of the three dispatches' and the RMS of
+// a row's differences within 1/128 of it; and the counters back to zero. The normalized values round to bf16 a scale
+// apart, so the low values and the gates move by their last bit: the rows moved by 0.06-0.09% of their RMS, the
+// widest value by 1.5-2.9%, in AF4G64 and BF16, and by 0.5% and 8% in Q8_0 (12-core M6), whose random weights take
+// the gates furthest; streams of RMS 1, 2, 4 and 8 rule out a partition scaled by another stream's inverse.
+void hyperColumnMixTest(MetalBackend &backend) {
+  const bool verbose = std::getenv("QWEN4_KERNELS_VERBOSE");
+  std::mt19937 rng(29);
+  const ops::Linear linear(backend.capabilities(), ops::Int8Activations::Off, ops::StepKind::Decode);
+  const auto zeroed = [&](uint64_t bytes) {
+    MetalBuffer buffer = scratch(backend, std::max<uint64_t>(bytes, 16));
+    std::memset(buffer.contents(), 0, buffer.sizeBytes());
+    return buffer;
+  };
+  const auto projection = [&](uint32_t format, uint32_t out, uint32_t in) {
+    const auto f = gguf_reference::Fmt(format);
+    const gguf_reference::Packed planes =
+        gguf_reference::repack(f, gguf_reference::makeNative(f, out, in, rng), out, in, nullptr);
+    ops::BlockWeights blocks;
+    blocks.segments.push_back(ops::QuantizedSegment::planes(
+        format, out, in, upload(backend, planes.w0),
+        kQuantFormats[format].plane1_bytes ? upload(backend, planes.w1) : MetalBuffer{}, upload(backend, planes.meta)));
+    return ops::Projection(out, in, std::move(blocks));
+  };
+  bool ok = true;
+  uint32_t runs = 0, planned = 0;
+  for (const model::Qwen4ExpLayout &layout : {model::Qwen4ExpLayout{}, model::kQwen4_35BLayout})
+    for (const uint32_t format : {uint32_t{GGUF_FMT_Q80}, uint32_t{GGUF_FMT_AF4G64}, uint32_t{GGUF_FMT_BF1664}}) {
+      const uint32_t rank = layout.hyperRank, width = layout.streamWidth(), hidden = layout.hiddenSize;
+      const ops::HyperShape shape{hidden, kStreams, rank};
+      const ops::Projection down = projection(format, rank, width), up = projection(format, width, rank);
+      std::vector<float> norm = randoms(rng, width, 0.3f);
+      for (float &v : norm) v += 1.0f;
+      const MetalBuffer normBuffer = upload(backend, norm), inject = upload(backend, randoms(rng, kStreams * width, 0.02f));
+      const MetalBuffer branch = upload(backend, bf16s(randoms(rng, GGUF_COLUMN_ROWS * hidden, 1.0f)));
+      std::vector<float> weights0 = randoms(rng, GGUF_COLUMN_ROWS * kStreams, 1.0f);
+      for (float &v : weights0) v = 2.0f / (1.0f + std::exp(-v));
+      // Streams of RMS 1 to 8, so that a partition scaled by another stream's inverse stands out.
+      std::vector<float> streams0 = randoms(rng, GGUF_COLUMN_ROWS * width, 1.0f);
+      for (size_t i = 0; i < streams0.size(); ++i) streams0[i] *= float(1u << (i % width / hidden));
+      for (uint32_t rows = 1; rows <= GGUF_COLUMN_ROWS; ++rows) {
+        const ops::LinearPlan downPlan = linear.plan(down, rows), upPlan = linear.plan(up, rows);
+        const uint32_t own = ops::Linear::hyperColumnSplits(downPlan, down, upPlan, up, hidden);
+        planned += own != 0;
+        const ops::LinearMatrix downMatrix{rank, width}, upMatrix{width, rank};
+        const ops::LinearConfig column{.tile = ops::LinearTile::GgufColumn};
+        for (const uint32_t splits : {4u, 8u, 16u}) {
+          if (width / splits > GGUF_HYPER_PARTITION || hidden % (width / splits)) continue;
+          for (const uint32_t flags : {GGUF_HYPER_COMBINES | GGUF_HYPER_INJECTS, uint32_t{GGUF_HYPER_INJECTS},
+                                       uint32_t{GGUF_HYPER_COMBINES}}) {
+            const bool combines = flags & GGUF_HYPER_COMBINES, injects = flags & GGUF_HYPER_INJECTS;
+            // The three dispatches.
+            const ops::LinearPlan low =
+                ops::Linear::plan({downMatrix, rows, ops::LinearEpilogue::HyperLow}, column, ops::FloatOutput::BFloat16);
+            const ops::LinearPlan mix =
+                ops::Linear::plan({upMatrix, rows, ops::LinearEpilogue::HyperMix}, column, ops::FloatOutput::BFloat16);
+            ops::LinearScratchSize size = low.scratchSize();
+            size.include(mix.scratchSize());
+            const ops::LinearScratch split{{}, {}, zeroed(std::max<uint64_t>(size.partials, 4ull * 16 * 2 * 320)),
+                                           zeroed(std::max<uint64_t>(size.counters, 4ull * GGUF_HYPER_TILES))};
+            const MetalBuffer xa = upload(backend, streams0), xb = upload(backend, streams0);
+            const MetalBuffer wa = upload(backend, weights0), wb = upload(backend, weights0), wn = zeroed(16 * 4 * 2);
+            const MetalBuffer normalized = zeroed(uint64_t{rows} * width * 2), la = zeroed(uint64_t{rows} * rank * 2),
+                              lb = zeroed(uint64_t{rows} * rank * 2), ma = zeroed(uint64_t{rows} * hidden * 2),
+                              mb = zeroed(uint64_t{rows} * hidden * 2);
+            const ops::HyperNormScratch normParts = normScratch(backend);
+            CommandGraph apart, folded;
+            ops::HyperConnection::addNorm(apart, xa, {normBuffer, true}, injects ? inject : MetalBuffer{},
+                                          normalized, wa, shape, rows, combines ? branch : MetalBuffer{}, normParts, 1);
+            linear.add(apart, {.input = normalized, .output = la, .scratch = split}, down, low);
+            linear.add(apart, {.input = la, .output = ma, .residual = normalized, .scratch = split}, up, mix);
+            run(backend, apart);
+            linear.addHyperColumnMix(folded,
+                                     {.streams = xb,
+                                      .norm = normBuffer,
+                                      .inject = injects ? inject : MetalBuffer{},
+                                      .weightsIn = wb,
+                                      .weightsOut = wn,
+                                      .branch = combines ? branch : MetalBuffer{},
+                                      .low = lb,
+                                      .output = mb,
+                                      .scratch = normParts.partials,
+                                      .hidden = hidden},
+                                     down, up, rows, splits, split);
+            run(backend, folded);
+            ++runs;
+            std::string why;
+            if (std::memcmp(xa.contents(), xb.contents(), uint64_t{rows} * width * 4)) {
+              const auto *a = static_cast<const float *>(xa.contents()), *b = static_cast<const float *>(xb.contents());
+              for (uint64_t i = 0; i < uint64_t{rows} * width && why.empty(); ++i)
+                if (!(std::fabs(a[i] - b[i]) <= 1e-6f * (1.0f + std::fabs(a[i])))) why = "streams";
+            }
+            if (injects) {
+              const auto *a = static_cast<const float *>(wa.contents()), *b = static_cast<const float *>(wn.contents());
+              for (uint32_t i = 0; i < rows * kStreams; ++i)
+                if (!(std::fabs(a[i] - b[i]) <= 1e-5f * std::fabs(a[i]))) why = "injection weights";
+            }
+            const auto *a = static_cast<const uint16_t *>(ma.contents()), *b = static_cast<const uint16_t *>(mb.contents());
+            for (uint32_t r = 0; r < rows; ++r) {
+              double squares = 0, differences = 0;
+              for (uint32_t d = 0; d < hidden; ++d) squares += double(f32(a[r * hidden + d])) * f32(a[r * hidden + d]);
+              const double rms = std::sqrt(squares / hidden);
+              double widest = 0;
+              for (uint32_t d = 0; d < hidden; ++d) {
+                const double diff = std::fabs(double(f32(a[r * hidden + d])) - f32(b[r * hidden + d]));
+                widest = std::max(widest, diff);
+                differences += diff * diff;
+              }
+              if (verbose)
+                std::cout << "    " << kQuantFormats[format].name << " hidden " << hidden << " rows " << rows
+                          << " splits " << splits << " flags " << flags << ": widest " << widest / rms
+                          << ", difference RMS " << std::sqrt(differences / hidden) / rms << " of the row's RMS\n";
+              if (widest > rms / 8 || std::sqrt(differences / hidden) > rms / 128)
+                why = "block input (widest " + std::to_string(widest / rms) + ", difference RMS " +
+                      std::to_string(std::sqrt(differences / hidden) / rms) + " of the row's RMS)";
+            }
+            const auto *counters = static_cast<const uint32_t *>(split.counters.contents());
+            if (std::any_of(counters, counters + GGUF_HYPER_TILES, [](uint32_t c) { return c; })) why = "counters";
+            if (why.empty()) continue;
+            ok = false;
+            std::cout << "  " << kQuantFormats[format].name << " hidden " << hidden << " rank " << rank << " rows "
+                      << rows << " splits " << splits << " flags " << flags << ": " << why << " differ\n";
+          }
+        }
+      }
+    }
+  check(ok && runs, "hyper column mix: the three dispatches' mix, " + std::to_string(runs) + " runs; the device's plans fold " +
+                        std::to_string(planned) + " of 12");
+}
+
 // Vectorized MoE combine (moe_combine_vec) against scalar moe_combine across
 // decode and prefill row counts, including skipped (~0u) routes: bit for bit.
 void moeCombineVecTest(MetalBackend &backend, bool exact) {
@@ -2911,6 +3045,7 @@ int main(int argc, const char *argv[]) {
         }
         hyperLowTest(backend, !std::getenv("MTL_SHADER_VALIDATION"));
         hyperMixUpTest(backend, !std::getenv("MTL_SHADER_VALIDATION"));
+        hyperColumnMixTest(backend);
         moeCombineVecTest(backend, !std::getenv("MTL_SHADER_VALIDATION"));
         pleTest(backend);
         // A chain of four, a branch off row 1 and one off the anchor,

@@ -66,6 +66,28 @@ struct GgufColumnParams {
   uint32_t splits;      // K partitions (grid.y); 1 = no cross-threadgroup reduction
 };
 static_assert(sizeof(GgufColumnParams) == 24, "GGUF column parameters are 24 bytes on both sides");
+// A hyper-connection mix of one or two rows whose norm runs inside its low-rank projections on the column tile
+// (gguf_column_hl, gguf_column_hu; ops::Linear::addHyperColumnMix): the down projection's at most GGUF_HYPER_SPLITS
+// K partitions, each in one stream of `hidden` values and of at most GGUF_HYPER_PARTITION inputs, over at most
+// GGUF_HYPER_TILES column tiles. Its scratch, GGUF_HYPER_SCRATCH_FLOATS fp32 values: each row's stream scales
+// [GGUF_COLUMN_ROWS][4], then each tile's partitions' sums of squares [GGUF_HYPER_TILES][GGUF_HYPER_SPLITS]
+// [GGUF_COLUMN_ROWS], then each injection dot's partitions' parts [4][GGUF_HYPER_SPLITS][GGUF_COLUMN_ROWS].
+struct GgufHyperColumnParams {
+  GgufColumnParams column;
+  uint32_t hidden;      // values per stream
+  uint32_t flags;       // GGUF_HYPER_COMBINES: the streams first take the branch; GGUF_HYPER_INJECTS: the mix injects
+  uint32_t down_splits; // the up projection's: the down projection's K partitions
+};
+static_assert(sizeof(GgufHyperColumnParams) == 36, "GGUF hyper column parameters are 36 bytes on both sides");
+#define GGUF_HYPER_COMBINES 1u
+#define GGUF_HYPER_INJECTS 2u
+#define GGUF_HYPER_SPLITS 16u
+#define GGUF_HYPER_TILES 16u
+#define GGUF_HYPER_PARTITION 2560u
+#define GGUF_HYPER_SCALES 0u
+#define GGUF_HYPER_SQUARES (GGUF_HYPER_SCALES + GGUF_COLUMN_ROWS * 4u)
+#define GGUF_HYPER_DOTS (GGUF_HYPER_SQUARES + GGUF_HYPER_TILES * GGUF_HYPER_SPLITS * GGUF_COLUMN_ROWS)
+#define GGUF_HYPER_SCRATCH_FLOATS (GGUF_HYPER_DOTS + 4u * GGUF_HYPER_SPLITS * GGUF_COLUMN_ROWS)
 // A fused projection's segments on the column tile (gguf_column_fused), as
 // GgufDecodeFusedParams's on the staged tile.
 struct GgufColumnFusedParams {

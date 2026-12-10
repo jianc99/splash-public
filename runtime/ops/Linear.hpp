@@ -360,6 +360,27 @@ struct LinearBuffers final {
   PreparedInput prepared{};
 };
 
+// A hyper-connection mix of one or two rows whose norm runs inside its low-rank projections on the column tile
+// (Linear::addHyperColumnMix; kernels/decode/linear_gguf_column.metal: gguf_column_hl and gguf_column_hu), in place
+// of the mix norm (HyperConnection::addNorm) and its down and up projections with the low step and the mix
+// (HyperLow, HyperMix): the fp32 streams [rows][streams * hidden], which first take the block output `branch`
+// [rows][hidden] by the injection weights `weightsIn` [rows][streams] where `branch` is bound, as the norm's
+// combining kernel adds it; the mix's fp32 norm and, where bound, injection weights [streams][streams * hidden],
+// whose injection weights it writes to `weightsOut`, never `weightsIn`; its low rows; the block input it writes
+// (`output`, [rows][hidden]); and its scratch of GGUF_HYPER_SCRATCH_FLOATS fp32 values.
+struct HyperColumnMix final {
+  metal::MetalBuffer streams;
+  metal::MetalBuffer norm;
+  metal::MetalBuffer inject;
+  metal::MetalBuffer weightsIn;
+  metal::MetalBuffer weightsOut;
+  metal::MetalBuffer branch;
+  metal::MetalBuffer low;
+  metal::MetalBuffer output;
+  metal::MetalBuffer scratch;
+  uint32_t hidden = 0;
+};
+
 // Whether plans may round activations to int8 where an int8-activation path
 // takes them, a precision choice made once per runtime (ExecutionPlans) beside
 // the device's measured KernelCalibration: the int8 prefill and decode tiles
@@ -444,6 +465,18 @@ public:
   // policy plans a HyperMix workload as it plans the plain one, so its gate
   // sums and stream average match the two dispatches bit for bit.
   [[nodiscard]] static bool takesHyperMix(const LinearPlan &plan, const Projection &projection) noexcept;
+  // The down projection's K partitions of a hyper-connection mix of `hidden` values a stream whose norm runs inside
+  // its projections (addHyperColumnMix), where the plain plans of its down and up projections take it; else 0. Both
+  // run the column tile, the down with the low step (takesHyperLow), the up with the mix (takesHyperMix), each of a
+  // single segment; the down's partitions are the least multiple of the streams at or past its own plan's, each in
+  // one stream.
+  [[nodiscard]] static uint32_t hyperColumnSplits(const LinearPlan &downPlan, const Projection &down,
+                                                  const LinearPlan &upPlan, const Projection &up,
+                                                  uint32_t hidden) noexcept;
+  // The mix in two dispatches (HyperColumnMix) of `rows` rows, its down projection in `splits` partitions
+  // (hyperColumnSplits), whose partials and counters `scratch` holds.
+  void addHyperColumnMix(metal::CommandGraph &graph, const HyperColumnMix &mix, const Projection &down,
+                         const Projection &up, uint32_t rows, uint32_t splits, const LinearScratch &scratch) const;
   // Returns what the scratch table describes after the dispatch.
   PreparedInput add(metal::CommandGraph &graph, LinearBuffers buffers,
                     const Projection &projection, const LinearPlan &plan,

@@ -26,8 +26,11 @@ class SparseRowStore;
 
 // The scratch of a step's rows (a prefill chunk's or a decode step's): the
 // fp32 residual streams, a mix's normalized streams, low-rank and gate rows
-// and injection weights, and the injection dots' parts and counters of a
-// mix of few rows (ops::HyperNormScratch), a block's branch and the zero rows
+// and injection weights (and the next's, which a mix of the column tile's
+// rows writes apart from the weights it reads: ops::HyperColumnMix), and the
+// injection dots' parts and counters of a mix of few rows
+// (ops::HyperNormScratch; a column mix's scratch is the parts'), a block's
+// branch and the zero rows
 // the MoE adds its output to, the PLE layer's row ids, gathered rows, projections, gated
 // values and convolution inputs, and the QSA indexer's projections, prepared
 // queries, raw keys (a decode step's keys of every attention layer,
@@ -45,6 +48,7 @@ struct Qwen4Scratch final {
   metal::MetalBuffer low;
   metal::MetalBuffer gate;
   metal::MetalBuffer weights;
+  metal::MetalBuffer weightsNext;
   metal::MetalBuffer normPartials;
   metal::MetalBuffer normCounters;
   metal::MetalBuffer branch;

@@ -53,7 +53,11 @@ mix of up to 64 rows, a threadgroup per stream of one row and of two, must write
 the same bits, and so must each combining kernel and the combine and norm it
 stands for, and a down projection's low-step epilogue and the low step apart
 (a mix of more rows runs a threadgroup a row, which adds the injection dots in
-another order: its weights differ by rounding), which only an uninstrumented
+another order: its weights differ by rounding; a mix of one or two rows on the
+column tile runs its norm inside its projections, `gguf_column_hl` and
+`gguf_column_hu`, which round the normalized values a stream's scale apart:
+its block input differs from the three dispatches' by a bf16 step here and
+there, which `qwen4-kernels` bounds), which only an uninstrumented
 run of the production metallib on the release GPU and toolchain shows
 (`build/engine-tests/qwen4-kernels build/splash.metallib bitwise`, which
 `make test-engine-metal` runs). Shader validation is a separate bounds and
