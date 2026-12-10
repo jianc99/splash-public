@@ -80,25 +80,31 @@ const QuantFormat &nativeFormat(const gguf::TensorRows &rows) {
 }
 
 // The tensor scale g of source rows [start, start + count), each finite
-// (gguf::TensorScale); 1 for rows without one.
+// (gguf::TensorScale), row by row: a row's one, or its native blocks' with
+// scale.blocks (scaleValues per row); 1 for rows without one.
+uint64_t scaleValues(const gguf::TensorScale &scale) { return std::max<uint64_t>(scale.blocks, 1); }
 std::vector<float> tensorScales(const gguf::TensorRows &rows, uint64_t start, uint64_t count,
                                 SourceRead read = SourceRead::Plain) {
   const gguf::TensorScale &scale = rows.scale;
   if (!scale.rowsPerValue) return std::vector<float>(count, 1.0F);
-  const uint64_t valueBytes = scale.bfloat16 ? 2 : 4, first = start / scale.rowsPerValue;
-  std::vector<uint8_t> bytes(((start + count - 1) / scale.rowsPerValue - first + 1) * valueBytes);
-  if (first * valueBytes > scale.bytes || bytes.size() > scale.bytes - first * valueBytes)
+  const uint64_t perRow = scaleValues(scale), valueBytes = scale.bfloat16 ? 2 : 4,
+                 first = start / scale.rowsPerValue, at = first * perRow * valueBytes;
+  std::vector<uint8_t> bytes(((start + count - 1) / scale.rowsPerValue - first + 1) * perRow * valueBytes);
+  if (at > scale.bytes || bytes.size() > scale.bytes - at)
     throw GgufError("tensor scale of " + rows.name + " is out of bounds");
-  scale.file->readData(scale.offset + first * valueBytes, bytes, read);
-  std::vector<float> result(count);
-  for (uint64_t row = 0; row < count; ++row) {
-    uint32_t bits = 0;
-    std::memcpy(&bits, bytes.data() + ((start + row) / scale.rowsPerValue - first) * valueBytes, valueBytes);
-    float value = (scale.bfloat16 ? widenBfloat16(uint16_t(bits)) : std::bit_cast<float>(bits)) / scale.divisor;
-    if (scale.reciprocal) value = 1.0F / value;
-    if (!std::isfinite(value)) throw GgufError("non-finite tensor scale of " + rows.name);
-    result[row] = value;
-  }
+  scale.file->readData(scale.offset + at, bytes, read);
+  std::vector<float> result(count * perRow);
+  for (uint64_t row = 0; row < count; ++row)
+    for (uint64_t value = 0; value < perRow; ++value) {
+      uint32_t bits = 0;
+      std::memcpy(&bits,
+                  bytes.data() + (((start + row) / scale.rowsPerValue - first) * perRow + value) * valueBytes,
+                  valueBytes);
+      float g = (scale.bfloat16 ? widenBfloat16(uint16_t(bits)) : std::bit_cast<float>(bits)) / scale.divisor;
+      if (scale.reciprocal) g = 1.0F / g;
+      if (!std::isfinite(g)) throw GgufError("non-finite tensor scale of " + rows.name);
+      result[row * perRow + value] = g;
+    }
   return result;
 }
 
@@ -123,8 +129,9 @@ StoredBlock storedBlock(uint32_t id, const QuantFormat &format) {
 // the low nibble of byte j % 16 when j < 16, else in its high nibble (MLX
 // packs element j at bits 4 j of the row); an nvfp4 tensor's 16 E4M3 scales
 // (NVFP4_64's 4), its row's tensor scale and its codes as stored; an fp8
-// tensor's row's tensor scale and its E4M3 values; an mxfp8 tensor's exponent
-// and its E4M3 values (metal/abi/QuantFormat.h). Each read as `read` reads.
+// tensor's tensor scale of the block (its row's, or with scale.blocks the
+// block's own) and its E4M3 values; an mxfp8 tensor's exponent and its E4M3
+// values (metal/abi/QuantFormat.h). Each read as `read` reads.
 void readSafetensorsRows(const gguf::TensorRows &rows, uint64_t start, uint64_t count, uint64_t column, uint64_t span,
                  uint8_t *to, SourceRead read) {
   const QuantFormat &format = nativeFormat(rows);
@@ -134,11 +141,17 @@ void readSafetensorsRows(const gguf::TensorRows &rows, uint64_t start, uint64_t 
   const auto [codes, scaleBytes] = storedBlock(id, format);
   if (column % block || span % block)
     throw GgufError("quantized safetensors rows are read by whole blocks: " + rows.name);
+  // Block scales are the g of each of scale.blocks native blocks of a source
+  // row; a row of several source rows' windows (an expert's interleaved
+  // pairs, sectionExperts) takes each one's in turn.
+  if (rows.scale.blocks && groups % rows.scale.blocks)
+    throw GgufError("block scales of " + rows.name + " do not match its rows' blocks");
   // One read of each tensor per run of rows when they are read whole, else per row.
   const uint64_t perRead = span == rows.rowBytes ? count : 1, spanBlocks = span / block;
   std::vector<uint8_t> codeBytes(perRead * spanBlocks * codes), scales(perRead * spanBlocks * scaleBytes),
       biases(affine ? perRead * spanBlocks * 2 : 0);
   const std::vector<float> g = tensorScales(rows, start, count, read);
+  const uint64_t scalesPerRow = scaleValues(rows.scale);
   for (uint64_t row = 0; row < count; row += perRead) {
     const uint64_t at = (start + row) * groups + column / block;
     rows.safetensors.codes->read(at * codes, codeBytes, read);
@@ -147,7 +160,8 @@ void readSafetensorsRows(const gguf::TensorRows &rows, uint64_t start, uint64_t 
     for (uint64_t b = 0; b < perRead * spanBlocks; ++b) {
       uint8_t *out = to + row * span + b * block;
       const uint8_t *in = codeBytes.data() + b * codes;
-      const float scale = g[row + b / spanBlocks];
+      const float scale = g[(row + b / spanBlocks) * scalesPerRow +
+                            (rows.scale.blocks ? (column / block + b % spanBlocks) % rows.scale.blocks : 0)];
       if (affine) {
         std::memcpy(out, scales.data() + 2 * b, 2);
         std::memcpy(out + 2, biases.data() + 2 * b, 2);

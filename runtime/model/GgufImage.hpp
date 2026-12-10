@@ -49,7 +49,7 @@ struct RowOrder {
 // codes (GGUF_FMT_MXFP4), or an mxfp8 tensor's E8M0 scale and E4M3 values;
 // per 256 elements (NVFP4_64's 64) an nvfp4 tensor's E4M3 scales, its row's
 // tensor scale (TensorScale) and codes, or per 256 (FP8_128's 128) an fp8
-// tensor's row's tensor scale and E4M3 values. Or a BF16 weight, which the
+// tensor's tensor scale of them and E4M3 values. Or a BF16 weight, which the
 // writer quantizes into native af4g64 rows as MLX's affine quantization
 // rounds it (a DFlash2 draft's projections).
 struct SafetensorsSource {
@@ -71,13 +71,18 @@ struct SafetensorsSource {
 // experts tensor's are its layer's expert scales,
 // ImageBuilder::expertScales); MLX's nvfp4 global_scale holds g times the
 // divisor 6 * 448 its dequantization divides by. Without one (rowsPerValue
-// 0), as in MLX's own nvfp4, g is 1.
+// 0), as in MLX's own nvfp4, g is 1. With `blocks`, the values are a grid of
+// `blocks` columns, the g of each native block of rowsPerValue rows: a
+// block-scaled fp8 tensor's weight_scale_inv (or weight_scale) [ceil(rows /
+// 128), columns / 128], which scales row r's block b by its value (r / 128,
+// b), for rows of `blocks` FP8_128 blocks.
 struct TensorScale {
   const WeightSource *file = nullptr;
   uint64_t offset = 0, bytes = 0;
   uint64_t rowsPerValue = 0;
   bool bfloat16 = false, reciprocal = false;
   float divisor = 1.0F;
+  uint64_t blocks = 0;
 };
 
 // Rows [first, first + rows) of one source tensor in image order, read from
