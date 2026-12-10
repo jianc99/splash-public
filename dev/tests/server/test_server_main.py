@@ -545,6 +545,32 @@ class ServerMainTests(unittest.TestCase):
                     f"error: {failure['message']}", stderr.read_text().splitlines()
                 )
 
+    def test_a_start_names_the_loop_adapter_it_serves_and_its_passes(self):
+        """The console and the log say a loop runs: the adapter, by the name
+        it was given, and the passes its manifest names. A Hub one serves from
+        the folder the Hub cache holds it in (hub.loop_adapter_folder)."""
+        adapter = api.ROOT / "dev/tests/fixtures/loop-adapter"
+        named = api.serve_options.HubLoopAdapter("owner/looped", "mlx/default_t3")
+        for loop_adapter in (adapter, named):
+            with self.subTest(loop_adapter=str(loop_adapter)):
+                args = main_args(loop_adapter=loop_adapter)
+                runtime = mock.Mock()
+                runtime.capabilities = engine_ready(131072)
+                with contextlib.ExitStack() as stack:
+                    for patch in self.main_starting(args, runtime):
+                        stack.enter_context(patch)
+                    stack.enter_context(mock.patch.object(api, "check_capabilities"))
+                    status = stack.enter_context(mock.patch.object(api, "print_status"))
+                    folder = stack.enter_context(
+                        mock.patch.object(
+                            api.hub, "loop_adapter_folder", return_value=adapter
+                        )
+                    )
+                    api.main()
+                folder.assert_called_once_with(loop_adapter)
+                self.assertEqual(args.loop_adapter, adapter)
+                status.assert_any_call(f"Loop adapter · {loop_adapter}, 3 passes")
+
     def test_an_effort_for_every_request_needs_a_model_that_takes_one(self):
         """--reasoning-effort stops the start of a model that decides itself
         whether to reason, before its tokenizer loads, as a refusal of the

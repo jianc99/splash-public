@@ -1187,6 +1187,66 @@ struct ServerTests {
         #expect(lines.count == 2 && lines[0].hasPrefix("── Starting a/b, ") && lines[1] == "SPLASH_APP_PID=\(getpid())")
     }
 
+    /// A start with Loop gets the adapter into the Hugging Face cache first, saying how far its
+    /// download is, then serves offline, as every start does; a fetch that fails fails the start,
+    /// saying why, and one stopped stops the start: nothing serves after either.
+    @MainActor @Test func aStartWithLoopGetsTheAdapterThenServesOffline() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "splash-loop-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let runtime = Runtime(root: root)
+        try FileManager.default.createDirectory(at: runtime.python.deletingLastPathComponent(), withIntermediateDirectories: true)
+        var go = root.appending(path: "go").path(percentEncoded: false)
+        // A checkout whose Python says its arguments and ends; its installer reports half the
+        // download and waits for the test, then ends as `outcome` says.
+        func python(_ outcome: String) throws {
+            try """
+            #!/bin/sh
+            echo "$*"
+            case "$*" in *" prepare "*)
+                echo '{"event": "download", "repo": "o/looped", "done": 12, "total": 24}'
+                n=0; while [ ! -e '\(go)' ] && [ $n -lt 100 ]; do sleep 0.1; n=$((n+1)); done
+                \(outcome);;
+            esac
+
+            """.write(to: runtime.python, atomically: true, encoding: .utf8)
+            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: runtime.python.path)
+        }
+        let log = root.appending(path: "server.log")
+        let server = Server(runtime: runtime, log: log, defaults: .kept(in: root))
+        let settings = ServeSettings(values: ["--port": "0", "--loop-adapter": "o/looped:mlx/default_t2"])
+        var lines: [Substring] { ((try? String(contentsOf: log, encoding: .utf8)) ?? "").split(separator: "\n") }
+        let prefix = "-I -B -u \(root.path(percentEncoded: false))/install/"
+
+        try python("exit 0")
+        server.start("a/b", settings: settings)
+        try await waitFor(server.stepPhrase == "Downloading the Loop adapter · 50%", "the download")
+        FileManager.default.createFile(atPath: go, contents: nil)
+        try await waitFor(!server.running, "the end")
+        let serve = settings.serveArguments(model: "a/b")
+        #expect(serve.contains("--offline") && serve.suffix(2) == ["--loop-adapter", "o/looped:mlx/default_t2"])
+        #expect(Array(lines.dropFirst()) == [
+            "\(prefix)models.py prepare --json-progress --loop-adapter o/looped:mlx/default_t2",
+            #"{"event": "download", "repo": "o/looped", "done": 12, "total": 24}"#,
+            "\(prefix)launcher.py " + serve.joined(separator: " "),
+        ])
+
+        try python(#"echo '{"event": "error", "kind": "offline", "message": "cannot resolve o/looped"}'; exit 1"#)
+        server.start("a/b", settings: settings)
+        try await waitFor(!server.running, "the failure")
+        #expect(server.phase == .failed("Splash couldn’t get the Loop adapter. "
+                                        + "Splash couldn’t reach Hugging Face. Check the internet connection, then try again."))
+        #expect(!lines.last!.contains("launcher.py"))
+
+        go = root.appending(path: "never").path(percentEncoded: false)
+        try python("exit 0")
+        server.start("a/b", settings: settings)
+        try await waitFor(server.stepPhrase == "Downloading the Loop adapter · 50%", "the download")
+        server.stop()
+        try await waitFor(!server.running, "the stop")
+        #expect(server.phase == .stopped)
+        #expect(lines.last!.hasPrefix(#"{"event": "download""#))
+    }
+
     /// A server whose engine failed as its start ended has started: its record says recovering,
     /// and the app shows it ready and recovering at once, before any status says so (it read no
     /// record in a phase it did not know, and showed the start's last step until the relaunch

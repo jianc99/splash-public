@@ -110,7 +110,9 @@ ones of one model (`--revision`, `--draft-model`, `--draft-revision`, `--mmproj`
 sets itself, `--reasoning-effort` and `--ple-file-cache`, which it leaves to the command line,
 from one table (`LaunchOption.all`) the tests hold to `splash serve --help`.
 Its Loop option gives `--loop-adapter` the two adapters of
-Looped-Qwen4-35B-A3B's repository, which a Qwen4-35B-A3B start fetches. It offers a model only those its family can use, and passes
+Looped-Qwen4-35B-A3B's repository, which a Qwen4-35B-A3B start fetches into
+the Hugging Face cache before the server starts offline, at once where the
+cache holds it ([loop adapters](models.md#loop-adapters)). It offers a model only those its family can use, and passes
 no other: at launch it runs `install/families.py`, which reports for each
 family it serves, from the engine's `families` command and the options' own
 needs (`ServeOption.needs`), the options none of its models can use and the

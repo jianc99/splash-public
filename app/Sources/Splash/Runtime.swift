@@ -89,6 +89,13 @@ struct Runtime: Sendable {
                       ["--model", model] + sourceFlags(textOnly) + ["prepare", "--json-progress"])
     }
 
+    /// The command line that fetches the loop adapter `adapter`, `OWNER/REPO:FOLDER`, into the
+    /// Hugging Face cache for a start to serve it offline, reporting download progress as JSON
+    /// lines; one the cache holds is taken without asking Hugging Face.
+    func loopAdapterCommand(_ adapter: String) -> [String] {
+        scriptCommand("install/models.py", ["prepare", "--json-progress", "--loop-adapter", adapter])
+    }
+
     /// The command line of the installer removing `model`, an installed one. Named alone, the model
     /// takes every installation of it, Text only's included (`install/upstream.py` `_selections_of`);
     /// `textOnly` names the one a model installed with Text only alone has (`InstalledModel.textOnly`),

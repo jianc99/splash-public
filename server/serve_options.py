@@ -234,8 +234,8 @@ LOOP_ADAPTER_FILES = ("loop_adapter_mlx.json", "loop_adapter_mlx.safetensors")
 @dataclass(frozen=True)
 class HubLoopAdapter:
     """A loop adapter's folder in a Hub repository, OWNER/REPO:FOLDER, which
-    the launcher downloads into the Hub cache and starts the server with as
-    a local folder (launcher._loop_adapter_folder)."""
+    the server serves from the Hub cache, fetching it there unless it starts
+    offline (install/hub.py loop_adapter_folder)."""
 
     repo: str
     folder: str
