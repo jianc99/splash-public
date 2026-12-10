@@ -13,7 +13,10 @@ make -j4
 ([MLX targets](models.md#mlx-targets)) such as `mlx-community/Qwen3.8-27B-4bit`, an NVFP4
 repository of Model Optimizer ([Model Optimizer targets](models.md#model-optimizer-targets))
 or compressed-tensors ([Compressed-tensors targets](models.md#compressed-tensors-targets))
-such as `nvidia/Qwen3.8-27B-NVFP4` or `unsloth/Qwen3.8-27B-NVFP4`, or a GGUF
+such as `nvidia/Qwen3.8-27B-NVFP4` or `unsloth/Qwen3.8-27B-NVFP4`, an integer
+repository of GPTQ, AWQ, AutoRound or compressed-tensors ([Integer
+targets](models.md#integer-targets)) such as `RedHatAI/Qwen3.8-27B-INT4` or
+`cyankiwi/Qwen3.8-27B-AWQ-INT4`, or a GGUF
 repository and variant, `OWNER/REPO:VARIANT`, such as
 `unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_M`.
 Splash identifies the model from its own metadata and pairs the DFlash2 draft

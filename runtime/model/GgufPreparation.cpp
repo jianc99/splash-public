@@ -57,19 +57,31 @@ void requireRange(uint64_t offset, uint64_t bytes, uint64_t available) {
 }
 
 // How readRows reads a tensor's rows: as stored, or as its format's native
-// rows, which it builds from a quantized safetensors tensor's tensors, from
+// rows, which it builds from a quantized safetensors tensor's tensors (an
+// integer one's, into a zero-point format, as its layout stores them), from
 // a GGUF's NVFP4 rows, by quantizing a draft's BF16 weight (into af4g64),
 // from a tensor of BF16 or F16 values, a GGUF's or a checkpoint's (into
 // Q8_0, or exactly into MXFP8), or from E4M3 values and their tensor scale
 // (into BF16's form of 64-element blocks).
-enum class RowReader : uint8_t { Stored, Safetensors, GgufNvfp4, QuantizedBfloat16, QuantizedFloat16, ScaledFloat8 };
+enum class RowReader : uint8_t {
+  Stored, Safetensors, Integer, GgufNvfp4, QuantizedBfloat16, QuantizedFloat16, ScaledFloat8
+};
 RowReader rowReader(const gguf::TensorRows &rows) {
-  if (rows.safetensors.codes) return RowReader::Safetensors;
+  if (rows.safetensors.codes)
+    return quant_zero_point_format(gguf_format_of(rows.type)) ? RowReader::Integer : RowReader::Safetensors;
   if (rows.ggufNvfp4RowBytes) return RowReader::GgufNvfp4;
   if (rows.safetensors.bfloat16) return RowReader::QuantizedBfloat16;
   if (rows.float16RowBytes) return RowReader::QuantizedFloat16;
   if (rows.float8RowBytes) return RowReader::ScaledFloat8;
   return RowReader::Stored;
+}
+
+// Whether a tensor's reader reads its file's codes as whole rows of their
+// tensor whatever rows of the weight it builds (readIntegerRows of codes
+// stored along the columns), so that a repack reads all of a chunk's rows of
+// it at once.
+bool readsCodeColumns(const gguf::TensorRows &rows) {
+  return rowReader(rows) == RowReader::Integer && rows.safetensors.layout != gguf::IntegerLayout::Rows;
 }
 
 // The format of the native rows a reader builds (rowReader).
@@ -241,6 +253,139 @@ float widenFloat16(uint16_t bits, bool float16) {
   return float16 ? static_cast<float>(std::bit_cast<__fp16>(bits)) : widenBfloat16(bits);
 }
 
+// AWQ's order of a word's eight 4-bit codes: row 8 w + i of word w is at
+// bits 4 kAwqOrder[i] (AutoAWQ packs row order_map[j], order_map {0, 2, 4,
+// 6, 1, 3, 5, 7}, at bits 4 j; vLLM's awq_triton.py reverse_awq_order).
+constexpr std::array<uint32_t, 8> kAwqOrder{0, 4, 1, 5, 2, 6, 3, 7};
+// The bytes of the rows of an integer tensor stored along its weight's
+// columns that one read takes (readIntegerRows).
+constexpr uint64_t kIntegerSliceBytes = 4 << 20;
+
+// Native zero-point bytes [column, column + span) of `count` rows of an
+// integer tensor from source row `start` on, back to back, built from its
+// tensors as its layout stores them (gguf::IntegerLayout): per group of the
+// format's its meta unit, the FP32 of its F16 or BF16 scale s, exact, with
+// its zero point z in the bits that are zero (QUANT_ZERO_POINT_BITS), then
+// its codes as a little-endian bit string (metal/abi/QuantFormat.h), so that
+// value = s * (code - z), as compressed-tensors' dequantize, vLLM's GPTQ
+// q_gemm.cu and its awq_triton.py compute it. A group of the format's takes
+// its columns' group's scale and zero point, which must be one group for
+// all of them: a g_idx of act-order groups, whose columns the weight's
+// groups would have to be permuted for, is refused. Codes stored along the
+// columns (Gptq, Awq) are read as whole rows of their tensor, a slice of the
+// columns at a time, so a repack reads a chunk's rows of them at once
+// (readsCodeColumns).
+void readIntegerRows(const gguf::TensorRows &rows, uint64_t start, uint64_t count, uint64_t column, uint64_t span,
+                     uint8_t *to, SourceRead read) {
+  using gguf::IntegerLayout;
+  const uint32_t id = gguf_format_of(rows.type);
+  const QuantFormat &format = kQuantFormats[id];
+  const gguf::SafetensorsSource &source = rows.safetensors;
+  const SourceTensor &codes = *source.codes, &scales = *source.scales;
+  const uint32_t bits = quant_affine_bits(id), perWord = 32 / bits, mask = (1u << bits) - 1;
+  const uint64_t group = format.block_elements, block = format.block_bytes, codeBytes = group * bits / 8;
+  if (column % block || span % block || !source.group || codes.shape.size() != 2 || scales.shape.size() != 2)
+    throw GgufError("integer rows are read by whole groups: " + rows.name);
+  const bool byRows = source.layout == IntegerLayout::Rows, awq = source.layout == IntegerLayout::Awq;
+  const uint64_t groups = span / block, firstColumn = column / block * group, width = groups * group;
+  const uint64_t columns = rows.rowBytes / block * group;
+  // The weight's rows, and the checkpoint's groups of a row.
+  const uint64_t moduleRows = byRows ? codes.shape[0] : awq ? codes.shape[1] * perWord : codes.shape[1];
+  const uint64_t sourceGroups = byRows ? scales.shape[1] : scales.shape[0];
+  if (start > moduleRows || count > moduleRows - start || firstColumn + width > columns)
+    throw GgufError("integer rows are out of bounds: " + rows.name);
+  // The checkpoint's group of each of the format's groups in the span.
+  std::vector<uint64_t> groupOf(groups);
+  std::vector<int32_t> index(source.groups ? width : 0);
+  if (source.groups) source.groups->read(firstColumn * 4, {reinterpret_cast<uint8_t *>(index.data()), width * 4}, read);
+  for (uint64_t g = 0; g < groups; ++g) {
+    groupOf[g] = (firstColumn + g * group) / source.group;
+    if (source.groups) {
+      const int32_t first = index[g * group];
+      for (uint64_t k = 1; k < group; ++k)
+        if (index[g * group + k] != first)
+          throw GgufError(rows.name + " groups its columns in activation order (g_idx); Splash loads integer weights "
+                                      "whose columns of a group are consecutive");
+      groupOf[g] = first < 0 ? sourceGroups : uint64_t(first);
+    }
+    if (groupOf[g] >= sourceGroups) throw GgufError("integer group index is out of bounds: " + rows.name);
+  }
+  const auto [lowGroup, highGroup] = std::ranges::minmax(groupOf);
+  // Codes: stored as each row's bit string, copied whole; stored along the
+  // columns, each put in place into zeroed blocks.
+  std::memset(to, 0, count * span);
+  if (byRows) {
+    const uint64_t rowBytes = columns * bits / 8, perRead = width == columns ? count : 1;
+    std::vector<uint8_t> packed(perRead * width * bits / 8);
+    for (uint64_t r = 0; r < count; r += perRead) {
+      codes.read((start + r) * rowBytes + firstColumn * bits / 8, packed, read);
+      for (uint64_t b = 0; b < perRead * groups; ++b)
+        std::memcpy(to + (r + b / groups) * span + b % groups * block + 4, packed.data() + b * codeBytes, codeBytes);
+    }
+  } else {
+    const uint64_t rowWords = codes.shape[1], packedRows = awq ? width : width / perWord;
+    const uint64_t firstPacked = awq ? firstColumn : firstColumn / perWord;
+    const uint64_t slice = std::max<uint64_t>(1, kIntegerSliceBytes / (rowWords * 4));
+    std::vector<uint32_t> words;
+    const auto put = [&](uint64_t r, uint64_t k, uint32_t code) {   // code of column firstColumn + k of row r
+      const uint64_t at = k % group * bits;
+      to[r * span + k / group * block + 4 + at / 8] |= uint8_t(code << (at % 8));
+    };
+    for (uint64_t p0 = 0; p0 < packedRows; p0 += slice) {
+      const uint64_t n = std::min(slice, packedRows - p0);
+      words.resize(n * rowWords);
+      codes.read((firstPacked + p0) * rowWords * 4, {reinterpret_cast<uint8_t *>(words.data()), words.size() * 4}, read);
+      for (uint64_t p = 0; p < n; ++p)
+        for (uint64_t r = 0; r < count; ++r) {
+          const uint64_t row = start + r;
+          if (awq) {
+            put(r, p0 + p, (words[p * rowWords + row / 8] >> (4 * kAwqOrder[row % 8])) & 15);
+          } else {
+            const uint32_t word = words[p * rowWords + row];
+            for (uint32_t i = 0; i < perWord; ++i) put(r, (p0 + p) * perWord + i, (word >> (bits * i)) & mask);
+          }
+        }
+    }
+  }
+  // Scales and zero points: rows [start, start + count) of tensors by rows,
+  // or groups [lowGroup, highGroup] of every row of the others, whole rows
+  // of each tensor in one read.
+  const bool bfloat16 = scales.dtype == "BF16";
+  const uint64_t scaleRow = byRows ? sourceGroups : moduleRows;
+  const uint64_t scaleFirst = byRows ? start : lowGroup, scaleRows = byRows ? count : highGroup - lowGroup + 1;
+  std::vector<uint16_t> scaleValues(scaleRows * scaleRow);
+  scales.read(scaleFirst * scaleRow * 2, {reinterpret_cast<uint8_t *>(scaleValues.data()), scaleValues.size() * 2}, read);
+  std::vector<uint32_t> zeroWords;
+  uint64_t zeroRow = 0, zeroFirst = 0;
+  if (source.zeros) {
+    zeroRow = source.zeros->shape.back();
+    zeroFirst = byRows ? start / perWord : lowGroup;
+    const uint64_t zeroRows = byRows ? (start + count - 1) / perWord - zeroFirst + 1 : scaleRows;
+    zeroWords.resize(zeroRows * zeroRow);
+    source.zeros->read(zeroFirst * zeroRow * 4, {reinterpret_cast<uint8_t *>(zeroWords.data()), zeroWords.size() * 4},
+                       read);
+  }
+  for (uint64_t r = 0; r < count; ++r) {
+    const uint64_t row = start + r;
+    for (uint64_t g = 0; g < groups; ++g) {
+      const uint64_t j = groupOf[g];
+      const uint16_t stored = byRows ? scaleValues[r * scaleRow + j] : scaleValues[(j - lowGroup) * scaleRow + row];
+      const float scale = widenFloat16(stored, !bfloat16);
+      uint32_t zero = 1u << (bits - 1);
+      if (byRows && source.zeros) {
+        zero = (zeroWords[(row / perWord - zeroFirst) * zeroRow + j] >> (bits * (row % perWord))) & mask;
+      } else if (awq) {
+        zero = (zeroWords[(j - lowGroup) * zeroRow + row / 8] >> (4 * kAwqOrder[row % 8])) & 15;
+      } else if (!byRows) {
+        zero = ((zeroWords[(j - lowGroup) * zeroRow + row / perWord] >> (bits * (row % perWord))) & mask) + 1;
+      }
+      if (!std::isfinite(scale)) throw GgufError("non-finite scale of " + rows.name);
+      const uint32_t meta = std::bit_cast<uint32_t>(scale) | zero;
+      std::memcpy(to + r * span + g * block, &meta, 4);
+    }
+  }
+}
+
 // A block's values as the reference quantize_row_q8_0_ref writes them into a
 // block_q8_0, as GGUF's Q8_0 is made: d = max |x| / 127, stored as the
 // nearest fp16, and each q = roundf(x * (1 / d)) of the unrounded d (0 when
@@ -390,6 +535,7 @@ void readSourceRows(const gguf::TensorRows &rows, uint64_t start, uint64_t run, 
     rows.file->readData(rows.offset + start * rows.rowBytes + column, {out, run * span}, read);
     break;
   case RowReader::Safetensors: readSafetensorsRows(rows, start, run, column, span, out, read); break;
+  case RowReader::Integer: readIntegerRows(rows, start, run, column, span, out, read); break;
   case RowReader::GgufNvfp4: readGgufNvfp4Rows(rows, start, run, column, span, out); break;
   case RowReader::QuantizedBfloat16: quantizeRows(rows, start, run, column, span, out); break;
   case RowReader::QuantizedFloat16: quantizeFloat16Rows(rows, start, run, column, span, out); break;
@@ -676,7 +822,8 @@ void addRepackChunks(metal::MetalBackend &backend, const metal::MetalBuffer &ima
       params.dst_plane1 = lengths[1] ? static_cast<uint32_t>(at[1] - at[0]) : 0;
       params.dst_meta = static_cast<uint32_t>(at[2] - at[0]);
       // The sources' rows in image order, then zero rows, a task for each
-      // run of rows within kChunkReadBytes.
+      // run of rows within kChunkReadBytes (all of a source's that reads
+      // its codes' columns, readsCodeColumns).
       const auto stage = [&repack, firstRow, rows, column, chunkRowBytes](uint8_t *host) {
         struct Read {
           const gguf::TensorRows *tensor;
@@ -688,9 +835,10 @@ void addRepackChunks(metal::MetalBackend &backend, const metal::MetalBuffer &ima
         uint64_t start = 0;
         for (const gguf::TensorRows &tensor : repack.sources) {
           const uint64_t begin = std::max(firstRow, start), end = std::min(firstRow + rows, start + tensor.rows);
-          for (uint64_t row = begin; row < end; row += batch)
+          const uint64_t perRead = readsCodeColumns(tensor) ? rows : batch;
+          for (uint64_t row = begin; row < end; row += perRead)
             reads.push_back(
-                {&tensor, row - start, std::min(batch, end - row), host + (row - firstRow) * chunkRowBytes});
+                {&tensor, row - start, std::min(perRead, end - row), host + (row - firstRow) * chunkRowBytes});
           start += tensor.rows;
         }
         parallelFor(reads.size(), [&](size_t index, unsigned) {

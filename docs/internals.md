@@ -276,7 +276,13 @@ every format, and the planner chooses the form by a tensor's width
 `f1664`: `g` per 64 values), which rows of 16-bit values kept as stored that
 are not whole 256-value blocks take (`quant_float16_form`), as
 Qwen3.8-Flash-Next's hyper-connection up projections of 320 inputs do under
-`--weights original`. Every MoE layer's image holds its routed
+`--weights original`. The integer checkpoints of GPTQ, AWQ, AutoRound and
+compressed-tensors load into the zero-point formats (`zp<b>g<g>`), whose
+native block the writer builds from each layout's codes, scales and zero
+points (`readIntegerRows`: a GPTQ or AWQ tensor's codes, stored along the
+columns, read as whole rows of it for a repack chunk's rows at once) and
+whose kernels share the MLX affine formats' planes ([Integer
+targets](models.md#integer-targets)). Every MoE layer's image holds its routed
 experts' scales after them, F32 [3][experts] (`ImageBuilder::expertScales`):
 a GGUF experts tensor's `.scale` as stored, whatever its type, and 1 for
 experts without one, which the expert passes multiply their sums by

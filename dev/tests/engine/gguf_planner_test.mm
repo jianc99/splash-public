@@ -6,7 +6,8 @@
 // a float projection's values (also a safetensors checkpoint's), where a
 // streamed table's rows are, which part of a split GGUF each tensor is read
 // from, and the sources it refuses; and the safetensors planner on a small
-// Qwen4 target in transformers' layout.
+// Qwen4 target in transformers' layout and on the integer checkpoints of
+// GPTQ, AWQ and compressed-tensors.
 //   gguf-planner
 #include "GgufFixtures.hpp"
 #include "Inkling2Fixtures.hpp"
@@ -29,6 +30,7 @@
 #include <cstring>
 #include <map>
 #include <memory>
+#include <numeric>
 #include <optional>
 #include <span>
 #include <sstream>
@@ -1856,31 +1858,36 @@ void checkSafetensorsFloat16Widths(const std::filesystem::path &directory) {
 // s * q + z. (No MLX tensor holds part of a group: mlx.core.quantize takes
 // rows of whole groups, and a width that is not one reads as another group
 // size, which the loader refuses by its scales.)
+// A small Flint of experts `expertWidth` wide: two dense layers whose down
+// projection takes 384 inputs, then MoE layers whose shared expert's down
+// projection takes two slices of the experts' width.
+model::FlintLayout smallFlint(uint32_t expertWidth) {
+  model::FlintLayout g;
+  g.layers = 4;
+  g.hiddenSize = 256;
+  g.vocabularySize = 256;
+  g.attentionWidth = 512;
+  g.attentionQueryHeads = 4;
+  g.attentionKvHeads = 1;
+  g.attentionHeadDimension = 128;
+  g.packedFullWidth = 512 + 2 * 128;
+  g.slidingWindow = 33;
+  g.slidingLayers = 0b0110;
+  g.unrotatedLayers = 0b1001;
+  g.firstDraftMaskToken = 240;
+  g.lastDraftMaskToken = 255;
+  g.maskToken = 240;
+  g.stopTokens = {1, 2};
+  g.intermediateSize = 384;
+  g.experts = 8;
+  g.expertsPerToken = 2;
+  g.expertIntermediateSize = expertWidth;
+  g.leadingDenseLayers = 2;
+  return g;
+}
+
 void checkSafetensorsAffineGroups128(const std::filesystem::path &directory) {
-  const auto flint = [](uint32_t expertWidth) {
-    model::FlintLayout g;
-    g.layers = 4;
-    g.hiddenSize = 256;
-    g.vocabularySize = 256;
-    g.attentionWidth = 512;
-    g.attentionQueryHeads = 4;
-    g.attentionKvHeads = 1;
-    g.attentionHeadDimension = 128;
-    g.packedFullWidth = 512 + 2 * 128;
-    g.slidingWindow = 33;
-    g.slidingLayers = 0b0110;
-    g.unrotatedLayers = 0b1001;
-    g.firstDraftMaskToken = 240;
-    g.lastDraftMaskToken = 255;
-    g.maskToken = 240;
-    g.stopTokens = {1, 2};
-    g.intermediateSize = 384;
-    g.experts = 8;
-    g.expertsPerToken = 2;
-    g.expertIntermediateSize = expertWidth;
-    g.leadingDenseLayers = 2;
-    return g;
-  };
+  const auto flint = smallFlint;
   const std::string dense = "model.layers.0.mlp.down_proj", shared = "model.layers.2.mlp.shared_expert.down_proj";
   const std::filesystem::path root = directory / "safetensors-affine-g128";
   std::filesystem::create_directories(root);
@@ -1977,6 +1984,248 @@ void checkSafetensorsAffineGroups128(const std::filesystem::path &directory) {
           "planner keeps an " + name + " shared expert of two 640-wide slices as its groups, which the CPU "
           "reference reads as MLX does");
   }
+}
+
+// The integer checkpoints of GPTQ, AWQ, AutoRound and compressed-tensors'
+// pack-quantized (model/GgufImage.hpp IntegerLayout), each in its own tensor
+// names and packing: a small MLX Flint whose dense down projection (256 rows,
+// 384 inputs), gate projection (384 rows, 256 inputs) and shared expert's
+// down projection (two slices of 640) one layout stores, in 4 and 8 bits, in
+// groups of 32, 64 and 128 and of whole rows, with and without zero points
+// and column groups (g_idx). Each loads in the zero-point format of its bits
+// and the largest of 128, 64 and 32 that divides its group, and the CPU
+// reference's value of every weight of its planned rows is, bit for bit, the
+// one its method's own dequantization computes from the stored tensors:
+// compressed-tensors 0.17's unpack_from_int32 and dequantize ((x_q -
+// zero_point) * scale, both stored 2^(b-1) above their signed values), vLLM's
+// GPTQ q_gemm.cu ((q - (z + 1)) * s, its v1 zero_offset) and awq_triton.py
+// ((q - z) * s, codes and zeros in reverse_awq_order). A g_idx that keeps
+// each group's columns together loads its groups as it orders them; one of
+// act-order groups, a 3-bit tensor and 8-bit AWQ are refused.
+void checkSafetensorsIntegers(const std::filesystem::path &directory) {
+  using splash::test::SyntheticTensor;
+  enum class Method { CompressedTensors, Gptq, Awq };
+  struct Case {
+    Method method;
+    uint32_t bits;
+    int32_t group;   // -1: a whole row (a channel's scale)
+    bool zeros = true, bfloat16 = false;
+    enum Index { None, Trivial, Shuffled, ActOrder } index = None;
+  };
+  const model::FlintLayout g = smallFlint(640);
+  const std::vector<std::pair<std::string, std::pair<uint64_t, uint64_t>>> modules{
+      {"model.layers.0.mlp.down_proj", {256, 384}},
+      {"model.layers.0.mlp.gate_proj", {384, 256}},
+      {"model.layers.2.mlp.shared_expert.down_proj", {256, 1280}}};
+  const std::filesystem::path root = directory / "safetensors-integers";
+  std::filesystem::create_directories(root);
+  std::unique_ptr<model::SafetensorsCheckpoint> checkpoint;
+  // A module's stored tensors by name, as its method writes them.
+  std::map<std::string, std::vector<uint8_t>> stored;
+  const auto word = [](const std::vector<uint8_t> &data, uint64_t index) {
+    uint32_t value;
+    std::memcpy(&value, data.data() + 4 * index, 4);
+    return value;
+  };
+  const auto scaleAt = [](const std::vector<uint8_t> &data, uint64_t index, bool bfloat16) {
+    uint16_t value;
+    std::memcpy(&value, data.data() + 2 * index, 2);
+    return bfloat16 ? splash::test::bf16ToFloat(value) : gguf_reference::h2f(value);
+  };
+  // The method's value of weight (row, column) of module `name` of rows x columns.
+  const auto methodValue = [&](const Case &c, const std::string &name, uint64_t rows, uint64_t columns, uint64_t row,
+                               uint64_t column) {
+    const uint32_t b = c.bits, perWord = 32 / b, mask = (1u << b) - 1;
+    const uint64_t group = c.group < 0 ? columns : uint64_t(c.group), groups = columns / group;
+    uint64_t j = column / group;
+    if (c.index != Case::None) j = word(stored.at(name + (c.method == Method::Gptq ? ".g_idx" : ".weight_g_idx")), column);
+    switch (c.method) {
+    case Method::CompressedTensors: {   // unpack_from_int32: unsigned less 2^(b-1); dequantize
+      const int q = int((word(stored.at(name + ".weight_packed"), row * (columns / perWord) + column / perWord) >>
+                         (b * (column % perWord))) & mask) - int(1u << (b - 1));
+      const int zp = c.zeros ? int((word(stored.at(name + ".weight_zero_point"), row / perWord * groups + j) >>
+                                    (b * (row % perWord))) & mask) - int(1u << (b - 1))
+                             : 0;
+      return float(q - zp) * scaleAt(stored.at(name + ".weight_scale"), row * groups + j, c.bfloat16);
+    }
+    case Method::Gptq: {   // q_gemm.cu: zeros[...] + zero_offset, 1 for v1
+      const int q = int((word(stored.at(name + ".qweight"), column / perWord * rows + row) >> (b * (column % perWord))) & mask);
+      const int z = int((word(stored.at(name + ".qzeros"), j * (rows / perWord) + row / perWord) >> (b * (row % perWord))) & mask) + 1;
+      return float(q - z) * scaleAt(stored.at(name + ".scales"), j * rows + row, c.bfloat16);
+    }
+    case Method::Awq: {   // awq_triton.py: shifts = reverse_awq_order * 4
+      constexpr uint32_t reverse[8] = {0, 4, 1, 5, 2, 6, 3, 7};
+      const uint32_t shift = 4 * reverse[row % 8];
+      const int q = int((word(stored.at(name + ".qweight"), column * (rows / 8) + row / 8) >> shift) & 15);
+      const int z = int((word(stored.at(name + ".qzeros"), j * (rows / 8) + row / 8) >> shift) & 15);
+      return float(q - z) * scaleAt(stored.at(name + ".scales"), j * rows + row, c.bfloat16);
+    }
+    }
+    return 0.0F;
+  };
+  // The checkpoint of the case's modules, every other module MLX's 4 bits in groups of 64.
+  const auto planned = [&](const Case &c, uint32_t seed) -> Plan {
+    std::mt19937 rng(seed);
+    std::uniform_int_distribution<uint32_t> bits32;
+    std::uniform_real_distribution<float> scale(0.002F, 0.02F);
+    stored.clear();
+    std::vector<SyntheticTensor> tensors;
+    for (SyntheticTensor &tensor : splash::test::mlxTargetTensors(g, [](const std::string &) {
+           return std::pair{4u, 64u};
+         })) {
+      const std::string module = tensor.name.substr(0, tensor.name.rfind('.'));
+      if (std::ranges::none_of(modules, [&](const auto &entry) { return entry.first == module; }))
+        tensors.push_back(std::move(tensor));
+    }
+    for (const auto &[name, shape] : modules) {
+      const auto [rows, columns] = shape;
+      const uint32_t perWord = 32 / c.bits;
+      const uint64_t group = c.group < 0 ? columns : uint64_t(c.group), groups = columns / group;
+      const auto add = [&](const std::string &suffix, const std::string &dtype, std::vector<uint64_t> dims) {
+        uint64_t count = dtype == "I32" ? 4 : 2;
+        for (uint64_t dim : dims) count *= dim;
+        std::vector<uint8_t> data(count);
+        if (dtype == "I32") {
+          for (uint64_t at = 0; at < count; at += 4) {
+            const uint32_t value = bits32(rng);
+            std::memcpy(data.data() + at, &value, 4);
+          }
+        } else {
+          for (uint64_t at = 0; at < count; at += 2) {
+            const uint16_t value = c.bfloat16 ? splash::test::floatToBf16(scale(rng)) : gguf_reference::f2h(scale(rng));
+            std::memcpy(data.data() + at, &value, 2);
+          }
+        }
+        stored[name + suffix] = data;
+        tensors.push_back({name + suffix, dtype, std::move(dims), std::move(data)});
+      };
+      const auto groupIndex = [&](const std::string &suffix) {
+        // Column k's group: its own (Trivial), its group's in a shuffled order of the groups (Shuffled), or the
+        // groups dealt out column by column (ActOrder).
+        std::vector<uint32_t> order(groups);
+        std::iota(order.begin(), order.end(), 0u);
+        if (c.index == Case::Shuffled) std::shuffle(order.begin(), order.end(), rng);
+        std::vector<uint8_t> data(columns * 4);
+        for (uint64_t k = 0; k < columns; ++k) {
+          const uint32_t value = c.index == Case::ActOrder ? uint32_t(k % groups) : order[k / group];
+          std::memcpy(data.data() + 4 * k, &value, 4);
+        }
+        stored[name + suffix] = data;
+        tensors.push_back({name + suffix, "I32", {columns}, std::move(data)});
+      };
+      switch (c.method) {
+      case Method::CompressedTensors:
+        add(".weight_packed", "I32", {rows, columns / perWord});
+        add(".weight_scale", c.bfloat16 ? "BF16" : "F16", {rows, groups});
+        if (c.zeros) add(".weight_zero_point", "I32", {rows / perWord, groups});
+        if (c.index != Case::None) groupIndex(".weight_g_idx");
+        tensors.push_back({name + ".weight_shape", "I64", {2}});
+        break;
+      case Method::Gptq:
+        add(".qweight", "I32", {columns / perWord, rows});
+        add(".qzeros", "I32", {groups, rows / perWord});
+        add(".scales", c.bfloat16 ? "BF16" : "F16", {groups, rows});
+        if (c.index != Case::None) groupIndex(".g_idx");
+        break;
+      case Method::Awq:
+        add(".qweight", "I32", {columns, rows / perWord});
+        add(".qzeros", "I32", {groups, rows / perWord});
+        add(".scales", c.bfloat16 ? "BF16" : "F16", {groups, rows});
+        break;
+      }
+    }
+    checkpoint.reset();
+    splash::test::writeSyntheticShard(root / "model.safetensors", tensors);
+    try {
+      checkpoint = std::make_unique<model::SafetensorsCheckpoint>(root);
+      return {model::safetensors::planImages(*checkpoint, g, model::safetensors::normStorage(*checkpoint, g)),
+              std::nullopt};
+    } catch (const std::exception &error) {
+      return {{}, error.what()};
+    }
+  };
+  const auto repackOf = [](const Plan &result, const std::string &module) -> const model::gguf::Repack * {
+    for (const model::gguf::Image &image : result.images)
+      for (const model::gguf::Repack &repack : image.repacks)
+        if (!repack.sources.empty() && repack.sources.front().name == module) return &repack;
+    return nullptr;
+  };
+  // Whether every weight of the module's planned rows is its method's value, bit for bit; a refusal to read them
+  // in `error`.
+  const auto exact = [&](const Case &c, const model::gguf::Repack &repack, const std::string &name, uint64_t rows,
+                         uint64_t columns, std::string *error = nullptr) {
+    const uint64_t windows = repack.rows / rows, width = repack.columns;
+    const uint64_t rowBytes = model::ggufRowBytes(kQuantFormats[repack.format], width);
+    std::vector<uint8_t> native(repack.rows * rowBytes);
+    try {
+      model::readRepackRows(repack, 0, repack.rows, native.data());
+    } catch (const std::exception &refused) {
+      if (error) *error = refused.what();
+      return false;
+    }
+    std::vector<float> values;
+    gguf_reference::repack(gguf_reference::Fmt(repack.format), native, uint32_t(repack.rows), uint32_t(width), &values);
+    for (uint64_t row = 0; row < repack.rows; ++row)
+      for (uint64_t k = 0; k < width; ++k) {
+        const float method = methodValue(c, name, rows, columns, row % rows, row / rows * width + k);
+        if (std::memcmp(&method, &values[row * width + k], 4)) return false;
+      }
+    return windows * width == columns;
+  };
+  const std::vector<Case> cases{
+      {Method::CompressedTensors, 4, 128, false, true},
+      {Method::CompressedTensors, 4, 32, true, true},
+      {Method::CompressedTensors, 8, 128, false, true},
+      {Method::CompressedTensors, 8, 64, true, false},
+      {Method::CompressedTensors, 4, -1, false, true},
+      {Method::CompressedTensors, 4, 128, false, true, Case::Trivial},
+      {Method::Gptq, 4, 128},
+      {Method::Gptq, 4, 32},
+      {Method::Gptq, 8, 32},
+      {Method::Gptq, 8, 128, true, true},
+      {Method::Gptq, 4, -1},
+      {Method::Gptq, 4, 128, true, false, Case::Trivial},
+      {Method::Gptq, 4, 64, true, false, Case::Shuffled},
+      {Method::Awq, 4, 128},
+      {Method::Awq, 4, 32},
+      {Method::Awq, 4, 64, true, true}};
+  const char *methods[] = {"compressed-tensors", "GPTQ", "AWQ"};
+  uint32_t seed = 1300;
+  for (const Case &c : cases) {
+    const std::string label = std::string(methods[int(c.method)]) + " " + std::to_string(c.bits) + "-bit in groups of " +
+                              (c.group < 0 ? std::string("whole rows") : std::to_string(c.group)) +
+                              (c.zeros ? "" : ", symmetric") + (c.bfloat16 ? ", bf16 scales" : ", fp16 scales") +
+                              (c.index == Case::Trivial ? ", its g_idx" : c.index == Case::Shuffled ? ", groups reordered by its g_idx" : "");
+    const Plan result = planned(c, ++seed);
+    check(!result.error, "planner plans " + label + (result.error ? ": " + *result.error : ""));
+    for (const auto &[name, shape] : modules) {
+      const model::gguf::Repack *repack = repackOf(result, name);
+      const uint64_t group = c.group < 0 ? shape.second : uint64_t(c.group);
+      const uint32_t formatGroup = group % 128 == 0 ? 128 : group % 64 == 0 ? 64 : 32;
+      check(repack && repack->format == quant_zero_point_format_of(c.bits, formatGroup) &&
+                exact(c, *repack, name, shape.first, shape.second),
+            label + ": " + name + " loads as " + kQuantFormats[quant_zero_point_format_of(c.bits, formatGroup)].name +
+                ", each weight its method's value");
+    }
+  }
+  // Act-order groups: planned (the plan reads no g_idx), refused when the rows are read.
+  {
+    const Case c{Method::Gptq, 4, 128, true, false, Case::ActOrder};
+    const Plan result = planned(c, 1399);
+    const model::gguf::Repack *repack = result.error ? nullptr : repackOf(result, modules.front().first);
+    std::string error;
+    check(repack && !exact(c, *repack, modules.front().first, 256, 384, &error) &&
+              error.find("activation order") != std::string::npos,
+          "loader refuses GPTQ whose g_idx deals its columns out to act-order groups" +
+              (error.empty() ? std::string() : ": " + error));
+  }
+  for (const Case &c : {Case{Method::Gptq, 3, 128}, Case{Method::Awq, 8, 128}, Case{Method::CompressedTensors, 2, 32}}) {
+    const Plan result = planned(c, 1400 + c.bits);
+    check(result.error && result.error->find("integer weights load as 4 or 8 bits") != std::string::npos,
+          std::string("planner refuses ") + methods[int(c.method)] + " " + std::to_string(c.bits) + "-bit" +
+              (result.error ? ": " + *result.error : ""));
+  }
+
 }
 
 // The rule every 16-bit weight loads by (gguf::float16Planes), on a GGUF and
@@ -2449,6 +2698,7 @@ int main() {
             [&] { checkSafetensorsFloat16Widths(directory.path()); });
     guarded("planner on a safetensors checkpoint's affine groups of 128",
             [&] { checkSafetensorsAffineGroups128(directory.path()); });
+    guarded("planner on integer checkpoints", [&] { checkSafetensorsIntegers(directory.path()); });
     guarded("planner on 16-bit weights under --weights", [&] { checkFloat16Weights(directory.path()); });
     guarded("planner on Qwen4's transformers layout", [&] { checkQwen4Transformers(directory.path()); });
     std::printf("%s (%d failures)\n", failures ? "GGUF planner tests FAILED" : "GGUF planner tests passed", failures);

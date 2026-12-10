@@ -206,9 +206,11 @@ llm-compressor's checkpoints (`quantization_config` with `quant_method`
 `compressed-tensors`), such as `unsloth/Qwen3.8-27B-NVFP4` and
 `unsloth/Qwen3.6-35B-A3B-NVFP4`, load as Model Optimizer's do. Each config
 group's weights must be NVFP4 (`nvfp4-pack-quantized`: float 4-bit by
-`tensor_group` in groups of 16) or FP8 (`float-quantized`: float 8-bit by
-`channel` or `tensor`), symmetric and in their stored column order; anything
-else is refused before any weight download, naming the group. A projection no
+`tensor_group` in groups of 16), FP8 (`float-quantized`: float 8-bit by
+`channel` or `tensor`) or integers (`pack-quantized`,
+[below](#integer-targets)), in their stored column order (no `actorder`
+`group`), floats symmetric; anything else is refused before any weight
+download, naming the group. A projection no
 group quantizes, or one an `ignore` entry names, such as the BF16 head of
 RedHatAI's checkpoints, loads as an MLX target's does ([16-bit
 weights](#16-bit-weights)). An
@@ -217,6 +219,48 @@ weight's codes are
 `.weight_packed`, its `g` the reciprocal of the F32 `.weight_global_scale`;
 an FP8 weight's F32 or BF16 `.weight_scale` is the tensor's `g` or, `[rows,
 1]`, each row's, which that row's meta units hold.
+
+## Integer targets
+
+The integer checkpoints of GPTQ (`quant_method` `gptq`: AutoGPTQ's and
+GPTQModel's, such as `Qwen/Qwen3.5-122B-A10B-GPTQ-Int4`), AWQ (`awq`:
+AutoAWQ's GEMM, such as `QuantTrio/Qwen3.6-35B-A3B-AWQ`), AutoRound
+(`auto-round`, packed as GPTQ's or AWQ's, such as
+`Intel/Qwen3.5-122B-A10B-int4-AutoRound`) and compressed-tensors
+(`pack-quantized`, such as `RedHatAI/Qwen3.8-27B-INT4` and
+`cyankiwi/Qwen3.8-27B-AWQ-INT4`) load as safetensors targets beside MLX's.
+Their weights are `s * (q - z)`: a b-bit code `q`, 4 or 8 bits, and its
+group's F16 or BF16 scale `s` and integer zero point `z`, in groups of a
+multiple of 32 columns or of a whole row. They load in the zero-point formats
+of `runtime/metal/abi/QuantFormat.h` (`zp<b>g<32, 64 or 128>`, the largest
+group that divides the checkpoint's: a row's scale repeats in each 128): the
+codes in the planes the MLX affine formats of their width use, and per group
+a meta unit of `s`'s FP32 value, which holds any F16 or BF16 scale exactly,
+with `z` in its low 9 bits, which are zero in it. The kernels compute `s * q
+- s * z` in FP32, exactly, so a weight is its method's own value but for the
+one rounding to half every format takes in the staged tiles; MLX's affine
+meta (bf16 `s` and bias `-s * z`) holds neither an F16 scale nor most such
+biases. Each layout as its method stores it (`IntegerLayout` in
+`runtime/model/GgufImage.hpp`): compressed-tensors' `.weight_packed` `[rows,
+columns b / 32]` (I32, codes along a row from the low bits, signed values
+stored `2^(b-1)` above), `.weight_scale` `[rows, groups]` and, unless
+symmetric (`z` then `2^(b-1)`), `.weight_zero_point` `[rows b / 32, groups]`;
+GPTQ's `.qweight` `[columns b / 32, rows]`, `.scales` `[groups, rows]` and
+`.qzeros` `[groups, rows b / 32]`, each zero stored 1 below (its v1
+`checkpoint_format`, `gptq`; `gptq_v2` is refused); AWQ's `.qweight`
+`[columns, rows b / 32]` and `.qzeros` in AWQ's order of a word's eight
+codes, beside GPTQ's `.scales`. A `g_idx` (GPTQ's, compressed-tensors'
+`.weight_g_idx`) whose groups each keep their columns together loads in the
+order it gives the groups; one of act-order groups, whose columns the
+weight's groups would need permuted (GPTQ's `desc_act` without
+`static_groups`, compressed-tensors' `actorder` `group`), is refused, by the
+config before any download and by the loader otherwise. A module's bits and
+group size are read from its tensors' shapes, so GPTQModel's `dynamic` and
+AutoRound's `extra_config` overrides load as they state, each checked for the
+bits and groups served; a module left unquantized loads as an MLX target's
+does ([16-bit weights](#16-bit-weights)). The codes stored along a weight's
+columns (GPTQ, AWQ) are read as whole rows of their tensor, every row of a
+repack chunk at once.
 
 ## Inkling 2's checkpoints
 
