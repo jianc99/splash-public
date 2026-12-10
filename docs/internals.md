@@ -3471,6 +3471,79 @@ tenth of its rate, the longest gap was 1,543 ms, as with no wait, where waits of
 outlasted the wait, the GPU idle for the 471 to 474 ms of a pass, and those of three
 landed within it, past the debt. These policies do not extend client deadlines.
 
+### GPU share
+
+A Mac that serves for long grows loud: on a 64 GB M5 Pro MacBook Pro, one client
+decoding Qwen4-35B-A3B takes the fans from 1,400 rpm to 3,400-4,000 within three
+minutes, while macOS still reports the thermal state `nominal` or `fair`. The
+engine's GPU share (`--gpu-share`, `POST /v1/gpu-share`, `Engine::setGpuShare`)
+trades speed for power and fan noise: below 100 percent each command, prefill or
+decode, owes a pause of its own time times 100 / share − 1, and once the
+commands owe 50 ms (`kGpuSharePauseMilliseconds`) the retirement that reaches
+it holds the next plan back for all they owe, so that the GPU idles that long.
+Every lane shares the rule, as the engine runs one command at a time. A
+command's time runs from its plan, or the end of the pause before it, to its
+retirement: counted from the previous retirement instead, each pause would
+hold the one before it, and the pauses would grow without bound. The pause
+holds admission and planning off, before the model's submission, where its cost
+samples start (`StepCosts::observeContext`, `CostLine::observe`), so the step
+costs never learn a pause; the start's warmup, which measures the decode steps'
+costs, runs at the whole share, which takes effect at Ready, as a `GpuShare`
+frame sent before Ready does. The loop wakes for a pause's end on a
+millisecond timer, a little late; the lateness is credit, up to 50 ms, that the
+commands after it owe less. An engine with nothing to do pays what its
+commands owed as it idles: a request that comes sooner waits for the rest, and
+idleness earns no credit. A change of the share ends the pause in effect and
+what was owed. At 100, the default, nothing is owed and no command waits: a
+branch at each retirement and at each tick with nothing to do is all it adds,
+and the same greedy replies give the same tokens as before. Host steps spin at
+every share
+([Host steps](#host-steps)): with their spins off below 100, the same shares
+ran with the same fan speed and power.
+
+A pause after every command instead fell short of the share: each pause, a
+few to 25 ms, ended about 2 ms late, and a command after an idle GPU ran slower.
+On a 48 GB M5 Pro MacBook Pro decoding Qwen4-35B-A3B, three chat replies at each
+share, a pause after every command waited 27% more than its command owed at 75
+and 9% more at 50, and a decode command took 3-4% longer than at 100, so that 75
+ran at 68% of the speed at 100 and 50 at 46% (on 12-08 the 64 GB Mac decoded
+34-36% and 54-57% slower). With the pauses the commands owe, the same replies
+waited 0.99 and 1.00 times what they owed, a decode command took 1% less and 2%
+more than at 100, and 75 ran at 76% of the speed at 100, 50 at 49%.
+
+Qwen4-35B-A3B UD-Q4_K_M decoding for one client, the share raised 50, 75, 100
+while it decodes, each until the fans settled or for 4 to 5 minutes, over its
+last 45 s (12-10, macOS 27):
+
+| Mac | Share | Decode | Fans | GPU power | System power | GPU, hottest sensor |
+|---|---|---|---|---|---|---|
+| 48 GB M5 Pro MacBook Pro, High Power | 100 | 121-131 tok/s | 5,990-6,160 rpm | 24 W | 78 W | 96 °C |
+| | 75 | 91-100 tok/s | 5,060 rpm after 4 minutes, 5,160 after 5 | 18 W | 64 W | 90-91 °C |
+| | 50 | 63 tok/s | 2,410 rpm, the floor | 11.5 W | 47 W | 85 °C |
+| M5 Max Mac Studio | 100 | 160 tok/s | 1,010 rpm | 30.4 W | 105 W | 66 °C |
+| | 75 | 115 tok/s | 1,000 rpm | 21.4 W | 83 W | 57 °C |
+| | 50 | 77 tok/s | 1,000 rpm | 12.3 W | 63 W | 51 °C |
+
+The GPU's power follows the share. Whether the fans follow depends on the Mac:
+the Studio's stayed at their floor at every share, while its GPU ran 9 and
+15 °C cooler; the MacBook Pro's held their floor at 50, and at 75 rose more
+slowly, to 5,160 rpm after 5 minutes against 6,000-6,160 at 100. The pauses
+are what the commands owe, within 3% (`gpu_share.paused_ms` against
+`metrics.decode_cycle_ms`), and the speed follows the share as far as a command
+after a pause runs as fast: three greedy replies of the same tokens decoded at
+75.2% and 49.5% of the speed at 100 on the MacBook Pro, whose commands took 0.1%
+and 1% longer, and at 70% and 45% on the Studio, whose commands took 8% and 11%
+longer (over the sustained decode, 72% and 48%). At 10 the GPU idles so long
+before each command that it takes 23% (MacBook Pro) and 41% (Studio) longer: 10
+decoded at 8% and 7% of the speed at 100. Every share gave the same tokens.
+
+Pacing is the one measure that works the same on every Mac without sensors or
+root: fewer lanes, smaller prefill chunks or other formats change what a
+command does, not how much of the time the GPU works, and the Neural Engine
+takes part only in a dense model's long prompts. A cap on the rows a decode
+step verifies would cut each command's work instead, at the cost of accepted
+tokens.
+
 ### Resource waits
 
 Memory recovery waits are bounded:

@@ -16,7 +16,7 @@ from dataclasses import dataclass, fields
 from enum import IntEnum, IntFlag
 from typing import TypeAlias
 
-PROTOCOL_VERSION = 18
+PROTOCOL_VERSION = 19
 # A frame is its header, the magic, the protocol version, the frame type and
 # the payload length, then the payload.
 FRAME_HEADER_BYTES = 16
@@ -30,6 +30,10 @@ MAX_SCORE_TOKENS = 255
 # the model opens the reasoning itself, at most this many.
 MAX_THINKING_END_TOKENS = 64
 MAX_THINKING_START_TOKENS = 8
+# The least share of the time the engine keeps the GPU at work, in percent
+# (Types.hpp's kLeastGpuSharePercent): at 10 each command waits nine times its
+# own time.
+LEAST_GPU_SHARE_PERCENT = 10
 # Patches per image, the most the vision encoder takes; the server's pixel
 # cap may allow fewer.
 MAX_IMAGE_PATCHES = 16384
@@ -62,6 +66,8 @@ _REQUEST_END = struct.Struct("<Q")
 _MASK_RESPONSE = struct.Struct("<QQII")
 _STATUS_REQUEST = struct.Struct("<Q")
 _RELEASE_REQUEST = struct.Struct("<Q")
+# Correlation id, percent.
+_GPU_SHARE = struct.Struct("<QI")
 # Concurrent requests, context, vision, vocabulary, mask rows, stop count.
 _READY = struct.Struct("<IIBIII")
 # Request, lane, matched prompt tokens, prefix tokens, state source, lost
@@ -107,6 +113,7 @@ class FrameType(IntEnum):
     STATUS_REQUEST = 0x0004
     RELEASE_REQUEST = 0x0005
     STOP = 0x0006
+    GPU_SHARE = 0x0007
 
     READY = 0x0100
     START = 0x0101
@@ -385,6 +392,16 @@ class ReleaseRequestFrame:
     correlation_id: int
 
 
+@dataclass(slots=True, frozen=True)
+class GpuShareFrame:
+    """Set the share of the time the engine keeps the GPU at work, in
+    percent, LEAST_GPU_SHARE_PERCENT to 100, as --gpu-share does at the
+    start; answered by a status JSON with the same correlation id."""
+
+    correlation_id: int
+    percent: int
+
+
 # Sent before Ready once the engine holds its weights, as its warm-up begins
 # and as each step ends: on the first start after an update the warm-up also
 # prepares the GPU's programs, and the 27B's start then took 118 s on a 48 GB
@@ -597,6 +614,7 @@ ClientMessage: TypeAlias = (
     | StatusRequestFrame
     | ReleaseRequestFrame
     | StopFrame
+    | GpuShareFrame
 )
 EngineEvent: TypeAlias = (
     ReadyEvent
@@ -775,6 +793,8 @@ def _payload_bounds(frame_type: FrameType) -> tuple[int, int]:
             bounds = (_STATUS_REQUEST.size, _STATUS_REQUEST.size)
         case FrameType.RELEASE_REQUEST:
             bounds = (_RELEASE_REQUEST.size, _RELEASE_REQUEST.size)
+        case FrameType.GPU_SHARE:
+            bounds = (_GPU_SHARE.size, _GPU_SHARE.size)
         case FrameType.READY:
             # The stop tokens are the target's, inside its vocabulary; the
             # frame limit is the bound.
@@ -1178,6 +1198,25 @@ def _release_request_frame(request: ReleaseRequestFrame) -> bytearray:
     return frame
 
 
+def _gpu_share_frame(share: GpuShareFrame) -> bytearray:
+    try:
+        correlation_id = _u64(share.correlation_id, "GPU share correlation id")
+    except ValueError as error:
+        _fail_request(IssueCode.INTEGER_OVERFLOW, str(error))
+    if (
+        not isinstance(share.percent, int)
+        or isinstance(share.percent, bool)
+        or not LEAST_GPU_SHARE_PERCENT <= share.percent <= 100
+    ):
+        _fail_request(
+            IssueCode.LIMIT_EXCEEDED,
+            f"GPU share must be from {LEAST_GPU_SHARE_PERCENT} to 100 percent",
+        )
+    frame = _frame(FrameType.GPU_SHARE, _GPU_SHARE.size)
+    _GPU_SHARE.pack_into(frame, FRAME_HEADER_BYTES, correlation_id, share.percent)
+    return frame
+
+
 # What a request's fingerprint leaves out: what differs between a request and
 # its retry (its id, priority, deadlines and seed, random per request unless
 # the client sets it), and the pixels its image spans' digests name.
@@ -1226,6 +1265,8 @@ def serialize_message(message: ClientMessage) -> bytearray:
             return _release_request_frame(message)
         if isinstance(message, StopFrame):
             return _request_end_frame(FrameType.STOP, message.request_id)
+        if isinstance(message, GpuShareFrame):
+            return _gpu_share_frame(message)
     except MemoryError as error:
         raise ProtocolError(
             _allocation_issue("allocation failed while serializing a client frame")

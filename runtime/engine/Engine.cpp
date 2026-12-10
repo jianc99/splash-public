@@ -24,6 +24,10 @@ constexpr double kMaskWaitMilliseconds = double(supervision::kMaskWait.count());
 // A junction costs a cached state, its capture and up to a draft window of
 // draft-context rows; a later request must save at least that much prefill.
 constexpr uint32_t kMinimumJunctionGain = model::ExecutionLimits::draftContextTokens;
+// Below a whole GPU share the commands run back to back until the pause they
+// owe reaches this much, and then the GPU idles for all of it (setGpuShare):
+// a GPU that idles after every command starts each of them slower.
+constexpr double kGpuSharePauseMilliseconds = 50.0;
 
 constexpr std::string_view kKvUnreadableMessage =
     "KV of an earlier part of the conversation could not be read from the SSD cache";
@@ -360,6 +364,15 @@ bool Engine::tick(double now) {
     pending_.reset();
     std::vector<ModelStepResult> results = command.ticket->wait();
     apply(command, results, now - command.startedMilliseconds, now);
+    // Below a whole share each command owes a pause of its time times
+    // 100 / share - 1 (setGpuShare), its time from the end of the pause
+    // before it, so that pauses do not compound; the next plan waits once
+    // the commands owe a whole pause.
+    if (gpuShare_ < 100) {
+      gpuShareOwedMilliseconds_ += (now - command.startedMilliseconds) * (100.0 / gpuShare_ - 1.0);
+      if (gpuShareOwedMilliseconds_ >= kGpuSharePauseMilliseconds)
+        pause_ = Pause{now, now + gpuShareOwedMilliseconds_, true};
+    }
     busySinceMilliseconds_ = now;
     sweepTerminal(now);
     return true;
@@ -373,6 +386,22 @@ bool Engine::tick(double now) {
       sweepTerminal(now);
       return progressed;
     }
+  }
+  // A pause (setGpuShare) holds admission and planning off until its end, so
+  // that the next command starts there and the model's learning of its cost,
+  // which runs from its plan, never sees the pause; the work above goes on
+  // meanwhile. A loop that wakes late leaves its lateness as credit to the
+  // commands that follow, up to a whole pause; an idle engine earns none.
+  if (pause_) {
+    if (now < pause_->until) {
+      sweepTerminal(now);
+      return progressed;
+    }
+    counters_.pausedMilliseconds += now - pause_->since;
+    gpuShareOwedMilliseconds_ =
+        pause_->credits ? std::max(pause_->until - now, -kGpuSharePauseMilliseconds) : 0.0;
+    busySinceMilliseconds_ = now;
+    pause_.reset();
   }
   // The Index runway refills before admission judges memory, and under
   // --kv-spill always the pages whose copies landed leave first.
@@ -504,8 +533,14 @@ bool Engine::tick(double now) {
       continue;
     }
   }
-  if (!progressed)
+  // An engine with nothing to do pays what its commands owed as it idles: a
+  // plan before then waits for the rest.
+  if (!progressed) {
     busySinceMilliseconds_.reset();
+    if (gpuShareOwedMilliseconds_ > 0.0)
+      pause_ = Pause{now, now + gpuShareOwedMilliseconds_, false};
+    gpuShareOwedMilliseconds_ = 0.0;
+  }
   return progressed;
 }
 
@@ -616,6 +651,8 @@ std::optional<double> Engine::nextWakeupMilliseconds() const {
     // that wait's time has passed, if the memory has not landed.
     if (unitWait_ && (!result || unitWait_->until < *result))
       result = unitWait_->until;
+    if (pause_ && (!result || pause_->until < *result))
+      result = pause_->until;
   }
   // Admission retries run only between commands, and only for the requests
   // admission tries; those held behind one refused memory have no retry time
@@ -642,9 +679,12 @@ std::optional<double> Engine::nextWakeupMilliseconds() const {
     if (pending_ || !admissionTries(active, tier, draining) ||
         active.resourceWait.retryMilliseconds <= 0.0)
       continue;
-    const double wakeup = active.resourceWait.epoch == resourceEpoch_
-                              ? active.resourceWait.retryMilliseconds
-                              : 0.0;
+    double wakeup = active.resourceWait.epoch == resourceEpoch_
+                        ? active.resourceWait.retryMilliseconds
+                        : 0.0;
+    // A retry admits, which waits for the pause's end (tick).
+    if (pause_)
+      wakeup = std::max(wakeup, pause_->until);
     if (!result || wakeup < *result)
       result = wakeup;
   }
@@ -658,6 +698,7 @@ EngineSnapshot Engine::snapshot() const {
   result.resources = cache_.snapshot();
   result.writeBehind = writeBehind_.snapshot();
   result.tickHostMilliseconds = tickHosts_.snapshot();
+  result.gpuSharePercent = gpuShare_;
   for (const auto &[id, active] : requests_) {
     if (active.finalized)
       continue;
@@ -2373,6 +2414,21 @@ bool Engine::releaseWeights(double now) {
 }
 
 void Engine::startIdleClock(double now) { weights_.value().idleFrom(now); }
+
+void Engine::setGpuShare(uint32_t percent, double now) {
+  if (percent < kLeastGpuSharePercent || percent > 100)
+    throw std::invalid_argument("the GPU share must be from " + std::to_string(kLeastGpuSharePercent) +
+                                " to 100 percent");
+  if (percent == gpuShare_)
+    return;
+  gpuShare_ = percent;
+  gpuShareOwedMilliseconds_ = 0.0;
+  if (pause_) {
+    counters_.pausedMilliseconds += std::max(now - pause_->since, 0.0);
+    busySinceMilliseconds_ = now;
+    pause_.reset();
+  }
+}
 
 WeightsSnapshot Engine::weightsSnapshot() const {
   WeightsSnapshot snapshot = weights_.value().snapshot();

@@ -183,6 +183,10 @@ struct CapacityShortfall {
 inline constexpr std::string_view kDeadlineExceededMessage =
     "request deadline exceeded";
 
+// The least share of the time the engine keeps the GPU at work, in percent
+// (Engine::setGpuShare): at 10 each command waits nine times its own time.
+inline constexpr uint32_t kLeastGpuSharePercent = 10;
+
 // What held a request before its first token, in
 // milliseconds, each interval counted once by precedence: a command in
 // flight that carries its prompt's rows, its memory claim waiting, a decode

@@ -18,7 +18,7 @@
 // pins the bytes both sides agree on.
 namespace splash::protocol {
 
-inline constexpr uint16_t kProtocolVersion = 18;
+inline constexpr uint16_t kProtocolVersion = 19;
 // A frame is its header, the magic "SPLH", the u16 protocol version, the
 // u16 FrameType and the u64 payload length, then the payload.
 inline constexpr size_t kFrameHeaderBytes = 16;
@@ -37,6 +37,7 @@ enum class FrameType : uint16_t {
   StatusRequest = 0x0004,
   ReleaseRequest = 0x0005,
   Stop = 0x0006,
+  GpuShare = 0x0007,
 
   Ready = 0x0100,
   Start = 0x0101,
@@ -209,6 +210,7 @@ struct RequestFrame {
 //   StatusRequest  u64 correlationId
 //   ReleaseRequest u64 correlationId
 //   Stop           u64 requestId
+//   GpuShare       u64 correlationId, u32 percent
 //   Ready          u32 maxConcurrentRequests, u32 maxContextTokens, u8 vision,
 //                  u32 vocabularySize, u32 maskRows, u32 stop token count,
 //                  u32 stop tokens
@@ -271,6 +273,17 @@ struct StopFrame {
   uint64_t requestId = 0;
 
   bool operator==(const StopFrame &) const = default;
+};
+
+// Sets the share of the time the engine keeps the GPU at work, in percent,
+// engine::kLeastGpuSharePercent to 100 (engine::Engine::setGpuShare), as
+// serve-native's --gpu-share does at Ready. The answer is a StatusJson with
+// the same correlationId, whose `gpu_share` section reports the share.
+struct GpuShareFrame {
+  uint64_t correlationId = 0;
+  uint32_t percent = 100;
+
+  bool operator==(const GpuShareFrame &) const = default;
 };
 
 // Sent before Ready once the engine holds its weights, as its warm-up begins and
@@ -459,7 +472,7 @@ struct StartFailedEvent {
 
 using ClientMessage = std::variant<RequestFrame, CancelFrame, MaskResponseFrame,
                                    StatusRequestFrame, ReleaseRequestFrame,
-                                   StopFrame>;
+                                   StopFrame, GpuShareFrame>;
 using EngineEvent =
     std::variant<ReadyEvent, StartEvent, PromptProgressEvent, TokensEvent,
                  MaskRequestEvent, DoneEvent, ErrorEvent, StatusJsonEvent,

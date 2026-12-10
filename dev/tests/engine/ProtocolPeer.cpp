@@ -156,6 +156,12 @@ FrameType write(Writer &out, const StopFrame &stop) {
   return FrameType::Stop;
 }
 
+FrameType write(Writer &out, const GpuShareFrame &share) {
+  out.u64(share.correlationId);
+  out.u32(share.percent);
+  return FrameType::GpuShare;
+}
+
 struct Header {
   FrameType type;
   uint64_t payloadBytes;

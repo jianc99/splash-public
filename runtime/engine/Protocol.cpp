@@ -29,6 +29,7 @@ constexpr uint64_t kRequestEndFixedBytes = 8;
 constexpr uint64_t kMaskResponseFixedBytes = 24;
 constexpr uint64_t kStatusRequestFixedBytes = 8;
 constexpr uint64_t kReleaseRequestFixedBytes = 8;
+constexpr uint64_t kGpuShareFixedBytes = 12;
 constexpr uint64_t kReadyFixedBytes = 21;
 constexpr uint64_t kStartFixedBytes = 27;
 constexpr uint64_t kPromptProgressFixedBytes = 20;
@@ -99,6 +100,8 @@ std::optional<PayloadBounds> payloadBounds(FrameType type,
     return bounded(kStatusRequestFixedBytes, kStatusRequestFixedBytes);
   case FrameType::ReleaseRequest:
     return bounded(kReleaseRequestFixedBytes, kReleaseRequestFixedBytes);
+  case FrameType::GpuShare:
+    return bounded(kGpuShareFixedBytes, kGpuShareFixedBytes);
   default:
     // The engine never receives an event.
     return std::nullopt;
@@ -139,6 +142,7 @@ bool clientFrameType(uint16_t raw, FrameType &type) {
   case FrameType::StatusRequest:
   case FrameType::ReleaseRequest:
   case FrameType::Stop:
+  case FrameType::GpuShare:
     type = static_cast<FrameType>(raw);
     return true;
   default:
@@ -995,6 +999,22 @@ ProtocolResult<ClientMessage> decodeReleaseRequest(const Frame &frame) {
   return success(ClientMessage{request});
 }
 
+ProtocolResult<ClientMessage> decodeGpuShare(const Frame &frame) {
+  Reader reader(frame.payload);
+  GpuShareFrame share;
+  if (!reader.u64(share.correlationId) || !reader.u32(share.percent) || reader.remaining()) {
+    return failure<ClientMessage>(
+        makeIssue(FailureClass::ProtocolFatal, IssueCode::InvalidPayloadLength,
+                  0, "GPU share payload has an invalid length"));
+  }
+  if (share.percent < engine::kLeastGpuSharePercent || share.percent > 100) {
+    return failure<ClientMessage>(makeIssue(
+        FailureClass::ProtocolFatal, IssueCode::LimitExceeded, 0,
+        "GPU share must be from " + std::to_string(engine::kLeastGpuSharePercent) + " to 100 percent"));
+  }
+  return success(ClientMessage{share});
+}
+
 std::string_view frameTypeName(FrameType type) {
   switch (type) {
   case FrameType::Request:
@@ -1009,6 +1029,8 @@ std::string_view frameTypeName(FrameType type) {
     return "release_request";
   case FrameType::Stop:
     return "stop";
+  case FrameType::GpuShare:
+    return "gpu_share";
   case FrameType::Ready:
     return "ready";
   case FrameType::PromptProgress:
@@ -1148,6 +1170,8 @@ ProtocolResult<ClientMessage> decodeFrame(Frame &&frame,
       return decodeReleaseRequest(frame);
     case FrameType::Stop:
       return decodeRequestEnd<StopFrame>(frame);
+    case FrameType::GpuShare:
+      return decodeGpuShare(frame);
     default:
       break;
     }

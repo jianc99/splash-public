@@ -281,6 +281,11 @@ OPTIONS = {
         {"0": 0.0, "0.25": 0.25, "2": 2.0},
         ("-0.5", "inf", "nan", "half"),
     ),
+    "--gpu-share": values(
+        "--gpu-share",
+        {"10": 10, "100": 100, "60": 60},
+        ("9", "101", "0", "60.5", "60%", "half", ""),
+    ),
     "--allowed-host": values(
         "--allowed-host", {"proxy.example": "proxy.example"}, (), repeatable=True
     ),
@@ -620,6 +625,34 @@ class ServeOptionsTests(unittest.TestCase):
         # A local folder serves as it is.
         self.assertEqual(api._loop_adapter_folder(LOOP_ADAPTER), LOOP_ADAPTER)
         self.assertIsNone(api._loop_adapter_folder(None))
+
+    def test_a_relaunch_starts_with_the_gpu_share_set_last(self):
+        """A relaunch after POST /v1/gpu-share starts with the share it
+        set, whatever the start's --gpu-share; at 100 it passes none, as the
+        engine's own default."""
+        model = "community/custom-splash"
+        required = [str(api.ROOT / "install/models" / model), "--model", model]
+        args = api.parse_args([*required, "--gpu-share", "60"])
+        for share, passed in (
+            (None, ["--gpu-share", "60"]),
+            (40, ["--gpu-share", "40"]),
+            (100, []),
+        ):
+            with self.subTest(share=share):
+                self.assertEqual(
+                    api._native_command(args, args.model_root, 61433, share),
+                    [
+                        args.binary,
+                        "serve-native",
+                        args.model_root,
+                        "auto",
+                        "auto",
+                        *passed,
+                        "--relaunch-context",
+                        "61433",
+                    ],
+                )
+        self.assertEqual(args.gpu_share, 60)
 
     def test_a_relaunch_asks_for_the_first_context_as_relaunch_context(self):
         """A relaunch after --max-context asks for the first engine's context

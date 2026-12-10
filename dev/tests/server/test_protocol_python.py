@@ -149,6 +149,7 @@ def client_messages():
         "status_request": p.StatusRequestFrame(808),
         "release_request": p.ReleaseRequestFrame(808),
         "stop": p.StopFrame(91),
+        "gpu_share": p.GpuShareFrame(808, 60),
     }
 
 

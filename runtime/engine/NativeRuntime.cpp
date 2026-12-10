@@ -165,6 +165,7 @@ void NativeRuntime::announceReady(const protocol::ReadyEvent &ready) {
   ready_ = true;
   // The idle release counts from here: warmup is not idleness.
   core_.startIdleClock(config_.monotonicMilliseconds());
+  core_.setGpuShare(config_.gpuSharePercent, config_.monotonicMilliseconds());
 }
 
 std::optional<double> NativeRuntime::millisecondsUntilNextWakeup() const {
@@ -188,6 +189,8 @@ bool NativeRuntime::handle(protocol::ClientMessage &message) {
           return handleRelease(typed);
         } else if constexpr (std::is_same_v<T, protocol::StopFrame>) {
           return handleStop(typed);
+        } else if constexpr (std::is_same_v<T, protocol::GpuShareFrame>) {
+          return handleGpuShare(typed);
         } else {
           return handleStatus(typed);
         }
@@ -303,6 +306,14 @@ bool NativeRuntime::handleStatus(const protocol::StatusRequestFrame &status) {
 bool NativeRuntime::handleRelease(const protocol::ReleaseRequestFrame &release) {
   static_cast<void>(core_.releaseWeights(config_.monotonicMilliseconds()));
   return handleStatus(protocol::StatusRequestFrame{release.correlationId});
+}
+
+bool NativeRuntime::handleGpuShare(const protocol::GpuShareFrame &share) {
+  // Before Ready the share waits for it, as --gpu-share's does.
+  config_.gpuSharePercent = share.percent;
+  if (ready_)
+    core_.setGpuShare(share.percent, config_.monotonicMilliseconds());
+  return handleStatus(protocol::StatusRequestFrame{share.correlationId});
 }
 
 bool NativeRuntime::handleMaskIssue(protocol::ProtocolIssue issue) {

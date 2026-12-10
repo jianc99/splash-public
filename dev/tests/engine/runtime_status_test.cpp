@@ -166,6 +166,9 @@ StatusInputs representativeStatus() {
   engine.resources.kvTier.copies = 64;
   engine.resources.adoption = {2, 96, 4096, 1};
   engine.writeBehind = {1, 5, 3, 0};
+  // A GPU share of 60%, whose waits held commands back 1.2 s in all.
+  engine.gpuSharePercent = 60;
+  engine.pausedMilliseconds = 1234.5;
   // Sliding windows, and a target whose KV can spill: a request spilled,
   // one converted and one's output was bounded.
   engine.resources.window =

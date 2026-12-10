@@ -45,6 +45,7 @@ class ServerMainTests(unittest.TestCase):
         args = main_args(shutdown_timeout=0)
         runtime = mock.Mock()
         runtime.capabilities = engine_ready(262144)
+        runtime.gpu_share = None
         backend = mock.Mock()
         server = mock.Mock(server_port=8000)
         tokenizer = object()
@@ -121,6 +122,12 @@ class ServerMainTests(unittest.TestCase):
         self.assertEqual(
             relaunch_command(engine_ready(61433)),
             [*command, "--relaunch-context", "61433"],
+        )
+        # And the GPU share POST /v1/gpu-share set last.
+        runtime.gpu_share = 40
+        self.assertEqual(
+            relaunch_command(engine_ready(61433)),
+            [*command, "--gpu-share", "40", "--relaunch-context", "61433"],
         )
         backend_type.assert_called_once_with(
             runtime,

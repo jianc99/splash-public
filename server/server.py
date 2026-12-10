@@ -73,7 +73,7 @@ from .output import (
     unmark,
     validate_response_content,
 )
-from .protocol import MAX_IMAGE_SPANS
+from .protocol import LEAST_GPU_SHARE_PERCENT, MAX_IMAGE_SPANS
 from .thinking import ThinkingCodec, ThinkingKeyError, load_thinking_key
 
 # Request bodies held at once, from upload through preparation and, for what
@@ -750,6 +750,20 @@ class FrontendHandler(BaseHTTPRequestHandler):
             log=False,
         )
 
+    def _post_gpu_share(self, body, deadline):
+        for field in body:
+            if field != "percent":
+                raise APIError(400, f"{field} is not supported")
+        # A whole number, as --gpu-share takes.
+        percent = body.get("percent")
+        if type(percent) is not int or not LEAST_GPU_SHARE_PERCENT <= percent <= 100:
+            raise APIError(
+                400,
+                f"percent must be a whole number from {LEAST_GPU_SHARE_PERCENT} to 100",
+            )
+        share = self.app.backend.set_gpu_share(percent).get("gpu_share") or {}
+        self.send_json(200, {"gpu_share": share})
+
     def next_event(self, job, on_idle=None):
         while True:
             if self.client_disconnected():
@@ -1050,6 +1064,7 @@ ROUTES = {
     ("POST", "/v1/memory/release"): Route(
         FrontendHandler._post_memory_release, fieldless=True
     ),
+    ("POST", "/v1/gpu-share"): Route(FrontendHandler._post_gpu_share),
 }
 
 
@@ -1305,13 +1320,15 @@ def _sampling_defaults(family, args):
     return {**asdict(family.sampling), **dict(args.sampling_default)}
 
 
-def _native_command(args, model_root, relaunch_context=None):
+def _native_command(args, model_root, relaunch_context=None, gpu_share=None):
     """The engine's command line serving model_root, a relaunch's with
-    `relaunch_context`, the context the first engine served. A relaunch is
-    planned as the first engine was, for --max-context or the automatic
-    context, and serves what its plan holds of the first engine's context,
-    where its own automatic one would follow a Neural Engine split calibrated
-    anew."""
+    `relaunch_context`, the context the first engine served, and `gpu_share`,
+    the GPU share POST /v1/gpu-share set last, if any. A relaunch is planned
+    as the first engine was, for --max-context or the automatic context, and
+    serves what its plan holds of the first engine's context, where its own
+    automatic one would follow a Neural Engine split calibrated anew."""
+    if gpu_share is not None:
+        args = argparse.Namespace(**{**vars(args), "gpu_share": gpu_share})
     command = [
         args.binary,
         "serve-native",
@@ -1536,7 +1553,7 @@ def main():
         runtime = engine_runtime.MultiplexedRuntime(
             _native_command(args, model_root),
             relaunch_command=lambda first: _native_command(
-                args, model_root, first.max_context_tokens
+                args, model_root, first.max_context_tokens, runtime.gpu_share
             ),
             pending_limit=args.queue_size,
         )

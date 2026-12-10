@@ -1195,6 +1195,35 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual(status.json, READY_STATUS)
         self.assertEqual(process.stdin.messages(wire.StatusRequestFrame), [])
 
+    def test_a_gpu_share_is_answered_by_the_correlated_status_and_kept(self):
+        # The share the engine took is the one a relaunched engine starts
+        # with (gpu_share); one it did not answer is not.
+        answering = threading.Event()
+        answering.set()
+
+        def handler(process, message):
+            if isinstance(message, wire.GpuShareFrame) and answering.is_set():
+                answer_status(process, message)
+
+        factory = FakeFactory(handler)
+        runtime = engine_runtime.MultiplexedRuntime(
+            process_factory=factory, eager_start=True
+        )
+        self.addCleanup(runtime.close)
+        process = factory.processes[0]
+        self.assertIsNone(runtime.gpu_share)
+
+        status = runtime.set_gpu_share(60, timeout=1.0)
+        sent = process.stdin.messages(wire.GpuShareFrame)
+        self.assertEqual([share.percent for share in sent], [60])
+        self.assertEqual(status.correlation_id, sent[0].correlation_id)
+        self.assertEqual(status.json, READY_STATUS)
+        self.assertEqual(runtime.gpu_share, 60)
+        answering.clear()
+        with self.assertRaises(TimeoutError):
+            runtime.set_gpu_share(30, timeout=0.02)
+        self.assertEqual(runtime.gpu_share, 60)
+
     @fast_liveness_probe
     def test_liveness_probe_fails_a_generation_whose_loop_stops_answering(self):
         alive = threading.Event()

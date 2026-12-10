@@ -480,6 +480,9 @@ class FakeRuntime:
         self.status_event = native_peer.status_event()
         self.release_event = native_peer.status_event(weights=RELEASED_WEIGHTS)
         self.release_calls = 0
+        # The GPU shares set (set_gpu_share), in order, and the last.
+        self.gpu_shares = []
+        self.gpu_share = None
         self.threads = []
 
     @property
@@ -513,6 +516,15 @@ class FakeRuntime:
         if not self.ready:
             raise engine_runtime.EngineUnhealthy("native process is not ready")
         return self.release_event
+
+    def set_gpu_share(self, percent, timeout=5.0):
+        if not self.ready:
+            raise engine_runtime.EngineUnhealthy("native process is not ready")
+        self.gpu_shares.append(percent)
+        self.gpu_share = percent
+        return native_peer.status_event(
+            gpu_share={"percent": percent, "paused_ms": 0.0}
+        )
 
     def submit(self, request, *, on_event=None, on_complete=None):
         if self.pending_count >= self.pending_limit:
@@ -973,6 +985,7 @@ def main_args(**overrides):
             "persistent_cache": False,
             "cache_dir": None,
             "decode_share": None,
+            "gpu_share": 100,
             "max_concurrent_requests": serve_options.DEFAULT_CONCURRENT_REQUESTS,
             "disable_ane": False,
             "recalibrate_ane": False,

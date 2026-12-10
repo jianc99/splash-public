@@ -247,6 +247,11 @@ struct EngineSnapshot final {
   // The host time of each tick that submitted a command, from its first
   // planning call (admission) to the command's submission.
   model::LatencyStats tickHostMilliseconds;
+  // The GPU share (Engine::setGpuShare), and the time the pauses it made
+  // held the next command back, each from a command's retirement to the
+  // tick that ended it.
+  uint32_t gpuSharePercent = 100;
+  double pausedMilliseconds = 0.0;
 };
 
 // KV blocks define prefix identity; composite recurrent state is attached
@@ -331,6 +336,18 @@ public:
   [[nodiscard]] bool releaseWeights(double nowMilliseconds);
   // At Ready: the idle release counts from here, not from warmup.
   void startIdleClock(double nowMilliseconds);
+  // The share of the time the engine keeps the GPU at work, in percent, from
+  // kLeastGpuSharePercent to 100 (100 until set): below 100 each command owes
+  // a pause of its own time, from its plan or the pause before it to its
+  // retirement, times 100 / percent - 1, and once the commands owe
+  // kGpuSharePauseMilliseconds a retirement holds the next plan back for all
+  // they owe (tick), so that the GPU idles, draws less power and the fans
+  // slow down; an engine with nothing to do pays what they owe as it idles.
+  // Every command still runs at full speed; a pause follows prefill and
+  // decode alike and holds every lane. A change, at `nowMilliseconds`, ends
+  // the pause in effect and what the commands owed; the share in effect
+  // again changes nothing.
+  void setGpuShare(uint32_t percent, double nowMilliseconds);
   // Restoring from the arrival of a request that found them released.
   [[nodiscard]] WeightsSnapshot weightsSnapshot() const;
   // Neither released nor being restored; true for an engine with no weights
@@ -603,7 +620,8 @@ private:
     std::vector<std::vector<LaneCapture>> captures;
     std::unique_ptr<ModelBatchTicket> ticket;
     // Where the engine's time for this command starts: the previous
-    // command's retirement when the engine stayed busy, else its plan.
+    // command's retirement, or the end of the pause after it, when the engine
+    // stayed busy, else its plan.
     double startedMilliseconds = 0.0;
   };
   enum class Prepared : uint8_t {
@@ -1398,8 +1416,21 @@ private:
   std::function<void()> completionNotifier_;
   std::optional<Pending> pending_;
   PassCommand passCommand_{scheduler_, [this](uint64_t id) { return requests_.at(id).pendingEnd.has_value(); }};
-  // When the latest command retired, until a tick finds nothing to do.
+  // When the latest command retired, or the pause after it ended, until a
+  // tick finds nothing to do.
   std::optional<double> busySinceMilliseconds_;
+  // setGpuShare's; below 100 the pause the commands since the latest one owe
+  // (less, after a late pause, its lateness), and the pause after the latest
+  // command, or after the engine found nothing to do: from then until the
+  // next plan may start. Only a pause after a command leaves its lateness as
+  // credit.
+  uint32_t gpuShare_ = 100;
+  double gpuShareOwedMilliseconds_ = 0.0;
+  struct Pause final {
+    double since = 0.0, until = 0.0;
+    bool credits = true;
+  };
+  std::optional<Pause> pause_;
   // The next prefill unit's wait for a decoder whose memory lands
   // (Scheduler::waitsUntil), as the last tick left it: since the tick that
   // began it, until the scheduler's bound, when the loop wakes. Every tick

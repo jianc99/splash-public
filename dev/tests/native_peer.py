@@ -13,6 +13,8 @@ _REQUEST = struct.Struct("<QBBQQIIIffIffffQIIIQQIIIII")
 _IMAGE_SPAN = struct.Struct("<IIIIIIQQ")
 _MASK_RESPONSE = struct.Struct("<QQII")
 _ID = struct.Struct("<Q")
+# Correlation id, percent.
+_GPU_SHARE = struct.Struct("<QI")
 
 
 def request_frame(**overrides) -> wire.RequestFrame:
@@ -290,6 +292,8 @@ def decode_client_frame(
             return wire.ReleaseRequestFrame(*_ID.unpack(payload))
         case wire.FrameType.STOP:
             return wire.StopFrame(*_ID.unpack(payload))
+        case wire.FrameType.GPU_SHARE:
+            return wire.GpuShareFrame(*_GPU_SHARE.unpack(payload))
     raise ValueError(f"frame type {frame_type:#06x} is not a client frame")
 
 

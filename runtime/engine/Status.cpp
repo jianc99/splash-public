@@ -810,6 +810,11 @@ std::string runtimeStatusJson(const StatusStart &start, const StatusSample &samp
           .key("tick_host_ms");
       writeLatency(w, core.tickHostMilliseconds);
     });
+    // The share of the time the loop keeps the GPU at work, which trades
+    // speed for heat, and the time its pauses held commands back.
+    w.object("gpu_share", [&] {
+      w.field("percent", core.gpuSharePercent).field("paused_ms", core.pausedMilliseconds);
+    });
     w.key("identity");
     writeIdentity(w, start.cacheIdentity);
     w.key("memory_plan");
