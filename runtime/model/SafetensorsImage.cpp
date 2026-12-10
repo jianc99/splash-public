@@ -638,9 +638,14 @@ private:
   // (affine), uint8 E8M0 exponents (mxfp4, 4 bits in groups of 32, or mxfp8,
   // 8 bits in groups of 32) or uint8 E4M3 scales (nvfp4, 4 bits in groups of
   // 16). Model Optimizer's, compressed-tensors' and transformers'
-  // fine-grained FP8 (floatQuantized) is the one their tensor types state.
+  // fine-grained FP8 (floatQuantized) is the one their tensor types state;
+  // the integers of GPTQ, AWQ, AutoRound and compressed-tensors'
+  // pack-quantized (integerQuantized) a zero-point format.
   std::optional<TensorRows> quantized(const std::string &module, uint64_t rows, uint64_t columns,
                                       uint64_t experts = 1) const {
+    const SourceTensor *packed = checkpoint_.find(module + ".weight_packed");
+    if (experts == 1 && (checkpoint_.find(module + ".qweight") || (packed && packed->dtype == "I32")))
+      return integerQuantized(module, rows, columns);
     if (experts == 1 && (checkpoint_.find(module + ".weight_scale") || checkpoint_.find(module + ".weight_scale_inv")))
       return floatQuantized(module, rows, columns);
     if (experts > 1 && checkpoint_.find(module + "_weight")) return releaseExperts(module, rows, columns, experts);
@@ -772,6 +777,63 @@ private:
     if ((tensor.dtype != "F32" && tensor.dtype != "BF16") || !rowsPerValue)
       throw WeightStoreError("source tensor type or shape does not match: " + name);
     return {tensor.file, tensor.offset, tensor.bytes, rowsPerValue, tensor.dtype == "BF16", false, 1.0F, rowBlocks};
+  }
+
+  // A module's native rows in a zero-point format (metal/abi/QuantFormat.h)
+  // as GPTQ, AWQ, AutoRound and compressed-tensors' pack-quantized store them
+  // (gguf::IntegerLayout), the code bits b and the group size those of their
+  // shapes: compressed-tensors' I32 .weight_packed [rows, columns b / 32],
+  // F16 or BF16 .weight_scale [rows, groups], unless symmetric I32
+  // .weight_zero_point [rows b / 32, groups] and, ordered by activation
+  // groups, I32 .weight_g_idx [columns]; GPTQ's I32 .qweight [columns b / 32,
+  // rows], F16 or BF16 .scales [groups, rows], I32 .qzeros [groups, rows b /
+  // 32] and maybe I32 .g_idx [columns]; AWQ's .qweight [columns, rows b /
+  // 32] beside GPTQ's .scales and .qzeros. Its format takes groups of the
+  // largest of 128, 64 and 32 elements that divides the checkpoint's (a
+  // channel's, of every column, too), each its column group's scale and zero
+  // point.
+  TensorRows integerQuantized(const std::string &module, uint64_t rows, uint64_t columns) const {
+    SafetensorsSource source;
+    const SourceTensor *qweight = checkpoint_.find(module + ".qweight");
+    const SourceTensor &codes = qweight ? *qweight : checkpoint_.require(module + ".weight_packed");
+    const SourceTensor &scales = checkpoint_.require(module + (qweight ? ".scales" : ".weight_scale"));
+    const bool awq = qweight && !qweight->shape.empty() && qweight->shape.front() == columns;
+    source.layout = !qweight ? gguf::IntegerLayout::Rows : awq ? gguf::IntegerLayout::Awq : gguf::IntegerLayout::Gptq;
+    // The code bits and the groups of a row, from the codes' and scales' shapes.
+    uint64_t bits = 0, groups = 0;
+    if (codes.shape.size() == 2 && scales.shape.size() == 2 && rows && columns) {
+      bits = (!qweight ? codes.shape[1] * 32 / columns : awq ? codes.shape[1] * 32 / rows : codes.shape[0] * 32 / columns);
+      groups = qweight ? scales.shape[0] : scales.shape[1];
+    }
+    const uint64_t group = groups && columns % groups == 0 ? columns / groups : 0;
+    uint64_t formatGroup = 128;
+    while (formatGroup >= 32 && group % formatGroup) formatGroup /= 2;
+    const uint32_t format = (bits == 4 || bits == 8) && group && formatGroup >= 32
+                                ? quant_zero_point_format_of(uint32_t(bits), uint32_t(formatGroup))
+                                : GGUF_FMT_COUNT;
+    if (format == GGUF_FMT_COUNT || (awq && bits != 4))
+      throw WeightStoreError(module + " is " + std::to_string(bits) + "-bit integers in groups of " +
+                             std::to_string(group) + "; integer weights load as 4 or 8 bits (AWQ's 4) in groups of "
+                             "a multiple of 32 elements or of whole rows");
+    const uint64_t packedRows = rows * bits / 32, packedColumns = columns * bits / 32;
+    if (!qweight) {
+      source.codes = &require(module + ".weight_packed", {"I32"}, {rows, packedColumns});
+      source.scales = &require(module + ".weight_scale", {"F16", "BF16"}, {rows, groups});
+      if (checkpoint_.find(module + ".weight_zero_point"))
+        source.zeros = &require(module + ".weight_zero_point", {"I32"}, {packedRows, groups});
+      if (checkpoint_.find(module + ".weight_g_idx"))
+        source.groups = &require(module + ".weight_g_idx", {"I32"}, {columns});
+    } else {
+      source.codes = &require(module + ".qweight", {"I32"}, awq ? std::vector<uint64_t>{columns, packedRows}
+                                                                : std::vector<uint64_t>{packedColumns, rows});
+      source.scales = &require(module + ".scales", {"F16", "BF16"}, {groups, rows});
+      source.zeros = &require(module + ".qzeros", {"I32"}, {groups, packedRows});
+      if (!awq && checkpoint_.find(module + ".g_idx")) source.groups = &require(module + ".g_idx", {"I32"}, {columns});
+    }
+    source.group = group;
+    requireWholeBlocks(module, format, columns);
+    return {module, kQuantFormats[format].ggml_type, 0, rows, ggufRowBytes(kQuantFormats[format], columns), {},
+            codes.file, source};
   }
 
   // A tensor of one value, of shape [] or [1].

@@ -1276,7 +1276,8 @@ class UpstreamTest(unittest.TestCase):
                 r"this model requires an MLX checkpoint \(affine 2, 3, 4, 5, 6 or 8 "
                 r"bits in groups of 32, 64 or 128, mxfp4, mxfp8 or nvfp4\), an NVFP4 or "
                 r"FP8 checkpoint of Model Optimizer or compressed-tensors, a "
-                r"fine-grained FP8 checkpoint, or a supported GGUF",
+                r"fine-grained FP8 checkpoint, a GPTQ, AWQ, AutoRound or "
+                r"compressed-tensors integer checkpoint, or a supported GGUF",
             ),
             (
                 "mlx-community/Qwen3.5-4B-MLX-4bit",

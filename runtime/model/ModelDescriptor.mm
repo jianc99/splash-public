@@ -672,14 +672,30 @@ void requireModelOptimizerQuantization(NSDictionary *quantization) {
   }
 }
 
+// The integer weights of a GPTQ, AWQ, AutoRound or compressed-tensors
+// checkpoint, `label`'s code bits and group size, which a zero-point format
+// holds (metal/abi/QuantFormat.h): 4 or 8 bits in groups of a multiple of 32
+// elements, or of a whole row (a group size of -1). The images read each
+// module's bits and groups from its tensors (model/SafetensorsImage.hpp).
+void requireIntegerWeights(id bits, id groupSize, const std::string &label) {
+  const uint32_t codeBits = requireWhole(bits, label + " bits");
+  const int64_t group = requireNumber(groupSize, label + " group_size").longLongValue;
+  if ((codeBits != 4 && codeBits != 8) || !(group == -1 || (group > 0 && group % 32 == 0)))
+    throw std::invalid_argument(label + " is " + std::to_string(codeBits) + "-bit integers in groups of " +
+                                std::to_string(group) + "; integer weights load as 4 or 8 bits in groups of a "
+                                "multiple of 32 elements or of whole rows (-1)");
+}
+
 // A compressed-tensors target's quantization, its config.json's
 // quantization_config of quant_method "compressed-tensors" (llm-compressor's,
 // as unsloth's NVFP4 releases are): each config group's weights are NVFP4
-// (nvfp4-pack-quantized: float 4-bit by tensor_group in groups of 16) or FP8
+// (nvfp4-pack-quantized: float 4-bit by tensor_group in groups of 16), FP8
 // (float-quantized: float 8-bit by channel, tensor or block, the block's
-// block_structure [128, 128]), symmetric and in their stored column order; a
-// projection no group quantizes loads as Q8_0 or as stored, as --weights says
-// (model/SafetensorsImage.hpp). Its activation and KV cache schemes play no
+// block_structure [128, 128]) or integers (pack-quantized: int 4 or 8 bits by
+// group or channel, symmetric or not, requireIntegerWeights), all in their
+// stored column order (no actorder "group", whose columns' groups are
+// permuted), floats symmetric; a projection no group quantizes loads as Q8_0
+// or as stored, as --weights says (model/SafetensorsImage.hpp). Its activation and KV cache schemes play no
 // part.
 void requireCompressedTensorsQuantization(NSDictionary *quantization) {
   NSDictionary *groups = quantization[@"config_groups"];
@@ -694,30 +710,128 @@ void requireCompressedTensorsQuantization(NSDictionary *quantization) {
     if (![weights isKindOfClass:[NSDictionary class]])
       throw std::invalid_argument(label + " weights must be an object");
     const std::string groupFormat = group[@"format"] ? requireString(group, @"format", label + " format") : format;
+    const auto is = [&](std::string_view named) { return groupFormat == named; };
     const std::string type = requireString(weights, @"type", label + " weights type");
     const std::string strategy = requireString(weights, @"strategy", label + " weights strategy");
     const uint64_t bits = requireWhole(weights[@"num_bits"], label + " weights num_bits");
     const uint64_t groupSize = weights[@"group_size"] && weights[@"group_size"] != [NSNull null]
                                    ? requireWhole(weights[@"group_size"], label + " weights group_size")
                                    : 0;
-    const bool nvfp4 = groupFormat == "nvfp4-pack-quantized" && type == "float" && bits == 4 &&
-                       strategy == "tensor_group" && groupSize == 16;
+    const bool nvfp4 = is("nvfp4-pack-quantized") && type == "float" && bits == 4 && strategy == "tensor_group" &&
+                       groupSize == 16;
     NSArray *blockStructure = stated(weights, @"block_structure");
     const bool blocks128 = [blockStructure isKindOfClass:[NSArray class]] && blockStructure.count == 2 &&
                            requireWhole(blockStructure[0], label + " weights block_structure") == kFp8BlockSize &&
                            requireWhole(blockStructure[1], label + " weights block_structure") == kFp8BlockSize;
-    const bool fp8 = groupFormat == "float-quantized" && type == "float" && bits == 8 &&
+    const bool fp8 = is("float-quantized") && type == "float" && bits == 8 &&
                      (strategy == "channel" || strategy == "tensor" || (strategy == "block" && blocks128));
-    if (!nvfp4 && !fp8)
+    const bool integer = is("pack-quantized") && type == "int" && (strategy == "group" || strategy == "channel");
+    if (!nvfp4 && !fp8 && !integer)
       throw std::invalid_argument(label + " is " + groupFormat + ": " + type + " " + std::to_string(bits) + "-bit by " +
                                   strategy + (groupSize ? " in groups of " + std::to_string(groupSize) : "") +
                                   "; compressed-tensors weights load as NVFP4 (nvfp4-pack-quantized: float 4-bit by "
-                                  "tensor_group in groups of 16) or FP8 (float-quantized: float 8-bit by channel, "
-                                  "tensor or block of [128, 128])");
-    if ([weights[@"symmetric"] isEqual:@NO] || [weights[@"actorder"] isEqual:@"group"] ||
+                                  "tensor_group in groups of 16), FP8 (float-quantized: float 8-bit by channel, "
+                                  "tensor or block of [128, 128]) or integers (pack-quantized: int 4- or 8-bit by "
+                                  "group or channel)");
+    if (integer) requireIntegerWeights(weights[@"num_bits"], strategy == "channel" ? @(-1) : weights[@"group_size"],
+                                       label + " weights");
+    if ((!integer && [weights[@"symmetric"] isEqual:@NO]) || [weights[@"actorder"] isEqual:@"group"] ||
         [weights[@"actorder"] isEqual:@YES])
-      throw std::invalid_argument(label + " is asymmetric or ordered by activation groups; Splash loads symmetric "
-                                  "compressed-tensors weights in their stored column order");
+      throw std::invalid_argument(label + " is asymmetric or ordered by activation groups; Splash loads "
+                                  "compressed-tensors weights in their stored column order, asymmetric ones as "
+                                  "integers");
+  }
+}
+
+// A GPTQ target's quantization, its config.json's quantization_config of
+// quant_method "gptq" (AutoGPTQ's, GPTQModel's): integer weights
+// (requireIntegerWeights) in GPTQ's v1 format, its checkpoint_format "gptq"
+// or none, whose zeros are stored 1 below (model/GgufImage.hpp
+// IntegerLayout::Gptq), each group's columns consecutive: an act-order
+// checkpoint (desc_act) groups its columns by activation unless its groups
+// are static (static_groups) or whole rows. A dynamic entry (GPTQModel's
+// override of the modules its name matches) states its own bits and group
+// size, or leaves them unquantized ("-:" names).
+void requireGptqQuantization(NSDictionary *quantization) {
+  for (NSString *key in @[ @"checkpoint_format", @"format" ])
+    if (stated(quantization, key)) {
+      const std::string label = "quantization_config " + std::string(key.UTF8String);
+      const std::string format = requireString(quantization, key, label);
+      if (format != "gptq")
+        throw std::invalid_argument(label + " is " + format + "; GPTQ weights load in its v1 format (gptq)");
+    }
+  requireIntegerWeights(quantization[@"bits"], quantization[@"group_size"], "quantization_config");
+  const auto flag = [&](NSString *key) {
+    return stated(quantization, key) && requireBoolean(quantization, key, "quantization_config " +
+                                                                              std::string(key.UTF8String));
+  };
+  if (flag(@"desc_act") && !flag(@"static_groups") && requireNumber(quantization[@"group_size"], "").intValue != -1)
+    throw std::invalid_argument("quantization_config desc_act: GPTQ ordered by activation groups its columns out of "
+                                "order; Splash loads GPTQ whose groups' columns are consecutive (desc_act false, or "
+                                "static_groups)");
+  NSDictionary *dynamic = stated(quantization, @"dynamic");
+  if (dynamic && ![dynamic isKindOfClass:[NSDictionary class]])
+    throw std::invalid_argument("quantization_config dynamic must be an object");
+  for (NSString *pattern in dynamic) {
+    NSDictionary *entry = dynamic[pattern];
+    const std::string label = "quantization_config dynamic " + std::string(pattern.UTF8String ?: "");
+    if (![entry isKindOfClass:[NSDictionary class]]) throw std::invalid_argument(label + " must be an object");
+    if (![pattern hasPrefix:@"-:"])
+      requireIntegerWeights(entry[@"bits"] ?: quantization[@"bits"], entry[@"group_size"] ?: quantization[@"group_size"],
+                            label);
+  }
+}
+
+// An AWQ target's quantization, its config.json's quantization_config of
+// quant_method "awq" (AutoAWQ's): 4-bit integers in its GEMM packing
+// (version "gemm", of either case) with zero points (zero_point true), in
+// groups of a multiple of 32 elements (requireIntegerWeights).
+void requireAwqQuantization(NSDictionary *quantization) {
+  const std::string version = requireString(quantization, @"version", "quantization_config version");
+  if ([@(version.c_str()) caseInsensitiveCompare:@"gemm"] != NSOrderedSame)
+    throw std::invalid_argument("quantization_config version is " + version +
+                                "; AWQ weights load in its GEMM packing (gemm)");
+  if (!requireBoolean(quantization, @"zero_point", "quantization_config zero_point"))
+    throw std::invalid_argument("quantization_config zero_point is false; AWQ weights load with zero points");
+  requireIntegerWeights(quantization[@"bits"], quantization[@"group_size"], "quantization_config");
+  if (requireWhole(quantization[@"bits"], "quantization_config bits") != 4)
+    throw std::invalid_argument("quantization_config is 8-bit AWQ; AWQ weights load as 4 bits");
+}
+
+// An AutoRound target's quantization, its config.json's quantization_config
+// of quant_method "auto-round" (Intel's): integer weights (data_type "int",
+// requireIntegerWeights) packed as GPTQ's (packing_format
+// "auto_round:auto_gptq", its default, model/GgufImage.hpp
+// IntegerLayout::Gptq) or AWQ's ("auto_round:auto_awq"). An extra_config
+// entry states a module's own bits, group size and data type, 16 bits or
+// more leaving it unquantized.
+void requireAutoRoundQuantization(NSDictionary *quantization) {
+  const std::string packing = stated(quantization, @"packing_format")
+                                  ? requireString(quantization, @"packing_format", "quantization_config packing_format")
+                                  : "auto_round:auto_gptq";
+  if (packing != "auto_round:auto_gptq" && packing != "auto_round:auto_awq")
+    throw std::invalid_argument("quantization_config packing_format is " + packing +
+                                "; AutoRound weights load packed as GPTQ's or AWQ's (auto_round:auto_gptq, "
+                                "auto_round:auto_awq)");
+  const auto require = [&](NSDictionary *entry, const std::string &label) {
+    id bits = entry[@"bits"] ?: quantization[@"bits"];
+    if (requireWhole(bits, label + " bits") >= 16) return;
+    const std::string type = stated(entry, @"data_type") ? requireString(entry, @"data_type", label + " data_type")
+                             : stated(quantization, @"data_type")
+                                 ? requireString(quantization, @"data_type", "quantization_config data_type")
+                                 : "int";
+    if (type != "int")
+      throw std::invalid_argument(label + " is " + type + "; AutoRound weights load as integers (int)");
+    requireIntegerWeights(bits, entry[@"group_size"] ?: quantization[@"group_size"], label);
+  };
+  require(quantization, "quantization_config");
+  NSDictionary *extra = stated(quantization, @"extra_config");
+  if (extra && ![extra isKindOfClass:[NSDictionary class]])
+    throw std::invalid_argument("quantization_config extra_config must be an object");
+  for (NSString *module in extra) {
+    const std::string label = "quantization_config extra_config " + std::string(module.UTF8String ?: "");
+    if (![extra[module] isKindOfClass:[NSDictionary class]]) throw std::invalid_argument(label + " must be an object");
+    require(extra[module], label);
   }
 }
 
@@ -752,10 +866,10 @@ void requireFineGrainedFp8Quantization(NSDictionary *quantization) {
 }
 
 // A safetensors target's quantization: MLX's "quantization" object, or the
-// quantization_config of Model Optimizer, compressed-tensors or transformers'
-// fine-grained FP8. A checkpoint with none of them holds BF16 weights, or
-// another method's that a transformers quantization_config states (GPTQ,
-// AWQ, ...).
+// quantization_config of Model Optimizer, compressed-tensors, transformers'
+// fine-grained FP8, GPTQ, AWQ or AutoRound. A checkpoint with none of them
+// holds BF16 weights, or another method's that a transformers
+// quantization_config states (bitsandbytes, HQQ, ...).
 void requireQuantization(NSDictionary *config) {
   NSDictionary *mlxQuantization = config[@"quantization"];
   if ([mlxQuantization isKindOfClass:[NSDictionary class]]) return requireMlxQuantization(mlxQuantization);
@@ -765,11 +879,15 @@ void requireQuantization(NSDictionary *config) {
     if ([quantization[@"quant_method"] isEqual:@"compressed-tensors"])
       return requireCompressedTensorsQuantization(quantization);
     if ([quantization[@"quant_method"] isEqual:@"fp8"]) return requireFineGrainedFp8Quantization(quantization);
+    if ([quantization[@"quant_method"] isEqual:@"gptq"]) return requireGptqQuantization(quantization);
+    if ([quantization[@"quant_method"] isEqual:@"awq"]) return requireAwqQuantization(quantization);
+    if ([quantization[@"quant_method"] isEqual:@"auto-round"]) return requireAutoRoundQuantization(quantization);
   }
   throw std::invalid_argument("this model requires an MLX checkpoint (" + std::string(safetensors::kMlxAffineFormats) +
                               ", " + std::string(safetensors::kMlxFloatFormats) +
                               "), an NVFP4 or FP8 checkpoint of Model Optimizer or compressed-tensors, a fine-grained "
-                              "FP8 checkpoint, or a supported GGUF");
+                              "FP8 checkpoint, a GPTQ, AWQ, AutoRound or compressed-tensors integer checkpoint, or a "
+                              "supported GGUF");
 }
 
 // A DFlash2 checkpoint's config: the draft's layout. Its attention heads

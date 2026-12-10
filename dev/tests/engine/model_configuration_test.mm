@@ -436,7 +436,7 @@ void testQuantization(const std::filesystem::path &fixtures) {
            {dense, R"("quantization": {)", R"("unused": {)",
             "this model requires an MLX checkpoint (affine 2, 3, 4, 5, 6 or 8 bits in groups of 32, 64 or 128, mxfp4, "
             "mxfp8 or nvfp4), an NVFP4 or FP8 checkpoint of Model Optimizer or compressed-tensors, a fine-grained FP8 "
-            "checkpoint, or a supported GGUF"},
+            "checkpoint, a GPTQ, AWQ, AutoRound or compressed-tensors integer checkpoint, or a supported GGUF"},
            {dense, R"("bits": 4)", R"("bits": 7)",
             "quantization is affine 7-bit in groups of 64; MLX weights load as affine 2, 3, 4, 5, 6 or 8 bits in "
             "groups of 32, 64 or 128, or as mxfp4, mxfp8 or nvfp4"},
@@ -575,19 +575,40 @@ void testQuantization(const std::filesystem::path &fixtures) {
       fp8Group + ", " +
           nvfp4Group(R"(["re:.*mlp\\.experts\\.\\d+\\.(gate|up)_proj$", "re:.*shared_expert\\.(gate|up|down)_proj$"])"),
       ignore)));
+  // Integers (pack-quantized), as RedHatAI's, cyankiwi's, lued's and nicosuter's Qwen3.8-27B releases state them:
+  // 4 or 8 bits by group or channel, symmetric or not, static or no actorder.
+  const auto integerGroup = [](std::string_view weights, std::string_view format = R"("format": "pack-quantized", )") {
+    return std::string(R"("group_0": {)") + std::string(format) +
+           R"("targets": ["Linear"], "input_activations": null, "weights": {"actorder": null, )" +
+           R"("block_structure": null, "dynamic": false, "observer": "memoryless_minmax", "observer_kwargs": {}, )" +
+           R"("scale_dtype": null, )" + std::string(weights) + "}}";
+  };
+  for (const std::string &weights : std::initializer_list<std::string>{
+           R"("group_size": 128, "num_bits": 4, "strategy": "group", "symmetric": true, "type": "int", "zp_dtype": null)",
+           R"("group_size": 32, "num_bits": 4, "strategy": "group", "symmetric": false, "type": "int", )"
+           R"("zp_dtype": "torch.int8")",
+           R"("group_size": 128, "num_bits": 8, "strategy": "group", "symmetric": true, "type": "int", "zp_dtype": null)",
+           R"("group_size": null, "num_bits": 4, "strategy": "channel", "symmetric": true, "type": "int", )"
+           R"("zp_dtype": null)"})
+    static_cast<void>(inspect(compressedTensors(dense, integerGroup(weights), R"(["lm_head"])")));
   struct RefusedGroups final {
     const SourceModel &model;
     std::string groups, ignore;
     std::string_view error;
   };
   for (const RefusedGroups &refused : std::initializer_list<RefusedGroups>{
-           {dense,
-            R"("group_1": {"format": "pack-quantized", "targets": ["Linear"], )"
-            R"("weights": {"num_bits": 4, "type": "int", )"
-            R"("strategy": "group", "group_size": 128}})",
+           // Minachist's Flash-Next INT4-Mixed holds 6-bit groups.
+           {dense, integerGroup(R"("group_size": 64, "num_bits": 6, "strategy": "group", "symmetric": true, )"
+                                R"("type": "int")"),
             "[]",
-            "quantization_config config_groups group_1 is pack-quantized: int 4-bit by group in groups of 128; "
-            "compressed-tensors weights load as NVFP4"},
+            "quantization_config config_groups group_0 weights is 6-bit integers in groups of 64; integer weights "
+            "load as 4 or 8 bits"},
+           {dense, integerGroup(R"("group_size": 48, "num_bits": 4, "strategy": "group", "symmetric": true, )"
+                                R"("type": "int")"),
+            "[]", "quantization_config config_groups group_0 weights is 4-bit integers in groups of 48"},
+           {dense, integerGroup(R"("group_size": 128, "num_bits": 4, "strategy": "tensor", "symmetric": true, )"
+                                R"("type": "int")"),
+            "[]", "quantization_config config_groups group_0 is pack-quantized: int 4-bit by tensor in groups of 128"},
            {dense, nvfp4Group(R"(["Linear"])", R"("group_size": 32)"), "[]",
             "quantization_config config_groups group_1 is nvfp4-pack-quantized: float 4-bit by tensor_group in "
             "groups of 32"},
@@ -595,8 +616,8 @@ void testQuantization(const std::filesystem::path &fixtures) {
             "quantization_config config_groups group_1 is asymmetric or ordered by activation groups"},
            {dense, fp8Blocks("[64, 64]"), "[]",
             "quantization_config config_groups group_0 is float-quantized: float 8-bit by block; compressed-tensors "
-            "weights load as NVFP4 (nvfp4-pack-quantized: float 4-bit by tensor_group in groups of 16) or FP8 "
-            "(float-quantized: float 8-bit by channel, tensor or block of [128, 128])"},
+            "weights load as NVFP4 (nvfp4-pack-quantized: float 4-bit by tensor_group in groups of 16), FP8 "
+            "(float-quantized: float 8-bit by channel, tensor or block of [128, 128]) or integers"},
        })
     refuses(compressedTensors(refused.model, refused.groups, refused.ignore), refused.error,
             "a compressed-tensors quantization was accepted with " + refused.groups);
@@ -631,6 +652,78 @@ void testQuantization(const std::filesystem::path &fixtures) {
        })
     refuses(fineGrained(dense, refused.quantization), refused.error,
             "a fine-grained FP8 quantization was accepted with " + std::string(refused.quantization));
+  // GPTQ, as Qwen's Qwen3.5-122B-A10B-GPTQ-Int4 (AutoGPTQ's) and GPTQModel's releases state it: 4 or 8 bits in
+  // groups of a multiple of 32 or of whole rows (-1), its v1 checkpoint format, columns in their stored order unless
+  // its groups are static, and a dynamic entry of its own bits and group size or leaving modules unquantized.
+  const auto gptq = [&](const SourceModel &model, std::string_view quantization) {
+    return withQuantizationConfig(model, R"({"quant_method": "gptq", )" + std::string(quantization) + "}");
+  };
+  for (const std::string_view accepted : {
+           R"("bits": 4, "group_size": 128, "damp_percent": 0.01, "desc_act": false, "static_groups": false, )"
+           R"("sym": true, "true_sequential": true, "dynamic": {"-:.*shared_expert.*": {}}, )"
+           R"("modules_to_not_convert": [])",
+           R"("bits": 4, "checkpoint_format": "gptq", "desc_act": false, "format": "gptq", "group_size": 32, )"
+           R"("lm_head": false, "dynamic": {"+:.*down_proj.*": {"bits": 8, "group_size": 32}}, "sym": true)",
+           R"("bits": 8, "checkpoint_format": "gptq", "desc_act": false, "group_size": 32, "sym": false)",
+           R"("bits": 4, "group_size": -1, "desc_act": true, "sym": true)",
+           R"("bits": 4, "group_size": 128, "desc_act": true, "static_groups": true, "sym": true)"})
+    static_cast<void>(inspect(gptq(dense, accepted)));
+  struct RefusedMethod final {
+    std::string quantization;
+    std::string_view error;
+  };
+  for (const RefusedMethod &refused : std::initializer_list<RefusedMethod>{
+           {R"("bits": 4, "group_size": 128, "checkpoint_format": "gptq_v2")",
+            "quantization_config checkpoint_format is gptq_v2; GPTQ weights load in its v1 format (gptq)"},
+           {R"("bits": 4, "group_size": 128, "desc_act": true)", "quantization_config desc_act: GPTQ ordered by "
+                                                                 "activation groups its columns out of order"},
+           {R"("bits": 3, "group_size": 128)", "quantization_config is 3-bit integers in groups of 128"},
+           {R"("bits": 4, "group_size": 16)", "quantization_config is 4-bit integers in groups of 16"},
+           {R"("bits": 4, "group_size": 128, "dynamic": {"+:.*down_proj.*": {"bits": 2}})",
+            "quantization_config dynamic +:.*down_proj.* is 2-bit integers in groups of 128"},
+       })
+    refuses(gptq(dense, refused.quantization), refused.error,
+            "a GPTQ quantization was accepted with " + refused.quantization);
+  // AWQ (AutoAWQ's), as QuantTrio's and cyankiwi's releases state it: 4 bits, GEMM, with zero points.
+  const auto awq = [&](const SourceModel &model, std::string_view quantization) {
+    return withQuantizationConfig(model, R"({"quant_method": "awq", )" + std::string(quantization) + "}");
+  };
+  static_cast<void>(inspect(awq(moe, R"("bits": 4, "group_size": 128, "version": "gemm", "zero_point": true, )"
+                                     R"("modules_to_not_convert": ["mlp.gate", "shared_expert"])")));
+  static_cast<void>(inspect(awq(dense, R"("zero_point": true, "group_size": 32, "bits": 4, "version": "GEMM")")));
+  for (const RefusedMethod &refused : std::initializer_list<RefusedMethod>{
+           {R"("bits": 4, "group_size": 128, "version": "gemv", "zero_point": true)",
+            "quantization_config version is gemv; AWQ weights load in its GEMM packing (gemm)"},
+           {R"("bits": 4, "group_size": 128, "version": "gemm", "zero_point": false)",
+            "quantization_config zero_point is false"},
+           {R"("bits": 8, "group_size": 128, "version": "gemm", "zero_point": true)",
+            "quantization_config is 8-bit AWQ"},
+       })
+    refuses(awq(dense, refused.quantization), refused.error,
+            "an AWQ quantization was accepted with " + refused.quantization);
+  // AutoRound (Intel's), as its Qwen3.5-122B-A10B and Flash-Next W4A16 releases state it: integers packed as
+  // GPTQ's or AWQ's, an extra_config entry its own bits, 16 leaving a module unquantized.
+  const auto autoRound = [&](const SourceModel &model, std::string_view quantization) {
+    return withQuantizationConfig(model, R"({"quant_method": "auto-round", )" + std::string(quantization) + "}");
+  };
+  for (const std::string_view accepted : {
+           R"("autoround_version": "0.12.0", "bits": 4, "data_type": "int", "group_size": 128, )"
+           R"("packing_format": "auto_round:auto_gptq", "sym": true, "extra_config": )"
+           R"({"model.language_model.layers.0.mlp.shared_expert.down_proj": {"bits": 16, "data_type": "float"}, )"
+           R"("model.language_model.layers.1.mlp.down_proj": {"bits": 8, "group_size": 128}})",
+           R"("bits": 4, "group_size": 128, "packing_format": "auto_round:auto_awq", "sym": false)",
+           R"("bits": 4, "group_size": 128, "sym": true)"})
+    static_cast<void>(inspect(autoRound(dense, accepted)));
+  for (const RefusedMethod &refused : std::initializer_list<RefusedMethod>{
+           {R"("bits": 8, "group_size": 32, "data_type": "mx_fp", "packing_format": "auto_round:auto_gptq")",
+            "quantization_config is mx_fp; AutoRound weights load as integers (int)"},
+           {R"("bits": 4, "group_size": 128, "packing_format": "auto_round:fp8")",
+            "quantization_config packing_format is auto_round:fp8"},
+           {R"("bits": 4, "group_size": 128, "extra_config": {"lm_head": {"bits": 2}})",
+            "quantization_config extra_config lm_head is 2-bit integers in groups of 128"},
+       })
+    refuses(autoRound(dense, refused.quantization), refused.error,
+            "an AutoRound quantization was accepted with " + refused.quantization);
 }
 
 // The vision tower the record names is the family's, over RGB patches of two
