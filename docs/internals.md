@@ -276,7 +276,11 @@ every format, and the planner chooses the form by a tensor's width
 `f1664`: `g` per 64 values), which rows of 16-bit values kept as stored that
 are not whole 256-value blocks take (`quant_float16_form`), as
 Qwen3.8-Flash-Next's hyper-connection up projections of 320 inputs do under
-`--weights original`. A checkpoint's
+`--weights original`. A checkpoint's routed experts are read from whichever
+tensors hold them (`Builder::experts`): one stack, MLX's `switch_mlp` or
+transformers' fused `experts.down_proj`, is one source; the gate and up rows
+of `experts.gate_up_proj`, and a module of each expert's, are a source each,
+whose 16-bit values take the form the whole stack's would. A checkpoint's
 16-bit n-gram table is its rows as stored, at any width, as a GGUF's is, which
 a streamed table reads as `readRepackRows` reads rows as stored
 (`quant_stored_row_bytes`). Every MoE layer's image holds its routed

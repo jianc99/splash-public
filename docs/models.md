@@ -455,7 +455,8 @@ half the bytes; each block takes the smallest exponent that holds its largest
 magnitude, 2^-127 at least (`gguf::mxfp8Block`). Whether a tensor's values are
 MXFP8's needs them, which a start reads once before it sizes and plans the
 target (`exactlyMxfp8`, every value of each 16-bit expert tensor, on a thread
-per core). On an M5 Pro (48 GB), UD-Q8_K_XL's 8.15 GB of them took 1.05 s
+per core, until one is not; a layer's experts of a module each are one stack,
+asked expert by expert). On an M5 Pro (48 GB), UD-Q8_K_XL's 8.15 GB of them took 1.05 s
 beside the weights' 3.88 s load from a fresh copy of the file, which no cache
 held, and 0.43 s beside 1.93 s from the page cache. Experts of other values
 load as every 16-bit projection does ([16-bit weights](#16-bit-weights)): as
@@ -616,8 +617,20 @@ image's record names the format every tensor loads in, so the two modes of a
 model with 16-bit projections never share a
 [persistent cache](server.md#persistent-cache).
 
-A safetensors checkpoint's BF16 or F16 PLE table loads as stored at any
-width, loaded or streamed, as a GGUF's does: Qwen4-35B-A3B's release keeps
+A safetensors checkpoint of 16-bit weights, as Qwen's and Flint's BF16
+releases and mlx-community's bf16 conversions store them, loads by this rule
+in any of its layouts. Its routed experts are read from whichever tensors hold
+them, by the tensors it holds rather than its names: MLX's stacked
+`mlp.switch_mlp.<projection>`, transformers' one tensor of every expert's
+matrices (`mlp.experts.gate_up_proj` [experts, 2 x width, hidden], each
+expert's gate rows then its up rows, as `Qwen3_5MoeExperts` chunks them, and
+`mlp.experts.down_proj` [experts, hidden, width], as Qwen's MoE releases store
+them), or a module of each expert's (`mlp.experts.<e>.<projection>`, as Model
+Optimizer's checkpoints and, under mlx-lm's `model.` names, Flint's BF16
+release store them). The same values write the same images in every layout,
+and a layer's experts load in one form, as one stack of them does: MXFP8 where
+every expert's values are MXFP8's. A BF16 or F16 PLE table loads as stored at
+any width, loaded or streamed, as a GGUF's does: Qwen4-35B-A3B's release keeps
 rows of 128 values, Qwen3.8-Flash-Next's of 160.
 
 What the mode costs, on Inkling-2-Mini's release

@@ -140,43 +140,95 @@ public:
 
   // The routed experts' [rows, columns] tensors of one projection (gate_proj,
   // up_proj or down_proj) under the MLP prefix `mlp`, as one tensor of
-  // experts * rows rows (gguf::ImageBuilder::expertPlanes): MLX's one stacked
-  // tensor, or the experts' modules under their per-expert names, which
-  // must share a format.
+  // experts * rows rows (gguf::ImageBuilder::expertPlanes), from whichever
+  // tensors the checkpoint holds them in, whatever its names: MLX's one
+  // stacked module switch_mlp.<projection>; transformers' 16-bit tensor of
+  // every expert's matrices (fusedExperts), experts.gate_up_proj, gate's
+  // rows then up's, or experts.down_proj; or a module of each expert's,
+  // experts.<e>.<projection>, which must share a format (Model Optimizer's
+  // and compressed-tensors' checkpoints, and Flint's BF16 release under
+  // mlx-lm's names). Experts of 16-bit modules load in one form, as a stack
+  // of them would (gguf::float16Planes): MXFP8 where it holds every expert's
+  // values exactly, which is asked expert by expert until one it does not.
   void experts(const std::string &mlp, const std::string &projection, uint64_t rows, uint64_t columns) {
     const uint64_t count = geometry_.experts;
-    if (names_ != ModuleNames::Transformers) {
-      const std::string module = mlp + "switch_mlp." + projection;
-      const TensorRows source = projectionRows(module, rows, columns, count, 0, true);
-      Repack repack = image_.expertPlanes(gguf_format_of(source.type), count * rows, columns, module);
-      repack.sources.push_back(source);
-      image_.expertRepack(std::move(repack));
-      return;
-    }
+    const std::string stacked = mlp + "switch_mlp." + projection;
+    const bool down = projection == "down_proj";
+    const std::string fused = mlp + (down ? "experts.down_proj" : "experts.gate_up_proj");
     std::vector<TensorRows> sources;
-    for (uint64_t e = 0; e < count; ++e) {
-      sources.push_back(
-          projectionRows(mlp + "experts." + std::to_string(e) + "." + projection, rows, columns, 1, 0, true));
-      if (sources.back().type != sources.front().type)
-        throw WeightStoreError(sources.back().name + " is in another format than its layer's first expert");
+    std::string name = stacked;
+    if (checkpoint_.find(stacked + ".weight")) {
+      sources.push_back(projectionRows(stacked, rows, columns, count, 0, true));
+    } else if (checkpoint_.find(fused)) {
+      name = fused;
+      sources = fusedExperts(fused, down ? 1 : 2, projection == "up_proj", rows, columns);
+    } else {
+      name = mlp + "experts";
+      const auto module = [&](uint64_t expert) {
+        return mlp + "experts." + std::to_string(expert) + "." + projection;
+      };
+      gguf::PlanOptions options = options_;
+      std::optional<bool> exact;
+      if (options_.exactlyMxfp8)
+        options.exactlyMxfp8 = [&](const WeightSource &, uint64_t, uint64_t, uint32_t) {
+          for (uint64_t expert = 0; !exact; ++expert) {
+            const SourceTensor &weight = checkpoint_.require(module(expert) + ".weight");
+            const bool float16 = weight.dtype == "BF16" || weight.dtype == "F16";
+            if (!float16 || !options_.exactlyMxfp8(*weight.file, weight.offset, weight.bytes / 2,
+                                                   weight.dtype == "BF16" ? ggml::kBF16 : ggml::kF16))
+              exact = false;
+            else if (expert + 1 == count)
+              exact = true;
+          }
+          return *exact;
+        };
+      for (uint64_t expert = 0; expert < count; ++expert) {
+        const std::optional<TensorRows> source = quantized(module(expert), rows, columns);
+        sources.push_back(source ? *source
+                                 : float16Rows(module(expert),
+                                               require(module(expert) + ".weight", {"BF16", "F16"}, {rows, columns}),
+                                               columns, true, options));
+        if (sources.back().type != sources.front().type)
+          throw WeightStoreError(sources.back().name + " is in another format than its layer's first expert");
+      }
     }
-    Repack repack = image_.expertPlanes(gguf_format_of(sources.front().type), count * rows, columns, mlp + "experts");
+    Repack repack = image_.expertPlanes(gguf_format_of(sources.front().type), count * rows, columns, name);
     repack.sources = std::move(sources);
     image_.expertRepack(std::move(repack));
   }
 
-  // The routed experts' scales (gguf::ImageBuilder::expertScales): each MLX
-  // experts module's global scales (expertScaleValues: 1s for experts of
-  // another format), and 1s for experts of a module each, whose rows hold
-  // their own tensor scale.
+  // Rows [part * rows, (part + 1) * rows) of every routed expert's [parts *
+  // rows, columns] matrix in `name`, a tensor [experts, parts * rows,
+  // columns] of their 16-bit values, as transformers fuses a layer's experts
+  // (Qwen3_5MoeExperts: gate_up_proj, whose rows of each expert chunk(2)
+  // splits into gate's then up's, and down_proj): in the form the tensor's
+  // values take whole (float16Planes, which reads them once for both of
+  // gate_up_proj's parts), one source of the tensor's rows where an expert's
+  // are all the part's (down_proj), else one of each expert's part.
+  std::vector<TensorRows> fusedExperts(const std::string &name, uint64_t parts, uint64_t part, uint64_t rows,
+                                       uint64_t columns) const {
+    const uint64_t experts = geometry_.experts;
+    const TensorRows all =
+        float16Rows(name, require(name, {"BF16", "F16"}, {experts, parts * rows, columns}), columns, true, options_);
+    if (parts == 1) return {all};
+    std::vector<TensorRows> sources(experts, all);
+    for (uint64_t expert = 0; expert < experts; ++expert) {
+      sources[expert].first = (expert * parts + part) * rows;
+      sources[expert].rows = rows;
+    }
+    return sources;
+  }
+
+  // The routed experts' scales (gguf::ImageBuilder::expertScales): each
+  // stacked MLX experts module's global scales (expertScaleValues: 1s for
+  // experts of another format), and 1s for experts of a module each, whose
+  // rows hold their own tensor scale, and for transformers' 16-bit tensors.
   void expertScales(const std::string &mlp) {
     std::array<gguf::ImageBuilder::ExpertScales, 3> scales;
     const std::array<std::string_view, 3> projections{"gate_proj", "up_proj", "down_proj"};
     for (size_t projection = 0; projection < projections.size(); ++projection)
-      scales[projection] = names_ == ModuleNames::Transformers
-                               ? std::vector<float>(geometry_.experts, 1.0F)
-                               : expertScaleValues(mlp + "switch_mlp." + std::string(projections[projection]),
-                                                   geometry_.experts);
+      scales[projection] = expertScaleValues(mlp + "switch_mlp." + std::string(projections[projection]),
+                                             geometry_.experts);
     image_.expertScales(geometry_.experts, scales);
   }
 
@@ -617,11 +669,21 @@ private:
     if (const std::optional<TensorRows> source = quantized(module, rows, columns, experts)) return *source;
     std::vector<uint64_t> shape{rows, columns};
     if (experts > 1) shape.insert(shape.begin(), experts);
-    const SourceTensor &weight = require(module + ".weight", {"BF16", "F16"}, shape);
-    const uint32_t float16Type = weight.dtype == "BF16" ? ggml::kBF16 : ggml::kF16;
-    const uint64_t width = planeColumns ? planeColumns : columns;
-    const TensorRows source = gguf::float16Planes(this->rows(module, weight, float16Type, experts * rows, columns * 2),
-                                                  width, routed, options_);
+    return float16Rows(module, require(module + ".weight", {"BF16", "F16"}, shape),
+                       planeColumns ? planeColumns : columns, routed, options_);
+  }
+
+  // The rows the planes take of the BF16 or F16 `weight` of `module`, its
+  // rows of its last dimension's values, as gguf::float16Planes takes them
+  // as `options` says: rows of the `width` inputs the planes hold, whole
+  // native blocks of their format (requireWholeBlocks).
+  TensorRows float16Rows(const std::string &module, const SourceTensor &weight, uint64_t width, bool routed,
+                         const gguf::PlanOptions &options) const {
+    const uint64_t columns = weight.shape.back();
+    const TensorRows source =
+        gguf::float16Planes(this->rows(module, weight, weight.dtype == "BF16" ? ggml::kBF16 : ggml::kF16,
+                                       weight.bytes / (columns * 2), columns * 2),
+                            width, routed, options);
     requireWholeBlocks(module, gguf_format_of(source.type), width);
     return source;
   }
