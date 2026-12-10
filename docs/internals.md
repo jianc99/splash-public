@@ -3486,10 +3486,16 @@ command's time runs from its plan, or the end of the pause before it, to its
 retirement: counted from the previous retirement instead, each pause would
 hold the one before it, and the pauses would grow without bound. The pause
 holds admission and planning off, before the model's submission, where its cost
-samples start (`StepCosts::observeContext`, `CostLine::observe`), so the step
-costs never learn a pause; the start's warmup, which measures the decode steps'
+samples start (`StepCosts::observeContext`, `CostLine::observe`), so a cost
+sample never spans a pause; the start's warmup, which measures the decode steps'
 costs, runs at the whole share, which takes effect at Ready, as a `GpuShare`
-frame sent before Ready does. The loop wakes for a pause's end on a
+frame sent before Ready does. A decode command retires with its draft-ahead
+tail, the next cycle's draft layers, still on the GPU, which then runs as the
+pause begins: the cost sample of the command after a pause lacks the tail's
+time, and its GPU time (`model_timing.decode.*_gpu_ms`), which runs from the
+tail's start, spans the pause. On the 48 GB M5 Pro MacBook Pro, with
+`--verify-rows auto`, the decode commands at 50 verified 4% fewer rows (5.71
+against 5.96) for the same tokens a command (2.72 against 2.73). The loop wakes for a pause's end on a
 millisecond timer, a little late; the lateness is credit, up to 50 ms, that the
 commands after it owe less. An engine with nothing to do pays what its
 commands owed as it idles: a request that comes sooner waits for the rest, and
@@ -3511,23 +3517,31 @@ ran at 68% of the speed at 100 and 50 at 46% (on 12-08 the 64 GB Mac decoded
 waited 0.99 and 1.00 times what they owed, a decode command took 1% less and 2%
 more than at 100, and 75 ran at 76% of the speed at 100, 50 at 49%.
 
-Qwen4-35B-A3B UD-Q4_K_M decoding for one client, the share raised 50, 75, 100
-while it decodes, each until the fans settled or for 4 to 5 minutes, over its
-last 45 s (12-10, macOS 27):
+Qwen4-35B-A3B UD-Q4_K_M decoding for one client, the share changed while it
+decodes, once raised 50, 75, 100 from a cool Mac and once lowered 100, 75, 50,
+each for 2.5 to 5 minutes, over its last 45 s, and on the MacBook Pro once 50
+alone for 11.7 minutes from a cool Mac (12-10, macOS 27); the decode speed is
+against 100 in the same run:
 
 | Mac | Share | Decode | Fans | GPU power | System power | GPU, hottest sensor |
 |---|---|---|---|---|---|---|
-| 48 GB M5 Pro MacBook Pro, High Power | 100 | 121-131 tok/s | 5,990-6,160 rpm | 24 W | 78 W | 96 °C |
-| | 75 | 91-100 tok/s | 5,060 rpm after 4 minutes, 5,160 after 5 | 18 W | 64 W | 90-91 °C |
-| | 50 | 63 tok/s | 2,410 rpm, the floor | 11.5 W | 47 W | 85 °C |
-| M5 Max Mac Studio | 100 | 160 tok/s | 1,010 rpm | 30.4 W | 105 W | 66 °C |
-| | 75 | 115 tok/s | 1,000 rpm | 21.4 W | 83 W | 57 °C |
-| | 50 | 77 tok/s | 1,000 rpm | 12.3 W | 63 W | 51 °C |
+| 48 GB M5 Pro MacBook Pro, High Power | 100 | 1 | about 7,500 rpm, reached in 2.5 minutes from the floor | 24-25 W | 78-80 W | 92-96 °C |
+| | 75 | 0.73 | 5,000-5,300 rpm after 3-5 minutes, from 2,400 or from 7,500 | 18 W | 64 W | 85-91 °C |
+| | 50 | 0.49 | 2,410 rpm, the floor, for the first 3 minutes; 4,100-4,300 rpm after 7-11 | 12 W | 47-48 W | 77-89 °C |
+| M5 Max Mac Studio | 100 | 1 | 1,000-1,010 rpm | 30-32 W | 105-112 W | 62-66 °C |
+| | 75 | 0.72 | 1,000 rpm | 21-23 W | 83-90 W | 57-59 °C |
+| | 50 | 0.46-0.48 | 1,000 rpm | 12-14 W | 63-68 W | 51-54 °C |
 
 The GPU's power follows the share. Whether the fans follow depends on the Mac:
-the Studio's stayed at their floor at every share, while its GPU ran 9 and
-15 °C cooler; the MacBook Pro's held their floor at 50, and at 75 rose more
-slowly, to 5,160 rpm after 5 minutes against 6,000-6,160 at 100. The pauses
+the Studio's stayed at their floor at every share, while its GPU ran 2-9 and
+7-15 °C cooler. The MacBook Pro's follow the heat: they reached about
+7,500 rpm at 100 within 2.5 minutes; at 75 they ran at 5,000-5,300 after
+3-5 minutes, from below and from above, each run still moving; at 50 they stayed
+at their floor for 3 minutes, until the GPU reached 89 °C, then rose to
+4,100 rpm after 7 minutes, and, after another program's burst of work had
+taken them to 6,700, came back down to 4,300 after 11 minutes (the 50 alone
+run): a lower share slows the fans by about a third at 75 and 45% at 50, and
+delays their rise, but leaves them off their floor in a long decode. The pauses
 are what the commands owe, within 3% (`gpu_share.paused_ms` against
 `metrics.decode_cycle_ms`), and the speed follows the share as far as a command
 after a pause runs as fast: three greedy replies of the same tokens decoded at

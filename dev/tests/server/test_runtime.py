@@ -1196,8 +1196,9 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual(process.stdin.messages(wire.StatusRequestFrame), [])
 
     def test_a_gpu_share_is_answered_by_the_correlated_status_and_kept(self):
-        # The share the engine took is the one a relaunched engine starts
-        # with (gpu_share); one it did not answer is not.
+        # The share written to the engine is the one a relaunched engine
+        # starts with (gpu_share), answered or not: the engine takes its
+        # frames in order, so one it has not answered yet it takes later.
         answering = threading.Event()
         answering.set()
 
@@ -1220,8 +1221,26 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual(status.json, READY_STATUS)
         self.assertEqual(runtime.gpu_share, 60)
         answering.clear()
-        with self.assertRaises(TimeoutError):
-            runtime.set_gpu_share(30, timeout=0.02)
+        self.assertIsNone(runtime.set_gpu_share(30, timeout=0.02))
+        self.assertEqual(
+            [share.percent for share in process.stdin.messages(wire.GpuShareFrame)],
+            [60, 30],
+        )
+        self.assertEqual(runtime.gpu_share, 30)
+
+    def test_a_gpu_share_never_written_is_not_kept(self):
+        # A frame the runtime could not write sets nothing.
+        factory = FakeFactory(answer_status)
+        runtime = engine_runtime.MultiplexedRuntime(
+            process_factory=factory, eager_start=True
+        )
+        self.addCleanup(runtime.close)
+        runtime.set_gpu_share(60, timeout=1.0)
+        with mock.patch.object(
+            runtime, "_write_bytes", side_effect=TimeoutError("write timed out")
+        ):
+            with self.assertRaises(TimeoutError):
+                runtime.set_gpu_share(30, timeout=0.5)
         self.assertEqual(runtime.gpu_share, 60)
 
     @fast_liveness_probe

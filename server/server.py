@@ -761,8 +761,12 @@ class FrontendHandler(BaseHTTPRequestHandler):
                 400,
                 f"percent must be a whole number from {LEAST_GPU_SHARE_PERCENT} to 100",
             )
-        share = self.app.backend.set_gpu_share(percent).get("gpu_share") or {}
-        self.send_json(200, {"gpu_share": share})
+        snapshot = self.app.backend.set_gpu_share(percent)
+        if snapshot is None:
+            # The engine has it and takes it once its command ends.
+            self.send_json(202, {"gpu_share": {"percent": percent}})
+            return
+        self.send_json(200, {"gpu_share": snapshot.get("gpu_share") or {}})
 
     def next_event(self, job, on_idle=None):
         while True:

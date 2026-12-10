@@ -114,9 +114,10 @@ Looped-Qwen4-35B-A3B's repository, which a Qwen4-35B-A3B start fetches. Its GPU
 use option sets `--gpu-share`: Full, the default, 100; Balanced 75; Quiet 50; or
 a percent typed in. Balanced answers at about three quarters of the speed and
 Quiet at about half, the GPU drawing that much less power: on a 48 GB M5 Pro
-MacBook Pro decoding Qwen4-35B-A3B, 18 W and 12 W instead of 24 W, the fans at
-5,160 rpm and at their floor instead of 6,000 (an M5 Max Mac Studio's stay at
-their floor). It is the one option a
+MacBook Pro decoding Qwen4-35B-A3B, 18 W and 12 W instead of 24-25 W, the fans
+at about 5,000-5,300 rpm after 3-5 minutes and at Quiet at their floor for 3
+minutes, then at about 4,100-4,300, instead of about 7,500 (an M5 Max Mac
+Studio's stay at their floor). It is the one option a
 model takes while it runs: a change
 reaches the running server at once through `POST /v1/gpu-share`, and asks no
 restart, unless the server refuses it, as one before 1.8.1 does, when it

@@ -100,13 +100,19 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         # GPU use, its percent written for the test to read; refused as a server before 1.8.1
-        # refuses it where the test writes "refuse-gpu-share".
+        # refuses it where the test writes "refuse-gpu-share"; busy (503) once where it writes
+        # "busy-gpu-share"; taken by an engine in a long command (202) where it writes
+        # "later-gpu-share".
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         refused = self.path != "/v1/gpu-share" or (root / "refuse-gpu-share").exists()
-        if not refused:
+        busy = not refused and (root / "busy-gpu-share").exists()
+        if busy:
+            (root / "busy-gpu-share").unlink()
+        elif not refused:
             (root / "gpu-share").write_text(str(body["percent"]))
         data = b"{}"
-        self.send_response(404 if refused else 200)
+        later = (root / "later-gpu-share").exists()
+        self.send_response(404 if refused else 503 if busy else 202 if later else 200)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()

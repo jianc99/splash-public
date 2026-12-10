@@ -388,10 +388,10 @@ bool Engine::tick(double now) {
     }
   }
   // A pause (setGpuShare) holds admission and planning off until its end, so
-  // that the next command starts there and the model's learning of its cost,
-  // which runs from its plan, never sees the pause; the work above goes on
-  // meanwhile. A loop that wakes late leaves its lateness as credit to the
-  // commands that follow, up to a whole pause; an idle engine earns none.
+  // that the next command starts there and the model's cost samples, from
+  // its plan, never span the pause (a draft-ahead tail runs in it); the work
+  // above goes on meanwhile. A loop that wakes late leaves its lateness as
+  // credit to the commands that follow, up to a whole pause; idling earns none.
   if (pause_) {
     if (now < pause_->until) {
       sweepTerminal(now);

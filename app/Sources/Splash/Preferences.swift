@@ -458,7 +458,7 @@ extension LaunchOption {
             kind: .choice(standard: "4", choices: [1, 2, 3, 5, 6, 7, 8].map { (String($0), String($0)) }, custom: nil)),
         LaunchOption(
             flag: "--gpu-share", title: "GPU use",
-            help: "How much of the time the model may keep the GPU busy: Balanced three quarters of it, Quiet half. Less makes the GPU draw less power and the fans quieter, and answers come about that much slower: on a 48 GB M5 Pro MacBook Pro with Qwen4-35B-A3B, Balanced answered at three quarters of the speed with the GPU at 18 W instead of 24 W, and Quiet at half with 12 W and the fans at their lowest instead of 6,000 rpm. A change applies at once.",
+            help: "How much of the time the model may keep the GPU busy: Balanced three quarters of it, Quiet half. Less makes the GPU draw less power and the fans quieter, and answers come about that much slower: on a 48 GB M5 Pro MacBook Pro with Qwen4-35B-A3B, Balanced answered at three quarters of the speed with the GPU at 18 W instead of 24 W and the fans near 5,000-5,300 rpm instead of 7,500, and Quiet at half with 12 W and the fans at their lowest for 3 minutes, then near 4,100-4,300 rpm. A change applies at once.",
             section: .main,
             kind: .choice(standard: "Full", choices: [("75", "Balanced"), ("50", "Quiet")],
                           custom: Value(prompt: "60", message: "A percentage of the time, \(GpuShare.least) to 100.",

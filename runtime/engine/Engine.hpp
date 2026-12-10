@@ -247,9 +247,9 @@ struct EngineSnapshot final {
   // The host time of each tick that submitted a command, from its first
   // planning call (admission) to the command's submission.
   model::LatencyStats tickHostMilliseconds;
-  // The GPU share (Engine::setGpuShare), and the time the pauses it made
-  // held the next command back, each from a command's retirement to the
-  // tick that ended it.
+  // The GPU share (Engine::setGpuShare), and the time of the pauses it made,
+  // each from a command's retirement, or the idle tick that began it, to the
+  // tick or the change of share that ended it.
   uint32_t gpuSharePercent = 100;
   double pausedMilliseconds = 0.0;
 };

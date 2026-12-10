@@ -72,6 +72,17 @@ class GpuShareTests(HarnessTestCase):
                     status, payload = self.post(harness, {"percent": 50})
                 self.assertEqual((status, payload["error"]["code"]), (503, code))
 
+    def test_a_share_the_engine_has_not_answered_yet_is_accepted(self):
+        # Written to an engine in a long command, which takes it once the
+        # command ends: 202, with the share it takes.
+        runtime = FakeRuntime()
+        harness = self.harness(runtime)
+        with mock.patch.object(runtime, "set_gpu_share", return_value=None):
+            self.assertEqual(
+                self.post(harness, {"percent": 40}),
+                (202, {"gpu_share": {"percent": 40}}),
+            )
+
     def test_a_share_needs_the_api_key(self):
         runtime = FakeRuntime()
         harness = self.harness(runtime, api_key="test-server-key")

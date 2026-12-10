@@ -795,20 +795,36 @@ class MultiplexedRuntime:
         them, as after the idle release."""
         return self._status(timeout, None, False, wire.ReleaseRequestFrame)
 
-    def set_gpu_share(self, percent: int, timeout: float = 5.0) -> wire.StatusJsonEvent:
+    def set_gpu_share(
+        self, percent: int, timeout: float = 5.0
+    ) -> wire.StatusJsonEvent | None:
         """Sets the share of the time the engine keeps the GPU at work, in
         percent (wire.GpuShareFrame), from its next command on; the status
-        JSON that answers reports it (`gpu_share`), and each engine started
-        after it starts with it (gpu_share)."""
-        event = self._status(
-            timeout,
-            None,
-            False,
-            lambda correlation_id: wire.GpuShareFrame(correlation_id, percent),
-        )
-        with self._state_lock:
-            self._gpu_share = percent
-        return event
+        JSON that answers reports it (`gpu_share`). The engine takes its
+        frames in order, so the share is set once the frame is written: each
+        engine started after it starts with it (gpu_share), and where the
+        engine does not answer within `timeout` (a long command) this returns
+        None, and the engine takes it once that command ends."""
+        written = False
+
+        def take() -> None:
+            nonlocal written
+            written = True
+            with self._state_lock:
+                self._gpu_share = percent
+
+        try:
+            return self._status(
+                timeout,
+                None,
+                False,
+                lambda correlation_id: wire.GpuShareFrame(correlation_id, percent),
+                take,
+            )
+        except TimeoutError:
+            if written:
+                return None
+            raise
 
     @property
     def gpu_share(self) -> int | None:
@@ -823,10 +839,12 @@ class MultiplexedRuntime:
         generation: int | None,
         fail_unanswered: bool,
         frame: Callable[[int], wire.ClientMessage] = wire.StatusRequestFrame,
+        written: Callable[[], None] | None = None,
     ) -> wire.StatusJsonEvent:
         """Asks the engine of ``generation``, or the current one when None, so
         that a probe never measures a newer engine, with the frame `frame`
-        makes of the correlation id, which a status JSON answers."""
+        makes of the correlation id, which a status JSON answers; `written`
+        runs once the frame is written."""
         if not math.isfinite(timeout) or timeout <= 0:
             raise ValueError("status timeout must be positive")
         deadline = time.monotonic() + timeout
@@ -847,6 +865,8 @@ class MultiplexedRuntime:
             with self._state_lock:
                 self._status_waiters.pop(correlation_id, None)
             raise
+        if written is not None:
+            written()
         if not waiter.event.wait(max(0.0, deadline - time.monotonic())):
             expired = False
             with self._state_lock:
