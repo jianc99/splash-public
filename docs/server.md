@@ -441,7 +441,10 @@ the bounds under `memory_plan.budget.context_bounds`: the model's `window`,
 one request's KV in memory (`resident`), the longest context the floors hold
 (`spilled`) and the room the SSD cache has for active KV beside every lane's
 state (`disk`), and in `bound` which one sets the limit (`model`, `memory` or
-`disk`). The resident context is one a lone request takes: its KV in whole
+`disk`). Past 128K tokens a lane's block selection shards through a decode
+scratch (8.4 MB at four lanes, 16.8 MB at eight); a start holds it only where
+its context reaches that length, and a relaunch of a `--max-context` past it
+whose plan now holds less gives it back. The resident context is one a lone request takes: its KV in whole
 extents beside its lane's state and what a target whose KV spills holds from
 its start, the Index runway and the page tables the readers of spilled KV
 allocate. A block-sparse target's context therefore follows the free space of

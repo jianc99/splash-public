@@ -629,8 +629,10 @@ void checkArenasHoldTheirLanes(const char *name, const model::LoadedModel &loade
 // lanes' 64 rows and 16.8 MB at eight lanes' 128, to its geometry's with the
 // scratch, and its prefill arena is the same. Where the plan with it no
 // longer holds such a context they give it back, and the plan holds 128K at
-// most. Arenas planned with it for --max-context past 128K keep it, and a
-// target without QSA indexers never takes it.
+// most. Arenas planned with it for --max-context past 128K keep it while the
+// plan holds such a context, and give it back too where it does not, as a
+// relaunch's whose budget shrank; a target without QSA indexers never takes
+// it.
 void checkShardedSelectionScratch() {
   static_assert(!ops::BlockIndexer::shardsSelection(131'072) && !ops::BlockIndexer::shardsSelection(131'075) &&
                 ops::BlockIndexer::shardsSelection(131'076) && ops::BlockIndexer::shardsSelection(163'840));
@@ -661,8 +663,7 @@ void checkShardedSelectionScratch() {
     require(model::plannedPrefillBytes(sharded, plans) == model::plannedPrefillBytes(whole, plans) &&
                 without.sharedDecodePlannedAllocatedBytes == decode && !without.shardedSelection &&
                 !whole.target.shardedSelection && without.shardedSelectionBytes == bytes &&
-                with.sharedDecodePlannedAllocatedBytes == decode + bytes && with.shardedSelection &&
-                !with.shardedSelectionBytes,
+                with.sharedDecodePlannedAllocatedBytes == decode + bytes && with.shardedSelection,
             "arenas planned with or without sharded selection's scratch are not their geometry's");
     // None at 128K, asked for or held, and the window as it was.
     uint32_t window = 262'144;
@@ -683,11 +684,18 @@ void checkShardedSelectionScratch() {
                 without.sharedDecodePlannedAllocatedBytes == decode && window == (bytes ? 131'072 : 262'144) &&
                 !without.holdShardedSelection(0, 131'072, window) && !without.shardedSelection,
             "arenas kept sharded selection's scratch where the plan with it cannot reach that selection");
-    // Planned with it, they keep it whatever the plan holds.
+    // Planned with it, they keep it where the plan holds 160K, and give it
+    // back where it holds 131,057 tokens, as a relaunch of --max-context
+    // 160K whose budget shrank: the decode arena 8.4 MB less, the window
+    // 128K.
     window = 262'144;
-    require(!with.holdShardedSelection(163'840, 131'057, window) && with.shardedSelection &&
-                with.sharedDecodePlannedAllocatedBytes == decode + bytes && window == 262'144,
-            "arenas planned with sharded selection's scratch gave it back");
+    require(!with.holdShardedSelection(163'840, 163'840, window) && with.shardedSelection && window == 262'144,
+            "arenas planned with sharded selection's scratch gave it back where the plan reaches that selection");
+    require(with.shardedSelectionBytes == bytes && with.holdShardedSelection(163'840, 131'057, window) == (bytes != 0) &&
+                with.shardedSelection == !bytes && with.sharedDecodePlannedAllocatedBytes == decode &&
+                window == (bytes ? 131'072 : 262'144),
+            "arenas planned with sharded selection's scratch kept its " + std::to_string(bytes) +
+                " bytes where the plan with it cannot reach that selection");
     return bytes;
   };
   const model::LoadedModel flash = loadedModel<model::Qwen4ExpWeights>();
