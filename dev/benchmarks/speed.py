@@ -59,6 +59,10 @@ RULE = (
 DIRECT = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
+class EngineFailed(Exception):
+    """An engine the run cannot measure: why."""
+
+
 def headers(key: str | None) -> dict:
     found = {"Content-Type": "application/json"}
     if key:
@@ -200,7 +204,7 @@ def run_engine(engine: dict, prompts: list, args) -> list:
     warmup = [(i, 0, WARMUP_TEXT, 32) for i in range(args.warmup)]
     for row in run_case(engine, "warmup", warmup, 1, args):
         if "error" in row:
-            sys.exit(f"{engine['label']}: warmup failed: {row['error']}")
+            raise EngineFailed(f"{engine['label']}: warmup failed: {row['error']}")
     rows = []
     for concurrency in args.concurrency:
         jobs = [
@@ -420,6 +424,21 @@ def parse_args(argv=None):
     return args
 
 
+def write(run: dict, rows: list, args) -> None:
+    run["summary"] = summarize(rows)
+    run["requests"] = rows
+    args.out.write_text(json.dumps(run, indent=1) + "\n")
+
+
+def stop(run: dict, rows: list, args, reason: str):
+    """Ends a run at an engine it cannot measure, its --out holding the
+    engines measured before it."""
+    if rows:
+        write(run, rows, args)
+        reason += f"; {args.out} holds the engines measured before it"
+    sys.exit(reason)
+
+
 def main(argv=None) -> int:
     args = parse_args(argv)
     print(RULE)
@@ -450,15 +469,17 @@ def main(argv=None) -> int:
         try:
             engine["model"] = rest[0] if rest else first_model(url, engine["key"])
         except (OSError, LookupError, ValueError) as error:
-            sys.exit(
-                f"{label}: no model from {url}/models ({error}); give one after the URL"
-            )
+            reason = f"no model from {url}/models ({error}); give one after the URL"
+            stop(run, rows, args, f"{label}: {reason}")
         print(f"{label}: {url} model {engine['model']}", flush=True)
-        rows += run_engine(engine, prompts, args)
+        try:
+            rows += run_engine(engine, prompts, args)
+        except EngineFailed as error:
+            stop(run, rows, args, str(error))
+        except KeyboardInterrupt:
+            stop(run, rows, args, f"{label}: interrupted")
         run["engines"].append({key: engine[key] for key in ("label", "url", "model")})
-    run["summary"] = summarize(rows)
-    run["requests"] = rows
-    args.out.write_text(json.dumps(run, indent=1) + "\n")
+        write(run, rows, args)
     print(table(run["summary"]))
     for note in notes(run["summary"], args.thinking):
         print("- " + note)
