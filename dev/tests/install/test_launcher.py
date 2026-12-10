@@ -1152,6 +1152,58 @@ class LauncherTests(unittest.TestCase):
         self.assertEqual(command.call_args.args[3:5], (MODEL_ID, 4096))
         execute.assert_called_once()
 
+    def test_the_server_s_key_never_follows_a_redirect(self):
+        """The server never redirects: a request of the launcher's to it takes
+        a redirect for the error it reports, so the server's key reaches no
+        address the redirect names."""
+        requests = []
+
+        class Redirecting(BaseHTTPRequestHandler):
+            def do_GET(self):
+                port = self.server.server_port
+                requests.append((port, self.headers.get("Authorization")))
+                if port == elsewhere.server_port:
+                    body = b'{"data": []}'
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                self.send_response(302)
+                self.send_header(
+                    "Location", f"http://127.0.0.1:{elsewhere.server_port}/v1/models"
+                )
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def log_message(self, *args):
+                pass
+
+        with (
+            ThreadingHTTPServer(("127.0.0.1", 0), Redirecting) as server,
+            ThreadingHTTPServer(("127.0.0.1", 0), Redirecting) as elsewhere,
+            mock.patch.dict(os.environ, {"SPLASH_API_KEY": "test-key"}),
+        ):
+            workers = [
+                threading.Thread(target=listener.serve_forever)
+                for listener in (server, elsewhere)
+            ]
+            for worker in workers:
+                worker.start()
+            try:
+                port = server.server_port
+                self.assertIsNone(launcher._request_json("/v1/models", port=port))
+                with self.assertRaises(launcher.urllib.error.HTTPError) as refused:
+                    launcher._DIRECT.open(f"http://127.0.0.1:{port}/v1/models")
+                refused.exception.close()
+            finally:
+                for listener in (server, elsewhere):
+                    listener.shutdown()
+                for worker in workers:
+                    worker.join(timeout=5)
+        self.assertEqual(refused.exception.code, 302)
+        self.assertEqual(requests, [(port, "Bearer test-key"), (port, None)])
+
     def test_server_probe_never_goes_through_a_proxy(self):
         """The server is on loopback: the launcher reaches it directly, and a
         proxy the environment names never receives the server's key."""
