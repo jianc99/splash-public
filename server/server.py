@@ -1338,7 +1338,7 @@ def _loop_passes(folder):
         passes = json.loads(manifest.read_bytes())["num_passes"]
     except (OSError, ValueError, TypeError, KeyError):
         return None
-    return passes if isinstance(passes, int) else None
+    return passes if type(passes) is int else None
 
 
 def _sampling_defaults(family, args):

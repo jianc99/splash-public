@@ -578,6 +578,16 @@ class ServerMainTests(unittest.TestCase):
                 self.assertEqual(args.loop_adapter, adapter)
                 status.assert_any_call(f"Loop adapter · {loop_adapter}, 3 passes")
 
+    def test_a_loop_manifest_names_its_passes_as_a_whole_number(self):
+        """The passes a start reports are the manifest's whole number; a
+        boolean, which JSON tells apart from one, names no count."""
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        manifest = folder / api.serve_options.LOOP_ADAPTER_FILES[0]
+        for passes, named in ((3, 3), (True, None), (3.0, None), ("3", None)):
+            with self.subTest(passes=passes):
+                manifest.write_text(json.dumps({"num_passes": passes}))
+                self.assertEqual(api._loop_passes(folder), named)
+
     def test_an_effort_for_every_request_needs_a_model_that_takes_one(self):
         """--reasoning-effort stops the start of a model that decides itself
         whether to reason, before its tokenizer loads, as a refusal of the
