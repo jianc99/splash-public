@@ -172,6 +172,11 @@ bool fileCacheRoom(const FileCacheSample &sample) noexcept {
   return sample.normalPressure && sample.fileBackedBytes >= sample.floorBytes;
 }
 
+TableFileCache tableFileCacheOf(TableFileCache asked, bool gguf, uint64_t physicalMemoryBytes) noexcept {
+  return asked == TableFileCache::Auto && (gguf || physicalMemoryBytes < (uint64_t{48} << 30)) ? TableFileCache::Off
+                                                                                                : asked;
+}
+
 CachedSpans::CachedSpans(std::vector<Span> spans, TableFileCache mode, Sampler sampler,
                          std::chrono::nanoseconds interval)
     : spans_(std::move(spans)), mode_(mode), sampler_(std::move(sampler)), interval_(interval) {

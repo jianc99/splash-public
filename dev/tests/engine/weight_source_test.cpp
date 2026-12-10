@@ -204,6 +204,26 @@ void judgesTheFileCacheRoom() {
     require(live->fileBackedBytes > 0, "a host with a file cache floor reported no file pages");
 }
 
+// --ple-file-cache auto reads only an MLX checkpoint's table through the file
+// cache, and only on a Mac of 48 GiB or more; a GGUF's table, and any table
+// on a smaller Mac, reads as off. On and off read as asked. The Mac's memory
+// is given, not read: a hosted CI runner has 7-14 GB.
+void autoReadsOnlyAnMlxTableOnALargeMac() {
+  constexpr uint64_t kGiB = 1ull << 30;
+  using enum TableFileCache;
+  for (const uint64_t memory : {48 * kGiB, 64 * kGiB, 128 * kGiB})
+    require(tableFileCacheOf(Auto, false, memory) == Auto,
+            "auto read an MLX table uncached on a Mac of 48 GiB or more");
+  for (const uint64_t memory : {48 * kGiB - 16384, 36 * kGiB, 24 * kGiB, 7 * kGiB})
+    require(tableFileCacheOf(Auto, false, memory) == Off, "auto read an MLX table cached on a Mac under 48 GiB");
+  for (const uint64_t memory : {7 * kGiB, 48 * kGiB, 128 * kGiB})
+    require(tableFileCacheOf(Auto, true, memory) == Off, "auto read a GGUF's table cached");
+  for (const bool gguf : {false, true})
+    for (const uint64_t memory : {7 * kGiB, 128 * kGiB})
+      require(tableFileCacheOf(On, gguf, memory) == On && tableFileCacheOf(Off, gguf, memory) == Off,
+              "on or off read other than asked");
+}
+
 // Spans read through the file cache while macOS reports normal pressure (on)
 // and the file cache is at or above its floor (auto), uncached otherwise;
 // their kept pages stay until pressure starts, which drops them once, and no
@@ -309,10 +329,11 @@ int main() {
     readsBlocksAsPlain(directory.path() / "blocks.bin");
     readsThroughTheFileCache(directory.path() / "cached.bin");
     judgesTheFileCacheRoom();
+    autoReadsOnlyAnMlxTableOnALargeMac();
     readsAsTheHostAllows(directory.path() / "spans.bin");
     aFailingSourceIsNamed(path);
-    std::cout << "weight source: reads, reads as blocks, reads through the file cache as the host allows, "
-                 "writes to the open file, replacement and naming PASS\n";
+    std::cout << "weight source: reads, reads as blocks, reads through the file cache as the host allows and "
+                 "auto as the table and the Mac allow, writes to the open file, replacement and naming PASS\n";
   } catch (const std::exception &error) {
     std::cerr << error.what() << '\n';
     return 1;
