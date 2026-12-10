@@ -1,0 +1,1318 @@
+// LoRA adapters (model/LoraAdapter.hpp, ops/Lora.hpp) against PEFT's formula on the CPU: a checkpoint written as
+// PEFT saves one (adapter_model.safetensors of lora_A [r][in] and lora_B [out][r] under PEFT's names, in F32, BF16
+// or F16), attached by the loader to a layer's projections in each weight format, and run through the plans the
+// device's policy picks for a decode step and a prefill chunk, against y = W x + s B (A x) in fp64 from the
+// checkpoint's values, s = lora_alpha / r or, with use_rslora, lora_alpha / sqrt(r) (peft/tuners/lora/layer.py):
+// - every format, on a layer of an attention's q|k|v (q without k's update) and o, a dense FFN's gate, up and down
+//   (the SwiGLU with its residual), a GDN's qkv|z|b|a input and its output in a GGUF's tiled value-head order and in
+//   the grouped one (ops::GdnHeadOrder: the adapter's A columns are the grouped order's), the vocabulary head into
+//   fp32, and Prism ML's rotated input (the update reads x, not the rotated rows);
+// - each output within the distance of the plan's own run without the update from its fp64 value, plus the update's
+//   bf16 roundings (A, t = A x and B: 2^-7 of sum |s B| |A x|), two bf16 units of the output and, where a residual
+//   plan rounds its sums before it adds the residual, one of the sums: a missing, transposed, misplaced or misscaled
+//   update lies far outside; the updates' rms within 3% of the fp64 updates past the rounding of both runs;
+// - rows 1 to 16 of a decode step, ragged steps past them (lanes of 1, 3, 16 and 5 rows and the like, to two row
+//   groups), and prefill chunks to 300 rows and a chunk's tail, on the representative formats; fewer on the rest;
+// - B = 0: every output of a plan bit for bit that of the projection without an update, but for a residual plan
+//   whose tile does not add the update (its sums rounded before the residual, as bf16 PEFT rounds the projection's
+//   output before the residual add) and the FFN after one, within 2^-7 of their sums in rms;
+// - memory: the adapter's buffer is the bytes loraAdapterBytes plans before the weights load, the plans write no
+//   byte past the scratch Linear::scratchSize sizes for the shape with its update (guard bands) and allocate none;
+//   a start of a small Qwen3.8 model with an adapter of every module it takes and lm_head counts the adapter's
+//   bytes among the target's weights and its updates' scratch in the arenas, and its backend holds at Ready no
+//   byte the plan leaves uncounted that the same start without the adapter does not;
+// - a Qwen4 shared expert: its segments zeroed in the adapter's own buffer for the MoE passes, its dense
+//   projections updated; and refusals by name of tensors and shapes no module of the target takes.
+// The section "negative" checks the checks, with references gone wrong that they must refuse.
+//
+//   lora-peft METALLIB [formats] [zero] [shared] [refusals] [plan] [negative] [NAME of a format...]
+#include "GgufFormatReference.hpp"
+#include "LinearNumerics.hpp"
+#include "SyntheticModels.hpp"
+#include "TestBuffers.hpp"
+#include "TestFiles.hpp"
+#include "TestStderr.hpp"
+#include "engine/Bootstrap.hpp"
+#include "engine/MemoryAudit.hpp"
+#include "engine/MemoryPlan.hpp"
+#include "engine/RuntimeResources.hpp"
+#include "metal/CommandGraph.hpp"
+#include "metal/MetalBackend.hpp"
+#include "model/LoraAdapter.hpp"
+#include "model/QwenTarget.hpp"
+#include "model/WeightStore.hpp"
+#include "ops/Linear.hpp"
+#include "ops/MoE.hpp"
+
+#include <dispatch/dispatch.h>
+
+#include <algorithm>
+#include <bit>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <map>
+#include <random>
+#include <sstream>
+#include <string>
+#include <vector>
+
+using namespace splash;
+using namespace splash::ops;
+using namespace gguf_reference;
+using splash::metal::CommandGraph;
+using splash::metal::MetalBackend;
+using splash::metal::MetalBuffer;
+using splash::test::bf16ToFloat;
+using splash::test::floatToBf16;
+using splash::test::ulpBf16;
+
+namespace {
+
+namespace fs = std::filesystem;
+
+// The layer's shapes: hidden 1024 (a rotation block), an attention of q 512 (with its gate), k and v 128 and o
+// 1024 x 512; an FFN of 768; a GDN of two key heads and four value heads of 64, qkv 512, z 256, b|a 64.
+constexpr uint32_t kHidden = 1024, kQuery = 512, kKv = 128, kFfn = 768, kGdnQkv = 512, kGdnZ = 256, kGdnBa = 64,
+                   kVocabulary = 2048;
+constexpr model::LoraGdnHeads kGdnHeads{2, 4, 64};
+constexpr uint32_t kGdnValues = 4 * 64;
+constexpr uint16_t kNaN = 0x7FC0;
+constexpr uint8_t kGuard = 0xA5;
+constexpr uint64_t kGuardBytes = 512;
+
+std::mt19937 rng(20261210);
+int failures = 0, sectionFailures = 0;
+// The section "negative": a reference that reads the tiled out_proj's inputs in the grouped order and takes q's
+// update 10% larger, which the checks must refuse.
+bool negativeControl = false;
+std::vector<std::string> sectionNotes;
+
+void fail(const std::string &what) {
+  if (sectionFailures++ < 10) std::cout << "  FAIL " << what << '\n';
+  ++failures;
+}
+void note(const std::string &what) { sectionNotes.push_back(what); }
+void section(const std::string &what) {
+  std::cout << what << (sectionFailures ? " FAIL (" + std::to_string(sectionFailures) + " failures)" : " ok") << '\n';
+  for (const std::string &n : sectionNotes) std::cout << "  " << n << '\n';
+  sectionNotes.clear();
+  sectionFailures = 0;
+}
+std::string fixed(double v, int digits = 4) {
+  std::ostringstream s;
+  s.precision(digits);
+  s << v;
+  return s.str();
+}
+
+// ---------------------------------------------------------------- a PEFT checkpoint
+enum class Dtype { F32, BF16, F16 };
+const char *dtypeName(Dtype d) { return d == Dtype::F32 ? "F32" : d == Dtype::BF16 ? "BF16" : "F16"; }
+float rounded(Dtype d, float v) {
+  if (d == Dtype::BF16) return bf16ToFloat(floatToBf16(v));
+  if (d == Dtype::F16) return h2f(f2h(v));
+  return v;
+}
+// One module as PEFT names and saves it: A [r][in], B [out][r], the values as the checkpoint's dtype holds them.
+struct Module {
+  std::string name;
+  uint32_t in = 0, out = 0;
+  std::vector<float> a, b;
+};
+std::string pefted(const std::string &module) { return "base_model.model." + module; }
+
+// adapter_config.json as PEFT 0.17 writes it, with `extra` fields after.
+std::string adapterConfig(uint32_t r, double alpha, bool rslora, const std::string &extra = "") {
+  std::ostringstream s;
+  s << "{\"alpha_pattern\": {}, \"auto_mapping\": null, \"base_model_name_or_path\": \"synthetic\", \"bias\": \"none\", "
+       "\"corda_config\": null, \"eva_config\": null, \"exclude_modules\": null, \"fan_in_fan_out\": false, "
+       "\"inference_mode\": true, \"init_lora_weights\": true, \"layer_replication\": null, \"layers_pattern\": null, "
+       "\"layers_to_transform\": null, \"loftq_config\": {}, \"lora_alpha\": "
+    << alpha << ", \"lora_bias\": false, \"lora_dropout\": 0.05, \"megatron_config\": null, \"megatron_core\": "
+       "\"megatron.core\", \"modules_to_save\": null, \"peft_type\": \"LORA\", \"qalora_group_size\": 16, \"r\": "
+    << r << ", \"rank_pattern\": {}, \"revision\": null, \"target_modules\": [\"q_proj\"], \"target_parameters\": null, "
+            "\"task_type\": \"CAUSAL_LM\", \"trainable_token_indices\": null, \"use_dora\": false, \"use_qalora\": false, "
+            "\"use_rslora\": "
+    << (rslora ? "true" : "false") << extra << "}";
+  return s.str();
+}
+
+void appendValue(std::vector<uint8_t> &bytes, Dtype d, float v) {
+  if (d == Dtype::F32) {
+    const uint32_t bits = std::bit_cast<uint32_t>(v);
+    for (int i = 0; i < 4; ++i) bytes.push_back(uint8_t(bits >> (8 * i)));
+  } else {
+    const uint16_t bits = d == Dtype::BF16 ? floatToBf16(v) : f2h(v);
+    bytes.push_back(uint8_t(bits));
+    bytes.push_back(uint8_t(bits >> 8));
+  }
+}
+// adapter_model.safetensors: an 8-byte header length, the JSON header (padded with spaces to 8 bytes), the data.
+// `raw` adds tensors of other dtypes or names as given: {name, dtype, shape, bytes}.
+struct RawTensor {
+  std::string name, dtype;
+  std::vector<uint64_t> shape;
+  std::vector<uint8_t> bytes;
+};
+void writeAdapter(const fs::path &dir, const std::vector<Module> &modules, Dtype d, const std::string &config,
+                  const std::vector<RawTensor> &raw = {}) {
+  fs::create_directories(dir);
+  std::ofstream(dir / "adapter_config.json") << config;
+  std::vector<RawTensor> tensors = raw;
+  for (const Module &m : modules) {
+    const uint32_t r = uint32_t(m.a.size() / m.in);
+    RawTensor a{pefted(m.name) + ".lora_A.weight", dtypeName(d), {r, m.in}, {}},
+        b{pefted(m.name) + ".lora_B.weight", dtypeName(d), {m.out, r}, {}};
+    for (float v : m.a) appendValue(a.bytes, d, v);
+    for (float v : m.b) appendValue(b.bytes, d, v);
+    tensors.push_back(std::move(a));
+    tensors.push_back(std::move(b));
+  }
+  std::ostringstream header;
+  header << "{\"__metadata__\": {\"format\": \"pt\"}";
+  uint64_t offset = 0;
+  for (const RawTensor &t : tensors) {
+    header << ", \"" << t.name << "\": {\"dtype\": \"" << t.dtype << "\", \"shape\": [";
+    for (size_t i = 0; i < t.shape.size(); ++i) header << (i ? ", " : "") << t.shape[i];
+    header << "], \"data_offsets\": [" << offset << ", " << offset + t.bytes.size() << "]}";
+    offset += t.bytes.size();
+  }
+  header << "}";
+  std::string text = header.str();
+  while (text.size() % 8) text.push_back(' ');
+  std::ofstream out(dir / "adapter_model.safetensors", std::ios::binary);
+  const uint64_t length = text.size();
+  out.write(reinterpret_cast<const char *>(&length), 8);
+  out.write(text.data(), std::streamsize(text.size()));
+  for (const RawTensor &t : tensors) out.write(reinterpret_cast<const char *>(t.bytes.data()), std::streamsize(t.bytes.size()));
+}
+
+// Random A and B of rank r; B drawn so that s B (A x) of inputs in [-1, 1] is about `target` in rms, as large as the
+// projection's own outputs, so that an update gone wrong shows past every rounding of the output.
+Module randomModule(const std::string &name, uint32_t in, uint32_t out, uint32_t r, double scale, double target,
+                    Dtype d, double inputRms = 0.577) {
+  Module m{name, in, out, std::vector<float>(uint64_t{r} * in), std::vector<float>(uint64_t{out} * r)};
+  std::normal_distribution<float> unit(0.f, 1.f);
+  const double aDeviation = 1.0 / std::sqrt(double(in));
+  for (float &v : m.a) v = rounded(d, float(unit(rng) * aDeviation));
+  // t_j = A x has rms aDeviation * sqrt(in) * inputRms = inputRms; s B t has rms s * bDeviation * sqrt(r) * inputRms.
+  const double bDeviation = target / (scale * std::sqrt(double(r)) * inputRms);
+  for (float &v : m.b) v = rounded(d, float(unit(rng) * bDeviation));
+  return m;
+}
+Module zeroModule(const Module &m) {
+  Module z = m;
+  std::fill(z.b.begin(), z.b.end(), 0.f);
+  return z;
+}
+
+// ---------------------------------------------------------------- weights
+struct Tensor {
+  uint32_t N = 0, K = 0;
+  std::vector<float> W;  // [N][K] fp32 values as the kernels read them
+  QuantizedSegment segment;
+};
+MetalBuffer upload(MetalBackend &backend, const void *data, uint64_t bytes) {
+  MetalBuffer buffer = test::sharedBuffer(backend, std::max<uint64_t>(bytes, 16));
+  std::memcpy(buffer.contents(), data, bytes);
+  return buffer;
+}
+// A tensor of format f: planes of random native rows; or, f == FMT_COUNT, BF16 rows (QuantizedSegment::rows).
+Tensor tensor(MetalBackend &backend, uint32_t f, uint32_t N, uint32_t K) {
+  Tensor t{N, K, {}, {}};
+  if (f == FMT_COUNT) {
+    std::normal_distribution<float> unit(0.f, 0.03f);
+    std::vector<uint16_t> rows(uint64_t{N} * K);
+    t.W.resize(rows.size());
+    for (size_t i = 0; i < rows.size(); ++i) {
+      rows[i] = floatToBf16(unit(rng));
+      t.W[i] = bf16ToFloat(rows[i]);
+    }
+    t.segment = QuantizedSegment::rows(GGUF_FMT_BF16, N, K, upload(backend, rows.data(), rows.size() * 2));
+    return t;
+  }
+  const std::vector<uint8_t> native = makeNative(Fmt(f), N, K, rng);
+  const Packed planes = repack(Fmt(f), native, N, K, &t.W);
+  t.segment = QuantizedSegment::planes(
+      f, N, K, upload(backend, planes.w0.data(), planes.w0.size()),
+      kQuantFormats[f].plane1_bytes ? upload(backend, planes.w1.data(), planes.w1.size()) : MetalBuffer{},
+      upload(backend, planes.meta.data(), planes.meta.size()));
+  return t;
+}
+Projection projection(const std::vector<const Tensor *> &parts) {
+  BlockWeights blocks;
+  uint32_t offset = 0;
+  for (const Tensor *t : parts) {
+    blocks.segments.push_back(t->segment);
+    blocks.segments.back().columnOffset = offset;
+    offset += t->N;
+  }
+  return Projection(offset, parts.front()->K, std::move(blocks));
+}
+std::string formatName(uint32_t f) { return f == FMT_COUNT ? std::string("bf16-rows") : std::string(fmtName(f)); }
+
+// ---------------------------------------------------------------- running a projection
+// A buffer of `bytes` and a guard band past it that no dispatch may write.
+struct Guarded {
+  MetalBuffer backing, view;
+  uint64_t bytes = 0;
+  Guarded() = default;
+  Guarded(MetalBackend &backend, uint64_t size, uint8_t fill) : bytes(size) {
+    if (!size) return;
+    backing = test::sharedBuffer(backend, size + kGuardBytes);
+    std::memset(backing.contents(), fill, size);
+    std::memset(static_cast<uint8_t *>(backing.contents()) + size, kGuard, kGuardBytes);
+    view = backend.view(backing, 0, size);
+  }
+  [[nodiscard]] bool intact() const {
+    if (!bytes) return true;
+    const auto *g = static_cast<const uint8_t *>(backing.contents()) + bytes;
+    return std::all_of(g, g + kGuardBytes, [](uint8_t b) { return b == kGuard; });
+  }
+};
+// Scratch as the runtime's arenas size it for the shapes' plans of up to `rows` rows (Linear::scratchSize).
+struct Scratch {
+  Guarded input, sums, partials, counters, rotated, loraDown, loraRows;
+  Scratch(MetalBackend &backend, const LinearScratchSize &s)
+      : input(backend, s.input, 0), sums(backend, s.sums, 0), partials(backend, s.partials, 0xFF),
+        counters(backend, s.counters, 0), rotated(backend, s.rotated, 0xFF), loraDown(backend, s.loraDown, 0xFF),
+        loraRows(backend, s.loraRows, 0xFF) {}
+  [[nodiscard]] LinearScratch bindings() const {
+    return {input.view, sums.view, partials.view, counters.view, rotated.view, loraDown.view, loraRows.view};
+  }
+  [[nodiscard]] bool intact() const {
+    return input.intact() && sums.intact() && partials.intact() && counters.intact() && rotated.intact() &&
+           loraDown.intact() && loraRows.intact();
+  }
+};
+LinearScratchSize scratchOf(const Linear &linear, std::initializer_list<const Projection *> ps, uint32_t rows) {
+  LinearScratchSize size;
+  for (const Projection *p : ps) size.include(linear.scratchSize(p->shape(), rows));
+  return size;
+}
+uint32_t storageOf(const Linear &linear, std::initializer_list<const Projection *> ps, uint32_t rows) {
+  uint32_t storage = rows;
+  for (const Projection *p : ps) storage = std::max(storage, linear.storageRows(rows, p->shape()));
+  return storage;
+}
+// bf16 rows [0, storage): x's `rows` rows, NaN past them.
+Guarded inputRows(MetalBackend &backend, const std::vector<float> &x, uint32_t width, uint32_t rows,
+                  uint32_t storage) {
+  Guarded g(backend, uint64_t{storage} * width * 2, 0);
+  auto *v = static_cast<uint16_t *>(g.view.contents());
+  for (uint64_t i = 0; i < uint64_t{storage} * width; ++i) v[i] = i < uint64_t{rows} * width ? floatToBf16(x[i]) : kNaN;
+  return g;
+}
+struct Run {
+  std::vector<float> y;  // [rows][N]
+  std::vector<std::string> pipelines;
+  bool intact = true;
+  uint64_t allocated = 0;  // bytes the backend allocated while the run encoded and ran
+};
+enum class Kind { Plain, Residual, Head, SwiGlu };
+// One run of the projection's production plan for `rows` rows (a chunk's tail of `chunkRows`): Plain into bf16,
+// Residual with `residual`, Head into fp32, SwiGlu the FFN down(silu(gate x) * up x) + residual.
+Run run(MetalBackend &backend, const Linear &linear, Kind kind, const Projection &p, const std::vector<float> &x,
+        const std::vector<float> &residual, uint32_t rows, uint32_t chunkRows = 0, const Projection *gate = nullptr,
+        const Projection *up = nullptr) {
+  const uint32_t scratchRows = std::max(rows, chunkRows);
+  const bool ffn = kind == Kind::SwiGlu;
+  const uint32_t storage = ffn ? storageOf(linear, {gate, up, &p}, scratchRows) : storageOf(linear, {&p}, scratchRows);
+  const uint32_t inWidth = ffn ? gate->inputSize : p.inputSize, outWidth = p.outputSize;
+  const Scratch scratch(backend, ffn ? scratchOf(linear, {gate, up, &p}, scratchRows) : scratchOf(linear, {&p}, scratchRows));
+  const Guarded input = inputRows(backend, x, inWidth, rows, storage);
+  const uint64_t outBytes = uint64_t{storage} * outWidth * (kind == Kind::Head ? 4 : 2);
+  const Guarded output(backend, outBytes, 0xFF);
+  Guarded res;
+  if (kind == Kind::Residual || ffn) res = inputRows(backend, residual, outWidth, rows, storage);
+  Guarded gateScratch, intermediate;
+  if (ffn) {
+    gateScratch = Guarded(backend, uint64_t{storage} * gate->outputSize * 2 * 2, 0xFF);
+    intermediate = Guarded(backend, uint64_t{storage} * up->outputSize * 2, 0xFF);
+  }
+  const uint64_t before = backend.memoryStats().allocatedBytes;
+  CommandGraph graph;
+  switch (kind) {
+    case Kind::Plain:
+    case Kind::Head: linear.addProjection(graph, input.view, p, output.view, rows, scratch.bindings(), chunkRows); break;
+    case Kind::Residual:
+      linear.addResidualProjection(graph, input.view, p, res.view, output.view, rows, scratch.bindings(), chunkRows);
+      break;
+    case Kind::SwiGlu:
+      linear.addSwiGlu(graph, {gate, up, &p}, {input.view, gateScratch.view, intermediate.view, scratch.bindings()},
+                       res.view, output.view, rows, chunkRows);
+      break;
+  }
+  static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+  Run out;
+  out.allocated = backend.memoryStats().allocatedBytes - before;
+  out.intact = scratch.intact() && input.intact() && output.intact() && res.intact() && gateScratch.intact() &&
+               intermediate.intact();
+  for (const auto &d : graph.dispatches()) out.pipelines.push_back(d.pipelineName);
+  out.y.resize(uint64_t{rows} * outWidth);
+  if (kind == Kind::Head) {
+    std::memcpy(out.y.data(), output.view.contents(), out.y.size() * 4);
+  } else {
+    const auto *v = static_cast<const uint16_t *>(output.view.contents());
+    for (size_t i = 0; i < out.y.size(); ++i) out.y[i] = bf16ToFloat(v[i]);
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------- the fp64 reference
+// out[r][c] = sum_k W[c][k] x[r][k] of a parts' tensors side by side; and |W||x| for its bound.
+std::vector<double> matmul(const std::vector<const Tensor *> &parts, const std::vector<float> &x, uint32_t rows) {
+  uint32_t columns = 0;
+  for (const Tensor *t : parts) columns += t->N;
+  std::vector<double> out(uint64_t{rows} * columns);
+  double *o = out.data();
+  const float *in = x.data();
+  uint32_t offset = 0;
+  for (const Tensor *t : parts) {
+    const float *W = t->W.data();
+    const uint32_t K = t->K, at = offset;
+    dispatch_apply(t->N, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t n) {
+      for (uint32_t r = 0; r < rows; ++r) {
+        double s = 0;
+        for (uint32_t k = 0; k < K; ++k) s += double(W[n * K + k]) * in[uint64_t{r} * K + k];
+        o[uint64_t{r} * columns + at + n] = s;
+      }
+    });
+    offset += t->N;
+  }
+  return out;
+}
+// A module's update s B (A x) of each row, into `delta` at column `column` of `columns`, and sum |s B| |A x| into
+// `magnitude`; `order` maps the module's input j (the grouped order its A was trained on) to x's column.
+void update(const Module &m, double scale, const std::vector<float> &x, uint32_t rows, uint32_t width,
+            const std::vector<uint32_t> &order, uint32_t column, uint32_t columns, std::vector<double> &delta,
+            std::vector<double> &magnitude) {
+  const uint32_t r = uint32_t(m.a.size() / m.in);
+  std::vector<double> t(r), tAbs(r);
+  for (uint32_t row = 0; row < rows; ++row) {
+    const float *in = x.data() + uint64_t{row} * width;
+    for (uint32_t j = 0; j < r; ++j) {
+      double s = 0, a = 0;
+      for (uint32_t k = 0; k < m.in; ++k) {
+        const double v = double(m.a[uint64_t{j} * m.in + k]) * in[order.empty() ? k : order[k]];
+        s += v;
+        a += std::fabs(v);
+      }
+      t[j] = s;
+      tAbs[j] = a;
+    }
+    for (uint32_t c = 0; c < m.out; ++c) {
+      double s = 0, a = 0;
+      for (uint32_t j = 0; j < r; ++j) {
+        s += double(m.b[uint64_t{c} * r + j]) * t[j];
+        a += std::fabs(double(m.b[uint64_t{c} * r + j])) * tAbs[j];
+      }
+      delta[uint64_t{row} * columns + column + c] += scale * s;
+      magnitude[uint64_t{row} * columns + column + c] += scale * a;
+    }
+  }
+}
+// The grouped value-head order's input j at the tiled order's column (ops::GdnHeadOrder: value head h at
+// (h % heads per key) * key heads + h / heads per key).
+std::vector<uint32_t> tiledOrder() {
+  const uint32_t perKey = kGdnHeads.valueHeads / kGdnHeads.keyHeads;
+  std::vector<uint32_t> order(kGdnValues);
+  for (uint32_t h = 0; h < kGdnHeads.valueHeads; ++h)
+    for (uint32_t d = 0; d < kGdnHeads.headDimension; ++d)
+      order[h * kGdnHeads.headDimension + d] =
+          ((h % perKey) * kGdnHeads.keyHeads + h / perKey) * kGdnHeads.headDimension + d;
+  return order;
+}
+// The bf16 rotated rows H (D x) / 32 a rotated projection's weights read (gguf_rotate).
+std::vector<float> rotatedRows(const std::vector<float> &x, uint32_t rows, uint32_t K, const std::vector<int8_t> &signs) {
+  std::vector<float> out(uint64_t{rows} * K);
+  for (uint32_t r = 0; r < rows; ++r)
+    for (uint32_t b = 0; b < K; b += GGUF_ROTATION_BLOCK) {
+      float *v = out.data() + uint64_t{r} * K + b;
+      for (uint32_t i = 0; i < GGUF_ROTATION_BLOCK; ++i) v[i] = x[uint64_t{r} * K + b + i] * float(signs[b + i]);
+      rotationButterflies(v);
+      for (uint32_t i = 0; i < GGUF_ROTATION_BLOCK; ++i) v[i] = bf16ToFloat(floatToBf16(v[i] * kRotationScale));
+    }
+  return out;
+}
+std::vector<float> randomRows(uint32_t rows, uint32_t width, float magnitude = 1.f) {
+  std::uniform_real_distribution<float> unit(-magnitude, magnitude);
+  std::vector<float> x(uint64_t{rows} * width);
+  for (float &v : x) v = bf16ToFloat(floatToBf16(unit(rng)));
+  return x;
+}
+
+// What a projection's runs with and without its update show against the fp64 values.
+struct Tally {
+  uint64_t values = 0, outside = 0;
+  double worstExcess = 0, deltaError = 0, deltaRms = 0, noise = 0, loraError = 0, baseError = 0, reference = 0;
+  std::string first;
+  void add(const Tally &o) {
+    values += o.values;
+    outside += o.outside;
+    worstExcess = std::max(worstExcess, o.worstExcess);
+    deltaError += o.deltaError;
+    deltaRms += o.deltaRms;
+    noise += o.noise;
+    loraError += o.loraError;
+    baseError += o.baseError;
+    reference += o.reference;
+    if (first.empty()) first = o.first;
+  }
+  [[nodiscard]] double deltaRelative() const { return deltaRms ? std::sqrt(deltaError / deltaRms) : 0; }
+  // The updates' error within 3% of their rms past the noise of rounding both runs' outputs (four times the
+  // variance of one rounding each, a dither's and a double rounding's included).
+  [[nodiscard]] bool deltaWithin() const { return deltaError <= 9e-4 * deltaRms + noise; }
+};
+// Each output of `lora` within |base - ref base| + 2^-7 sum |s B||A x| + 2 bf16 units (fp32: 2^-20 |y|) of the fp64
+// ref base + delta; the rms of lora - base against delta.
+// A residual plan whose tile does not add the update rounds its sums before it adds the residual and the update, as
+// bf16 PEFT does (the projection's bf16 output, then the residual add): one bf16 unit more of the sums past the
+// residual, which may be many of the output's where the residual cancels them.
+Tally compare(const Run &lora, const Run &base, const std::vector<double> &refBase, const std::vector<double> &delta,
+              const std::vector<double> &magnitude, bool fp32, const std::string &label,
+              const std::vector<float> *residual = nullptr) {
+  Tally t;
+  for (size_t i = 0; i < lora.y.size(); ++i) {
+    const double want = refBase[i] + delta[i], got = lora.y[i], plain = base.y[i];
+    const double units = fp32 ? std::ldexp(std::max({std::fabs(got), std::fabs(plain), std::fabs(want)}), -20)
+                              : 2.0 * ulpBf16(float(std::max({std::fabs(got), std::fabs(plain), std::fabs(want)})));
+    const double sums = residual ? ulpBf16(float(std::max(std::fabs(want - (*residual)[i]),
+                                                          std::fabs(refBase[i] - (*residual)[i]))))
+                                 : 0.0;
+    const double allowed = std::fabs(plain - refBase[i]) + std::ldexp(magnitude[i], -7) + units + sums;
+    const double error = std::fabs(got - want);
+    ++t.values;
+    if (!(error <= allowed)) {
+      if (!t.outside++)
+        t.first = label + ": value " + std::to_string(i) + " is " + fixed(got, 7) + " where PEFT's is " +
+                  fixed(want, 7) + " (base run " + fixed(plain, 7) + ", allowed " + fixed(allowed, 3) + ")";
+      t.worstExcess = std::max(t.worstExcess, std::isfinite(error) ? error / allowed : 1e30);
+    }
+    const double d = (got - plain) - delta[i];
+    t.deltaError += std::isfinite(d) ? d * d : 1e30;
+    t.deltaRms += delta[i] * delta[i];
+    const double ul = fp32 ? std::ldexp(std::fabs(got), -20) : ulpBf16(float(got)),
+                 ub = fp32 ? std::ldexp(std::fabs(plain), -20) : ulpBf16(float(plain));
+    t.noise += (ul * ul + ub * ub + sums * sums) / 3;
+    t.loraError += (got - want) * (got - want);
+    t.baseError += (plain - refBase[i]) * (plain - refBase[i]);
+    t.reference += want * want;
+  }
+  return t;
+}
+
+// ---------------------------------------------------------------- a layer in one format
+struct Layer {
+  uint32_t format = 0;
+  bool rotated = false;
+  std::vector<int8_t> signs;
+  Tensor q, k, v, o, gate, up, down, qkv, z, ba, outTiled, outGrouped, head;
+  Projection attention, output, gateP, upP, downP, gdnIn, gdnOutTiled, gdnOutGrouped;
+  model::QwenTargetWeightsBase weights;  // its logitsProjection: the head
+};
+std::unique_ptr<Layer> makeLayer(MetalBackend &backend, uint32_t f, bool rotated) {
+  auto l = std::make_unique<Layer>();
+  l->format = f;
+  l->rotated = rotated;
+  l->q = tensor(backend, f, kQuery, kHidden);
+  l->k = tensor(backend, f, kKv, kHidden);
+  l->v = tensor(backend, f, kKv, kHidden);
+  l->o = tensor(backend, f, kHidden, kQuery);
+  l->gate = tensor(backend, f, kFfn, kHidden);
+  l->up = tensor(backend, f, kFfn, kHidden);
+  l->down = tensor(backend, f, kHidden, kFfn);
+  l->qkv = tensor(backend, f, kGdnQkv, kHidden);
+  l->z = tensor(backend, f, kGdnZ, kHidden);
+  l->ba = tensor(backend, f, kGdnBa, kHidden);
+  l->outTiled = tensor(backend, f, kHidden, kGdnValues);
+  l->outGrouped = tensor(backend, f, kHidden, kGdnValues);
+  l->head = tensor(backend, f, kVocabulary, kHidden);
+  l->attention = projection({&l->q, &l->k, &l->v});
+  l->output = projection({&l->o});
+  l->gateP = projection({&l->gate});
+  l->upP = projection({&l->up});
+  l->downP = projection({&l->down});
+  l->gdnIn = projection({&l->qkv, &l->z, &l->ba});
+  l->gdnOutTiled = projection({&l->outTiled});
+  l->gdnOutGrouped = projection({&l->outGrouped});
+  l->weights.logitsProjection = projection({&l->head});
+  l->weights.logitsProjection.destination = FloatOutput::Float32;
+  if (rotated) {
+    l->signs.resize(kHidden);
+    for (int8_t &s : l->signs) s = rng() & 1 ? 1 : -1;
+    const MetalBuffer signs = upload(backend, l->signs.data(), kHidden);
+    for (Projection *p : {&l->attention, &l->gateP, &l->upP, &l->gdnIn, &l->weights.logitsProjection})
+      p->rotation.signs = signs;
+  }
+  return l;
+}
+// The layer's three decoder layers as the loader sees them: 0 attention and FFN, 1 a GGUF's GDN (tiled output
+// order), 2 a safetensors target's GDN (grouped).
+std::vector<model::LoraLayerTargets> targets(Layer &l) {
+  std::vector<model::LoraLayerTargets> t(3);
+  t[0].attentionInput = &l.attention;
+  t[0].attentionOutput = &l.output;
+  t[0].gate = &l.gateP;
+  t[0].up = &l.upP;
+  t[0].down = &l.downP;
+  t[1].gdnInput = &l.gdnIn;
+  t[1].gdnOutput = &l.gdnOutTiled;
+  t[1].gdnOutputOrder = GdnHeadOrder::Tiled;
+  t[2].gdnInput = &l.gdnIn;  // layer 2 updates no input: its own tensors are layer 1's here, unused
+  t[2].gdnOutput = &l.gdnOutGrouped;
+  t[2].gdnOutputOrder = GdnHeadOrder::Grouped;
+  return t;
+}
+// The adapter's modules over the layer: every module but layer 0's k_proj (a fused projection's segment without
+// an update), and layer 2's out_proj alone.
+struct Adapter {
+  uint32_t rank = 0;
+  double alpha = 0, scale = 0;
+  bool rslora = false;
+  Dtype dtype = Dtype::F32;
+  Module q, v, o, gate, up, down, qkv, z, outTiled, outGrouped, head;
+  [[nodiscard]] std::vector<Module> modules() const { return {q, v, o, gate, up, down, qkv, z, outTiled, outGrouped, head}; }
+};
+// The rms of W x over inputs of rms `inputRms`.
+double outputRms(const Tensor &t, double inputRms) {
+  double sum = 0;
+  for (const float w : t.W) sum += double(w) * w;
+  return std::sqrt(sum / t.N) * inputRms;
+}
+// An adapter whose updates are `fraction` of each projection's own outputs in rms.
+Adapter randomAdapter(const Layer &l, uint32_t rank, double alpha, bool rslora, Dtype d, double fraction) {
+  Adapter a{rank, alpha, alpha / (rslora ? std::sqrt(double(rank)) : double(rank)), rslora, d, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}};
+  const double s = a.scale, x = 1 / std::sqrt(3.0);
+  const auto target = [&](const Tensor &t, double inputRms = 1 / std::sqrt(3.0)) {
+    return fraction * outputRms(t, inputRms);
+  };
+  // The FFN's intermediate silu(gate x) * up x, of a few rows.
+  const std::vector<float> sample = randomRows(4, kHidden);
+  const std::vector<double> g = matmul({&l.gate}, sample, 4), u = matmul({&l.up}, sample, 4);
+  double h = 0;
+  for (size_t i = 0; i < g.size(); ++i) h += std::pow(g[i] / (1 + std::exp(-g[i])) * u[i], 2);
+  h = std::sqrt(h / g.size());
+  a.q = randomModule("model.layers.0.self_attn.q_proj", kHidden, kQuery, rank, s, target(l.q), d);
+  a.v = randomModule("model.layers.0.self_attn.v_proj", kHidden, kKv, rank, s, target(l.v), d);
+  a.o = randomModule("model.layers.0.self_attn.o_proj", kQuery, kHidden, rank, s, target(l.o), d);
+  a.gate = randomModule("model.layers.0.mlp.gate_proj", kHidden, kFfn, rank, s, target(l.gate), d);
+  a.up = randomModule("model.layers.0.mlp.up_proj", kHidden, kFfn, rank, s, target(l.up), d);
+  a.down = randomModule("model.layers.0.mlp.down_proj", kFfn, kHidden, rank, s, target(l.down, h), d, h);
+  a.qkv = randomModule("model.layers.1.linear_attn.in_proj_qkv", kHidden, kGdnQkv, rank, s, target(l.qkv), d);
+  a.z = randomModule("model.layers.1.linear_attn.in_proj_z", kHidden, kGdnZ, rank, s, target(l.z), d);
+  a.outTiled = randomModule("model.layers.1.linear_attn.out_proj", kGdnValues, kHidden, rank, s, target(l.outTiled), d);
+  a.outGrouped =
+      randomModule("model.layers.2.linear_attn.out_proj", kGdnValues, kHidden, rank, s, target(l.outGrouped), d);
+  a.head = randomModule("lm_head", kHidden, kVocabulary, rank, s, target(l.head), d, x);
+  return a;
+}
+Adapter zeroAdapter(const Adapter &a) {
+  Adapter z = a;
+  for (Module *m : {&z.q, &z.v, &z.o, &z.gate, &z.up, &z.down, &z.qkv, &z.z, &z.outTiled, &z.outGrouped, &z.head})
+    *m = zeroModule(*m);
+  return z;
+}
+// The layer's projections without their updates (as a target without an adapter holds them) and with them.
+struct Updated {
+  Projection attention, output, gate, up, down, gdnIn, outTiled, outGrouped, head;
+};
+Updated copies(const Layer &l) {
+  return {l.attention, l.output, l.gateP, l.upP, l.downP, l.gdnIn, l.gdnOutTiled, l.gdnOutGrouped,
+          l.weights.logitsProjection};
+}
+Updated withoutUpdates(const Layer &l) {
+  Updated u = copies(l);
+  for (Projection *p : {&u.attention, &u.output, &u.gate, &u.up, &u.down, &u.gdnIn, &u.outTiled, &u.outGrouped, &u.head})
+    p->lora = {};
+  return u;
+}
+// Attaches the adapter to the layer through the loader; checks its allocation is the planned bytes.
+Updated attach(MetalBackend &backend, Layer &l, const Adapter &a, const fs::path &dir, const std::string &label) {
+  writeAdapter(dir, a.modules(), a.dtype, adapterConfig(a.rank, a.alpha, a.rslora));
+  const model::LoraAdapterLayout layout{a.rank, float(a.scale)};
+  const uint64_t planned = model::loraAdapterBytes(dir, layout, false);
+  for (Projection *p : {&l.attention, &l.output, &l.gateP, &l.upP, &l.downP, &l.gdnIn, &l.gdnOutTiled,
+                        &l.gdnOutGrouped, &l.weights.logitsProjection})
+    p->lora = {};
+  l.weights.actualAllocatedBytes = 0;
+  const std::vector<model::LoraLayerTargets> t = targets(l);
+  const uint64_t before = backend.memoryStats().allocatedBytes;
+  model::attachLoraAdapter(backend, t, dir, layout, l.weights, false, kGdnHeads);
+  const uint64_t allocated = backend.memoryStats().allocatedBytes - before;
+  // MTLResource.allocatedSize rounds a buffer up to the device's pages.
+  if (allocated < planned || allocated > planned + 16384 || l.weights.actualAllocatedBytes != allocated)
+    fail(label + ": the adapter allocates " + std::to_string(allocated) + " bytes (weights count " +
+         std::to_string(l.weights.actualAllocatedBytes) + ") where loraAdapterBytes plans " + std::to_string(planned));
+  for (const Projection *p : {&l.attention, &l.output, &l.gateP, &l.upP, &l.downP, &l.gdnIn, &l.gdnOutTiled,
+                              &l.gdnOutGrouped, &l.weights.logitsProjection})
+    if (!p->lora) fail(label + ": a projection an adapter module names holds no update");
+  return copies(l);
+}
+
+// The fp64 references of a run of `rows` rows of every projection of the layer, without and with the adapter.
+struct References {
+  std::vector<float> x, xGdnOut, xAttnOut, residual;
+  std::vector<double> attention, output, gdnIn, outTiled, outGrouped, head;  // W x (+ residual)
+  std::vector<double> dAttention, dOutput, dGdnIn, dOutTiled, dOutGrouped, dHead;
+  std::vector<double> mAttention, mOutput, mGdnIn, mOutTiled, mOutGrouped, mHead;
+  std::vector<double> ffnBase, ffnLora;  // residual + down(silu(gate) * up), fp64 throughout
+};
+double silu(double v) { return v / (1 + std::exp(-v)); }
+References references(const Layer &l, const Adapter &a, uint32_t rows) {
+  References r;
+  r.x = randomRows(rows, kHidden);
+  r.xAttnOut = randomRows(rows, kQuery);
+  r.xGdnOut = randomRows(rows, kGdnValues);
+  const std::vector<float> x = l.rotated ? rotatedRows(r.x, rows, kHidden, l.signs) : r.x;
+  const auto zeros = [&](uint32_t columns) { return std::vector<double>(uint64_t{rows} * columns, 0.0); };
+  const std::vector<uint32_t> none;
+  r.attention = matmul({&l.q, &l.k, &l.v}, x, rows);
+  r.dAttention = zeros(kQuery + 2 * kKv);
+  r.mAttention = zeros(kQuery + 2 * kKv);
+  update(a.q, negativeControl ? 1.1 * a.scale : a.scale, r.x, rows, kHidden, none, 0, kQuery + 2 * kKv, r.dAttention,
+         r.mAttention);
+  update(a.v, a.scale, r.x, rows, kHidden, none, kQuery + kKv, kQuery + 2 * kKv, r.dAttention, r.mAttention);
+  r.output = matmul({&l.o}, r.xAttnOut, rows);
+  r.dOutput = zeros(kHidden);
+  r.mOutput = zeros(kHidden);
+  update(a.o, a.scale, r.xAttnOut, rows, kQuery, none, 0, kHidden, r.dOutput, r.mOutput);
+  const uint32_t gdnColumns = kGdnQkv + kGdnZ + kGdnBa;
+  r.gdnIn = matmul({&l.qkv, &l.z, &l.ba}, x, rows);
+  r.dGdnIn = zeros(gdnColumns);
+  r.mGdnIn = zeros(gdnColumns);
+  update(a.qkv, a.scale, r.x, rows, kHidden, none, 0, gdnColumns, r.dGdnIn, r.mGdnIn);
+  update(a.z, a.scale, r.x, rows, kHidden, none, kGdnQkv, gdnColumns, r.dGdnIn, r.mGdnIn);
+  r.outTiled = matmul({&l.outTiled}, r.xGdnOut, rows);
+  r.outGrouped = matmul({&l.outGrouped}, r.xGdnOut, rows);
+  r.dOutTiled = zeros(kHidden);
+  r.mOutTiled = zeros(kHidden);
+  r.dOutGrouped = zeros(kHidden);
+  r.mOutGrouped = zeros(kHidden);
+  update(a.outTiled, a.scale, r.xGdnOut, rows, kGdnValues, negativeControl ? none : tiledOrder(), 0, kHidden,
+         r.dOutTiled, r.mOutTiled);
+  update(a.outGrouped, a.scale, r.xGdnOut, rows, kGdnValues, none, 0, kHidden, r.dOutGrouped, r.mOutGrouped);
+  r.head = matmul({&l.head}, x, rows);
+  r.dHead = zeros(kVocabulary);
+  r.mHead = zeros(kVocabulary);
+  update(a.head, a.scale, r.x, rows, kHidden, none, 0, kVocabulary, r.dHead, r.mHead);
+  // The FFN: h = silu(gate) * up, residual + down h, without and with every update.
+  const std::vector<double> g = matmul({&l.gate}, x, rows), u = matmul({&l.up}, x, rows);
+  std::vector<double> dg = zeros(kFfn), du = zeros(kFfn), m = zeros(kFfn);
+  update(a.gate, a.scale, r.x, rows, kHidden, none, 0, kFfn, dg, m);
+  update(a.up, a.scale, r.x, rows, kHidden, none, 0, kFfn, du, m);
+  for (const bool lora : {false, true}) {
+    std::vector<float> h(uint64_t{rows} * kFfn);
+    for (size_t i = 0; i < h.size(); ++i)
+      h[i] = float(silu(g[i] + (lora ? dg[i] : 0)) * (u[i] + (lora ? du[i] : 0)));
+    std::vector<double> y = matmul({&l.down}, h, rows);
+    if (lora) {
+      std::vector<double> dd = zeros(kHidden), md = zeros(kHidden);
+      update(a.down, a.scale, h, rows, kFfn, none, 0, kHidden, dd, md);
+      for (size_t i = 0; i < y.size(); ++i) y[i] += dd[i];
+    }
+    (lora ? r.ffnLora : r.ffnBase) = std::move(y);
+  }
+  // The residual rows, of the magnitude of the smallest of the residual plans' sums, so that its rounding leaves
+  // their updates in sight: a model's stream past them hides an update as it hides the sums.
+  double smallest = 1e30;
+  for (const std::vector<double> *sums : {&r.output, &r.outTiled, &r.outGrouped, &r.ffnBase}) {
+    double sum = 0;
+    for (const double v : *sums) sum += v * v;
+    smallest = std::min(smallest, std::sqrt(sum / sums->size()));
+  }
+  r.residual = randomRows(rows, kHidden, float(smallest * std::sqrt(3.0)));
+  for (std::vector<double> *sums : {&r.output, &r.outTiled, &r.outGrouped, &r.ffnBase, &r.ffnLora})
+    for (size_t i = 0; i < sums->size(); ++i) (*sums)[i] += r.residual[i];
+  return r;
+}
+
+// The FFN's error against fp64, as an rms fraction of its output past the residual.
+double ffnError(const std::vector<float> &y, const std::vector<double> &want, const std::vector<float> &residual) {
+  double e = 0, s = 0;
+  for (size_t i = 0; i < y.size(); ++i) {
+    e += (y[i] - want[i]) * (y[i] - want[i]);
+    s += (want[i] - residual[i]) * (want[i] - residual[i]);
+  }
+  return std::sqrt(e / s);
+}
+bool takesLoraPipelines(const Run &r) {
+  return std::any_of(r.pipelines.begin(), r.pipelines.end(),
+                     [](const std::string &p) { return p.find("lora") != std::string::npos || p.find("float_few") != std::string::npos; });
+}
+
+// Every projection of the layer at `rows` rows (a chunk tail of `chunkRows`), with and without the adapter.
+void checkRows(MetalBackend &backend, const Linear &linear, const Layer &l, const Updated &lora, const Updated &base,
+               const Adapter &a, uint32_t rows, uint32_t chunkRows, const std::string &label,
+               std::map<std::string, Tally> &total, std::vector<std::string> &paths) {
+  const References r = references(l, a, rows);
+  const std::string at = label + " rows " + std::to_string(rows) + (chunkRows ? " of " + std::to_string(chunkRows) : "");
+  const auto both = [&](Kind kind, const Projection &withUpdate, const Projection &without, const std::vector<float> &x,
+                        const std::vector<double> &refBase, const std::vector<double> &delta,
+                        const std::vector<double> &magnitude, const char *what) {
+    Run b, u;
+    try {
+      b = run(backend, linear, kind, without, x, r.residual, rows, chunkRows);
+    } catch (const std::exception &e) {
+      // A plan the projection without an update has not either (the head's fp32 rows past the decode tiles').
+      const std::string skipped = what + std::string(" at ") + std::to_string(rows) + " rows: no plan without the update either (" + e.what() + ")";
+      if (std::find(paths.begin(), paths.end(), skipped) == paths.end()) paths.push_back(skipped);
+      return;
+    }
+    try {
+      u = run(backend, linear, kind, withUpdate, x, r.residual, rows, chunkRows);
+    } catch (const std::exception &e) {
+      fail(at + " " + what + ": the projection runs without its update but not with it: " + e.what());
+      return;
+    }
+    if (!b.intact || !u.intact) fail(at + " " + what + ": a write past a buffer");
+    if (u.allocated || b.allocated) fail(at + " " + what + ": a run allocated " + std::to_string(u.allocated) + " bytes");
+    if (takesLoraPipelines(b)) fail(at + " " + what + ": the projection without an update ran a LoRA kernel");
+    const Tally t = compare(u, b, refBase, delta, magnitude, kind == Kind::Head, at + " " + what,
+                            kind == Kind::Residual ? &r.residual : nullptr);
+    if (t.outside) fail(t.first + " (" + std::to_string(t.outside) + " of " + std::to_string(t.values) + " outside)");
+    if (!t.deltaWithin())
+      fail(at + " " + what + ": the update's rms error is " + fixed(100 * t.deltaRelative(), 3) +
+           "% of its rms, past its rounding");
+    total[what].add(t);
+    std::string path = what + std::string(":");
+    for (const std::string &p : u.pipelines) path += " " + p;
+    if (std::find(paths.begin(), paths.end(), path) == paths.end()) paths.push_back(path);
+  };
+  both(Kind::Plain, lora.attention, base.attention, r.x, r.attention, r.dAttention, r.mAttention, "q|k|v");
+  both(Kind::Residual, lora.output, base.output, r.xAttnOut, r.output, r.dOutput, r.mOutput, "o");
+  both(Kind::Plain, lora.gdnIn, base.gdnIn, r.x, r.gdnIn, r.dGdnIn, r.mGdnIn, "qkv|z|ba");
+  both(Kind::Residual, lora.outTiled, base.outTiled, r.xGdnOut, r.outTiled, r.dOutTiled, r.mOutTiled, "out tiled");
+  both(Kind::Residual, lora.outGrouped, base.outGrouped, r.xGdnOut, r.outGrouped, r.dOutGrouped, r.mOutGrouped,
+       "out grouped");
+  both(Kind::Head, lora.head, base.head, r.x, r.head, r.dHead, r.mHead, "head");
+  // The FFN: its error with the updates at most that of its run without them and 2^-8, its updates' within 4%.
+  Run b, u;
+  try {
+    b = run(backend, linear, Kind::SwiGlu, base.down, r.x, r.residual, rows, chunkRows, &base.gate, &base.up);
+  } catch (const std::exception &e) {
+    const std::string skipped = "ffn at " + std::to_string(rows) + " rows: no plan without the updates either (" + e.what() + ")";
+    if (std::find(paths.begin(), paths.end(), skipped) == paths.end()) paths.push_back(skipped);
+    return;
+  }
+  try {
+    u = run(backend, linear, Kind::SwiGlu, lora.down, r.x, r.residual, rows, chunkRows, &lora.gate, &lora.up);
+  } catch (const std::exception &e) {
+    fail(at + " ffn: the FFN runs without its updates but not with them: " + e.what());
+    return;
+  }
+  if (!b.intact || !u.intact) fail(at + " ffn: a write past a buffer");
+  if (takesLoraPipelines(b)) fail(at + " ffn: the FFN without updates ran a LoRA kernel");
+  const double eBase = ffnError(b.y, r.ffnBase, r.residual), eLora = ffnError(u.y, r.ffnLora, r.residual);
+  double dError = 0, dRms = 0, noise = 0;
+  for (size_t i = 0; i < u.y.size(); ++i) {
+    const double want = r.ffnLora[i] - r.ffnBase[i], got = double(u.y[i]) - b.y[i];
+    dError += (got - want) * (got - want);
+    dRms += want * want;
+    const double sums = ulpBf16(float(std::fabs(r.ffnLora[i] - r.residual[i])));
+    noise += (ulpBf16(u.y[i]) * ulpBf16(u.y[i]) + ulpBf16(b.y[i]) * ulpBf16(b.y[i]) + sums * sums) / 3;
+  }
+  if (!(eLora <= 1.5 * eBase + std::ldexp(1.0, -8)))
+    fail(at + " ffn: rms error " + fixed(100 * eLora, 3) + "% with the updates, " + fixed(100 * eBase, 3) +
+         "% without");
+  if (!(dError <= 16e-4 * dRms + noise))
+    fail(at + " ffn: the updates' rms error is " + fixed(100 * std::sqrt(dError / dRms), 3) + "% of their rms");
+  Tally ffn;
+  ffn.values = u.y.size();
+  ffn.deltaError = dError;
+  ffn.deltaRms = dRms;
+  ffn.noise = noise;
+  for (size_t i = 0; i < u.y.size(); ++i) {
+    ffn.loraError += (u.y[i] - r.ffnLora[i]) * (u.y[i] - r.ffnLora[i]);
+    ffn.baseError += (b.y[i] - r.ffnBase[i]) * (b.y[i] - r.ffnBase[i]);
+    ffn.reference += (r.ffnLora[i] - r.residual[i]) * (r.ffnLora[i] - r.residual[i]);
+  }
+  total["ffn"].add(ffn);
+  std::string path = "ffn:";
+  for (const std::string &p : u.pipelines) path += " " + p;
+  if (std::find(paths.begin(), paths.end(), path) == paths.end()) paths.push_back(path);
+}
+
+// ---------------------------------------------------------------- sections
+// The formats every row count runs on: GGUF's K-quants, Q8_0 and an IQ codebook, MXFP4, NVFP4, BF16, and MLX's
+// affine 4- and 8-bit formats of groups of 64.
+std::vector<uint32_t> deepFormats() {
+  std::vector<uint32_t> formats = {Q4K, Q6K, Q80, IQ2XXS, MXFP4, NVFP4, BF16};
+  for (uint32_t f = 0; f < FMT_COUNT; ++f)
+    if (std::string(fmtName(f)) == "af4g64" || std::string(fmtName(f)) == "af8g64") formats.push_back(f);
+  return formats;
+}
+const std::vector<uint32_t> kDecodeRows = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16,
+                                           20, 25, 33, 37, 48, 64, 65, 100, 128};
+const std::vector<uint32_t> kPrefillRows = {1, 16, 33, 100, 128, 129, 200, 300};
+
+void formats(MetalBackend &backend, const std::vector<uint32_t> &only) {
+  const Linear decode(backend.capabilities(), Int8Activations::On, StepKind::Decode);
+  const Linear prefill(backend.capabilities(), Int8Activations::On, StepKind::Prefill);
+  const test::TemporaryDirectory root("splash-lora-peft");
+  const std::vector<uint32_t> deep = deepFormats();
+  // Each format a rank, alpha, dtype and rsLoRA of its own: ranks below, at and past a staged step.
+  const uint32_t ranks[] = {16, 1, 33, 8, 64, 32};
+  const double alphas[] = {32, 1, 16, 7.5, 128, 64};
+  const Dtype dtypes[] = {Dtype::F32, Dtype::BF16, Dtype::F16};
+  uint32_t index = 0;
+  for (uint32_t f = 0; f <= FMT_COUNT; ++f) {
+    for (const bool rotated : {false, true}) {
+      if (rotated && f != PQ20 && f != Q4K) continue;
+      if (!only.empty() && std::find(only.begin(), only.end(), f) == only.end()) continue;
+      const bool isDeep = std::find(deep.begin(), deep.end(), f) != deep.end() || rotated || f == FMT_COUNT;
+      const std::string name = formatName(f) + (rotated ? " rotated" : "");
+      try {
+        auto layer = makeLayer(backend, f, rotated);
+        const uint32_t i = index++;
+        const Adapter a = randomAdapter(*layer, ranks[i % 6], alphas[i % 6], i % 4 == 3, dtypes[i % 3], 0.7);
+        const Updated base = withoutUpdates(*layer);
+        const Updated lora = attach(backend, *layer, a, root.path() / name, name);
+        std::map<std::string, Tally> decodeTally, prefillTally;
+        std::vector<std::string> paths;
+        const std::vector<uint32_t> decodeRows = isDeep ? kDecodeRows : std::vector<uint32_t>{1, 4, 9, 16, 37};
+        const std::vector<uint32_t> prefillRows = isDeep ? kPrefillRows : std::vector<uint32_t>{100};
+        for (const uint32_t rows : decodeRows)
+          checkRows(backend, decode, *layer, lora, base, a, rows, 0, name + " decode", decodeTally, paths);
+        for (const uint32_t rows : prefillRows)
+          checkRows(backend, prefill, *layer, lora, base, a, rows, 0, name + " prefill", prefillTally, paths);
+        if (isDeep) checkRows(backend, prefill, *layer, lora, base, a, 37, 512, name + " prefill", prefillTally, paths);
+        Tally all;
+        std::string kinds;
+        for (const auto *tallies : {&decodeTally, &prefillTally})
+          for (const auto &[kind, t] : *tallies) {
+            all.add(t);
+            kinds += std::string(tallies == &decodeTally ? " decode " : " prefill ") + kind + " " +
+                     fixed(100 * t.deltaRelative(), 2) + "%";
+          }
+        std::cout << "  " << name << " r " << a.rank << " alpha " << a.alpha << (a.rslora ? " rslora" : "") << " "
+                  << dtypeName(a.dtype) << ": " << all.values << " values, " << all.outside
+                  << " outside; update rms error " << fixed(100 * all.deltaRelative(), 3) << "% (" << kinds.substr(1)
+                  << "), rms error " << fixed(100 * std::sqrt(all.loraError / all.reference), 3) << "% with and "
+                  << fixed(100 * std::sqrt(all.baseError / all.reference), 3) << "% without the update\n";
+        if (isDeep)
+          for (const std::string &p : paths) note(name + " " + p);
+      } catch (const std::exception &e) {
+        fail(name + ": " + e.what());
+      }
+    }
+  }
+  section("PEFT's y = W x + s B (A x), every format, decode and prefill rows");
+}
+
+// B = 0: the outputs of the projection without its update, bit for bit but where a residual plan's tile does not
+// add the update (within a unit there).
+void zero(MetalBackend &backend) {
+  const Linear decode(backend.capabilities(), Int8Activations::On, StepKind::Decode);
+  const Linear prefill(backend.capabilities(), Int8Activations::On, StepKind::Prefill);
+  const test::TemporaryDirectory root("splash-lora-zero");
+  std::vector<uint32_t> formats = deepFormats();
+  formats.push_back(FMT_COUNT);
+  struct Count {
+    uint64_t values = 0, differ = 0, beyondUnit = 0;
+    double worst = 0;           // the largest difference in units of the larger of the sums' and the output's
+    double difference = 0, sums = 0;  // sum of squares: of the differences, and of the sums past the residual
+    std::string first;                // the first value past a unit of its sums and one of its own
+  };
+  std::map<std::string, Count> counts;
+  for (const uint32_t f : formats)
+    for (const bool rotated : {false, true}) {
+      if (rotated && f != Q4K) continue;
+      const std::string name = formatName(f) + (rotated ? " rotated" : "");
+      try {
+        auto layer = makeLayer(backend, f, rotated);
+        const Adapter a = zeroAdapter(randomAdapter(*layer, 16, 32, false, Dtype::BF16, 0.7));
+        const Updated base = withoutUpdates(*layer);
+        const Updated lora = attach(backend, *layer, a, root.path() / name, name);
+        for (const bool isDecode : {true, false})
+          for (const uint32_t rows : isDecode ? std::vector<uint32_t>{1, 3, 8, 16, 25, 64, 100}
+                                              : std::vector<uint32_t>{16, 100, 300}) {
+            const Linear &linear = isDecode ? decode : prefill;
+            const References r = references(*layer, a, rows);
+            // `ref`: a residual run's fp64 values with the residual, whose sums past it a plan that rounds them
+            // first rounds to one unit of theirs.
+            const auto same = [&](Kind kind, const Projection &u, const Projection &b, const std::vector<float> &x,
+                                  const char *what, const std::vector<double> *ref = nullptr,
+                                  const Projection *gate = nullptr, const Projection *up = nullptr,
+                                  const Projection *baseGate = nullptr, const Projection *baseUp = nullptr) {
+              Run rb, ru;
+              try {
+                rb = run(backend, linear, kind, b, x, r.residual, rows, 0, baseGate, baseUp);
+              } catch (const std::exception &) {
+                return;
+              }
+              ru = run(backend, linear, kind, u, x, r.residual, rows, 0, gate, up);
+              const bool tileAdds = std::any_of(ru.pipelines.begin(), ru.pipelines.end(), [](const std::string &p) {
+                return p.find("lora") != std::string::npos && p.find("lora_tile") == std::string::npos &&
+                       p.find("lora_swiglu") == std::string::npos;
+              });
+              const bool post = std::any_of(ru.pipelines.begin(), ru.pipelines.end(), [](const std::string &p) {
+                return p.find("lora_tile") != std::string::npos || p.find("lora_swiglu") != std::string::npos;
+              });
+              Count &c = counts[std::string(isDecode ? "decode " : "prefill ") + what +
+                                (tileAdds ? " (tile adds B t)" : post ? " (kernel after the plan)" : "")];
+              for (size_t i = 0; i < ru.y.size(); ++i) {
+                ++c.values;
+                if (std::bit_cast<uint32_t>(ru.y[i]) != std::bit_cast<uint32_t>(rb.y[i])) {
+                  ++c.differ;
+                  const double output = ulpBf16(std::max(std::fabs(ru.y[i]), std::fabs(rb.y[i])));
+                  const double unit = kind == Kind::Head ? 0
+                                      : ref ? ulpBf16(float(std::fabs((*ref)[i] - r.residual[i])))
+                                            : output;
+                  const double error = std::fabs(double(ru.y[i]) - rb.y[i]);
+                  c.worst = std::max(c.worst, kind == Kind::Head ? 1e30 : error / std::max(unit, output));
+                  if (!(error <= unit + output) && !c.beyondUnit++)
+                    c.first = name + " rows " + std::to_string(rows) + " value " + std::to_string(i) + ": " +
+                              fixed(ru.y[i], 7) + " where the projection without an update writes " +
+                              fixed(rb.y[i], 7) + ", its sums " + (ref ? fixed((*ref)[i] - r.residual[i], 7) : "");
+                  c.difference += error * error;
+                }
+                if (ref) {
+                  const double sum = (*ref)[i] - r.residual[i];
+                  c.sums += sum * sum;
+                }
+              }
+            };
+            same(Kind::Plain, lora.attention, base.attention, r.x, "q|k|v");
+            same(Kind::Residual, lora.output, base.output, r.xAttnOut, "o (residual)", &r.output);
+            same(Kind::Plain, lora.gdnIn, base.gdnIn, r.x, "qkv|z|ba");
+            same(Kind::Residual, lora.outTiled, base.outTiled, r.xGdnOut, "out (residual)", &r.outTiled);
+            same(Kind::Head, lora.head, base.head, r.x, "head fp32");
+            same(Kind::SwiGlu, lora.down, base.down, r.x, "ffn", &r.ffnBase, &lora.gate, &lora.up, &base.gate,
+                 &base.up);
+          }
+      } catch (const std::exception &e) {
+        fail(name + ": " + e.what());
+      }
+    }
+  for (const auto &[what, c] : counts) {
+    const double rms = c.sums ? std::sqrt(c.difference / c.sums) : 0;
+    note(what + ": " + std::to_string(c.values - c.differ) + " of " + std::to_string(c.values) +
+         " values bit for bit" +
+         (c.differ ? "; " + std::to_string(c.beyondUnit) + " past one unit of their sums and one of theirs, at most " +
+                         fixed(c.worst, 3) + " units, rms " + fixed(100 * rms, 3) + "% of the sums past the residual" +
+                         (c.first.empty() ? std::string() : "; first " + c.first)
+                   : std::string()));
+    // A residual plan that rounds its sums first, as bf16 PEFT does, and the FFN, whose up sums round before the
+    // SwiGLU and so its intermediate a unit apart: within 2^-7 of their sums in rms, about two units of bf16 rounding
+    // of the sums and the output (a unit of each but where the sums cancel to a few of their own units: their fp32
+    // accumulation's error, not the update's).
+    const bool residual = what.find("residual") != std::string::npos, ffn = what.find("ffn") != std::string::npos;
+    if ((c.differ && !residual && !ffn) || ((residual || ffn) && rms > std::ldexp(1.0, -7)))
+      fail("B = 0 changes " + what);
+  }
+  section("B = 0: the projections without updates bit for bit (residual plans and the FFN within 2^-7 rms)");
+}
+
+// Fails unless loraAdapterBytes refuses the adapter in `dir`, naming `name`.
+void rejects(const fs::path &dir, const model::LoraAdapterLayout &layout, bool sharedExpert, const std::string &name,
+             const std::string &what) {
+  try {
+    static_cast<void>(model::loraAdapterBytes(dir, layout, sharedExpert));
+  } catch (const std::exception &e) {
+    if (std::string(e.what()).find(name) == std::string::npos)
+      fail(what + ": refused without naming " + name + ": " + e.what());
+    return;
+  }
+  fail(what + ": accepted");
+}
+
+// A Qwen4 shared expert: attach builds its dense projections with their updates and zeroes the segments the MoE
+// passes read, in views of the adapter's own buffer that loraAdapterBytes counts.
+void shared(MetalBackend &backend) {
+  const Linear decode(backend.capabilities(), Int8Activations::On, StepKind::Decode);
+  const test::TemporaryDirectory root("splash-lora-shared");
+  for (const uint32_t f : {uint32_t(Q4K), uint32_t(Q80), uint32_t(MXFP4)}) {
+    const std::string name = formatName(f);
+    try {
+      constexpr uint32_t kShared = 512;
+      Tensor g = tensor(backend, f, kShared, kHidden), u = tensor(backend, f, kShared, kHidden),
+             d = tensor(backend, f, kHidden, kShared);
+      ops::BlockMoeWeights moe;
+      moe.gate.shared = g.segment;
+      moe.up.shared = u.segment;
+      moe.down.shared = d.segment;
+      const QuantizedSegment original = moe.gate.shared;
+      std::vector<model::LoraLayerTargets> t(1);
+      t[0].moe = &moe;
+      model::QwenTargetWeightsBase weights;
+      weights.logitsProjection = projection({&g});
+      const double scale = 2.0;
+      const double x = 1 / std::sqrt(3.0);
+      const std::vector<Module> modules = {
+          randomModule("model.layers.0.mlp.shared_expert.gate_proj", kHidden, kShared, 16, scale,
+                       0.7 * outputRms(g, x), Dtype::BF16),
+          randomModule("model.layers.0.mlp.shared_expert.up_proj", kHidden, kShared, 16, scale, 0.7 * outputRms(u, x),
+                       Dtype::BF16),
+          randomModule("model.layers.0.mlp.shared_expert.down_proj", kShared, kHidden, 16, scale,
+                       0.7 * outputRms(d, x), Dtype::BF16)};
+      const fs::path dir = root.path() / name;
+      writeAdapter(dir, modules, Dtype::BF16, adapterConfig(16, 32, false));
+      const model::LoraAdapterLayout layout{16, float(scale)};
+      rejects(dir, layout, false, "shared_expert", "a shared expert without an external FFN");
+      const uint64_t planned = model::loraAdapterBytes(dir, layout, true);
+      const uint64_t before = backend.memoryStats().allocatedBytes;
+      model::attachLoraAdapter(backend, t, dir, layout, weights, true, {});
+      const uint64_t allocated = backend.memoryStats().allocatedBytes - before;
+      if (allocated < planned || allocated > planned + 16384)
+        fail(name + ": the shared adapter allocates " + std::to_string(allocated) + " bytes, " +
+             std::to_string(planned) + " planned");
+      if (!moe.sharedLora || !moe.sharedGateProjection.lora || !moe.sharedUpProjection.lora ||
+          !moe.sharedDownProjection.lora)
+        fail(name + ": the shared expert's dense projections hold no updates");
+      for (const QuantizedSegment *s : {&moe.gate.shared, &moe.up.shared, &moe.down.shared})
+        for (const MetalBuffer *b : {&s->plane0, &s->plane1, &s->meta}) {
+          if (!b->sizeBytes()) continue;
+          const auto *bytes = static_cast<const uint8_t *>(b->contents());
+          if (!std::all_of(bytes, bytes + b->sizeBytes(), [](uint8_t v) { return v == 0; }))
+            fail(name + ": a shared segment the MoE passes read is not zero");
+        }
+      if (moe.gate.shared.plane0.sizeBytes() != original.plane0.sizeBytes())
+        fail(name + ": a zeroed shared plane changed its size");
+      // The dense projections against PEFT's formula, decode rows.
+      for (const uint32_t rows : {1u, 4u, 16u, 37u}) {
+        const std::vector<float> x = randomRows(rows, kHidden), h = randomRows(rows, kShared), res = randomRows(rows, kHidden, 2.f);
+        const auto check = [&](const Projection &p, const Tensor &w, const Module &m, Kind kind,
+                               const std::vector<float> &in, uint32_t inWidth) {
+          Projection without = p;
+          without.lora = {};
+          std::vector<double> ref = matmul({&w}, in, rows), delta(ref.size()), magnitude(ref.size());
+          if (kind == Kind::Residual)
+            for (size_t i = 0; i < ref.size(); ++i) ref[i] += res[i];
+          update(m, scale, in, rows, inWidth, {}, 0, w.N, delta, magnitude);
+          const Run b = run(backend, decode, kind, without, in, res, rows);
+          const Run u = run(backend, decode, kind, p, in, res, rows);
+          const Tally tally = compare(u, b, ref, delta, magnitude, false, name + " shared " + m.name,
+                                      kind == Kind::Residual ? &res : nullptr);
+          if (tally.outside || !tally.deltaWithin() || !u.intact)
+            fail(tally.first.empty() ? name + " shared " + m.name + ": update rms error " +
+                                           fixed(100 * tally.deltaRelative(), 3) + "%"
+                                     : tally.first);
+        };
+        check(moe.sharedGateProjection, g, modules[0], Kind::Plain, x, kHidden);
+        check(moe.sharedUpProjection, u, modules[1], Kind::Plain, x, kHidden);
+        check(moe.sharedDownProjection, d, modules[2], Kind::Residual, h, kShared);
+      }
+    } catch (const std::exception &e) {
+      fail(name + ": " + e.what());
+    }
+  }
+  section("a Qwen4 shared expert: dense projections updated, the MoE passes' segments zeroed in counted bytes");
+}
+
+// Tensors and shapes no module of the target takes, refused before the weights load where the names tell
+// (loraAdapterBytes) and at attach where the shapes do, each naming what it refuses.
+void refusals(MetalBackend &backend) {
+  const test::TemporaryDirectory root("splash-lora-refusals");
+  const model::LoraAdapterLayout layout{16, 2.0f};
+  uint32_t case_ = 0;
+  const auto named = [&](const std::string &module, uint32_t in, uint32_t out, const std::string &name,
+                         const std::string &what) {
+    const fs::path dir = root.path() / std::to_string(case_++);
+    writeAdapter(dir, {randomModule("model.layers.0.self_attn.q_proj", kHidden, kQuery, 16, 2, 0.5, Dtype::F32),
+                       randomModule(module, in, out, 16, 2, 0.5, Dtype::F32)},
+                 Dtype::F32, adapterConfig(16, 32, false));
+    rejects(dir, layout, true, name, what);
+  };
+  named("model.embed_tokens", kHidden, kVocabulary, "embed_tokens", "the token embedding");
+  named("model.layers.0.mlp.experts.3.gate_proj", kHidden, kFfn, "experts.3", "a routed expert");
+  named("model.layers.0.mlp.gate", kHidden, 64, "mlp.gate", "a MoE router");
+  named("model.layers.0.mlp.shared_expert_gate", kHidden, 1, "shared_expert_gate", "a shared expert's scalar gate");
+  named("model.layers.1.linear_attn.in_proj_a", kHidden, 32, "in_proj_a", "a GDN's a projection");
+  named("model.layers.1.linear_attn.in_proj_b", kHidden, 32, "in_proj_b", "a GDN's b projection");
+  named("mtp.layers.0.self_attn.q_proj", kHidden, kQuery, "mtp.layers.0", "the MTP head's layer");
+  named("model.visual.blocks.0.attn.qkv", kHidden, 3 * kHidden, "visual", "a vision tower's block");
+  named("model.language_model.mtp.layers.0.mlp.gate_proj", kHidden, kFfn, "mtp.layers.0", "a VL model's MTP layer");
+  named("model.layers.0.self_attn.q_proj.base_layer", kHidden, kQuery, "base_layer", "a module path past the module");
+  named("model.layers.x.self_attn.q_proj", kHidden, kQuery, "layers.x", "a layer that is not a number");
+  // A DoRA magnitude, an embedding's lora_embedding_A and an I8 tensor beside a plain module.
+  const auto raw = [&](RawTensor tensor, const std::string &name, const std::string &what) {
+    const fs::path dir = root.path() / std::to_string(case_++);
+    writeAdapter(dir, {randomModule("model.layers.0.self_attn.q_proj", kHidden, kQuery, 16, 2, 0.5, Dtype::F32)},
+                 Dtype::F32, adapterConfig(16, 32, false), {std::move(tensor)});
+    rejects(dir, layout, true, name, what);
+  };
+  raw({"base_model.model.model.layers.0.self_attn.q_proj.lora_magnitude_vector", "F32", {kQuery},
+       std::vector<uint8_t>(kQuery * 4)},
+      "lora_magnitude_vector", "DoRA's magnitude");
+  raw({"base_model.model.model.embed_tokens.lora_embedding_A", "F32", {16, kVocabulary},
+       std::vector<uint8_t>(16 * kVocabulary * 4)},
+      "lora_embedding_A", "an embedding's update");
+  raw({"base_model.model.model.layers.0.self_attn.v_proj.lora_A.weight", "I8", {16, kHidden},
+       std::vector<uint8_t>(16 * kHidden)},
+      "v_proj", "an int8 A");
+  raw({"base_model.model.model.layers.0.self_attn.k_proj.lora_A.weight", "F32", {8, kHidden},
+       std::vector<uint8_t>(8 * kHidden * 4)},
+      "k_proj", "an A of another rank");
+  {  // An A without its B.
+    const fs::path dir = root.path() / std::to_string(case_++);
+    Module q = randomModule("model.layers.0.self_attn.q_proj", kHidden, kQuery, 16, 2, 0.5, Dtype::F32);
+    writeAdapter(dir, {}, Dtype::F32, adapterConfig(16, 32, false),
+                 {{pefted(q.name) + ".lora_A.weight", "F32", {16, kHidden}, std::vector<uint8_t>(16 * kHidden * 4)}});
+    rejects(dir, layout, true, "q_proj", "an A without its B");
+  }
+  // Shapes, at attach: a module of a layer past the target's, of a projection a layer does not have, of other inputs
+  // or outputs than its projection's, and a NaN.
+  const auto attached = [&](const Module &m, const std::string &name, const std::string &what) {
+    const fs::path dir = root.path() / std::to_string(case_++);
+    auto layer = makeLayer(backend, Q80, false);
+    writeAdapter(dir, {m}, Dtype::F32, adapterConfig(16, 32, false));
+    try {
+      const std::vector<model::LoraLayerTargets> t = targets(*layer);
+      model::attachLoraAdapter(backend, t, dir, layout, layer->weights, false, kGdnHeads);
+      fail(what + ": accepted");
+    } catch (const std::exception &e) {
+      if (std::string(e.what()).find(name) == std::string::npos)
+        fail(what + ": refused without naming " + name + ": " + e.what());
+    }
+  };
+  attached(randomModule("model.layers.7.self_attn.q_proj", kHidden, kQuery, 16, 2, 0.5, Dtype::F32), "layer 7",
+           "a layer past the target's");
+  attached(randomModule("model.layers.1.self_attn.k_proj", kHidden, kKv, 16, 2, 0.5, Dtype::F32), "k_proj",
+           "an attention module of a GDN layer");
+  attached(randomModule("model.layers.0.linear_attn.out_proj", kGdnValues, kHidden, 16, 2, 0.5, Dtype::F32), "out_proj",
+           "a GDN module of an attention layer");
+  attached(randomModule("model.layers.0.self_attn.q_proj", kQuery, kQuery, 16, 2, 0.5, Dtype::F32), "q_proj",
+           "an A of other inputs");
+  attached(randomModule("model.layers.0.mlp.down_proj", kFfn, kQuery, 16, 2, 0.5, Dtype::F32), "down_proj",
+           "a B of other outputs");
+  attached(randomModule("lm_head", kHidden, kVocabulary / 2, 16, 2, 0.5, Dtype::F32), "lm_head", "a head of other rows");
+  {
+    Module nan = randomModule("model.layers.0.self_attn.v_proj", kHidden, kKv, 16, 2, 0.5, Dtype::F32);
+    nan.b[5] = std::nanf("");
+    attached(nan, "not finite", "a NaN in B");
+  }
+  section("refusals by name and shape");
+}
+
+// The memory plan of a start with an adapter (model::loraAdapterBytes in ModelSizing, the updates' scratch in the
+// arenas): test::loadableConfig's model, without and with an adapter of every module its layers take and lm_head.
+void plan(const char *metallib) {
+  struct Start {
+    engine::EngineMemoryBreakdown budget;
+    engine::MemoryAuditResult audit;
+    uint64_t planned = 0;
+  };
+  const auto start = [&](bool lora) {
+    const test::TemporaryDirectory root(lora ? "splash-lora-plan" : "splash-plan");
+    engine::RuntimeResourcesConfig config = test::loadableConfig(metallib, root.path(), lora ? "lora-plan" : "plan");
+    Start result;
+    if (lora) {
+      const auto &t = std::get<model::Qwen3_8Layout>(config.model.target);
+      const uint32_t h = t.hiddenSize, q = t.attentionWidth * (t.attentionGate ? 2 : 1),
+                     kv = t.attentionKvHeads * t.attentionHeadDimension,
+                     values = t.gdnValueHeads * t.gdnHeadDimension;
+      std::vector<Module> modules;
+      const auto add = [&](const std::string &name, uint32_t in, uint32_t out) {
+        modules.push_back(randomModule(name, in, out, 16, 2.0, 0.01, Dtype::BF16));
+      };
+      for (uint32_t layer = 0; layer < t.layers; ++layer) {
+        const std::string at = "model.layers." + std::to_string(layer) + ".";
+        if (t.isFullAttentionLayer(layer)) {
+          add(at + "self_attn.q_proj", h, q);
+          add(at + "self_attn.k_proj", h, kv);
+          add(at + "self_attn.v_proj", h, kv);
+          add(at + "self_attn.o_proj", t.attentionWidth, h);
+        } else {
+          add(at + "linear_attn.in_proj_qkv", h, t.convolutionDimension);
+          add(at + "linear_attn.in_proj_z", h, values);
+          add(at + "linear_attn.out_proj", values, h);
+        }
+        add(at + "mlp.gate_proj", h, t.intermediateSize);
+        add(at + "mlp.up_proj", h, t.intermediateSize);
+        add(at + "mlp.down_proj", t.intermediateSize, h);
+      }
+      add("lm_head", h, t.vocabularySize);
+      writeAdapter(root.path() / "lora", modules, Dtype::BF16, adapterConfig(16, 32, false));
+      config.model.lora = model::LoraAdapterLayout{16, 2.0f};
+      result.planned = model::loraAdapterBytes(root.path() / "lora", *config.model.lora, false);
+    }
+    engine::RuntimeBootstrapConfig bootstrap;
+    bootstrap.resources = config;
+    std::unique_ptr<engine::ServingRuntime> runtime;
+    static_cast<void>(test::capturedStderr([&] {
+      runtime = engine::ServingRuntime::start(bootstrap, [](std::span<const uint8_t>) {}, [] { return 0.0; });
+      runtime->announceReady();
+    }));
+    engine::RuntimeResources &resources = runtime->resources();
+    result.budget = resources.memoryPlan().breakdown();
+    result.audit = engine::auditActualMemory(
+        resources.memoryPlan(), resources.actualMemoryReport(runtime->modelRuntime().actualRuntimeMemory()));
+    return result;
+  };
+  try {
+    const Start without = start(false), with = start(true);
+    note("without an adapter: target weights " + std::to_string(without.budget.targetWeightsBytes) + ", prefill " +
+         std::to_string(without.budget.sharedPrefillBytes) + ", decode " +
+         std::to_string(without.budget.sharedDecodeBytes) + ", unclassified " +
+         std::to_string(without.audit.backendUnclassifiedBytes) + " bytes");
+    note("with one: target weights " + std::to_string(with.budget.targetWeightsBytes) + " (adapter " +
+         std::to_string(with.planned) + "), prefill " + std::to_string(with.budget.sharedPrefillBytes) +
+         ", decode " + std::to_string(with.budget.sharedDecodeBytes) + ", unclassified " +
+         std::to_string(with.audit.backendUnclassifiedBytes) + " bytes; " + with.audit.describe());
+    if (with.budget.targetWeightsBytes != without.budget.targetWeightsBytes + with.planned)
+      fail("the plan counts " + std::to_string(with.budget.targetWeightsBytes - without.budget.targetWeightsBytes) +
+           " target bytes more with the adapter, which allocates " + std::to_string(with.planned));
+    if (with.budget.sharedPrefillBytes <= without.budget.sharedPrefillBytes ||
+        with.budget.sharedDecodeBytes <= without.budget.sharedDecodeBytes)
+      fail("the arenas plan no scratch for the updates");
+    if (!with.audit.valid || with.audit.backendUnclassifiedBytes != without.audit.backendUnclassifiedBytes)
+      fail("with the adapter the backend holds " + std::to_string(with.audit.backendUnclassifiedBytes) +
+           " bytes the plan does not count, without it " + std::to_string(without.audit.backendUnclassifiedBytes));
+  } catch (const std::exception &e) {
+    fail(std::string("a start with an adapter: ") + e.what());
+  }
+  section("the memory plan counts the adapter and its scratch");
+}
+
+}  // namespace
+
+int main(int argc, char **argv) {
+  @autoreleasepool {
+    if (argc < 2) {
+      std::cerr << "usage: lora-peft METALLIB [formats] [zero] [shared] [refusals] [plan] [NAME of a format...]\n";
+      return 2;
+    }
+    std::vector<std::string> sections(argv + 2, argv + argc);
+    const auto wants = [&](const std::string &s) {
+      return sections.empty() || std::find(sections.begin(), sections.end(), s) != sections.end();
+    };
+    std::vector<uint32_t> only;
+    for (const std::string &s : sections) {
+      const size_t named = only.size();
+      for (uint32_t f = 0; f <= FMT_COUNT; ++f)
+        if (formatName(f) == s) only.push_back(f);
+      if (only.size() == named && s != "formats" && s != "zero" && s != "shared" && s != "refusals" && s != "plan" &&
+          s != "negative") {
+        std::cerr << "lora-peft: " << s << " is no section and no format\n";
+        return 2;
+      }
+    }
+    try {
+      MetalBackend backend(argv[1]);
+      std::cout << "device " << backend.capabilities().deviceName << "\n";
+      if (std::find(sections.begin(), sections.end(), "negative") != sections.end()) {
+        // Expected to fail: q|k|v and out tiled, at every row count.
+        negativeControl = true;
+        formats(backend, {Q4K});
+        std::cout << "lora-peft negative control: " << failures << " failures (expected many)\n";
+        return failures ? 0 : 1;
+      }
+      if (wants("formats") || !only.empty()) formats(backend, only);
+      if (wants("zero")) zero(backend);
+      if (wants("shared")) shared(backend);
+      if (wants("refusals")) refusals(backend);
+      if (wants("plan")) plan(argv[1]);
+    } catch (const std::exception &e) {
+      std::cerr << "lora-peft: " << e.what() << '\n';
+      return 1;
+    }
+    std::cout << (failures ? "lora-peft: FAIL (" + std::to_string(failures) + " failures)" : std::string("lora-peft: PASS"))
+              << '\n';
+    return failures ? 1 : 0;
+  }
+}
