@@ -518,6 +518,25 @@ struct ServeSettingsTests {
         #expect(ServeSettings.current(defaults).values == ["--kv-format": "bf16"])
     }
 
+    /// Finish thinking was a switch before 1.8.1: one kept on reads as Always, and a start passes
+    /// nothing at its default, Agent Turns, which the server takes for auto.
+    @Test func finishThinkingKeptOnReadsAsAlways() throws {
+        let folder = FileManager.default.temporaryDirectory.appending(path: "splash-options-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let defaults = UserDefaults.kept(in: folder)
+        defaults.set(["--strict-thinking": "true", "--port": "9000"], forKey: Preference.launchOptions)
+        #expect(ServeSettings.current(defaults).values == ["--strict-thinking": "on", "--port": "9000"])
+        let start = ["serve", "--model", "a/b", "--port", "8000", "--offline"]
+        #expect(ServeSettings().serveArguments(model: "a/b") == start)
+        for value in ["on", "off"] {
+            let settings = ServeSettings(values: ["--strict-thinking": value])
+            #expect(settings.usable(by: Self.moe).serveArguments(model: "a/b") == start + ["--strict-thinking", value])
+            // Flint and Inkling 2 open their own reasoning, on which it acts in neither.
+            #expect(settings.usable(by: Self.flint).serveArguments(model: "a/b") == start)
+            #expect(settings.usable(by: Self.inkling).serveArguments(model: "a/b") == start)
+        }
+    }
+
     @Test func typedValuesTakeServesForms() throws {
         func custom(_ flag: String) throws -> LaunchOption.Value {
             let option = try #require(LaunchOption.all.first { $0.flag == flag })

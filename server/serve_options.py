@@ -448,6 +448,24 @@ def parse_reasoning_effort(value):
     return effort
 
 
+# Which requests --strict-thinking holds to their close of thinking: auto,
+# those that may call a tool; on, every one; off, none.
+STRICT_THINKING_MODES = ("auto", "on", "off")
+
+
+def parse_strict_thinking(value):
+    """A --strict-thinking mode; 1 and true spell on, 0 and false off, as
+    SPLASH_STRICT_THINKING may."""
+    mode = {"1": "on", "true": "on", "0": "off", "false": "off"}.get(
+        value.strip().lower(), value.strip().lower()
+    )
+    if mode not in STRICT_THINKING_MODES:
+        raise argparse.ArgumentTypeError(
+            "must be auto, on (or 1, true) or off (or 0, false)"
+        )
+    return mode
+
+
 def parse_sampling_default(value):
     """A --sampling-default NAME=VALUE as (name, number), a number a request
     may set (request_fields.sampling_refusal): `splash serve` refuses one
@@ -530,7 +548,8 @@ class ServeOption:
     group: str
     # add_argument's keywords, help included.
     options: dict
-    # The environment variable that gives the default.
+    # The environment variable that gives the default, in place of the
+    # options' own.
     environment: str | None = None
     # A secret reaches the server in its environment variable, never on its
     # command line, where other processes can read it.
@@ -554,7 +573,7 @@ class ServeOption:
 
     def default(self):
         if self.environment is not None:
-            return os.environ.get(self.environment)
+            return os.environ.get(self.environment, self.options.get("default"))
         return self.options.get("default")
 
 
@@ -928,12 +947,18 @@ SERVE_OPTIONS = (
         "--strict-thinking",
         "api",
         dict(
-            action="store_true",
-            default=False,
+            type=parse_strict_thinking,
+            nargs="?",
+            const="on",
+            default="auto",
+            metavar="auto|on|off",
             help="while a request's thinking is open, never end its output on "
             "a stop token: some reasoning models end a turn inside their "
-            "thinking, which leaves an answer of reasoning alone (default: "
-            "SPLASH_STRICT_THINKING, else off)",
+            "thinking, which leaves an answer of reasoning alone. auto holds "
+            "the requests that may call a tool, an agent's turns; on every "
+            "thinking request; off none. A request generated under a grammar "
+            "ends no thinking on a stop token either way; the flag alone is on "
+            "(default: SPLASH_STRICT_THINKING, else auto)",
         ),
         environment="SPLASH_STRICT_THINKING",
         needs="prompt_switches_reasoning",
