@@ -207,6 +207,25 @@ void checkDense(const std::filesystem::path &directory) {
             "planner refuses mismatched KV rows by name: " + name + " rows=" + std::to_string(rows));
     }
   }
+
+  // A projection of F32 values, as a whole-F32 GGUF holds them, is a type the
+  // planes do not hold: refused by name, and the refusal names the variant
+  // that loads. Another type's refusal says nothing of F32.
+  std::vector<Tensor> float32 = target.tensors;
+  Tensor &key = tensorNamed(float32, "blk.1.attn_k.weight");
+  key.type = model::ggml::kF32;
+  key.data.resize(key.dims[0] * key.dims[1] * sizeof(float));
+  writeGguf(path, float32, g);
+  check(names(plan(path, g), {"attn_k.weight (F32) in 1 layer",
+                              "; projections, experts and heads load quantized or as BF16 or F16, not F32: take "
+                              "the repository's BF16 variant"}),
+        "planner refuses an F32 projection naming the variant that loads");
+  key.type = kQ8_1;
+  key.data.resize(key.dims[0] * key.dims[1] / 32 * 36);
+  writeGguf(path, float32, g);
+  const Plan other = plan(path, g);
+  check(names(other, {"attn_k.weight (Q8_1) in 1 layer"}) && other.error->find("F32") == std::string::npos,
+        "planner names F32 where no F32 projection is refused");
 }
 
 // alpha/beta of any one GGUF tensor type of a format but BF16 and F16
