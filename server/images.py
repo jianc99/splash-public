@@ -597,6 +597,8 @@ class SentImages:
             for image in images:
                 self._images.pop(self._key(salt, image), None)
 
-    def __len__(self):
+    def count(self, generation) -> int:
+        """How many images the engine of restart count `generation` was
+        sent: none where it started after the last answer added any."""
         with self._lock:
-            return len(self._images)
+            return len(self._images) if generation == self._generation else 0
