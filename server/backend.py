@@ -19,6 +19,7 @@ from .chat_format import THINK_END, ChatFormat
 from .constraints import TokenConstraint
 from .diagnostics import print_status
 from .errors import APIError, CapacityError, ConstraintError, ContextLengthError
+from .images import SentImages
 from .latency import RequestLatency
 from .metrics import metrics_dict
 from .output import SPELLED_TAG_MARK, StopSearch, mark_spelled_tags
@@ -205,6 +206,11 @@ class Job:
     image_spans: tuple = ()
     image_pixels: bytes = b""
     image_owner: object | None = None
+    # Where its spans leave some images' pixels out (pixels_omitted): what
+    # returns its spans and pixels with every image's, and their charge, for
+    # its one retry where the engine no longer held them (image_pixels_needed);
+    # it raises the APIError a request of them all would meet.
+    resend_images: Callable[[], tuple] | None = None
     public_id: str = ""
     created_at: int = field(default_factory=lambda: int(time.time()))
     # (count, short hash) of the normalized tool list, so the console shows
@@ -556,6 +562,13 @@ class _JobState:
     # as the reader takes them (_call_event), before the grammar or the
     # streamer does, either of which may fail or wait.
     output_began: bool = False
+    # Set when the request is sent again with every image's pixels, which the
+    # engine needed; that happens at most once.
+    pixels_resent: bool = False
+    # Set once submit has returned: its first run's call is the request's.
+    submitted: threading.Event = field(default_factory=threading.Event)
+    # The engine's restart count when the request was written to it.
+    generation: int = 0
 
     def detach(self):
         self.detached = True
@@ -616,6 +629,10 @@ class NativeBackend:
         # waiting under self.lock for the relaunch that resubmits them, by
         # request id; they stay in self.active.
         self.parked = {}
+        # Requests the engine refused for the pixels of images they left out,
+        # waiting under self.lock to be sent again with them
+        # (_resend_images), by request id; they stay in self.active.
+        self.resending = {}
         self.closing = False
         # Set by drain(): no request is admitted any more, and those running
         # may finish; `drained` is told whenever `active` empties.
@@ -653,6 +670,10 @@ class NativeBackend:
         # Why the engine cannot serve: its failure, the last failed restart or
         # why restarts stopped.
         self.engine_error = None
+        # The images whose pixels requests leave out, and how many requests
+        # were sent again with them (/status's image_cache).
+        self.sent_images = SentImages()
+        self.pixel_resends = 0
         self.terminals = queue.Queue()
         self.finalizer = threading.Thread(
             target=self._finalize_loop,
@@ -819,6 +840,15 @@ class NativeBackend:
         for state in parked:
             self._detach_locked(state)
         return parked
+
+    def _drain_resending_locked(self):
+        """Detach and return every request waiting to be sent again with its
+        images' pixels."""
+        resending = list(self.resending.values())
+        self.resending.clear()
+        for state in resending:
+            self._detach_locked(state)
+        return resending
 
     def _end_parked(self, states, error):
         """Record requests parked for a re-run that never runs, dropped while
@@ -1321,6 +1351,7 @@ class NativeBackend:
             if job.image_owner is not None:
                 job.image_owner.release()
             job.image_owner = None
+            state.submitted.set()
 
     def _admit(self, state, request):
         """Write `state`'s `request` to the engine, with `state` in `active`.
@@ -1359,6 +1390,7 @@ class NativeBackend:
             self._refuse(state, refusal)
             return
         rerun = state.retried
+        state.generation = self.runtime.restart_count
         try:
             call = self.runtime.submit(
                 request,
@@ -1406,9 +1438,10 @@ class NativeBackend:
                 self._refuse(state, refusal or self._api_error(error))
 
     def _refuse(self, state, error):
-        """Put a request's admission refusal. A re-run's ends the request as
-        one dropped while it waits for its re-run ends (_end_parked)."""
-        if state.retried:
+        """Put a request's admission refusal. A re-run's, or that of one sent
+        again with its images' pixels, ends the request as one dropped while
+        it waits for its re-run ends (_end_parked)."""
+        if state.retried or state.pixels_resent:
             self._end_parked([state], error)
             return
         state.job.events.put(("error", error))
@@ -1516,9 +1549,11 @@ class NativeBackend:
                 state.start_sent = True
                 job.events.put(("start", None))
         elif isinstance(event, wire.PromptProgressEvent):
-            # A re-run's prefill starts over; its client's progress never
-            # regresses.
-            if state.retried and event.processed_tokens <= state.progress_forwarded:
+            # A re-run's prefill starts over, as does one sent again with its
+            # images' pixels; its client's progress never regresses.
+            if (
+                state.retried or state.pixels_resent
+            ) and event.processed_tokens <= state.progress_forwarded:
                 return
             state.progress_forwarded = event.processed_tokens
             job.events.put(
@@ -1551,8 +1586,11 @@ class NativeBackend:
                 job.ended_by = error
             job.cancelled.set()
             # A parked request is dropped: it has no call to cancel. It ends
-            # with the failure that ended it, else as a cancelled run does.
-            parked = self.parked.pop(job.request_id, None)
+            # with the failure that ended it, else as a cancelled run does. So
+            # does one waiting to be sent again with its images' pixels.
+            parked = self.parked.pop(job.request_id, None) or self.resending.pop(
+                job.request_id, None
+            )
             if parked is not None:
                 self._detach_locked(parked)
             elif (state := self.active.get(job.request_id)) is not None:
@@ -1577,7 +1615,7 @@ class NativeBackend:
         job = state.job
         error = None
         result = None
-        parked = False
+        parked = resend = False
         try:
             done = call.result(0)
             if call.callback_error is not None:
@@ -1653,12 +1691,20 @@ class NativeBackend:
                 if failure.capacity_limit
                 else self._api_error(failure)
             )
+            if failure.code == b"image_pixels_needed":
+                # The engine no longer holds an image whose pixels the
+                # request left out: none of them is left out again. A request
+                # the server ended meanwhile ends as it was ended.
+                self.sent_images.forget(job.cache_salt, job.image_spans)
+                with self.lock:
+                    resend = self._resend_locked(state)
+                error = job.ended_by or error
         except Exception as unexpected:
             error = self._api_error(unexpected)
         finally:
             # A parked request stays active, its streamer carried into the
-            # re-run.
-            if not parked:
+            # re-run, as does one sent again with its pixels.
+            if not (parked or resend):
                 with self.lock:
                     # A server whose engine stopped for good closes as it
                     # exits: that stop, not the close, ended these requests.
@@ -1671,6 +1717,16 @@ class NativeBackend:
             # named; the re-run starts under an id of its own.
             self._log({"outcome": "retry", "request_id": call.request_id})
             return
+        if resend:
+            # The refused run never started, and its images' pixels may take
+            # decoding again: not on this thread, which ends every request.
+            threading.Thread(
+                target=self._resend_images,
+                args=(state,),
+                name="splash-image-resend",
+                daemon=True,
+            ).start()
+            return
         if result is not None and result.reason == "cancelled" and job.ended_by:
             result, error = None, job.ended_by
         if shutdown_requested:
@@ -1680,8 +1736,72 @@ class NativeBackend:
             # before close() acquires the state lock remains a normal result.
             result = None
             error = APIError(503, "server is shutting down", "server_shutdown")
+        # The engine has the pixels of a request it answered, as far as the
+        # state it keeps for the next turn reaches: the last whole KV page
+        # before the generation prompt (Engine::promptReplayBoundary). An
+        # image past it, a turn's last screenshot, goes with the next turn
+        # again.
+        if result is not None and result.reason != "cancelled" and job.image_spans:
+            kept = len(job.prompt_tokens) - max(job.generation_prompt_tokens, 1)
+            kept -= kept % wire.KV_PAGE_TOKENS
+            self.sent_images.add(
+                state.generation,
+                job.cache_salt,
+                [span for span in job.image_spans if span.offset + span.tokens <= kept],
+            )
         self._record(job, result=result, error=error, request_id=call.request_id)
         job.events.put(("error", error) if error else ("done", result))
+
+    def _resend_locked(self, state):
+        """Whether to send a request the engine refused for the pixels it
+        left out again with every image's: once, before its output began,
+        while the server takes requests and the request runs."""
+        if (
+            self.closing
+            or self.draining
+            or state.pixels_resent
+            or state.output_began
+            or state.detached
+            or state.job.resend_images is None
+            or state.job.cancelled.is_set()
+        ):
+            return False
+        state.pixels_resent = True
+        self.pixel_resends += 1
+        self.resending[state.job.request_id] = state
+        return True
+
+    def _resend_images(self, state):
+        """Send `state`'s request again with every image's pixels
+        (Job.resend_images), or end it with the error that met them, once its
+        submit has returned: until then its first run's call is still being
+        made the request's. The job keeps its own pixels, which that submit
+        lets go."""
+        job = state.job
+        state.submitted.wait()
+        owner = None
+        taken = False
+        try:
+            spans, pixels, owner = job.resend_images()
+            request = self._generation_request(job)
+            frame = replace(request.frame, image_spans=spans, image_pixels=pixels)
+            with self.lock:
+                # A server closing has ended it (close).
+                taken = self.resending.pop(job.request_id, None) is state
+            if taken:
+                self._admit(state, replace(request, frame=frame))
+        except Exception as error:
+            # Its error, unless close ended it.
+            with self.lock:
+                taken = taken or self.resending.pop(job.request_id, None) is state
+                if taken:
+                    self._detach_locked(state)
+            if taken:
+                self._end_parked([state], self._api_error(error))
+        finally:
+            # The frame is written or refused, as in submit.
+            if owner is not None:
+                owner.release()
 
     def _park_locked(self, state):
         """Park `state` for one re-run on the restarted engine, and say
@@ -1731,6 +1851,16 @@ class NativeBackend:
             # timeout, one message.
             if code == "deadline_exceeded":
                 return APIError(504, "request timed out", "request_timeout")
+            # Its output began, so the server could not send its images'
+            # pixels again itself; it has forgotten that the engine had them.
+            if code == "image_pixels_needed":
+                return APIError(
+                    503,
+                    "the engine no longer holds images of this request it had "
+                    "before; retry the request",
+                    code,
+                    1,
+                )
             request_codes = {
                 "invalid_constraint",
                 "invalid_count",
@@ -1834,6 +1964,7 @@ class NativeBackend:
                 state.shutdown_requested = True
             # Their failed calls are done; close's stranded pass skips them.
             parked = self._drain_parked_locked()
+            parked += self._drain_resending_locked()
             parked_error = self._closed_error_locked()
         self._end_parked(parked, parked_error)
         # A word being told ends before close returns, and none follows it.

@@ -18,7 +18,7 @@
 // pins the bytes both sides agree on.
 namespace splash::protocol {
 
-inline constexpr uint16_t kProtocolVersion = 18;
+inline constexpr uint16_t kProtocolVersion = 19;
 // A frame is its header, the magic "SPLH", the u16 protocol version, the
 // u16 FrameType and the u64 payload length, then the payload.
 inline constexpr size_t kFrameHeaderBytes = 16;
@@ -141,11 +141,14 @@ validateLimits(const ProtocolLimits &limits);
 //      without a budget
 //  114 u32 headTokens
 //  118 u32 thinking start token count, zero without a self-opening budget
-// then the prompt tokens, the 40-byte image spans (u32 offset, tokens, grid
+// then the prompt tokens, the 44-byte image spans (u32 offset, tokens, grid
 // height and width in patches, content height and width in pixels, u64 digest
-// low and high halves), the image pixels, the score tokens, the thinking
-// end tokens and the thinking start tokens.
+// low and high halves, u32 flags), the pixels of the images that carry them,
+// the score tokens, the thinking end tokens and the thinking start tokens.
 inline constexpr uint64_t kRequestFixedBytes = 122;
+// The only image span flag: the request carries none of the image's pixels
+// (ImageSpan::pixelsOmitted).
+inline constexpr uint32_t kImagePixelsOmittedFlag = 1U << 0;
 inline constexpr uint32_t kNoThinkingBudget = 0xFFFFFFFFU;
 // A thinking budget's end holds 1 to kMaximumThinkingEndTokens tokens, and
 // its start, where the model opens its thinking itself, at most
@@ -170,9 +173,9 @@ struct RequestFrame {
 
   uint32_t logicalMaxOutputTokens = 0;
   std::vector<uint32_t> promptTokens;
-  // Sorted, non-overlapping image spans and their prepared uint8 RGB pixels,
-  // concatenated in span order (each its grid's patches, imagePatchPixels).
-  // Both are empty for text-only requests.
+  // Sorted, non-overlapping image spans and the prepared uint8 RGB pixels of
+  // those that carry them, concatenated in span order (each its grid's
+  // patches, imagePatchPixels). Both are empty for text-only requests.
   std::vector<ImageSpan> imageSpans;
   std::vector<uint8_t> imagePixels;
   // The defaults are greedy selection with nothing changing the logits,

@@ -1336,6 +1336,9 @@ private:
   // before the request failed for its KV. One whose KV the SSD cache holds in
   // less memory spills instead (placement).
   [[nodiscard]] std::optional<LaneEnd> imagesFit(const Request &request, uint32_t restoredTokens) const;
+  // The refusal, before it takes anything, of a start or resume without the
+  // pixels of an image past the prefix it restores (ImageSpan::pixelsOmitted).
+  [[nodiscard]] static std::optional<LaneEnd> pixelsNeeded(const Request &request, uint32_t restoredTokens);
   // The end of a request that cannot fit even alone: what it could not
   // allocate and why, and its memoryShortfall; for a Resident lane, the
   // prompt tokens its KV and the free blocks beside hold it.

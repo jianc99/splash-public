@@ -1974,6 +1974,120 @@ void testImageSpansKeyPrefixIdentity() {
           "image request lifecycle did not complete cleanly");
 }
 
+// A request may leave out the pixels of an image the prefix it restores
+// holds: it starts from that prefix and reads none of them. Where the cache
+// holds no such prefix, under another salt, after another prompt or once the
+// prefix is gone, the engine refuses it with image_pixels_needed, retryable,
+// before it takes a lane or a page; sent again with its pixels it runs.
+void testOmittedImagePixelsNeedTheirCachedPrefix() {
+  test::EngineHarness h({.pages = 32});
+  Events &events = h.events;
+  Executor &model = h.model;
+  engine::Engine &engine = h.engine;
+  const std::vector<uint32_t> prompt(65, 248056);
+  auto withImage = [&](uint64_t id, bool omitted, const std::vector<uint32_t> &tokens) {
+    EngineRequest result = request(id, tokens);
+    result.images = {{8, 16, 8, 8, 0x1111, 0x2222}};
+    result.images[0].pixelsOmitted = omitted;
+    if (!omitted)
+      result.imagePixels.assign(result.images[0].pixelBytes(splash::ops::kImagePatchPixels), 1);
+    return result;
+  };
+  const auto refused = [&](const char *what) {
+    require(events.failures.size() == 1 && events.failures.back() == "image_pixels_needed" &&
+                events.failureDetails.back().second && events.startIds.size() == 2 &&
+                model.requests.empty() && engine.snapshot().resources.pool.pagesActive == 0 && idle(engine),
+            what);
+    events.failures.clear();
+    events.failureDetails.clear();
+  };
+
+  engine.submit(withImage(1, false, prompt));
+  h.runUntilIdle();
+  require(events.completedCount == 1 && events.starts[0] == 0, "the image's first request did not run cold");
+  // It never had them, and needs none.
+  engine.submit(withImage(2, true, prompt));
+  h.runUntilIdle();
+  require(events.completedCount == 2 && events.failedCount == 0 && events.starts[1] == 64 &&
+              model.lastRestoredTokens == 64,
+          "a request without the pixels of a cached image did not start from its prefix");
+
+  EngineRequest salted = withImage(3, true, prompt);
+  salted.cacheSalt = {7, 0};
+  engine.submit(std::move(salted));
+  h.runUntilIdle();
+  refused("another salt's request without the image's pixels was not refused before it started");
+  std::vector<uint32_t> other = prompt;
+  other[0] = 7;
+  engine.submit(withImage(4, true, other));
+  h.runUntilIdle();
+  refused("another prompt's request without the image's pixels was not refused before it started");
+
+  engine.submit(withImage(5, false, other));
+  h.runUntilIdle();
+  require(events.completedCount == 3 && events.failures.empty(),
+          "the request sent again with its image's pixels did not run");
+}
+
+// A prompt's state its capture never got, refused for memory, leaves a request without the pixels of an image in
+// that prompt no prefix to restore: it is refused before it claims anything, the memory ledger holds no claim of it
+// and the memory, the pages and the lane it never took stay as they were.
+void testACutCaptureLeavesAnOmittedImageItsPixelsToSend() {
+  test::EngineHarness h({.pages = 64, .pageBytes = 16, .memory = test::FakeMemory::Config{},
+                         .limits = {.limitBytes = 1 << 20}});
+  h.model.reservationRoom = [] { return false; };
+  EngineRequest first = request(1, std::vector<uint32_t>(65, 248056));
+  first.images = {{8, 16, 8, 8, 0x1111, 0x2222}};
+  first.imagePixels.assign(first.images[0].pixelBytes(splash::ops::kImagePatchPixels), 1);
+  EngineRequest second = first;
+  second.id = 2;
+  second.images[0].pixelsOmitted = true;
+  second.imagePixels.clear();
+  h.engine.submit(std::move(first));
+  h.runUntilIdle();
+  require(h.events.completedCount == 1 && h.engine.snapshot().resources.stateCache.entries == 0,
+          "the prompt's state was captured");
+  const uint64_t held = h.memory->total();
+  const uint32_t pages = h.engine.snapshot().resources.pool.pagesAllocated;
+  h.engine.submit(std::move(second));
+  h.runUntilIdle();
+  require(h.events.failures == std::vector<std::string>{"image_pixels_needed"} && h.model.requests.empty() &&
+              h.governor->ledger().claims().empty() && h.memory->total() == held &&
+              h.engine.snapshot().resources.pool.pagesAllocated == pages &&
+              h.engine.snapshot().resources.pool.pagesActive == 0 && idle(h.engine),
+          "a request without its image's pixels took memory where no prefix held the image");
+}
+
+// A request without an image's pixels that comes while another prefills the
+// prefix it shares waits for it, as one with them does, and starts from it:
+// whether a request carries an image's pixels is not where their prefixes
+// differ.
+void testAWaiterWithoutAnImagesPixelsStartsFromTheSharedPrefix() {
+  ImageSpan a{40, 16, 8, 8, 0x1111, 0x2222};
+  const ImageSpan b{200, 16, 8, 8, 0x3333, 0x4444};
+  const ImageSpan c{200, 16, 8, 8, 0x5555, 0x6666};
+  test::EngineHarness h({.pages = 64});
+  Executor &model = h.model;
+  Events &events = h.events;
+  engine::Engine &engine = h.engine;
+  EngineRequest producer = request(1, std::vector<uint32_t>(289, 248056));
+  producer.images = {a, b};
+  producer.imagePixels.assign(2 * a.pixelBytes(splash::ops::kImagePatchPixels), 1);
+  EngineRequest waiter = request(2, std::vector<uint32_t>(289, 248056));
+  a.pixelsOmitted = true;
+  waiter.images = {a, c};
+  waiter.imagePixels.assign(c.pixelBytes(splash::ops::kImagePatchPixels), 1);
+  engine.submit(std::move(producer));
+  engine.submit(std::move(waiter));
+  static_cast<void>(tickAt(h, 0));
+  require(model.requests.size() == 1 && engine.snapshot().scheduler.waitingPrefix == 1,
+          "the request without the image's pixels did not wait for the shared prefix");
+  h.runUntilIdle();
+  require(events.starts.size() == 2 && events.starts[1] == 192 && events.completedCount == 2 &&
+              events.failedCount == 0,
+          "the request without the image's pixels did not start from the shared prefix");
+}
+
 // Two token-identical prompts share their prefix up to the block that holds
 // the start of the first image on which they differ: the later one waits for
 // the junction there and resumes from it.
@@ -3508,6 +3622,10 @@ std::span<const test::TestCase> requestsTests() {
       {"testRetryPublishesNoStateInsideTheGenerationPrompt", testRetryPublishesNoStateInsideTheGenerationPrompt},
       {"testSharedJunctionEndsBeforeTheGenerationPrompt", testSharedJunctionEndsBeforeTheGenerationPrompt},
       {"testImageSpansKeyPrefixIdentity", testImageSpansKeyPrefixIdentity},
+      {"testOmittedImagePixelsNeedTheirCachedPrefix", testOmittedImagePixelsNeedTheirCachedPrefix},
+      {"testACutCaptureLeavesAnOmittedImageItsPixelsToSend", testACutCaptureLeavesAnOmittedImageItsPixelsToSend},
+      {"testAWaiterWithoutAnImagesPixelsStartsFromTheSharedPrefix",
+       testAWaiterWithoutAnImagesPixelsStartsFromTheSharedPrefix},
       {"testSharedPrefillBoundaryStopsAtTheFirstDifferentImage",
        testSharedPrefillBoundaryStopsAtTheFirstDifferentImage},
       {"testOneRequestPublishesJunctionAndLatestReplayState", testOneRequestPublishesJunctionAndLatestReplayState},

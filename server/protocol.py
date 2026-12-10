@@ -12,11 +12,11 @@ import hashlib
 import math
 import struct
 import sys
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, fields, replace
 from enum import IntEnum, IntFlag
 from typing import TypeAlias
 
-PROTOCOL_VERSION = 18
+PROTOCOL_VERSION = 19
 # A frame is its header, the magic, the protocol version, the frame type and
 # the payload length, then the payload.
 FRAME_HEADER_BYTES = 16
@@ -48,6 +48,11 @@ NO_PARENT = 0xFFFFFFFF
 # many tokens as a request simulates, after each of its rows.
 MAX_FORCED_WORDS = 2 * (MAX_SIMULATION_TOKENS + 1) * MAX_SIMULATION_TOKENS
 MAX_IMAGE_SPANS = 64
+# The tokens of a target KV page (runtime/metal/abi/ExecutionGeometry.h's
+# SPLASH_TARGET_KV_BLOCK_TOKENS): the engine keeps a prompt's state for its
+# next turn at the last whole page before its generation prompt
+# (Engine::promptReplayBoundary).
+KV_PAGE_TOKENS = 32
 MAX_MASK_WORDS = 1 << 20
 
 _MAGIC = b"SPLH"
@@ -55,7 +60,9 @@ _HEADER = struct.Struct("<4sHHQ")
 # Replay can update the integer deadlines without decoding sampling floats.
 _REQUEST_HEAD = struct.Struct("<QBBQQ")
 _REQUEST = struct.Struct(_REQUEST_HEAD.format + "IIIffIffffQIIIQQIIIII")
-_IMAGE_SPAN = struct.Struct("<IIIIIIQQ")
+_IMAGE_SPAN = struct.Struct("<IIIIIIQQI")
+# The only image span flag: the request carries none of its pixels.
+_IMAGE_PIXELS_OMITTED = 1
 # Cancel and Stop: one request id.
 _REQUEST_END = struct.Struct("<Q")
 # Request id, mask request id, mask words, forced token words.
@@ -87,7 +94,7 @@ assert (
 )
 assert _HEADER.size == FRAME_HEADER_BYTES
 assert _REQUEST.size == 122
-assert _IMAGE_SPAN.size == 40
+assert _IMAGE_SPAN.size == 44
 assert _READY.size == 21
 assert _START.size == 27
 assert _DONE.size == 62
@@ -268,6 +275,9 @@ class ImageSpan:
     content. Placeholder token ids are identical for every image, so cache
     identity keys on spans. patch, the side of a grid patch in pixels, is the
     served tower's, which the engine knows: it is not part of the frame.
+    pixels_omitted: the request carries none of the image's pixels, which the
+    server sent with an earlier request; the prefix the engine restores must
+    hold the image, or the request fails with image_pixels_needed.
     """
 
     offset: int
@@ -279,10 +289,16 @@ class ImageSpan:
     content_height: int = 0
     content_width: int = 0
     patch: int = 16
+    pixels_omitted: bool = False
 
     @property
     def pixel_bytes(self) -> int:
         return self.grid_height * self.patch * self.grid_width * self.patch * 3
+
+    @property
+    def carried_pixel_bytes(self) -> int:
+        """The pixel bytes the request carries for the image."""
+        return 0 if self.pixels_omitted else self.pixel_bytes
 
 
 @dataclass(slots=True, frozen=True)
@@ -320,8 +336,9 @@ class RequestFrame:
     sampling: SamplingParameters
     seed: int
     constraint: ConstraintMode
-    # Sorted, non-overlapping image spans and their resized uint8 RGB pixels
-    # concatenated in span order; both empty for text-only requests.
+    # Sorted, non-overlapping image spans and the resized uint8 RGB pixels of
+    # those that carry them, concatenated in span order; both empty for
+    # text-only requests.
     image_spans: tuple[ImageSpan, ...]
     image_pixels: bytes
     # Option token ids for score-only requests; empty means ordinary
@@ -857,7 +874,7 @@ def _image_spans_check(request: RequestFrame, prompt_tokens: int) -> None:
                 "image spans must be sorted, non-overlapping runs inside the prompt"
             )
         previous_end = offset + tokens
-        pixel_bytes += span.pixel_bytes
+        pixel_bytes += span.carried_pixel_bytes
     if len(_bytes(request.image_pixels, "image pixels")) != pixel_bytes:
         raise ValueError("image pixels do not match the image grids")
 
@@ -1097,6 +1114,7 @@ def _request_frame(request: RequestFrame) -> bytearray:
             span.content_width,
             span.digest_lo,
             span.digest_hi,
+            _IMAGE_PIXELS_OMITTED if span.pixels_omitted else 0,
         )
     # A bytearray copies a slice assignment's source first; its view does not.
     with memoryview(frame) as view:
@@ -1180,7 +1198,8 @@ def _release_request_frame(request: ReleaseRequestFrame) -> bytearray:
 
 # What a request's fingerprint leaves out: what differs between a request and
 # its retry (its id, priority, deadlines and seed, random per request unless
-# the client sets it), and the pixels its image spans' digests name.
+# the client sets it), and the pixels its image spans' digests name, carried
+# or omitted.
 _UNFINGERPRINTED = frozenset(
     {
         "request_id",
@@ -1202,6 +1221,8 @@ def request_fingerprint(request: RequestFrame) -> bytes:
         if field.name in _UNFINGERPRINTED:
             continue
         value = getattr(request, field.name)
+        if field.name == "image_spans":
+            value = tuple(replace(span, pixels_omitted=False) for span in value)
         if field.name in _TOKEN_FIELDS:
             digest.update(f"{field.name}:{len(value)}:".encode())
             digest.update(array.array("I", value))

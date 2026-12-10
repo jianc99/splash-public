@@ -5,9 +5,11 @@ import io
 import json
 import random
 import struct
+import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -325,6 +327,51 @@ class ImageCacheTest(unittest.TestCase):
         cache.prepare(png_bytes(64, 64), 65_536)
         self.assertEqual(cache.stats()["entries"], 2)
 
+    def test_the_cache_describes_images_after_their_pixels_go(self):
+        self.enterContext(
+            mock.patch.object(images.ImageCache, "BUDGET_BYTES", 256 * 256 * 3)
+        )
+        self.enterContext(mock.patch.object(images.ImageCache, "DESCRIPTIONS", 2))
+        cache = images.ImageCache()
+        payloads = [png_bytes(64, 64, (0, 0, blue)) for blue in (100, 150, 200)]
+        keys = [cache.key(payload, images.MAX_PIXELS) for payload in payloads]
+        self.assertIsNone(cache.described(keys[0]))
+        first = cache.prepare(payloads[0], images.MAX_PIXELS, keys[0])
+        cache.prepare(payloads[1], images.MAX_PIXELS)
+        # The first's pixels went for the second's; its description stays.
+        self.assertEqual(cache.stats()["entries"], 1)
+        self.assertEqual(cache.described(keys[0]), replace(first, pixels=b""))
+        cache.prepare(payloads[2], images.MAX_PIXELS)
+        self.assertIsNone(cache.described(keys[1]))
+        self.assertIsNotNone(cache.described(keys[0]))
+
+    def test_sent_images_are_the_latest_engines_by_salt(self):
+        sent = images.SentImages()
+        self.enterContext(mock.patch.object(images.SentImages, "CAPACITY", 2))
+        red, green, blue = (
+            images.prepare(png_bytes(64, 64, color), images.MAX_PIXELS)
+            for color in ((200, 0, 0), (0, 200, 0), (0, 0, 200))
+        )
+        sent.add(0, 0, [red, green])
+        self.assertTrue(sent.holds(0, 0, red))
+        self.assertFalse(sent.holds(0, 7, red))
+        self.assertFalse(sent.holds(1, 0, red))
+        # The least recently used goes past the capacity.
+        sent.add(0, 0, [blue])
+        self.assertEqual(
+            [sent.holds(0, 0, image) for image in (red, green, blue)],
+            [True, False, True],
+        )
+        sent.forget(0, [red])
+        self.assertFalse(sent.holds(0, 0, red))
+        # A restarted engine was sent none of them; a late answer of the
+        # engine before adds nothing.
+        sent.add(1, 0, [green])
+        sent.add(0, 0, [red])
+        self.assertEqual(len(sent), 1)
+        self.assertTrue(sent.holds(1, 0, green))
+        self.assertFalse(sent.holds(1, 0, blue))
+
 
 class Qwen4ImageTokenizer(TemplateTokenizer, ImagePadTokenizer):
     """Renders Qwen4-35B-A3B's template, whose image placeholders it encodes
@@ -350,6 +397,21 @@ def image_message(url=None):
             },
         ],
     }
+
+
+class ScreenshotTokenizer(ImagePadTokenizer):
+    """Renders as ImagePadTokenizer does, with a turn's text after its
+    images: they end past the last KV page before the generation prompt."""
+
+    def __call__(self, text, **kwargs):
+        ids = super().__call__(text, **kwargs)["input_ids"]
+        return {"input_ids": [*ids[:-1], *([7] * 40), ids[-1]]}
+
+
+def forget_sent_images(harness):
+    """As after an engine restart: the engine was sent no image, and a
+    request carries every image's pixels."""
+    harness.backend.sent_images = images.SentImages()
 
 
 class ImageRequestTest(HarnessTestCase):
@@ -451,6 +513,312 @@ class ImageRequestTest(HarnessTestCase):
         )
         self.assertEqual(harness.app.images.stats()["entries"], 1)
         self.assertEqual(runtime.requests[1].frame.image_spans, request.image_spans)
+
+    def screenshot_turns(self, runtime, **options):
+        """A harness and a screenshot session's two turns: the second sends
+        the first again, its answer and one more screenshot. The frame holds
+        one screenshot's pixels, not both."""
+        harness = self.harness(
+            runtime, tokenizer=ScreenshotTokenizer(), max_context=4096, **options
+        )
+        pixel_bytes = len(images.prepare(png_bytes(64, 64)).pixels)
+        self.enterContext(
+            mock.patch.object(
+                native_wire, "MAX_FRAME_PAYLOAD_BYTES", 3 * pixel_bytes // 2
+            )
+        )
+        first = [image_message(png_data_url((200, 30, 30)))]
+        second = [
+            *first,
+            {"role": "assistant", "content": "a red square"},
+            image_message(png_data_url((30, 30, 200))),
+        ]
+        return harness, first, second
+
+    def decodes(self, harness):
+        """The images the frontend decodes from now on."""
+        decoded = []
+        prepare = harness.app.images._prepare
+
+        def counted(payload, max_pixels):
+            decoded.append(payload)
+            return prepare(payload, max_pixels)
+
+        self.enterContext(mock.patch.object(harness.app.images, "_prepare", counted))
+        return decoded
+
+    def image_status(self, harness):
+        status = json.loads(harness.request("GET", "/status")[2])["image_cache"]
+        return status["sent_images"], status["pixel_resends"]
+
+    def test_a_request_leaves_out_the_pixels_of_images_the_engine_was_sent(self):
+        # The engine answered the first turn: the second carries only the
+        # new screenshot's pixels, which its frame holds, and the first's
+        # span, which the engine's cached prefix covers. 1.8.0 sent both
+        # again and refused the turn, as it refused a conversation past about
+        # 57 Claude Code screenshots (#1089).
+        runtime = FakeRuntime(Plan([[4]]), Plan([[4]]))
+        harness, first, second = self.screenshot_turns(runtime)
+        status, _, payload = harness.request(
+            "POST", "/v1/chat/completions", chat_body(messages=first)
+        )
+        self.assertEqual(status, 200, payload)
+        (sent,) = runtime.requests[0].frame.image_spans
+        decoded = self.decodes(harness)
+        status, _, payload = harness.request(
+            "POST", "/v1/chat/completions", chat_body(messages=second)
+        )
+        self.assertEqual(status, 200, payload)
+        frame = runtime.requests[1].frame
+        old, new = frame.image_spans
+        self.assertEqual((old.pixels_omitted, new.pixels_omitted), (True, False))
+        self.assertEqual(replace(old, offset=sent.offset, pixels_omitted=False), sent)
+        self.assertEqual(len(frame.image_pixels), new.pixel_bytes)
+        # The image the engine was sent is not decoded again.
+        self.assertEqual(len(decoded), 1)
+        self.assertEqual(self.image_status(harness), (2, 0))
+
+    def test_an_image_the_engine_no_longer_holds_is_sent_again_once(self):
+        # The engine let the first turn's prefix go: it refuses the second
+        # turn before it takes anything, and the server sends the turn again
+        # with every image's pixels, from its image cache, once. The frame
+        # holds both screenshots here; the turn after carries every pixel too.
+        needed = api.engine_runtime.RequestFailed(
+            2, b"image_pixels_needed", b"no pixels", retryable=True
+        )
+        runtime = FakeRuntime(Plan([[4]]), Plan(exception=needed), Plan([[4]]))
+        harness, first, second = self.screenshot_turns(runtime)
+        self.enterContext(
+            mock.patch.object(native_wire, "MAX_FRAME_PAYLOAD_BYTES", 1 << 20)
+        )
+        harness.request("POST", "/v1/chat/completions", chat_body(messages=first))
+        decoded = self.decodes(harness)
+        status, _, payload = harness.request(
+            "POST", "/v1/chat/completions", chat_body(messages=second)
+        )
+        self.assertEqual(status, 200, payload)
+        refused, resent = runtime.requests[1].frame, runtime.requests[2].frame
+        self.assertEqual(
+            [span.pixels_omitted for span in refused.image_spans], [True, False]
+        )
+        self.assertEqual(
+            resent.image_spans,
+            tuple(replace(span, pixels_omitted=False) for span in refused.image_spans),
+        )
+        self.assertEqual(
+            len(resent.image_pixels),
+            sum(span.pixel_bytes for span in resent.image_spans),
+        )
+        self.assertEqual(
+            resent.image_pixels[-len(refused.image_pixels) :], refused.image_pixels
+        )
+        self.assertEqual(len(decoded), 1)
+        self.assertEqual(self.image_status(harness), (2, 1))
+        self.assertEqual(harness.app.images.stats()["request_bytes"], 0)
+        # A refusal again is the client's: the server sends a turn again once.
+        runtime.plans[:] = [Plan(exception=needed), Plan(exception=needed)]
+        status, _, payload = harness.request(
+            "POST", "/v1/chat/completions", chat_body(messages=second)
+        )
+        self.assertEqual(status, 503, payload)
+        self.assertEqual(json.loads(payload)["error"]["code"], "image_pixels_needed")
+        self.assertEqual(len(runtime.requests), 5)
+        self.assertEqual(self.image_status(harness), (0, 2))
+
+    def test_a_resend_past_the_frame_is_refused_as_a_request_past_it_is(self):
+        # Neither screenshot fits beside the other in the frame: the turn sent
+        # again with both is refused as 1.8.0 refused the turn, in Messages
+        # naming its oldest image, which Claude Code then takes out.
+        needed = api.engine_runtime.RequestFailed(
+            2, b"image_pixels_needed", b"no pixels", retryable=True
+        )
+        runtime = FakeRuntime(
+            Plan([[4]]), Plan(exception=needed), Plan([[4]]), Plan(exception=needed)
+        )
+        harness, first, second = self.screenshot_turns(runtime)
+        harness.request("POST", "/v1/chat/completions", chat_body(messages=first))
+        status, _, payload = harness.request(
+            "POST", "/v1/chat/completions", chat_body(messages=second)
+        )
+        # Refused as the request with them all is, in its words.
+        self.assertEqual(status, 400, payload)
+        message = json.loads(payload)["error"]["message"]
+        self.assertTrue(
+            message.startswith("images exceed the request size limit"), message
+        )
+        self.assertEqual(len(runtime.requests), 2)
+
+        def block(message):
+            url = message["content"][1]["image_url"]["url"]
+            media_type, _, data = url.partition(";base64,")
+            return {
+                "type": "image",
+                "source": {
+                    "type": "base64",
+                    "media_type": media_type.removeprefix("data:"),
+                    "data": data,
+                },
+            }
+
+        messages = [
+            {"role": "user", "content": [block(first[0])]},
+            {"role": "assistant", "content": "a red square"},
+            {"role": "user", "content": [block(second[2])]},
+        ]
+        harness.request("POST", "/v1/messages", anthropic_body(messages=messages[:1]))
+        status, _, payload = harness.request(
+            "POST", "/v1/messages", anthropic_body(messages=messages)
+        )
+        self.assertEqual(status, 400, payload)
+        message = json.loads(payload)["error"]["message"]
+        self.assertTrue(
+            message.startswith(
+                "messages.0.content.0.image: images exceed the request size limit"
+            ),
+            message,
+        )
+        self.assertEqual(harness.app.images.stats()["request_bytes"], 0)
+
+    def test_a_turn_s_last_image_goes_again_with_the_next_turn(self):
+        # The engine keeps a prompt's state at its last whole KV page before
+        # the generation prompt: a turn's last screenshot, which ends past it,
+        # goes again with the next turn, and is left out from the one after.
+        runtime = FakeRuntime()
+        harness = self.harness(runtime, tokenizer=ImagePadTokenizer(), max_context=4096)
+        turns = [image_message(png_data_url((50 * turn, 30, 30))) for turn in (1, 2, 3)]
+        for count in (1, 2, 3):
+            messages = []
+            for turn in turns[:count]:
+                messages += [turn, {"role": "assistant", "content": "seen"}]
+            status, _, payload = harness.request(
+                "POST", "/v1/chat/completions", chat_body(messages=messages[:-1])
+            )
+            self.assertEqual(status, 200, payload)
+        self.assertEqual(
+            [
+                [span.pixels_omitted for span in request.frame.image_spans]
+                for request in runtime.requests
+            ],
+            [[False], [False, False], [True, False, False]],
+        )
+
+    def test_an_image_a_request_repeats_carries_its_pixels_after_the_first(self):
+        # The second turn's screenshot is the first's again (the screen did
+        # not change), and the third turn's twice: past the prefix that holds
+        # the first, each carries the pixels the first leaves out.
+        runtime = FakeRuntime()
+        harness, first, _ = self.screenshot_turns(runtime)
+        self.enterContext(
+            mock.patch.object(native_wire, "MAX_FRAME_PAYLOAD_BYTES", 1 << 20)
+        )
+        again = [*first, {"role": "assistant", "content": "a red square"}, *first]
+        for messages in (first, again, [*again, *again[1:]]):
+            status, _, payload = harness.request(
+                "POST", "/v1/chat/completions", chat_body(messages=messages)
+            )
+            self.assertEqual(status, 200, payload)
+        self.assertEqual(
+            [
+                [span.pixels_omitted for span in request.frame.image_spans]
+                for request in runtime.requests
+            ],
+            [[False], [True, False], [True, False, False]],
+        )
+
+    def test_a_request_waiting_for_its_pixels_ends_with_what_ends_it(self):
+        # A resend whose images fail ends the request with that error; one
+        # its client cancels while it waits, and one the server closes over,
+        # ends as such, and none is sent again.
+        needed = api.engine_runtime.RequestFailed(
+            2, b"image_pixels_needed", b"no pixels", retryable=True
+        )
+        runtime = FakeRuntime()
+        harness, first, second = self.screenshot_turns(runtime)
+        self.enterContext(
+            mock.patch.object(native_wire, "MAX_FRAME_PAYLOAD_BYTES", 1 << 20)
+        )
+        harness.request("POST", "/v1/chat/completions", chat_body(messages=first))
+        runtime.plans[:] = [Plan(exception=needed)]
+        with mock.patch.object(
+            harness.app,
+            "_resent_images",
+            side_effect=errors.APIError(400, "Could not process image"),
+        ):
+            status, _, payload = harness.request(
+                "POST", "/v1/chat/completions", chat_body(messages=second)
+            )
+        self.assertEqual(
+            (status, json.loads(payload)["error"]["message"]),
+            (400, "Could not process image"),
+        )
+        self.assertEqual(len(runtime.requests), 2)
+        self.assertEqual(harness.backend.active, {})
+        for end in ("cancel", "close"):
+            with self.subTest(end=end):
+                harness.request(
+                    "POST", "/v1/chat/completions", chat_body(messages=first)
+                )
+                runtime.plans[:] = [Plan(exception=needed)]
+                waiting, release = threading.Event(), threading.Event()
+                resend = harness.app._resent_images
+
+                def held(*args):
+                    waiting.set()
+                    release.wait(5)
+                    return resend(*args)
+
+                sent = len(runtime.requests)
+                with mock.patch.object(harness.app, "_resent_images", side_effect=held):
+                    job = harness.app.prepare(
+                        chat_body(messages=second), deadline=FOREVER
+                    )
+                    harness.backend.submit(job)
+                    self.assertTrue(waiting.wait(5))
+                    if end == "cancel":
+                        harness.backend.cancel(
+                            job,
+                            errors.APIError(
+                                504, "request timed out", "request_timeout"
+                            ),
+                        )
+                    else:
+                        harness.backend.close()
+                    release.set()
+                    # The fake engine starts the refused run first.
+                    kind, error = job.events.get(timeout=5)
+                    if kind == "start":
+                        kind, error = job.events.get(timeout=5)
+                self.assertEqual(kind, "error")
+                self.assertEqual(error.status, 504 if end == "cancel" else 503)
+                self.assertEqual(len(runtime.requests), sent + 1)
+                self.assertEqual(harness.backend.active, {})
+
+    def test_only_the_engine_running_now_under_the_salt_was_sent_an_image(self):
+        # A request of another cache salt, one after the engine restarted and
+        # one after a cancelled request carry the image's pixels.
+        runtime = FakeRuntime()
+        harness, first, _ = self.screenshot_turns(runtime)
+
+        def omitted(**fields):
+            status, _, payload = harness.request(
+                "POST", "/v1/chat/completions", chat_body(messages=first, **fields)
+            )
+            self.assertEqual(status, 200, payload)
+            return runtime.requests[-1].frame.image_spans[0].pixels_omitted
+
+        self.assertFalse(omitted())
+        self.assertTrue(omitted())
+        self.assertFalse(omitted(cache_salt="another"))
+        self.assertTrue(omitted(cache_salt="another"))
+        runtime.restart_count += 1
+        self.assertFalse(omitted())
+        self.assertTrue(omitted())
+        forget_sent_images(harness)
+        cancelled = Plan([[4]])
+        cancelled.ended.set()
+        runtime.plans.append(cancelled)
+        self.assertFalse(omitted())
+        self.assertFalse(omitted())
 
     def test_image_size_is_checked_before_pixel_concatenation(self):
         app = self.harness(FakeRuntime(), tokenizer=ImagePadTokenizer()).app
@@ -1039,6 +1407,7 @@ class ImageRequestTest(HarnessTestCase):
         )
         # Three images where the frame holds the pixels of two; two PDF pages
         # alone have no image block to name.
+        forget_sent_images(harness)
         pixel_bytes = len(images.prepare(base64.b64decode(data)).pixels)
         with mock.patch.object(
             native_wire, "MAX_FRAME_PAYLOAD_BYTES", 5 * pixel_bytes // 2

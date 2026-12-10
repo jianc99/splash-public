@@ -14,8 +14,9 @@ import math
 import re
 import struct
 import threading
+from collections import OrderedDict
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from .lru import LRUCache
 
@@ -420,11 +421,15 @@ class PreparedImages(list):
 
 
 class ImageCache:
-    """Byte-budgeted LRU of prepared images keyed by the raw image bytes."""
+    """Byte-budgeted LRU of prepared images keyed by the raw image bytes, and
+    the descriptions of more of them: an image as prepared but without its
+    pixels, which a request that leaves them out takes (described)."""
 
     # Cached prepared images, and the images of requests in flight.
     BUDGET_BYTES = 256 * 1024 * 1024
     REQUEST_BUDGET_BYTES = 256 * 1024 * 1024
+    # The images it describes without their pixels, a few hundred bytes each.
+    DESCRIPTIONS = 4096
 
     def __init__(self, preparation=prepare):
         # The served family's preparation (ImageFormat.prepare).
@@ -433,21 +438,39 @@ class ImageCache:
         # same thread; returning its byte charge must not deadlock the cache.
         self._lock = threading.RLock()
         self._entries = LRUCache(self.BUDGET_BYTES)
+        self._descriptions = LRUCache(self.DESCRIPTIONS, self.DESCRIPTIONS)
         self._request_bytes = 0
 
     def request_batch(self):
         return PreparedImages(self)
 
-    def prepare(self, payload: bytes, max_pixels: int) -> PreparedImage:
-        key = hashlib.sha256(struct.pack("<I", max_pixels) + payload).digest()
+    @staticmethod
+    def key(payload: bytes, max_pixels: int) -> bytes:
+        """What the cache keeps the image of `payload` prepared within
+        `max_pixels` by."""
+        return hashlib.sha256(struct.pack("<I", max_pixels) + payload).digest()
+
+    def prepare(self, payload: bytes, max_pixels: int, key=None) -> PreparedImage:
+        """The image of `payload` prepared within `max_pixels`; `key` is its
+        key, where the caller has it."""
+        key = key or self.key(payload, max_pixels)
         with self._lock:
-            cached = self._entries.get(key)
-        if cached is not None:
-            return cached
-        prepared = self._prepare(payload, max_pixels)
+            prepared = self._entries.get(key)
+        if prepared is None:
+            prepared = self._prepare(payload, max_pixels)
+            with self._lock:
+                self._entries.put(key, prepared, len(prepared.pixels))
         with self._lock:
-            self._entries.put(key, prepared, len(prepared.pixels))
+            if self._descriptions.get(key) is None:
+                self._descriptions.put(key, replace(prepared, pixels=b""), 1)
         return prepared
+
+    def described(self, key) -> PreparedImage | None:
+        """The image of `key` as the cache prepared it, without its pixels
+        (empty), while the cache remembers it, which outlasts its pixels; None
+        for one it does not."""
+        with self._lock:
+            return self._descriptions.get(key)
 
     def stats(self) -> dict:
         with self._lock:
@@ -458,3 +481,72 @@ class ImageCache:
                 "request_bytes": self._request_bytes,
                 "request_budget_bytes": self.REQUEST_BUDGET_BYTES,
             }
+
+
+class SentImages:
+    """The images the engine was sent the pixels of, in requests it answered,
+    by cache salt: the CAPACITY most recently used, of the engine of the
+    latest restart count (generation), as a restarted engine was sent none of
+    them. A request leaves their pixels out (wire.ImageSpan.pixels_omitted),
+    as the prefix the engine restores for it holds them while the engine
+    caches that conversation; where it does not, the engine refuses the
+    request with image_pixels_needed before it takes anything, and the server
+    forgets the request's images and sends it again with their pixels
+    (NativeBackend)."""
+
+    CAPACITY = 4096
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._generation = 0
+        self._images = OrderedDict()
+
+    @staticmethod
+    def _key(salt, image):
+        # As the engine keys an image's rows (Runtime.cpp's imageKey).
+        return (
+            salt,
+            image.digest_lo,
+            image.digest_hi,
+            image.grid_height,
+            image.grid_width,
+            image.content_height,
+            image.content_width,
+        )
+
+    def holds(self, generation, salt, image) -> bool:
+        """Whether the engine of restart count `generation` was sent the
+        pixels of `image` (a prepared image or a span) under `salt`."""
+        key = self._key(salt, image)
+        with self._lock:
+            if generation != self._generation or key not in self._images:
+                return False
+            self._images.move_to_end(key)
+            return True
+
+    def add(self, generation, salt, images):
+        """Note that the engine of restart count `generation` answered a
+        request of `images` under `salt`: an engine started since forgets
+        them, and one started later than the last forgets those before."""
+        with self._lock:
+            if generation < self._generation:
+                return
+            if generation > self._generation:
+                self._generation = generation
+                self._images.clear()
+            for image in images:
+                key = self._key(salt, image)
+                self._images[key] = None
+                self._images.move_to_end(key)
+            while len(self._images) > self.CAPACITY:
+                self._images.popitem(last=False)
+
+    def forget(self, salt, images):
+        """Forget `images` under `salt`: the engine no longer holds them."""
+        with self._lock:
+            for image in images:
+                self._images.pop(self._key(salt, image), None)
+
+    def __len__(self):
+        with self._lock:
+            return len(self._images)

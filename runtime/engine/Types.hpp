@@ -129,6 +129,10 @@ enum class LaneOutcome : uint8_t {
   // prompt's, without any other request's: retrying the same request fails
   // the same way.
   KvDiskQuota,
+  // It carries none of the pixels of an image that the prefix the engine
+  // restores does not hold (ImageSpan::pixelsOmitted): the server sends the
+  // request again with them. Refused before it took anything.
+  ImagePixelsNeeded,
 };
 
 struct LaneOutcomeWire final {
@@ -161,6 +165,8 @@ laneOutcomeWire(LaneOutcome outcome) noexcept {
     return {"kv_write_budget", true};
   case LaneOutcome::KvDiskQuota:
     return {"kv_disk_quota", false};
+  case LaneOutcome::ImagePixelsNeeded:
+    return {"image_pixels_needed", true};
   }
 }
 

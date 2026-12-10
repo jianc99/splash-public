@@ -10,7 +10,7 @@ from server import protocol as wire
 
 _HEADER = struct.Struct("<4sHHQ")
 _REQUEST = struct.Struct("<QBBQQIIIffIffffQIIIQQIIIII")
-_IMAGE_SPAN = struct.Struct("<IIIIIIQQ")
+_IMAGE_SPAN = struct.Struct("<IIIIIIQQI")
 _MASK_RESPONSE = struct.Struct("<QQII")
 _ID = struct.Struct("<Q")
 
@@ -209,6 +209,7 @@ def _decode_request(payload: bytes, patch: int) -> wire.RequestFrame:
             content_width,
             digest_lo,
             digest_hi,
+            flags,
         ) = _IMAGE_SPAN.unpack_from(payload, offset + index * _IMAGE_SPAN.size)
         spans.append(
             wire.ImageSpan(
@@ -221,11 +222,12 @@ def _decode_request(payload: bytes, patch: int) -> wire.RequestFrame:
                 content_height,
                 content_width,
                 patch,
+                pixels_omitted=bool(flags & 1),
             )
         )
     spans = tuple(spans)
     offset += _IMAGE_SPAN.size * span_count
-    pixel_bytes = sum(span.pixel_bytes for span in spans)
+    pixel_bytes = sum(span.carried_pixel_bytes for span in spans)
     pixels = bytes(payload[offset : offset + pixel_bytes])
     offset += pixel_bytes
     scores = _words(payload, offset, score_count)

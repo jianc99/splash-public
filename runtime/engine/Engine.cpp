@@ -934,8 +934,9 @@ uint32_t Engine::sharedPrefillBoundary(const Request &left,
   };
   const auto leftImages = startingBelow(left);
   const auto rightImages = startingBelow(right);
-  const auto [leftUnequal, rightUnequal] = std::mismatch(
-      leftImages.begin(), leftImages.end(), rightImages.begin(), rightImages.end());
+  const auto [leftUnequal, rightUnequal] =
+      std::mismatch(leftImages.begin(), leftImages.end(), rightImages.begin(), rightImages.end(),
+                    [](const ImageSpan &a, const ImageSpan &b) { return a.sameImage(b); });
   const uint32_t start =
       std::min(leftUnequal == leftImages.end() ? boundary : leftUnequal->offset,
                rightUnequal == rightImages.end() ? boundary : rightUnequal->offset);
@@ -1006,6 +1007,10 @@ bool Engine::admit(Request &active, double now) {
     scheduler_.waitForPrefix(active.request.id);
     return false;
   }
+  if (std::optional<LaneEnd> refusal = pixelsNeeded(active, lookup.resumeBoundary())) {
+    settle(active, std::move(*refusal));
+    return true;
+  }
   // A prefix wait is not an attempt: a refusal stands until the next one.
   active.refusedResources = false;
   // Each attempt to start a request decides where its KV lives, the
@@ -1063,6 +1068,10 @@ bool Engine::admit(Request &active, double now) {
   if (!state.admission.granted() && lookup.state && memoryDenied(state.admission) &&
       judge(state.denial, active.request.id) == Verdict::Fail) {
     lookup = {};
+    if (std::optional<LaneEnd> refusal = pixelsNeeded(active, 0)) {
+      settle(active, std::move(*refusal));
+      return true;
+    }
     droppedLease = true;
     state = allocate(begin, spec, Refusal::Waits);
   }
@@ -2197,6 +2206,19 @@ std::string Engine::memoryShortfall(const Request &active, const std::optional<R
     message += ": it needs memory_needed_bytes=" + std::to_string(room->needed) +
                ", where memory_available_bytes=" + std::to_string(room->available) + " are there for it now";
   return message;
+}
+
+std::optional<Engine::LaneEnd> Engine::pixelsNeeded(const Request &active, uint32_t restoredTokens) {
+  const auto missing = std::ranges::find_if(active.request.images, [&](const ImageSpan &span) {
+    return span.pixelsOmitted && span.end() > restoredTokens;
+  });
+  if (missing == active.request.images.end())
+    return std::nullopt;
+  return LaneEnd{.outcome = LaneOutcome::ImagePixelsNeeded,
+                 .message = "the request carries no pixels for the image at prompt tokens " +
+                            std::to_string(missing->offset) + "-" + std::to_string(missing->end()) +
+                            ", which the cached prefix of " + std::to_string(restoredTokens) +
+                            " tokens it restores does not hold; refused before it took any memory"};
 }
 
 std::optional<Engine::LaneEnd> Engine::imagesFit(const Request &active, uint32_t restoredTokens) const {

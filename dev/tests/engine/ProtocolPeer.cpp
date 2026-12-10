@@ -118,6 +118,7 @@ FrameType write(Writer &out, const RequestFrame &request) {
     out.u32(span.contentWidth);
     out.u64(span.digestLo);
     out.u64(span.digestHi);
+    out.u32(span.pixelsOmitted ? kImagePixelsOmittedFlag : 0);
   }
   out.raw(request.imagePixels);
   out.words(request.scoreTokens);

@@ -1048,8 +1048,13 @@ def make_frontend(
     capabilities = engine_ready(max_context, vision=vision, concurrency=capacity)
     backend = backend or SimpleNamespace()
     runtime = getattr(backend, "runtime", None)
+    if not hasattr(backend, "sent_images"):
+        # A stand-in backend notes the images it was sent as the native one
+        # does.
+        backend.sent_images = images.SentImages()
+        backend.pixel_resends = 0
     if runtime is None:
-        backend.runtime = SimpleNamespace(capabilities=capabilities)
+        backend.runtime = SimpleNamespace(capabilities=capabilities, restart_count=0)
     elif not isinstance(runtime, engine_runtime.MultiplexedRuntime):
         # A runtime that runs engines serves what they announce.
         runtime.capabilities = capabilities

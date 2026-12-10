@@ -98,6 +98,20 @@ def example_image_request():
     )
 
 
+def example_omitted_image_request():
+    """The image request after an earlier image whose pixels it leaves out,
+    as protocol_test.cpp's: its pixels are the later image's alone."""
+    request = example_image_request()
+    earlier = p.ImageSpan(
+        1, 1, 2, 2, 0x99990000AAAABBBB, 0xCCCCDDDDEEEEFFFF, pixels_omitted=True
+    )
+    return replace(
+        request,
+        prompt_tokens=(7, 3, 3, 9),
+        image_spans=(earlier, replace(request.image_spans[0], offset=2)),
+    )
+
+
 def example_inkling_image_request():
     """One token of Inkling's image: 2x2 patches of 20 pixels, its own 33 x
     37 of them."""
@@ -138,6 +152,7 @@ def client_messages():
     return {
         "request": example_request(),
         "request_image": example_image_request(),
+        "request_image_omitted": example_omitted_image_request(),
         "request_score": example_score_request(),
         "request_ignore_eos": example_ignore_eos_request(),
         "request_progress": example_progress_request(),
@@ -581,6 +596,7 @@ class ProtocolPythonTests(unittest.TestCase):
                 span.content_width,
                 span.digest_lo,
                 span.digest_hi,
+                0,
             )
             + request.image_pixels
             + struct.pack("<2I", *request.thinking_budget.end)
@@ -791,6 +807,46 @@ class ProtocolPythonTests(unittest.TestCase):
         whole = replace(span, content_height=40, content_width=40)
         p.serialize_message(replace(request, image_spans=(whole,)))
 
+    def test_the_kv_page_is_the_engine_s(self):
+        # The server reads which images the engine keeps for a conversation's
+        # next turn by the engine's KV page (NativeBackend._finalize).
+        geometry = ROOT / "runtime/metal/abi/ExecutionGeometry.h"
+        self.assertIn(
+            f"#define SPLASH_TARGET_KV_BLOCK_TOKENS {p.KV_PAGE_TOKENS}u\n",
+            geometry.read_text(),
+        )
+
+    def test_a_request_carries_the_pixels_of_the_images_it_does_not_omit(self):
+        # The engine's rule (imageSpansValidationError): the pixels are those
+        # of the images whose pixels the request does not leave out.
+        request = example_omitted_image_request()
+        carried, omitted = request.image_spans[1], request.image_spans[0]
+        self.assertEqual(len(request.image_pixels), carried.pixel_bytes)
+        self.assertEqual(omitted.carried_pixel_bytes, 0)
+        both = replace(
+            request, image_pixels=bytes(omitted.pixel_bytes) + request.image_pixels
+        )
+        issue = self.assert_protocol_error(
+            p.FailureClass.REQUEST_ERROR,
+            p.IssueCode.INVALID_COUNT,
+            lambda: p.serialize_message(both),
+        )
+        self.assertIn("do not match the image grids", issue.message)
+        # Its retry with every image's pixels is the same request: an engine
+        # failure counts both against one fingerprint.
+        resent = replace(
+            both,
+            image_spans=tuple(
+                replace(span, pixels_omitted=False) for span in request.image_spans
+            ),
+        )
+        p.serialize_message(resent)
+        self.assertEqual(p.request_fingerprint(resent), p.request_fingerprint(request))
+        self.assertNotEqual(
+            p.request_fingerprint(replace(request, image_spans=(carried,))),
+            p.request_fingerprint(request),
+        )
+
     def test_request_header_and_binary_prompt(self):
         request = example_request()
         wire = p.serialize_message(request)
@@ -845,14 +901,23 @@ class ProtocolPythonTests(unittest.TestCase):
             )[0],
             1,
         )
-        # Offset, tokens, grid, the image's own pixels, digest.
+        # Offset, tokens, grid, the image's own pixels, digest, flags.
         self.assertEqual(
-            struct.unpack_from("<IIIIIIQQ", wire, span_offset),
-            (1, 1, 2, 2, 30, 28, 0x1111222233334444, 0x5555666677778888),
+            struct.unpack_from("<IIIIIIQQI", wire, span_offset),
+            (1, 1, 2, 2, 30, 28, 0x1111222233334444, 0x5555666677778888, 0),
         )
         # The thinking end and start tokens follow the pixels.
-        self.assertEqual(wire[span_offset + 40 : -16], image.image_pixels)
+        self.assertEqual(wire[span_offset + 44 : -16], image.image_pixels)
         self.assertEqual(decode_client(wire), image)
+        # An image whose pixels the request leaves out says so in its flags,
+        # and only the other image's pixels follow the spans.
+        omitted = example_omitted_image_request()
+        wire = p.serialize_message(omitted)
+        span_offset += 4
+        self.assertEqual(struct.unpack_from("<I", wire, span_offset + 40)[0], 1)
+        self.assertEqual(struct.unpack_from("<I", wire, span_offset + 84)[0], 0)
+        self.assertEqual(wire[span_offset + 88 : -16], omitted.image_pixels)
+        self.assertEqual(decode_client(wire), omitted)
 
     def test_thinking_budget_follows_the_cache_salt(self):
         offset = p.FRAME_HEADER_BYTES + OFFSET["thinking_tokens"]

@@ -202,6 +202,18 @@ RequestFrame exampleImageRequest() {
   return request;
 }
 
+// The image request after an earlier image whose pixels it leaves out, as
+// test_protocol_python.py's: its pixels are the later image's alone.
+RequestFrame exampleOmittedImageRequest() {
+  RequestFrame request = exampleImageRequest();
+  request.promptTokens = {7, 3, 3, 9};
+  request.imageSpans.front().offset = 2;
+  ImageSpan earlier{1, 1, 2, 2, 0x99990000aaaabbbbULL, 0xccccddddeeeeffffULL};
+  earlier.pixelsOmitted = true;
+  request.imageSpans.insert(request.imageSpans.begin(), earlier);
+  return request;
+}
+
 RequestFrame exampleScoreRequest() {
   RequestFrame request = exampleRequest();
   request.logicalMaxOutputTokens = 0;
@@ -230,6 +242,7 @@ const std::vector<std::pair<std::string, ClientMessage>> &clientMessages() {
   static const std::vector<std::pair<std::string, ClientMessage>> messages{
       {"request", exampleRequest()},
       {"request_image", exampleImageRequest()},
+      {"request_image_omitted", exampleOmittedImageRequest()},
       {"request_score", exampleScoreRequest()},
       {"request_ignore_eos", exampleIgnoreEosRequest()},
       {"request_progress", exampleProgressRequest()},
@@ -374,6 +387,8 @@ void testRequestRoundTrip() {
   CHECK(test, roundTrip(request) == request);
   RequestFrame withImage = exampleImageRequest();
   CHECK(test, roundTrip(withImage) == withImage);
+  RequestFrame omitted = exampleOmittedImageRequest();
+  CHECK(test, roundTrip(omitted) == omitted);
   RequestFrame progress = exampleProgressRequest();
   CHECK(test, roundTrip(progress) == progress);
 }
@@ -858,6 +873,18 @@ void testPromptAndImageSpanRejections() {
   ProtocolLimits oneImage;
   oneImage.maxImageSpans = 1;
   expectRequestIssue(test, twoImages, IssueCode::LimitExceeded, oneImage);
+  // A request carries the pixels of the images it does not leave out, and
+  // those alone; its other spans' flags are none the protocol defines.
+  const RequestFrame omitted = withSpan([](ImageSpan &span) { span.pixelsOmitted = true; });
+  expectRequestIssue(test, omitted, IssueCode::InvalidPayloadLength);
+  RequestFrame withoutPixels = omitted;
+  withoutPixels.imagePixels.clear();
+  CHECK(test, roundTrip(withoutPixels) == withoutPixels);
+  std::vector<uint8_t> undefinedFlag = peer::serialize(image);
+  undefinedFlag[kFrameHeaderBytes + kRequestFixedBytes + 4 * image.promptTokens.size() + 40] = 2;
+  const auto refused = decodeClient(undefinedFlag, kLimits);
+  CHECK(test, !refused && refused.issue && refused.issue->failureClass == FailureClass::RequestError &&
+                  refused.issue->code == IssueCode::InvalidEnumValue && refused.issue->requestId == image.requestId);
   // A tower of 20-pixel patches (Inkling's) takes its grids' pixels in
   // them: 16-pixel ones are a short payload, and its own decode whole.
   ProtocolLimits inkling;

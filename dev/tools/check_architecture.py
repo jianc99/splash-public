@@ -457,8 +457,12 @@ NOTE_ALLOWANCE: dict[str, int] = {
 # scales and biases through the file cache while the host has room for them
 # (RuntimeResourcesConfig::pleFileCache). 35,621 adds 10 for that option's
 # /status: per use the stages and rows read through the file cache, and the
-# host's samples and the drops of those pages they led to.
-ENGINE_LINE_BUDGET = 35_621
+# host's samples and the drops of those pages they led to. 35,666 adds 45 for
+# a request that leaves out the pixels of images its cached prefix holds: the
+# span flag the protocol reads, and the refusal, before it takes anything, of
+# one whose restored prefix does not hold them (Engine::pixelsNeeded), with
+# its outcome.
+ENGINE_LINE_BUDGET = 35_666
 C_LIKE_SUFFIXES = SOURCE_SUFFIXES | {".swift"}
 HASH_COMMENT_SUFFIXES = {"", ".sh", ".bash", ".fish", ".mk", ".yml", ".yaml", ".toml"}
 C_LIKE_COMMENT = re.compile(

@@ -1827,6 +1827,46 @@ void testActivationReceivesTheRestoreBoundary() {
           "the retry without its prefix activated with the dropped restore boundary");
 }
 
+// A start without the pixels of an image its prefix holds, which would let that prefix go for memory, is refused
+// for them instead (image_pixels_needed) and never activates without its prefix: the state stays cached, the lane
+// and the KV free, and the next such start restores it.
+void testADroppedLeaseNeedsTheOmittedImagesPixels() {
+  test::TestKvStorage storage(8, 4096, 4);
+  KvPool pool(storage, 0);
+  engine::Cache resources(pool, nullptr, nullptr);
+  Executor executor(1);
+  Events events;
+  engine::Engine engine(test::engineConfig(), resources, executor, events);
+  guardReleases(storage, engine);
+  const std::vector<uint32_t> prompt(65, 247);
+  auto withImage = [&](uint64_t id, bool omitted) {
+    EngineRequest result = request(id, prompt);
+    result.images = {{8, 16, 8, 8, 0x1111, 0x2222}};
+    result.images[0].pixelsOmitted = omitted;
+    if (!omitted)
+      result.imagePixels.assign(result.images[0].pixelBytes(splash::ops::kImagePatchPixels), 1);
+    return result;
+  };
+  engine.submit(withImage(247, false));
+  runUntilIdle(engine);
+  std::vector<uint32_t> attempts;
+  executor.beginObserver = [&] { attempts.push_back(executor.lastRestoredTokens); };
+  executor.statesLacked = [&] { return resources.snapshot().stateCache.entries != 0 ? 1U : 0U; };
+  executor.beginGrowthBlocked = [&] { return executor.statesLacked() != 0; };
+  engine.submit(withImage(248, true));
+  runUntilIdle(engine);
+  require(attempts == std::vector<uint32_t>{64} && events.failures == std::vector<std::string>{"image_pixels_needed"} &&
+              executor.requests.empty() && resources.snapshot().pool.pagesActive == 0 &&
+              resources.snapshot().stateCache.entries == 1 && idle(engine),
+          "a start without its image's pixels gave its prefix up and activated without it");
+  executor.statesLacked = nullptr;
+  executor.beginGrowthBlocked = nullptr;
+  engine.submit(withImage(249, true));
+  runUntilIdle(engine);
+  require(events.completedCount == 2 && events.starts.back() == 64 && executor.lastRestoredTokens == 64,
+          "the next start without the image's pixels did not restore the prefix the refusal left cached");
+}
+
 // A start refused memory beside a resident lane waits with its prompt's state still cached, rather than release its
 // lease to the reclaim.
 void testRefusedStartKeepsItsLeaseBesideAResidentLane() {
@@ -6555,6 +6595,7 @@ std::span<const test::TestCase> memoryTests() {
       {"testAdmissionPinsDesiredStateAndCountsOnlySuccess", testAdmissionPinsDesiredStateAndCountsOnlySuccess},
       {"testAdmissionCanDropItsOwnCachePinToMakeProgress", testAdmissionCanDropItsOwnCachePinToMakeProgress},
       {"testActivationReceivesTheRestoreBoundary", testActivationReceivesTheRestoreBoundary},
+      {"testADroppedLeaseNeedsTheOmittedImagesPixels", testADroppedLeaseNeedsTheOmittedImagesPixels},
       {"testRefusedStartKeepsItsLeaseBesideAResidentLane", testRefusedStartKeepsItsLeaseBesideAResidentLane},
       {"testRefusedStartKeepsItsLeaseWhileMemoryIsPending", testRefusedStartKeepsItsLeaseWhileMemoryIsPending},
       {"testDroppedLeaseLooksUpAgain", testDroppedLeaseLooksUpAgain},
