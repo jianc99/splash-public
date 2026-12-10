@@ -285,8 +285,8 @@ OPTIONS = {
     ),
     "--gpu-share": values(
         "--gpu-share",
-        {"10": 10, "100": 100, "60": 60},
-        ("9", "101", "0", "60.5", "60%", "half", ""),
+        {"50": 50, "75": 75, "100": 100, "60": 60},
+        ("49", "10", "9", "101", "0", "60.5", "60%", "half", ""),
     ),
     "--allowed-host": values(
         "--allowed-host", {"proxy.example": "proxy.example"}, (), repeatable=True
@@ -666,7 +666,7 @@ class ServeOptionsTests(unittest.TestCase):
         args = api.parse_args([*required, "--gpu-share", "60"])
         for share, passed in (
             (None, ["--gpu-share", "60"]),
-            (40, ["--gpu-share", "40"]),
+            (75, ["--gpu-share", "75"]),
             (100, []),
         ):
             with self.subTest(share=share):

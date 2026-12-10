@@ -293,6 +293,33 @@ struct ServeSettingsTests {
         #expect(Int(least.1) == GpuShare.least)
     }
 
+    /// GPU use offers Full, the default, Balanced and Quiet, and no percent typed in: Quiet is the
+    /// least share `splash serve` takes.
+    @Test func gpuUseOffersFullBalancedAndQuiet() throws {
+        let option = try #require(LaunchOption.all.first { $0.flag == "--gpu-share" })
+        guard case .choice(let standard, let choices, let custom) = option.kind else { throw CancellationError() }
+        #expect(standard == "Full" && choices.map(\.value) == ["75", "50"] && choices.map(\.title) == ["Balanced", "Quiet"])
+        #expect(custom == nil && choices.last.flatMap { Int($0.value) } == GpuShare.least)
+        #expect(["100", "60", "49", "40", "10"].allSatisfy { !option.accepts($0) })
+    }
+
+    /// GPU use took a percent typed in, from 10 to 100, before it offered its three presets alone: one
+    /// kept reads as the preset at or above it, never below Quiet, and one above Balanced as Full.
+    @Test func aGpuShareKeptReadsAsThePresetAtOrAboveIt() throws {
+        let folder = FileManager.default.temporaryDirectory.appending(path: "splash-options-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let defaults = UserDefaults.kept(in: folder)
+        let read: [(kept: String, read: String?)] = [("10", "50"), ("40", "50"), ("49", "50"), ("50", "50"), ("51", "75"),
+                                                     ("60", "75"), ("75", "75"), ("76", nil), ("90", nil), ("100", nil),
+                                                     ("half", nil)]
+        for (kept, share) in read {
+            defaults.set(["--gpu-share": kept, "--port": "9000"], forKey: Preference.launchOptions)
+            var values = ["--port": "9000"]
+            values["--gpu-share"] = share
+            #expect(ServeSettings.current(defaults).values == values, "\(kept)")
+        }
+    }
+
     /// Restore Defaults acts on the options the card shows the model picked; the values kept for
     /// those it leaves out stay, and the API key; alone they don't offer it.
     @Test func defaultsAreRestoredForTheOptionsShown() {
@@ -569,8 +596,6 @@ struct ServeSettingsTests {
         #expect(try custom("--expert-memory").parse("2.5 g") == "2.5G")
         #expect(try custom("--expert-memory").parse("lots") == nil)
         #expect(try custom("--idle-release").parse("45M") == "45m")
-        #expect(try custom("--gpu-share").parse(" 60 % ") == "60" && custom("--gpu-share").parse("10") == "10")
-        #expect(try ["9", "101", "60.5", "half", ""].allSatisfy { try custom("--gpu-share").parse($0) == nil })
         #expect(try custom("--port").parse("0") == nil)
         #expect(try custom("--served-model-name").parse("gpt-4o,  o3 ") == "gpt-4o, o3")
         // The sampling defaults the server takes (parse_sampling_default): a setting it names, top_k
