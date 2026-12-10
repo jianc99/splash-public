@@ -82,16 +82,64 @@ std::optional<Value> patternValue(const std::map<std::string, Value> &pattern, c
   return result;
 }
 
+// The modules Splash applies, as a refusal names them.
+std::string appliedModules() {
+  std::string text = "lm_head";
+  for (const std::string_view module : kModuleNames) text += ", " + std::string(module);
+  return text;
+}
+
+// Tensors' names as a refusal lists them: each decoder layer's of one name
+// once, its layer as N and the layers after it, A and B as one.
+std::string strayNames(const std::vector<std::string> &names) {
+  std::map<std::string, std::vector<uint32_t>> grouped;
+  for (std::string name : names) {
+    for (const std::string_view side : {".lora_A.", ".lora_B."})
+      if (const size_t at = name.find(side); at != std::string::npos) name.replace(at, side.size(), ".lora_A|B.");
+    const size_t layers = name.rfind("layers.");
+    uint32_t layer = 0;
+    const char *digits = name.data() + layers + 7;
+    const auto parsed = layers == std::string::npos ? std::from_chars_result{digits, std::errc::invalid_argument}
+                                                    : std::from_chars(digits, name.data() + name.size(), layer);
+    if (layers != std::string::npos && (layers == 0 || std::string_view(name).substr(0, layers).ends_with("model.")) &&
+        parsed.ec == std::errc{} && parsed.ptr != digits && *parsed.ptr == '.') {
+      std::vector<uint32_t> &of = grouped[name.substr(0, layers + 7) + "N" + std::string(parsed.ptr)];
+      if (std::find(of.begin(), of.end(), layer) == of.end()) of.push_back(layer);
+    } else {
+      grouped.try_emplace(name);
+    }
+  }
+  std::string text;
+  for (auto &[name, layers] : grouped) {
+    text += (text.empty() ? "" : ", ") + name;
+    if (layers.empty()) continue;
+    std::sort(layers.begin(), layers.end());
+    text += " (layers ";
+    for (size_t i = 0; i < layers.size();) {
+      size_t j = i;
+      while (j + 1 < layers.size() && layers[j + 1] == layers[j] + 1) ++j;
+      text += (i ? " " : "") + std::to_string(layers[i]) + (j > i ? "-" + std::to_string(layers[j]) : "");
+      i = j + 1;
+    }
+    text += ")";
+  }
+  return text;
+}
+
 // The checkpoint's modules: every tensor is the A or the B of a module of a
 // layer, or of the lm_head (incoai/splash#996), of the module's rank (the
-// adapter's, or its rank_pattern's), and each module has both.
+// adapter's, or its rank_pattern's), and each module has both. Tensors of no
+// such module refuse the adapter, which names each of them.
 Modules indexModules(const SafetensorsCheckpoint &checkpoint, const LoraAdapterLayout &layout) {
   Modules modules;
+  std::vector<std::string> strays;
   for (const std::string &text : checkpoint.names("")) {
     const std::string_view name = text;
     const bool isA = name.ends_with(kA);
-    if (!isA && !name.ends_with(kB))
-      throw WeightStoreError("LoRA adapter tensor is not a module's A or B: " + std::string(name));
+    if (!isA && !name.ends_with(kB)) {
+      strays.push_back(text);
+      continue;
+    }
     const std::string_view stem = name.substr(0, name.size() - kA.size());
     // "lm_head" alone or after a dot: a module of another name that ends so is
     // none Splash applies.
@@ -115,10 +163,10 @@ Modules indexModules(const SafetensorsCheckpoint &checkpoint, const LoraAdapterL
         named = true;
       }
     }
-    if (!named)
-      throw WeightStoreError("LoRA adapter tensor names no module Splash applies (" +
-                             std::string(kModuleNames[0]) + " ... " + std::string(kModuleNames[kModuleCount - 1]) +
-                             " of a layer, or lm_head): " + std::string(name));
+    if (!named) {
+      strays.push_back(text);
+      continue;
+    }
     // The module's rank and alpha, by the name PEFT matched its patterns
     // against: the model's own, past the prefix PEFT saves it under.
     const std::string peftName(stem.starts_with(kPeftPrefix) ? stem.substr(kPeftPrefix.size()) : stem);
@@ -144,6 +192,10 @@ Modules indexModules(const SafetensorsCheckpoint &checkpoint, const LoraAdapterL
     tensors.rank = rank;
     tensors.scale = scale;
   }
+  if (!strays.empty())
+    throw WeightStoreError("LoRA adapter holds " + std::to_string(strays.size()) +
+                           " tensors that are no A or B of a module Splash applies (" + appliedModules() +
+                           ", each of a decoder layer but lm_head): " + strayNames(strays));
   for (const auto &[key, tensors] : modules)
     if (!tensors.a || !tensors.b)
       throw WeightStoreError("LoRA adapter module has no " + std::string(tensors.a ? "B" : "A") + ": layer " +

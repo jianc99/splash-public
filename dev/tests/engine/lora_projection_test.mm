@@ -767,11 +767,11 @@ void adapter(MetalBackend &backend) {
     std::vector<test::SyntheticTensor> shard = good;
     shard.push_back({"base_model.model.model.language_model.layers.0.self_attn.q_proj.lora_magnitude_vector", "F32",
                      {128}, {}});
-    refused(shard, "is not a module's A or B", "a tensor that is no module's A or B was accepted");
+    refused(shard, "no A or B of a module Splash applies", "a tensor that is no module's A or B was accepted");
     shard.back().name = "base_model.model.model.embed_tokens.lora_A.weight";
-    refused(shard, "names no module Splash applies", "a module of no layer was accepted");
+    refused(shard, "no A or B of a module Splash applies", "a module of no layer was accepted");
     shard.back().name = "base_model.model.model.language_model.layers.0.linear_attn.in_proj.lora_A.weight";
-    refused(shard, "names no module Splash applies", "a module of another projection was accepted");
+    refused(shard, "no A or B of a module Splash applies", "a module of another projection was accepted");
   }
   {
     std::vector<test::SyntheticTensor> shard = good;
@@ -812,17 +812,17 @@ void adapter(MetalBackend &backend) {
   {
     std::vector<test::SyntheticTensor> shard = tensors({module("0.mlp.down_proj", "F32", 256, 512, rank)}, rank);
     shard[0].name = "base_model.mylayers.0.mlp.down_proj.lora_A.weight";
-    refused(shard, "names no module Splash applies", "non-boundary layers. prefix was accepted");
+    refused(shard, "no A or B of a module Splash applies", "non-boundary layers. prefix was accepted");
     shard[0].name = "base_model.layers.99999999999999999999.mlp.down_proj.lora_A.weight";
-    refused(shard, "names no module Splash applies", "overflowing layer index was accepted");
+    refused(shard, "no A or B of a module Splash applies", "overflowing layer index was accepted");
     // lm_head alone or after a dot.
     shard[0].name = "base_model.model.not_lm_head.lora_A.weight";
-    refused(shard, "names no module Splash applies", "a module whose name ends in lm_head was accepted");
+    refused(shard, "no A or B of a module Splash applies", "a module whose name ends in lm_head was accepted");
     // The layers of another module than the decoder's: Qwen's MTP head, a vision tower.
     for (const char *name : {"base_model.model.mtp.layers.0.mlp.down_proj.lora_A.weight",
                              "base_model.model.model.visual.layers.0.mlp.down_proj.lora_A.weight"}) {
       shard[0].name = name;
-      refused(shard, "names no module Splash applies", std::string("a module of ") + name + " was accepted");
+      refused(shard, "no A or B of a module Splash applies", std::string("a module of ") + name + " was accepted");
     }
     // The decoder's layers as PEFT names them on a causal LM, on a VL model and on the bare model.
     for (const char *name : {"base_model.model.model.layers.0.mlp.down_proj", "base_model.model.model.language_model."
