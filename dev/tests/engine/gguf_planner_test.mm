@@ -1999,9 +1999,10 @@ void checkSafetensorsAffineGroups128(const std::filesystem::path &directory) {
 // compressed-tensors 0.17's unpack_from_int32 and dequantize ((x_q -
 // zero_point) * scale, both stored 2^(b-1) above their signed values), vLLM's
 // GPTQ q_gemm.cu ((q - (z + 1)) * s, its v1 zero_offset) and awq_triton.py
-// ((q - z) * s, codes and zeros in reverse_awq_order). A g_idx that keeps
-// each group's columns together loads its groups as it orders them; one of
-// act-order groups, a 3-bit tensor and 8-bit AWQ are refused. And
+// ((q - z) * s, codes and zeros in reverse_awq_order), and its rows read in
+// runs from any row on are the same rows. A g_idx that keeps each group's
+// columns together loads its groups as it orders them; one of act-order
+// groups, a 3-bit tensor and 8-bit AWQ are refused. And
 // compressed-tensors' MXFP4 and MXFP8 and Model Optimizer's MXFP8 load as the
 // same native rows as MLX's mxfp4 and mxfp8 of the same codes and exponents.
 void checkSafetensorsIntegers(const std::filesystem::path &directory) {
@@ -2174,6 +2175,17 @@ void checkSafetensorsIntegers(const std::filesystem::path &directory) {
       }
     return windows * width == columns;
   };
+  // Whether the repack's rows read in runs that start and end on any row, as its load's chunks and a streamed
+  // expert's pieces read them, are its rows read at once: codes stored along the columns, and zero points packed
+  // along the rows, from any row on.
+  const auto piecewise = [](const model::gguf::Repack &repack) {
+    const uint64_t rowBytes = model::ggufRowBytes(kQuantFormats[repack.format], repack.columns);
+    std::vector<uint8_t> whole(repack.rows * rowBytes), pieces(whole.size());
+    model::readRepackRows(repack, 0, repack.rows, whole.data());
+    for (uint64_t first = 0, run = 1; first < repack.rows; first += run, run = run % 61 * 3 + 1)
+      model::readRepackRows(repack, first, std::min(run, repack.rows - first), pieces.data() + first * rowBytes);
+    return pieces == whole;
+  };
   const std::vector<Case> cases{
       {Method::CompressedTensors, 4, 128, false, true},
       {Method::CompressedTensors, 4, 32, true, true},
@@ -2208,6 +2220,7 @@ void checkSafetensorsIntegers(const std::filesystem::path &directory) {
                 exact(c, *repack, name, shape.first, shape.second),
             label + ": " + name + " loads as " + kQuantFormats[quant_zero_point_format_of(c.bits, formatGroup)].name +
                 ", each weight its method's value");
+      check(repack && piecewise(*repack), label + ": " + name + "'s rows read in runs from any row are its rows");
     }
   }
   // Act-order groups: planned (the plan reads no g_idx), refused when the rows are read.
