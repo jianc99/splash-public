@@ -665,16 +665,15 @@ private:
   }
 
   // A norm's weight, a bf16 one as stored or converted as `conversion` says.
-  // An F32 one loads into the same values (Qwen's BF16 release of
+  // An F32 or F16 one loads into the same values (Qwen's BF16 release of
   // Qwen3.5-122B-A10B and its GPTQ release keep their GDN gated norms in
-  // F32): narrowed to the bf16 values they must equal where the image holds
-  // norms as stored, as stored where it widens them to F32, else as
-  // converted. In images of F32 norms (a conversion to F32) an F16 one loads
-  // too (AWQ's and GPTQ's F16 checkpoints keep every norm in F16).
+  // F32, AWQ's and GPTQ's F16 checkpoints every norm in F16): narrowed to the
+  // bf16 values they must equal where the image holds norms as stored, as
+  // stored where it widens an F32 one to F32, else as converted. A plan of
+  // headers alone holds norms as stored (normStorage), so a type refused
+  // there would refuse before any download a checkpoint its files load.
   void normWeight(const std::string &name, uint64_t elements, Conversion conversion) {
-    const SourceTensor &tensor = conversion == Conversion::None
-                                     ? require(name + ".weight", {"BF16", "F32"}, {elements})
-                                     : require(name + ".weight", {"BF16", "F16", "F32"}, {elements});
+    const SourceTensor &tensor = require(name + ".weight", {"BF16", "F16", "F32"}, {elements});
     const uint32_t type = floatType(tensor);
     image_.copy(rows(name + ".weight", tensor, type, 1, tensor.bytes),
                 type == ggml::kBF16                                               ? conversion
