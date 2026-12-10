@@ -2312,6 +2312,19 @@ struct MetalBackend::Impl {
                         tail = std::move(made);
                     } catch (...) {
                         tail.reset();
+                        if (!tailLeftOut) {
+                            tailLeftOut = true;
+                            constexpr std::string_view kLeftOut =
+                                ": the GPU does not run its work behind the command; tails left out later are not "
+                                "logged";
+                            try {
+                                throw;
+                            } catch (const std::exception &error) {
+                                logWarning("Metal left a command's tail out (", error.what(), ")", kLeftOut);
+                            } catch (...) {
+                                logWarning("Metal left a command's tail out", kLeftOut);
+                            }
+                        }
                     }
                 }
             } catch (...) {
@@ -2402,6 +2415,8 @@ struct MetalBackend::Impl {
     // The tail the last command left that no command continued or waited
     // for yet (CommandTail); the submitting thread's.
     std::shared_ptr<CommandTail> tail;
+    // Whether a tail was left out (commit), which is logged once.
+    bool tailLeftOut = false;
 
     // Waits for the tail in flight, if any, as long as the watchdog lets a
     // command go without progress; a tail that failed or never ended leaves

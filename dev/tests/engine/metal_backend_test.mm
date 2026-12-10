@@ -2634,14 +2634,21 @@ void commandTails(const std::string &metallibPath) {
     expected += 2 + kTailDispatches;
     backend.releaseMemory(released);
     require(backend.tailFollows() == 0 && *value == expected, "memory was released before the tail ended");
-    // A tail that cannot be built is left out; the command runs.
+    // A tail that cannot be built is left out; the command runs. The first
+    // left out is logged, with why.
     const uint32_t beforeUnbuilt = *value;
-    (void)backend
-        .submitCommandPartsAsync(Command{part, {}}, [&] { return Command{part, {}}; }, {},
-                                 [&]() -> Command { throw std::runtime_error("no tail"); })
-        .wait();
-    require(backend.tailFollows() == 0 && *value == beforeUnbuilt + 2 && backend.healthy(),
+    const std::string leftOut = capturedStderr([&] {
+        for (int command = 0; command < 2; ++command)
+            (void)backend
+                .submitCommandPartsAsync(Command{part, {}}, [&] { return Command{part, {}}; }, {},
+                                         [&]() -> Command { throw std::runtime_error("no tail"); })
+                .wait();
+    });
+    require(backend.tailFollows() == 0 && *value == beforeUnbuilt + 4 && backend.healthy(),
             "a tail that could not be built was kept, or failed its command");
+    const size_t logged = leftOut.find("Metal left a command's tail out (no tail)");
+    require(logged != std::string::npos && leftOut.find("Metal left a command's tail", logged + 1) == std::string::npos,
+            "a tail left out was not logged once, with why: " + leftOut);
     std::cout << "PASS a command's tail runs after it, continued or waited for\n";
 }
 
