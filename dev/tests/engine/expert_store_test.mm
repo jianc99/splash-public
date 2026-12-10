@@ -194,15 +194,30 @@ std::array<std::vector<uint8_t>, 3> mlxPlanes(int f, const std::vector<uint8_t> 
 
 // The routed experts of a model in a file: each projection's native rows, or
 // with `mlx` the planes an MLX checkpoint stores each projection of an MLX
-// format as (stacked [experts, rows, ...], as switch_mlp's tensors).
+// format as (stacked [experts, rows, ...], as switch_mlp's tensors), or with
+// `fused` gate's and up's rows of each expert in turn in one tensor, each
+// expert's part of it a source of its own, as a checkpoint's planner takes
+// transformers' experts.gate_up_proj (safetensors::Builder::fusedExperts).
 struct ExpertFile {
-  ExpertFile(const Model &m, std::filesystem::path file, bool mlx = false) : path(std::move(file)) {
+  ExpertFile(const Model &m, std::filesystem::path file, bool mlx = false, bool fused = false)
+      : path(std::move(file)) {
     std::vector<uint8_t> bytes;
     std::array<uint64_t, 3> offsets{};
     std::array<std::array<uint64_t, 3>, 3> planeOffsets{};
     std::array<std::array<std::vector<uint8_t>, 3>, 3> planes;
+    const uint64_t count = m.shape.experts;
     for (size_t p = 0; p < 3; ++p) {
       offsets[p] = bytes.size();
+      if (fused && p < 2) {
+        offsets[p] = offsets[0];
+        if (p == 1) continue;
+        const uint64_t part = m.routed[0].native.size() / count;
+        for (uint64_t e = 0; e < count; ++e)
+          for (size_t half = 0; half < 2; ++half)
+            bytes.insert(bytes.end(), m.routed[half].native.begin() + e * part,
+                         m.routed[half].native.begin() + (e + 1) * part);
+        continue;
+      }
       if (!mlx || !mlxFormat(m.formats[p])) {
         bytes.insert(bytes.end(), m.routed[p].native.begin(), m.routed[p].native.end());
         continue;
@@ -223,6 +238,15 @@ struct ExpertFile {
       repack.format = f;
       repack.rows = t.rows;
       repack.columns = t.columns;
+      if (fused && p < 2) {
+        const uint64_t rows = t.rows / count;
+        for (uint64_t e = 0; e < count; ++e) {
+          repack.sources.push_back({"experts-gate-up", kQuantFormats[f].ggml_type, offsets[p], rows,
+                                    rowBytes(f, t.columns), {}, source.get()});
+          repack.sources.back().first = (2 * e + p) * rows;
+        }
+        continue;
+      }
       repack.sources.push_back({"experts-" + std::to_string(p), kQuantFormats[f].ggml_type, offsets[p], t.rows,
                                 rowBytes(f, t.columns), {}, source.get()});
       if (planes[p][0].empty()) continue;
@@ -1515,6 +1539,64 @@ int streamedStartsAtItsFloor(MetalBackend &backend, const MoeShape &shape, const
          failures ? "FAIL" : "ok");
   return failures;
 }
+// Experts of BF16 values (BF16's form of 64-element blocks where a row is no
+// whole 256-value block) and of Q8_0, gate and up stored fused as
+// transformers' experts.gate_up_proj (ExpertFile `fused`): each expert's
+// gate and up rows read as stored, a source each, into slots that hold them,
+// the streamed experts' outputs the resident ones'.
+int streamedFusedExperts(MetalBackend &backend, const MoeShape &shape, const std::filesystem::path &directory) {
+  int failures = 0;
+  for (const Fmt f : {BF16, Q80}) {
+    const auto form = [&](uint32_t columns) { return f == BF16 && columns % 256 ? BF1664 : f; };
+    const Model m = makeModel(backend, shape,
+                              {form(shape.hiddenSize), form(shape.hiddenSize), form(shape.expertIntermediateSize),
+                               form(shape.hiddenSize), form(shape.hiddenSize), form(shape.expertIntermediateSize)});
+    const std::string formats = formatNames(m) + " (fused gate and up)";
+    ExpertFile file(m, directory / "fused.bin", false, true);
+    const uint64_t slots = shape.experts + 3;
+    ExpertStore store(backend, file.blocks, shape,
+                      storeOptions(arenaBytes(m, slots) + kSpareBytes, file.blocks, shape));
+    growToCap(store);
+    std::array<BlockMoeWeights, 2> streamed{m.weights, m.weights};
+    for (uint32_t block = 0; block < 2; ++block) store.bind(block, streamed[block]);
+    Buffers b;
+    const StepPlan plans[] = {decodeStep(shape, 1), decodeStep(shape, 4), prefillStep(shape, 27),
+                              prefillStep(shape, 64), decodeStep(shape, 2)};
+    for (const StepPlan &step : plans)
+      for (uint32_t block = 0; block < 2; ++block) {
+        const bool prefill = !step.lanes;
+        if (block == 0 || prefill) freshRows(backend, b, shape);
+        const std::string label = formats + (prefill ? " prefill rows=" : " decode rows=") +
+                                  std::to_string(step.plan.rows()) + " block " + std::to_string(block);
+        const std::vector<uint16_t> want = runWeights(backend, m.weights, b, step);
+        const std::vector<uint16_t> got = runWeights(backend, streamed[block], b, step);
+        if (got != want) {
+          printf("  %s: streamed experts' output differs from the resident experts' FAIL\n", label.c_str());
+          ++failures;
+        } else if (!slotsHoldTheirExperts(m, streamed[block], b, step.plan)) {
+          printf("  %s: a routed expert's slot differs from its reference planes FAIL\n", label.c_str());
+          ++failures;
+        }
+      }
+    for (const splash::model::gguf::Repack &repack : file.blocks.blocks[0].projections) {
+      const uint64_t rows = repack.rows / shape.experts;
+      for (uint64_t e = 0; e < shape.experts; ++e)
+        if (!splash::model::storedRepackRows(repack, e * rows, rows)) {
+          printf("  %s: expert %llu's rows are not read as the file stores them FAIL\n", formats.c_str(),
+                 (unsigned long long)e);
+          ++failures;
+          break;
+        }
+    }
+    if (!store.stats().failure.empty()) {
+      printf("  %s: the store failed: %s FAIL\n", formats.c_str(), store.stats().failure.c_str());
+      ++failures;
+    }
+    printf("  %s: %s\n", formats.c_str(), failures ? "FAIL" : "ok");
+  }
+  return failures;
+}
+
 
 // Two streamed sizes beside a size of one block give their chunks back and
 // take them again by their shares above their floors: two blocks of Q8_0 and
@@ -1936,6 +2018,7 @@ int main(int argc, const char *argv[]) {
                     streamedPool(backend, shape, directory.path()) +
                     streamedElasticSizes(backend, shape, directory.path()) +
                     streamedMlxLayouts(backend, shape, directory.path()) +
+                    streamedFusedExperts(backend, shape, directory.path()) +
                     streamedStartsAtItsFloor(backend, shape, directory.path()) +
                     streamedSkippedLoadAfterShrink(argv[1], shape, directory.path()) +
                     streamedChunkLimit(backend, shape, directory.path()) +
