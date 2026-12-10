@@ -23,7 +23,7 @@ namespace splash::model {
 // .in_proj_qkv, in_proj_z, in_proj_b, in_proj_a, out_proj), dense FFN
 // (mlp.gate_proj, up_proj, down_proj) and shared expert, and lm_head. An
 // adapter applies whole or not at all: a tensor of any other name, of
-// another rank than the adapter's, or of another shape than its projection's,
+// another rank than its module's, or of another shape than its projection's,
 // and a module of a layer that has no such projection, refuse the adapter
 // before the target's weights load (loraAdapterBytes, which ModelSizing
 // reads from the target's layout), and attach checks the same against the

@@ -1804,9 +1804,12 @@ prepared model, as a projector is: its digest is in the assembly's record, so
 a retrained adapter is another model with its own SSD cache entries, and
 serving another adapter, or none, takes a restart with another `--lora`.
 
-An adapter is one for the served target's architecture, of one rank up to
-256, each module of its projection's shape, in F32, F16 or BF16. Its modules
-may be:
+An adapter is one for the served target's architecture, of ranks up to 256,
+each module of its projection's shape, in F32, F16 or BF16. A module takes
+the adapter's rank and alpha, or its own where `rank_pattern` or
+`alpha_pattern` names it as PEFT matches their keys (a key is a module's name
+or its trailing part, such as `linear_attn.out_proj`); a projection's modules
+run at the largest rank among them. Its modules may be:
 
 - an attention layer's `self_attn.q_proj`, `k_proj`, `v_proj` and `o_proj`;
 - a GDN layer's `linear_attn.in_proj_qkv`, `in_proj_z`, `in_proj_b`,
@@ -1827,8 +1830,7 @@ whole or not at all: the engine refuses it at startup, before the target's
 weights load, for a tensor of any other name, a module of a layer that has
 no such projection, a module that does not match its projection, and a
 configuration that changes what a module computes: DoRA, a bias,
-`modules_to_save`, per-module ranks or alphas (`rank_pattern`,
-`alpha_pattern`) and `fan_in_fan_out`. rsLoRA's scale, `alpha / sqrt(r)`, is
+`modules_to_save` and `fan_in_fan_out`. rsLoRA's scale, `alpha / sqrt(r)`, is
 applied. An adapter trained on the unquantized model runs on any quantization
 of it, GGUF or MLX: a GGUF keeps the GDN output in llama.cpp's order of value
 heads, and the engine moves `out_proj`'s A to it. An adapter trained with a

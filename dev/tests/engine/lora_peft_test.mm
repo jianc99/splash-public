@@ -125,19 +125,22 @@ struct Module {
   std::string name;
   uint32_t in = 0, out = 0;
   std::vector<float> a, b;
+  // Its own scale, which rank_pattern or alpha_pattern give it; 0: the adapter's.
+  double scale = 0;
 };
 std::string pefted(const std::string &module) { return "base_model.model." + module; }
 
 // adapter_config.json as PEFT 0.17 writes it, with `extra` fields after.
-std::string adapterConfig(uint32_t r, double alpha, bool rslora, const std::string &extra = "") {
+std::string adapterConfig(uint32_t r, double alpha, bool rslora, const std::string &extra = "",
+                          const std::string &rankPattern = "{}", const std::string &alphaPattern = "{}") {
   std::ostringstream s;
-  s << "{\"alpha_pattern\": {}, \"auto_mapping\": null, \"base_model_name_or_path\": \"synthetic\", \"bias\": \"none\", "
+  s << "{\"alpha_pattern\": " << alphaPattern << ", \"auto_mapping\": null, \"base_model_name_or_path\": \"synthetic\", \"bias\": \"none\", "
        "\"corda_config\": null, \"eva_config\": null, \"exclude_modules\": null, \"fan_in_fan_out\": false, "
        "\"inference_mode\": true, \"init_lora_weights\": true, \"layer_replication\": null, \"layers_pattern\": null, "
        "\"layers_to_transform\": null, \"loftq_config\": {}, \"lora_alpha\": "
     << alpha << ", \"lora_bias\": false, \"lora_dropout\": 0.05, \"megatron_config\": null, \"megatron_core\": "
        "\"megatron.core\", \"modules_to_save\": null, \"peft_type\": \"LORA\", \"qalora_group_size\": 16, \"r\": "
-    << r << ", \"rank_pattern\": {}, \"revision\": null, \"target_modules\": [\"q_proj\"], \"target_parameters\": null, "
+    << r << ", \"rank_pattern\": " << rankPattern << ", \"revision\": null, \"target_modules\": [\"q_proj\"], \"target_parameters\": null, "
             "\"task_type\": \"CAUSAL_LM\", \"trainable_token_indices\": null, \"use_dora\": false, \"use_qalora\": false, "
             "\"use_rslora\": "
     << (rslora ? "true" : "false") << extra << "}";
@@ -600,8 +603,26 @@ struct Adapter {
   bool rslora = false;
   Dtype dtype = Dtype::F32;
   Module q, v, o, gate, up, down, qkv, z, beta, gdnAlpha, outTiled, outGrouped, head;
+  // rank_pattern gives v_proj (by its whole name) and in_proj_b (by its trailing part) ranks of their own, and
+  // alpha_pattern in_proj_b an alpha of its own: their projections run at their largest padded rank, the rest
+  // of each module's rows zeros.
+  uint32_t vRank = 0, betaRank = 0;
+  double betaAlpha = 0;
   [[nodiscard]] std::vector<Module> modules() const {
     return {q, v, o, gate, up, down, qkv, z, beta, gdnAlpha, outTiled, outGrouped, head};
+  }
+  [[nodiscard]] std::string rankPattern() const {
+    return "{\"model.layers.0.self_attn.v_proj\": " + std::to_string(vRank) + ", \"linear_attn.in_proj_b\": " +
+           std::to_string(betaRank) + "}";
+  }
+  [[nodiscard]] std::string alphaPattern() const { return "{\"in_proj_b\": " + std::to_string(betaAlpha) + "}"; }
+  [[nodiscard]] model::LoraAdapterLayout layout() const {
+    model::LoraAdapterLayout result(rank, float(scale));
+    result.alpha = alpha;
+    result.rsLora = rslora;
+    result.rankPattern = {{"model.layers.0.self_attn.v_proj", vRank}, {"linear_attn.in_proj_b", betaRank}};
+    result.alphaPattern = {{"in_proj_b", betaAlpha}};
+    return result;
   }
 };
 // The rms of W x over inputs of rms `inputRms`.
@@ -612,12 +633,18 @@ double outputRms(const Tensor &t, double inputRms) {
 }
 // An adapter whose updates are `fraction` of each projection's own outputs in rms.
 Adapter randomAdapter(const Layer &l, uint32_t rank, double alpha, bool rslora, Dtype d, double fraction) {
+  const auto scaleOf = [&](double moduleAlpha, uint32_t moduleRank) {
+    return moduleAlpha / (rslora ? std::sqrt(double(moduleRank)) : double(moduleRank));
+  };
   Adapter a;
   a.rank = rank;
   a.alpha = alpha;
-  a.scale = alpha / (rslora ? std::sqrt(double(rank)) : double(rank));
+  a.scale = scaleOf(alpha, rank);
   a.rslora = rslora;
   a.dtype = d;
+  a.vRank = rank + 5;
+  a.betaRank = rank > 2 ? rank / 2 : rank + 2;
+  a.betaAlpha = 2 * alpha;
   const double s = a.scale, x = 1 / std::sqrt(3.0);
   const auto target = [&](const Tensor &t, double inputRms = 1 / std::sqrt(3.0)) {
     return fraction * outputRms(t, inputRms);
@@ -629,7 +656,9 @@ Adapter randomAdapter(const Layer &l, uint32_t rank, double alpha, bool rslora, 
   for (size_t i = 0; i < g.size(); ++i) h += std::pow(g[i] / (1 + std::exp(-g[i])) * u[i], 2);
   h = std::sqrt(h / g.size());
   a.q = randomModule("model.layers.0.self_attn.q_proj", kHidden, kQuery, rank, s, target(l.q), d);
-  a.v = randomModule("model.layers.0.self_attn.v_proj", kHidden, kKv, rank, s, target(l.v), d);
+  const double vScale = scaleOf(alpha, a.vRank), betaScale = scaleOf(a.betaAlpha, a.betaRank);
+  a.v = randomModule("model.layers.0.self_attn.v_proj", kHidden, kKv, a.vRank, vScale, target(l.v), d);
+  a.v.scale = vScale;
   a.o = randomModule("model.layers.0.self_attn.o_proj", kQuery, kHidden, rank, s, target(l.o), d);
   a.gate = randomModule("model.layers.0.mlp.gate_proj", kHidden, kFfn, rank, s, target(l.gate), d);
   a.up = randomModule("model.layers.0.mlp.up_proj", kHidden, kFfn, rank, s, target(l.up), d);
@@ -637,7 +666,9 @@ Adapter randomAdapter(const Layer &l, uint32_t rank, double alpha, bool rslora, 
   a.qkv = randomModule("model.layers.1.linear_attn.in_proj_qkv", kHidden, kGdnQkv, rank, s, target(l.qkv), d);
   a.z = randomModule("model.layers.1.linear_attn.in_proj_z", kHidden, kGdnZ, rank, s, target(l.z), d);
   // b and a: one slot of the b|a segment, of their ranks together.
-  a.beta = randomModule("model.layers.1.linear_attn.in_proj_b", kHidden, kGdnHeads.valueHeads, rank, s, target(l.ba), d);
+  a.beta = randomModule("model.layers.1.linear_attn.in_proj_b", kHidden, kGdnHeads.valueHeads, a.betaRank, betaScale,
+                        target(l.ba), d);
+  a.beta.scale = betaScale;
   a.gdnAlpha =
       randomModule("model.layers.1.linear_attn.in_proj_a", kHidden, kGdnHeads.valueHeads, rank, s, target(l.ba), d);
   a.outTiled = randomModule("model.layers.1.linear_attn.out_proj", kGdnValues, kHidden, rank, s, target(l.outTiled), d);
@@ -669,8 +700,8 @@ Updated withoutUpdates(const Layer &l) {
 }
 // Attaches the adapter to the layer through the loader; checks its allocation is the planned bytes.
 Updated attach(MetalBackend &backend, Layer &l, const Adapter &a, const fs::path &dir, const std::string &label) {
-  writeAdapter(dir, a.modules(), a.dtype, adapterConfig(a.rank, a.alpha, a.rslora));
-  const model::LoraAdapterLayout layout{a.rank, float(a.scale)};
+  writeAdapter(dir, a.modules(), a.dtype, adapterConfig(a.rank, a.alpha, a.rslora, "", a.rankPattern(), a.alphaPattern()));
+  const model::LoraAdapterLayout layout = a.layout();
   const model::LoraTargetShapes shapes =
       model::loraTargetShapes(targets(l), l.weights.logitsProjection, false, kGdnHeads);
   if (!(shapes == layerShapes())) fail(label + ": the layer's projections give other shapes than layerShapes");
@@ -715,7 +746,7 @@ References references(const Layer &l, const Adapter &a, uint32_t rows) {
   r.mAttention = zeros(kQuery + 2 * kKv);
   update(a.q, negativeControl ? 1.1 * a.scale : a.scale, r.x, rows, kHidden, none, 0, kQuery + 2 * kKv, r.dAttention,
          r.mAttention);
-  update(a.v, a.scale, r.x, rows, kHidden, none, kQuery + kKv, kQuery + 2 * kKv, r.dAttention, r.mAttention);
+  update(a.v, a.v.scale, r.x, rows, kHidden, none, kQuery + kKv, kQuery + 2 * kKv, r.dAttention, r.mAttention);
   r.output = matmul({&l.o}, r.xAttnOut, rows);
   r.dOutput = zeros(kHidden);
   r.mOutput = zeros(kHidden);
@@ -726,7 +757,7 @@ References references(const Layer &l, const Adapter &a, uint32_t rows) {
   r.mGdnIn = zeros(gdnColumns);
   update(a.qkv, a.scale, r.x, rows, kHidden, none, 0, gdnColumns, r.dGdnIn, r.mGdnIn);
   update(a.z, a.scale, r.x, rows, kHidden, none, kGdnQkv, gdnColumns, r.dGdnIn, r.mGdnIn);
-  update(a.beta, a.scale, r.x, rows, kHidden, none, kGdnQkv + kGdnZ, gdnColumns, r.dGdnIn, r.mGdnIn);
+  update(a.beta, a.beta.scale, r.x, rows, kHidden, none, kGdnQkv + kGdnZ, gdnColumns, r.dGdnIn, r.mGdnIn);
   update(a.gdnAlpha, a.scale, r.x, rows, kHidden, none, kGdnQkv + kGdnZ + kGdnHeads.valueHeads, gdnColumns, r.dGdnIn,
          r.mGdnIn);
   r.outTiled = matmul({&l.outTiled}, r.xGdnOut, rows);
@@ -1202,14 +1233,16 @@ void refusals(MetalBackend &backend) {
   }
   // Shapes, before the weights load and at attach: a module of a layer past the target's, of a projection a layer
   // does not have, of other inputs or outputs than its projection's; and a NaN, which only attach reads.
-  const auto attached = [&](const Module &m, const std::string &name, const std::string &what, bool values = false) {
+  const auto attached = [&](const Module &m, const std::string &name, const std::string &what, bool values = false,
+                            const std::string &rankPattern = "{}", const model::LoraAdapterLayout &with = {}) {
     const fs::path dir = root.path() / std::to_string(case_++);
     auto layer = makeLayer(backend, Q80, false);
-    writeAdapter(dir, {m}, Dtype::F32, adapterConfig(16, 32, false));
-    if (!values) rejects(dir, layout, layerShapes(), name, what + " (before the weights load)");
+    writeAdapter(dir, {m}, Dtype::F32, adapterConfig(16, 32, false, "", rankPattern));
+    const model::LoraAdapterLayout &layoutOf = with.rank ? with : layout;
+    if (!values) rejects(dir, layoutOf, layerShapes(), name, what + " (before the weights load)");
     try {
       const std::vector<model::LoraLayerTargets> t = targets(*layer);
-      model::attachLoraAdapter(backend, t, dir, layout, layer->weights, false, kGdnHeads);
+      model::attachLoraAdapter(backend, t, dir, layoutOf, layer->weights, false, kGdnHeads);
       fail(what + ": accepted");
     } catch (const std::exception &e) {
       if (std::string(e.what()).find(name) == std::string::npos)
@@ -1238,6 +1271,18 @@ void refusals(MetalBackend &backend) {
   attached(randomModule("model.layers.1.linear_attn.in_proj_a", kHidden, 2 * kGdnHeads.valueHeads, 16, 2, 0.5,
                         Dtype::F32),
            "in_proj_a", "a GDN's a of the rows of b and a");
+  // rank_pattern: a module whose tensors are not of the rank its key gives, and two keys that match one module with
+  // different ranks (PEFT takes the first in the file's order, which the config's dictionary does not keep).
+  {
+    model::LoraAdapterLayout eight(16, 2.0f);
+    eight.rankPattern = {{"v_proj", 8}};
+    attached(randomModule("model.layers.0.self_attn.v_proj", kHidden, kKv, 16, 2, 0.5, Dtype::F32), "rank 8",
+             "a module not of its rank_pattern's rank", false, R"({"v_proj": 8})", eight);
+    model::LoraAdapterLayout both(16, 2.0f);
+    both.rankPattern = {{"v_proj", 16}, {"self_attn.v_proj", 8}};
+    attached(randomModule("model.layers.0.self_attn.v_proj", kHidden, kKv, 16, 2, 0.5, Dtype::F32), "both match",
+             "two rank_pattern keys of a module", false, R"({"v_proj": 16, "self_attn.v_proj": 8})", both);
+  }
   section("refusals by name and shape");
 }
 

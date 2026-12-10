@@ -13,6 +13,7 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <map>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -48,12 +49,23 @@ enum class TargetSource : uint8_t { Safetensors = 1, Gguf };
 enum class VisionSource : uint8_t { Safetensors = 1, Gguf, None };
 
 // A LoRA adapter the model's root holds beside its target, in lora/
-// (model/LoraAdapter.hpp): every module has `rank`, and its update is
-// `scale` B (A x), the adapter's lora_alpha over its rank.
+// (model/LoraAdapter.hpp): a module has `rank`, and its update is `scale`
+// B (A x), the adapter's lora_alpha over its rank (over its rank's root with
+// rsLora), unless PEFT's rank_pattern or alpha_pattern names it: a key that
+// matches its name as PEFT matches one, re.match(r"(.*\.)?(key)$"), gives it
+// that rank or alpha, and its scale is that alpha over that rank.
 struct LoraAdapterLayout final {
+  LoraAdapterLayout() = default;
+  // One rank and scale for every module, of alpha scale * rank.
+  LoraAdapterLayout(uint32_t moduleRank, float moduleScale)
+      : rank(moduleRank), scale(moduleScale), alpha(double(moduleScale) * moduleRank) {}
   uint32_t rank = 0;
   float scale = 0.0f;
-  // The most rank an adapter may have.
+  double alpha = 0.0;
+  bool rsLora = false;
+  std::map<std::string, uint32_t> rankPattern;
+  std::map<std::string, double> alphaPattern;
+  // The most rank a module may have.
   static constexpr uint32_t kMaximumRank = 256;
   bool operator==(const LoraAdapterLayout &) const = default;
 };

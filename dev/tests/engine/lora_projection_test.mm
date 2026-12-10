@@ -786,12 +786,12 @@ void adapter(MetalBackend &backend) {
           "a module of a layer the target does not have was accepted");
   refused(tensors({module("0.mlp.up_proj", "F32", 256, 256, rank)}, rank), "does not match its projection of 512 x 256",
           "a module of another shape was accepted");
-  refused(tensors({module("0.mlp.up_proj", "F32", 512, 256, 16)}, 16), "not a float matrix of the adapter's rank",
+  refused(tensors({module("0.mlp.up_proj", "F32", 512, 256, 16)}, 16), "not a float matrix of its module's rank 8",
           "a module of another rank than the adapter's was accepted");
   {
     std::vector<test::SyntheticTensor> shard = good;
     shard.front().shape = {shard.front().shape[0] * shard.front().shape[1]};
-    refused(shard, "not a float matrix of the adapter's rank", "a module that is no matrix was accepted");
+    refused(shard, "not a float matrix of its module's rank 8", "a module that is no matrix was accepted");
   }
   // Subnormal B with scale >= 2 must stay finite (never 0 * inf = NaN).
   {
