@@ -1251,32 +1251,69 @@ class UpstreamTest(unittest.TestCase):
             assembly.verify(selection(self.root, f"someone/{name}").link)
 
     def test_a_target_s_weights_are_told_where_weights_auto_loads_them_otherwise(self):
-        # As the engine's check of its headers planned them: said only where
-        # they take more than the Mac's memory as stored and fit it under
-        # --weights auto, naming the option.
-        # Qwen4-35B-A3B's BF16 GGUF, as the engine plans it.
-        stored, quantized = 70_684_000_000, 37_810_000_000
-        planned = {
+        # As the engine's check of its headers planned them, against the most
+        # its automatic budget lets the GPU hold of a start on this Mac
+        # (MemoryPlan.hpp's hardBudgetBytes of its recommended working set):
+        # said only where they take more than it as stored, naming the option
+        # where auto's fit it and saying where they fit it under neither.
+        gib = 2**30
+        # Qwen4-35B-A3B's BF16 GGUF, as the engine plans it; Qwen3.8-27B's
+        # BF16 release as its headers plan (37561816e66b).
+        moe = {
+            "family": MOE.name,
+            "quantizable_weights": True,
+            "weight_bytes": {"original": 70_684_000_000, "auto": 37_810_000_000},
+        }
+        dense = {
             "family": DENSE.name,
             "quantizable_weights": True,
-            "weight_bytes": {"original": stored, "auto": quantized},
+            "weight_bytes": {"original": 54_251_257_856, "auto": 29_852_811_264},
         }
-        self.assertEqual(
-            upstream.weights_note(planned, memory=64 * 2**30),
-            "Its weights take 65.8 GiB as stored (--weights original, the "
-            "default), more than this Mac's 64 GiB of memory, and 35.2 GiB under "
-            "--weights auto, which loads its BF16 and F16 projections, experts "
-            "and head as Q8_0: start it with --weights auto (Weights: Auto in the "
-            "app), or as stored a MoE model's routed experts stream from the SSD "
-            "and a dense model does not load.",
+        # The budgets of a 64, 48 and 36 GB Mac: their recommended working
+        # sets, 79, 76 and 75% of their memory, less a margin of 2% or 1 GiB.
+        on_64, on_48, on_36 = int(49.5 * gib), int(35.5 * gib), 26 * gib
+        fits_auto = (
+            "Its weights take 50.5 GiB as stored (--weights original, the "
+            "default) and 27.8 GiB under --weights auto, which loads its BF16 and "
+            "F16 projections, experts and head as Q8_0; this Mac's GPU holds at "
+            "most 49.5 GiB of a start: start it with --weights auto (Weights: "
+            "Auto in the app), or as stored a MoE model's routed experts stream "
+            "from the SSD and a dense model does not load."
         )
-        for checked, memory in (
-            (planned, 128 * 2**30),
-            (planned, 32 * 2**30),
-            (planned | {"quantizable_weights": False}, 64 * 2**30),
-            ({"family": DENSE.name}, 64 * 2**30),
+        self.assertEqual(
+            upstream.weights_note(dense | {"memory_budget_bytes": on_64}), fits_auto
+        )
+        self.assertEqual(
+            upstream.weights_note(dense | {"memory_budget_bytes": on_36}),
+            "Its weights take 50.5 GiB as stored (--weights original, the "
+            "default) and 27.8 GiB under --weights auto, which loads its BF16 and "
+            "F16 projections, experts and head as Q8_0; this Mac's GPU holds at "
+            "most 26.0 GiB of a start, less than its weights take either way: a "
+            "MoE model's routed experts stream from the SSD under either, and a "
+            "dense model does not load.",
+        )
+        self.assertEqual(
+            upstream.weights_note(moe | {"memory_budget_bytes": on_36}),
+            "Its weights take 65.8 GiB as stored (--weights original, the "
+            "default) and 35.2 GiB under --weights auto, which loads its BF16 and "
+            "F16 projections, experts and head as Q8_0; this Mac's GPU holds at "
+            "most 26.0 GiB of a start, less than its weights take either way: a "
+            "MoE model's routed experts stream from the SSD under either, and a "
+            "dense model does not load.",
+        )
+        for budget in (on_64, on_48):
+            self.assertIn(
+                "start it with --weights auto",
+                upstream.weights_note(moe | {"memory_budget_bytes": budget}),
+            )
+        for checked in (
+            moe | {"memory_budget_bytes": 128 * gib},
+            dense | {"memory_budget_bytes": 51 * gib},
+            moe | {"quantizable_weights": False, "memory_budget_bytes": on_36},
+            moe,
+            {"family": DENSE.name, "memory_budget_bytes": on_36},
         ):
-            self.assertIsNone(upstream.weights_note(checked, memory=memory))
+            self.assertIsNone(upstream.weights_note(checked))
 
     def test_a_model_splash_cannot_serve_is_refused_before_its_vision_tower(self):
         # With vision or without, a model of another size with an MLX tower,
