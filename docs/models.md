@@ -1136,7 +1136,12 @@ Russian text's), so its drafts propose from all of them.
 repository as `OWNER/REPO:FOLDER` (such as
 `sliderforthewin/Looped-Qwen4-35B-A3B:mlx/default_t2`), whose two files the
 server fetches into the Hub cache when it starts, unless `HF_HUB_OFFLINE` is
-set, as
+set (`--offline`): an offline start serves the folder the cache holds, which
+`install/models.py prepare --loop-adapter OWNER/REPO:FOLDER` fetches ahead of
+it, taking one the cache holds without the Hub. The app's starts, offline,
+run that first, so a start with Loop downloads the adapter once, and its log
+names the adapter and its passes (`Loop adapter · OWNER/REPO:FOLDER, N
+passes`). A folder holds the two files as
 [Looped-Qwen4-35B-A3B](https://huggingface.co/sliderforthewin/Looped-Qwen4-35B-A3B)
 (MIT) ships them in `mlx/default_t2` and `mlx/default_t3`, the recurrence of Jason
 Titus's [looped Qwen](https://github.com/jasontitus/loopedqwen-next)

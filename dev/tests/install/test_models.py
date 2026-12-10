@@ -190,6 +190,67 @@ class InstallerTest(unittest.TestCase):
                 {"event": "error", "kind": "not_found", "message": message},
             )
 
+    def test_prepare_fetches_a_loop_adapter_that_a_start_offline_serves(self):
+        """prepare --loop-adapter, which takes no model, fetches the adapter's
+        folder into the Hub cache, where a start without the Hub (--offline,
+        as the app starts) serves it; one the cache holds is taken again
+        without a request, so the Hub need not answer then."""
+        fake = FakeHub(self, self.root / "hub")
+        adapter = serve_options.HubLoopAdapter("owner/looped", "mlx/default_t2")
+        commit = "b" * 40
+
+        def build(path):
+            for folder in ("mlx/default_t2", "mlx/default_t3"):
+                (path / folder).mkdir(parents=True)
+                for name in serve_options.LOOP_ADAPTER_FILES:
+                    (path / folder / name).write_text(f"{folder}/{name}")
+
+        fake.publish(adapter.repo, commit, build)
+        names = [f"{adapter.folder}/{n}" for n in serve_options.LOOP_ADAPTER_FILES]
+        argv = ["--models", str(self.root), "prepare", "--loop-adapter", str(adapter)]
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(installer.main(argv), 0)
+        self.assertEqual(sorted(fake.downloads), [f"{adapter.repo}/{n}" for n in names])
+        folder = fake.snapshot(adapter.repo, commit) / adapter.folder
+        requests = len(fake.requests)
+        with mock.patch("huggingface_hub.constants.HF_HUB_OFFLINE", True):
+            self.assertEqual(hub.loop_adapter_folder(adapter), folder)
+        self.assertEqual(len(fake.requests), requests)
+        # Fetched, it is prepared again with the Hub unreachable, unasked.
+        fake.failure = OSError("Network is unreachable")
+        fake.requests.clear()
+        with (
+            mock.patch.object(hub, "json_progress", False),
+            mock.patch("huggingface_hub.utils.disable_progress_bars"),
+            contextlib.redirect_stdout(io.StringIO()) as output,
+        ):
+            self.assertEqual(installer.main([*argv, "--json-progress"]), 0)
+        self.assertEqual((fake.requests, output.getvalue()), ([], ""))
+        self.assertEqual(len(fake.downloads), 2)
+        # The other adapter, which the cache lacks, needs the Hub: offline,
+        # prepare says what is missing.
+        other = serve_options.HubLoopAdapter(adapter.repo, "mlx/default_t3")
+        with (
+            mock.patch("huggingface_hub.constants.HF_HUB_OFFLINE", True),
+            contextlib.redirect_stdout(io.StringIO()) as output,
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
+            self.assertEqual(installer.main([*argv[:-1], str(other)]), 1)
+        self.assertEqual(
+            json.loads(output.getvalue())["message"],
+            f"missing mlx/default_t3/{serve_options.LOOP_ADAPTER_FILES[0]} in "
+            f"{adapter.repo}",
+        )
+        self.assertEqual(fake.requests, [])
+        # Every other command, and prepare without an adapter, names a model.
+        for command in (["prepare"], ["verify"], ["link"], ["remove"]):
+            with (
+                self.subTest(command=command),
+                contextlib.redirect_stderr(io.StringIO()),
+                self.assertRaises(SystemExit),
+            ):
+                installer.parse_args(command)
+
     def test_a_disk_that_fills_outside_the_download_is_worded_by_its_kind(self):
         # The installer's own write, as it puts the model together, fails
         # for want of room: the error event carries the kind a download's

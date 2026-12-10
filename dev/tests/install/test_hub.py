@@ -18,6 +18,7 @@ from pathlib import Path
 from unittest import mock
 
 from install import hub
+from server import serve_options
 
 REPO = "owner/model"
 COMMIT = "c" * 40
@@ -609,6 +610,27 @@ class FailureKindTest(unittest.TestCase):
                         raise error
                 self.assertEqual(caught.exception.kind, kind)
                 self.assertTrue(str(caught.exception).startswith("cannot install"))
+
+
+class LoopAdapterTest(unittest.TestCase):
+    def test_a_hub_loop_adapter_serves_from_its_files_in_the_hub_cache(self):
+        names = [f"mlx/default_t2/{name}" for name in serve_options.LOOP_ADAPTER_FILES]
+        cached = Path("/cache/snapshots/abc")
+        with mock.patch("install.hub.Repository.resolve") as resolve:
+            resolve.return_value.download.return_value = {
+                name: cached / name for name in names
+            }
+            folder = hub.loop_adapter_folder(
+                serve_options.HubLoopAdapter("owner/looped", "mlx/default_t2")
+            )
+        resolve.assert_called_once_with("owner/looped")
+        resolve.return_value.download.assert_called_once_with(names)
+        self.assertEqual(folder, cached / "mlx/default_t2")
+        # A local folder serves as it is.
+        local = Path("/adapters/looped")
+        self.assertEqual(hub.loop_adapter_folder(local), local)
+        self.assertEqual(hub.loop_adapter_folder(local, cached=True), local)
+        self.assertIsNone(hub.loop_adapter_folder(None))
 
 
 class SystemProxyTest(unittest.TestCase):
