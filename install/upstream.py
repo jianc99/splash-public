@@ -598,35 +598,38 @@ def check_headers(target_format, config, headers):
     return families.named(checked["family"])
 
 
-def physical_memory():
-    """This Mac's memory, in bytes."""
-    return os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
-
-
-def weights_note(checked, memory=None):
+def weights_note(checked):
     """What a target's weights take under each --weights, as the engine's
     model check of its headers planned them (checked: its weight_bytes),
-    said where they take more than memory, this Mac's bytes of it by
-    default, as stored, and less under --weights auto, which loads its BF16
-    and F16 projections, experts and head as Q8_0 (quantizable_weights): the
-    option that loads them; else None, as for every target that fits as
-    stored."""
-    sizes = checked.get("weight_bytes")
-    if not checked.get("quantizable_weights") or not sizes:
+    said where they take more as stored than this Mac's GPU holds of a start
+    (its memory_budget_bytes, the engine's automatic budget) and less under
+    --weights auto, which loads its BF16 and F16 projections, experts and
+    head as Q8_0 (quantizable_weights): where auto's fit that budget, the
+    option that loads them; where they take more than it either way, that a
+    MoE model's routed experts stream from the SSD and a dense model does not
+    load; else None, as for every target that fits as stored."""
+    sizes, budget = checked.get("weight_bytes"), checked.get("memory_budget_bytes")
+    if not checked.get("quantizable_weights") or not sizes or not budget:
         return None
-    if memory is None:
-        memory = physical_memory()
     stored, quantized = sizes["original"], sizes["auto"]
-    if not quantized <= memory < stored:
+    if stored <= budget:
         return None
     # In GiB, as a Mac's memory is sold.
-    return (
+    taken = (
         f"Its weights take {stored / 2**30:.1f} GiB as stored (--weights "
-        f"original, the default), more than this Mac's {memory / 2**30:.0f} GiB "
-        f"of memory, and {quantized / 2**30:.1f} GiB under --weights auto, which "
-        "loads its BF16 and F16 projections, experts and head as Q8_0: start it "
-        "with --weights auto (Weights: Auto in the app), or as stored a MoE "
-        "model's routed experts stream from the SSD and a dense model does not "
+        f"original, the default) and {quantized / 2**30:.1f} GiB under --weights "
+        "auto, which loads its BF16 and F16 projections, experts and head as "
+        f"Q8_0; this Mac's GPU holds at most {budget / 2**30:.1f} GiB of a start"
+    )
+    if quantized <= budget:
+        return (
+            f"{taken}: start it with --weights auto (Weights: Auto in the app), "
+            "or as stored a MoE model's routed experts stream from the SSD and a "
+            "dense model does not load."
+        )
+    return (
+        f"{taken}, less than its weights take either way: a MoE model's routed "
+        "experts stream from the SSD under either, and a dense model does not "
         "load."
     )
 
