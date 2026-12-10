@@ -276,7 +276,9 @@ every format, and the planner chooses the form by a tensor's width
 `f1664`: `g` per 64 values), which rows of 16-bit values kept as stored that
 are not whole 256-value blocks take (`quant_float16_form`), as
 Qwen3.8-Flash-Next's hyper-connection up projections of 320 inputs do under
-`--weights original`. Every MoE layer's image holds its routed
+`--weights original`, and so does FP8 (`fp8128`: `g` per 128 values), which
+FP8 rows of a `g` per tensor or row that are not whole 256-value blocks
+take. Every MoE layer's image holds its routed
 experts' scales after them, F32 [3][experts] (`ImageBuilder::expertScales`):
 a GGUF experts tensor's `.scale` as stored, whatever its type, and 1 for
 experts without one, which the expert passes multiply their sums by

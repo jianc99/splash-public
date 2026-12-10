@@ -32,6 +32,11 @@ constexpr float kMlxNvfp4ScaleRange = 6.0F * 448.0F;
 // projection of 1152 inputs), as a GGUF's NVFP4 takes them.
 uint32_t nvfp4Form(uint64_t columns) { return columns % 256 ? GGUF_FMT_NVFP464 : GGUF_FMT_NVFP4; }
 
+// The native form of FP8 rows of `columns` elements under a g per tensor or
+// row: its blocks of 256, or of 128 for rows that are not whole 256-element
+// blocks (Qwen3.8-Flash-Next's expert down projection of 640 inputs).
+uint32_t fp8Form(uint64_t columns) { return columns % 256 ? GGUF_FMT_FP8128 : GGUF_FMT_FP8; }
+
 // The prefix of a checkpoint's language-model modules and its head's name,
 // by the names it takes (ModuleNames).
 std::string modelPrefix(ModuleNames names) {
@@ -721,7 +726,7 @@ private:
       source.scales = &require(module + ".weight_scale", {"F8_E4M3"}, {rows, columns / 16});
       scale = &scalar(module + (packed ? ".weight_global_scale" : ".weight_scale_2"), {"F32"});
     } else if (weight.dtype == "F8_E4M3" && !packed) {
-      format = GGUF_FMT_FP8;
+      format = fp8Form(columns);
       require(codes, {"F8_E4M3"}, {rows, columns});
       perRow = checkpoint_.require(module + ".weight_scale").shape == std::vector<uint64_t>{rows, 1};
       scale = perRow ? &require(module + ".weight_scale", {"F32", "BF16"}, {rows, 1})
@@ -744,8 +749,8 @@ private:
   }
 
   // Native rows hold whole native blocks of the module's format; only fp8's
-  // and 16-bit floats', of 256 elements, and NVFP4's (whose rows of 64 take
-  // NVFP4_64's) are wider than its groups.
+  // (whose rows of 128 take FP8_128's) and 16-bit floats', of 256 elements,
+  // and NVFP4's (whose rows of 64 take NVFP4_64's) are wider than its groups.
   static void requireWholeBlocks(const std::string &module, uint32_t format, uint64_t columns) {
     if (columns % kQuantFormats[format].block_elements)
       throw WeightStoreError(module + "'s rows of " + std::to_string(columns) + " values are not whole " +
