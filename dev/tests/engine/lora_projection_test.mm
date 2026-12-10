@@ -802,6 +802,18 @@ void adapter(MetalBackend &backend) {
     shard[0].name = "base_model.model.not_lm_head.lora_A.weight";
     refused(shard, "names no module Splash applies", "a module whose name ends in lm_head was accepted");
   }
+  // A target that runs no shared expert outside its MoE passes refuses a shared expert's module before its weights
+  // load (ModelSizing reads loraAdapterBytes), as the attach does.
+  {
+    const test::TemporaryDirectory directory("splash-lora-shared");
+    test::writeSyntheticShard(directory.path() / "adapter_model.safetensors",
+                              tensors({module("0.mlp.shared_expert.down_proj", "F32", 256, 512, rank)}, rank));
+    test::rejects([&] { static_cast<void>(model::loraAdapterBytes(directory.path(), layout, false)); },
+                  "updates a shared expert no external FFN runs: layer 0 mlp.shared_expert.down_proj",
+                  "a shared expert's module was sized for a target that runs none");
+    test::require(model::loraAdapterBytes(directory.path(), layout, true) > 0,
+                  "a shared expert's module was refused for a Qwen4 target");
+  }
   section("adapter: a tensor that is no module's, a module without its B, of another shape or rank, or of a layer "
           "without its projection is refused by name");
 
