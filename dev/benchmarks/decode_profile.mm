@@ -1,7 +1,8 @@
 // Per-kernel GPU time attribution for the production executor.
 //
 //   decode-profile METALLIB MODEL_ROOT [--prompt-tokens N] [--cycles K] [--kv-format int8|bf16|nvfp4]
-//                  [--state-format fp32|bf16] [--weights original|auto] [--expert-memory SIZE] [--ple-memory SIZE]
+//                  [--state-format fp32|bf16] [--weights original|auto] [--expert-memory auto|off|SIZE]
+//                  [--ple-memory auto|off|SIZE]
 //                  [--dispatch-list FILE] [--verify-rows auto|all] [--step-rows T] [--attribute on|off]
 //                  [--census on|off] [--census-cycles N] [--plain R] [--experts on|off] [--chat-tokens FILE]
 //                  [--warmups on|off] [--warmup-widths N] [--serving-check on|off]
@@ -51,7 +52,10 @@
 // (Runtime::prepareDecodeBatch), the rest joining while serving. --block-plans on has a streamed-expert
 // target's cycles plan a draft's block a lane at their floor
 // (RuntimeInstrumentation::planBlocks), for what the larger class's kernels
-// cost a cycle.
+// cost a cycle. --expert-memory and --ple-memory hold a MoE target's routed
+// experts and a PLE table as splash serve's do (tools/LoadOptions.hpp):
+// auto, the default, as serve's memory plan holds them on this Mac
+// (tools::planStreamedParts), off whole, a SIZE through a store of SIZE.
 // Its chat and counting requests are built in in the Qwen families' tokens and Flint's; --chat-tokens FILE gives
 // them in a model's own, as `python -m dev.benchmarks.chat_prompts decode-profile MODEL_ROOT FILE` renders them
 // with its tokenizer and chat template (make benchmark-decode-profile passes it where they are not the built-in
@@ -691,7 +695,8 @@ int main(int argc, char **argv) {
       if (argc < 3) {
         std::cerr << "usage: decode-profile METALLIB MODEL_ROOT "
                      "[--prompt-tokens N] [--cycles K] [--kv-format int8|bf16|nvfp4] "
-                     "[--state-format fp32|bf16] [--weights original|auto] [--expert-memory SIZE] [--ple-memory SIZE] "
+                     "[--state-format fp32|bf16] [--weights original|auto] [--expert-memory auto|off|SIZE] "
+                     "[--ple-memory auto|off|SIZE] "
                      "[--dispatch-list FILE] [--verify-rows auto|all] [--step-rows T] [--lane-rows R] [--activations auto|bf16] [--attribute on|off] [--census on|off] [--census-cycles N] [--plain R] [--experts on|off] "
                      "[--widths N] "
                      "[--warmups on|off] [--warmup-widths N] [--serving-check on|off] "
@@ -712,6 +717,7 @@ int main(int argc, char **argv) {
       std::vector<ops::ImageGrid> grids;
       // Streamed routed experts and PLE table (tools/LoadOptions.hpp).
       model::ModelLoadOptions loadOptions;
+      tools::StreamedSettings streamed;
       bool textOptions = false;
       std::string dispatchList;
       model::VerifyRows verifyRows = model::VerifyRows::Auto;
@@ -771,7 +777,7 @@ int main(int argc, char **argv) {
             throw std::invalid_argument("--state-format takes fp32 or bf16");
           stateFormat = value == "fp32" ? ops::GdnStateFormat::Float32 : ops::GdnStateFormat::BFloat16;
           textOptions = true;
-        } else if (tools::takeLoadOption(option, argv[index + 1], loadOptions)) {
+        } else if (tools::takeLoadOption(option, argv[index + 1], loadOptions, &streamed)) {
           textOptions = true;
         } else if (option == "--verify-rows") {
           const std::string_view value(argv[index + 1]);
@@ -895,9 +901,16 @@ int main(int argc, char **argv) {
       metal::MetalBackend backend(argv[1]);
       // Streamed weights read on a pool of SSD readers, as the engine's do.
       loadOptions.readers = std::make_shared<model::SsdReaders>(model::kSsdReaders);
+      ops::ExecutionPlans operators(backend.capabilities(), int8Activations.value_or(descriptor.activations()));
+      // The lanes a start runs that profiles its widths: the default's, or
+      // more as --max-concurrent-requests asks.
+      const uint32_t runtimeLanes = std::max(widths, model::ExecutionLimits::defaultLanes);
+      // The routed experts and the PLE table as splash serve's plan holds
+      // them, unless --expert-memory or --ple-memory says otherwise.
+      tools::planStreamedParts(backend, root, descriptor, operators, format, stateFormat, runtimeLanes, 0, streamed,
+                               loadOptions);
       model::LoadedModel model =
           model::loadModel(backend, root, descriptor, loadOptions);
-      ops::ExecutionPlans operators(backend.capabilities(), int8Activations.value_or(descriptor.activations()));
 
       // Enough Page32 pages for each width's lanes of prompt plus generated rows.
       const uint32_t pagesPerLane =
@@ -927,9 +940,7 @@ int main(int argc, char **argv) {
                                       model.stateLayout(stateFormat), nullptr);
       model::RuntimeContext context{backend, model, pages, states, operators};
       context.verifyRows = verifyRows;
-      // The lanes a start runs that profiles its widths: the default's, or
-      // more as --max-concurrent-requests asks.
-      context.lanes = std::max(widths, model::ExecutionLimits::defaultLanes);
+      context.lanes = runtimeLanes;
       model::Runtime executor(context);
       if (warmups) {
         // A start's prefill warmups (Bootstrap): the prefill of the most rows,
