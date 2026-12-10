@@ -42,8 +42,10 @@ class SamplingDefaults:
     top_k: int
 
 
-# What Qwen publishes with its models (generation_config.json): temperature
-# 1.0, top_p 0.95, top_k 20.
+# What Qwen publishes with every model of its families here but
+# Qwen3.5-122B-A10B (generation_config.json): temperature 1.0, top_p 0.95,
+# top_k 20. Each family's values hold with thinking or without, as vLLM's
+# and SGLang's do (docs/api.md, Sampling).
 QWEN_SAMPLING = SamplingDefaults(temperature=1.0, top_p=0.95, top_k=20)
 # What Qwen3.5-122B-A10B's generation_config.json gives, and Ornith-1.5-122B's
 # the same: Qwen's with temperature 0.6.
