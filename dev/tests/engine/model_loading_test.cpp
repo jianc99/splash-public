@@ -1756,7 +1756,7 @@ void testSyntheticFlashNextSixteenBit(MetalBackend &backend, const std::filesyst
             std::vector<uint8_t> data(bytes);
             for (size_t at = 0; at < bytes; at += 2) {
                 seed = seed * 1664525u + 1013904223u;
-                // A bf16 of magnitude below 2^-2, any sign and mantissa.
+                // A bf16 of exponent 2^-31 to 2^0 (magnitude below 2), any sign and mantissa.
                 data[at] = static_cast<uint8_t>(seed >> 24);
                 data[at + 1] = static_cast<uint8_t>(0x30 | (seed >> 31 << 7) | (seed >> 20 & 0xF));
             }
