@@ -258,8 +258,10 @@ float widenFloat16(uint16_t bits, bool float16) {
 // 6, 1, 3, 5, 7}, at bits 4 j; vLLM's awq_triton.py reverse_awq_order).
 constexpr std::array<uint32_t, 8> kAwqOrder{0, 4, 1, 5, 2, 6, 3, 7};
 // The bytes of the rows of an integer tensor stored along its weight's
-// columns that one read takes (readIntegerRows).
+// columns that one read takes, and the weight's rows of whose codes a load
+// thread puts in place at a time (readIntegerRows).
 constexpr uint64_t kIntegerSliceBytes = 4 << 20;
+constexpr uint64_t kIntegerBlockRows = 256;
 
 // Native zero-point bytes [column, column + span) of `count` rows of an
 // integer tensor from source row `start` on, back to back, built from its
@@ -274,7 +276,8 @@ constexpr uint64_t kIntegerSliceBytes = 4 << 20;
 // groups would have to be permuted for, is refused. Codes stored along the
 // columns (Gptq, Awq) are read as whole rows of their tensor, a slice of the
 // columns at a time, so a repack reads a chunk's rows of them at once
-// (readsCodeColumns).
+// (readsCodeColumns), and put in place by the load threads, a block of rows
+// each.
 void readIntegerRows(const gguf::TensorRows &rows, uint64_t start, uint64_t count, uint64_t column, uint64_t span,
                      uint8_t *to, SourceRead read) {
   using gguf::IntegerLayout;
@@ -312,8 +315,9 @@ void readIntegerRows(const gguf::TensorRows &rows, uint64_t start, uint64_t coun
   }
   const auto [lowGroup, highGroup] = std::ranges::minmax(groupOf);
   // Codes: stored as each row's bit string, copied whole; stored along the
-  // columns, each put in place into zeroed blocks.
-  std::memset(to, 0, count * span);
+  // columns, a word of a row's bit string at a time, which a word of GPTQ's
+  // is (its perWord consecutive columns' codes from its low bits on) and the
+  // row's codes in eight words of AWQ's, eight consecutive columns', make.
   if (byRows) {
     const uint64_t rowBytes = columns * bits / 8, perRead = width == columns ? count : 1;
     std::vector<uint8_t> packed(perRead * width * bits / 8);
@@ -323,28 +327,28 @@ void readIntegerRows(const gguf::TensorRows &rows, uint64_t start, uint64_t coun
         std::memcpy(to + (r + b / groups) * span + b % groups * block + 4, packed.data() + b * codeBytes, codeBytes);
     }
   } else {
-    const uint64_t rowWords = codes.shape[1], packedRows = awq ? width : width / perWord;
-    const uint64_t firstPacked = awq ? firstColumn : firstColumn / perWord;
-    const uint64_t slice = std::max<uint64_t>(1, kIntegerSliceBytes / (rowWords * 4));
+    // The tensor's rows (packed rows) a word of a row's bit string takes,
+    // whole ones of which a slice reads.
+    const uint64_t rowWords = codes.shape[1], columnsPerPacked = awq ? 1 : perWord, unit = perWord / columnsPerPacked;
+    const uint64_t firstPacked = firstColumn / columnsPerPacked, packedRows = width / columnsPerPacked;
+    const uint64_t slice = std::max<uint64_t>(1, kIntegerSliceBytes / (rowWords * 4 * unit)) * unit;
     std::vector<uint32_t> words;
-    const auto put = [&](uint64_t r, uint64_t k, uint32_t code) {   // code of column firstColumn + k of row r
-      const uint64_t at = k % group * bits;
-      to[r * span + k / group * block + 4 + at / 8] |= uint8_t(code << (at % 8));
-    };
     for (uint64_t p0 = 0; p0 < packedRows; p0 += slice) {
       const uint64_t n = std::min(slice, packedRows - p0);
       words.resize(n * rowWords);
       codes.read((firstPacked + p0) * rowWords * 4, {reinterpret_cast<uint8_t *>(words.data()), words.size() * 4}, read);
-      for (uint64_t p = 0; p < n; ++p)
-        for (uint64_t r = 0; r < count; ++r) {
-          const uint64_t row = start + r;
-          if (awq) {
-            put(r, p0 + p, (words[p * rowWords + row / 8] >> (4 * kAwqOrder[row % 8])) & 15);
-          } else {
-            const uint32_t word = words[p * rowWords + row];
-            for (uint32_t i = 0; i < perWord; ++i) put(r, (p0 + p) * perWord + i, (word >> (bits * i)) & mask);
+      parallelFor((count + kIntegerBlockRows - 1) / kIntegerBlockRows, [&](size_t blockIndex, unsigned) {
+        for (uint64_t r = blockIndex * kIntegerBlockRows; r < std::min(count, (blockIndex + 1) * kIntegerBlockRows); ++r) {
+          const uint64_t row = start + r, shift = 4 * kAwqOrder[row % 8];
+          for (uint64_t p = 0; p < n; p += unit) {
+            uint32_t word = awq ? 0 : words[p * rowWords + row];
+            if (awq)
+              for (uint32_t i = 0; i < 8; ++i) word |= ((words[(p + i) * rowWords + row / 8] >> shift) & 15) << (4 * i);
+            const uint64_t k = (p0 + p) * columnsPerPacked;   // the word's first column from firstColumn on
+            std::memcpy(to + r * span + k / group * block + 4 + k % group * bits / 8, &word, 4);
           }
         }
+      });
     }
   }
   // Scales and zero points: rows [start, start + count) of tensors by rows,
