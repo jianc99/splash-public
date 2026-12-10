@@ -136,6 +136,49 @@ std::vector<const QuantizedSegment *> heaviestFirst(const std::vector<QuantizedS
   return order;
 }
 
+// The corrections a decode tile adds to its sums (LinearLora, metal/abi/Lora.h) in a plan of `storage` rows, whose
+// rows t the tile reads, or none where no term holds a B.
+const LinearLora *tileCorrections(const LinearLora *lora, uint32_t storage) {
+  if (!lora || std::none_of(lora->terms.begin(), lora->terms.end(), [](const LinearLora::Term &t) { return bool(t.b); }))
+    return nullptr;
+  if (!lora->rank || lora->rank % GGUF_STAGED_STEP || lora->rows > storage)
+    throw std::invalid_argument("invalid LoRA corrections");
+  requireBytes(lora->t, uint64_t{storage} * lora->tStride * 2, "LoRA t");
+  return lora;
+}
+// Term `index` of `lora`, tensor `s`'s correction, or none where it holds no B.
+const LinearLora::Term *tileTerm(const LinearLora &lora, size_t index, const QuantizedSegment &s) {
+  const LinearLora::Term &term = lora.terms[index];
+  if (!term.b) return nullptr;
+  if (term.outputSize != s.outputSize) throw std::invalid_argument("a LoRA correction does not match its tensor");
+  requireBytes(term.b, uint64_t{s.outputSize} * lora.rank * 2, "LoRA B");
+  return &term;
+}
+GgufLora tileLora(const LinearLora &lora, uint32_t flags, uint32_t first, uint32_t second = 0, uint32_t third = 0) {
+  return GgufLora{lora.rank, lora.tStride, flags, {first, second, third}};
+}
+// A fused dispatch's corrections, a slot a segment of `segments` in dispatch order `order`: the GgufLora whose flags
+// name the slots that hold one, and each slot's B, where a slot without one binds another's that no tile reads; no
+// flags and no B where none does.
+struct FusedCorrections final {
+  GgufLora tile{};
+  std::vector<metal::MetalBuffer> b;
+};
+FusedCorrections fusedCorrections(const LinearLora *lora, std::span<const QuantizedSegment *const> order,
+                                  const std::vector<QuantizedSegment> &segments) {
+  FusedCorrections result;
+  if (!lora) return result;
+  result.tile = tileLora(*lora, 0, 0);
+  for (size_t i = 0; i < order.size(); ++i)
+    if (const LinearLora::Term *term = tileTerm(*lora, static_cast<size_t>(order[i] - segments.data()), *order[i])) {
+      if (result.b.empty()) result.b.assign(kFusedSegments, term->b);
+      result.tile.flags |= 1u << i;
+      result.tile.t_offset[i] = term->tOffset;
+      result.b[i] = term->b;
+    }
+  return result;
+}
+
 // A single tensor's decode dispatches through `tensor(segment, epilogue
 // suffix, output, epilogue input)`: gate/up as a gate pass into the gate
 // scratch and an up pass whose epilogue applies silu(gate) to the bf16 up
@@ -395,34 +438,16 @@ void Linear::addGgufStaged(metal::CommandGraph &graph, const LinearBuffers &b,
           if (s.formatId != segments.front().formatId || (k / 32) % (splits * s.format().meta_groups))
             throw std::invalid_argument("the int8 tiles take segments of one format, whole blocks of it per split");
   // LoRA corrections (LinearLora), which the gguf_decode_lora_* kernels add.
-  const LinearLora *lora = b.lora;
-  if (lora && std::none_of(lora->terms.begin(), lora->terms.end(), [](const LinearLora::Term &t) { return bool(t.b); }))
-    lora = nullptr;
-  const auto loraTile = [&](uint32_t flags, uint32_t first, uint32_t second, uint32_t third) {
-    return GgufLora{lora->rank, lora->tStride, flags, {first, second, third}};
-  };
-  const auto loraTerm = [&](size_t index, const QuantizedSegment &s) -> const LinearLora::Term * {
-    const LinearLora::Term &term = lora->terms[index];
-    if (!term.b) return nullptr;
-    if (term.outputSize != s.outputSize) throw std::invalid_argument("a LoRA correction does not match its tensor");
-    requireBytes(term.b, uint64_t{s.outputSize} * lora->rank * 2, "LoRA B");
-    return &term;
-  };
-  if (lora) {
-    if (!lora->rank || lora->rank % GGUF_STAGED_STEP || lora->rows > rows)
-      throw std::invalid_argument("invalid LoRA corrections");
-    // The tile's matmul reads every row it holds.
-    requireBytes(lora->t, uint64_t{rows} * lora->tStride * 2, "LoRA t");
-  }
+  const LinearLora *lora = tileCorrections(b.lora, rows);
   // The next single tensor's correction: a gate pass's, then its up pass's.
   size_t tensorTerm = 0;
   const auto tensor = [&](const QuantizedSegment &s, char epilogue, const metal::MetalBuffer &output,
                           const metal::MetalBuffer &aux) {
-    if (const LinearLora::Term *term = lora && tensorTerm < lora->terms.size() ? loraTerm(tensorTerm++, s) : nullptr) {
+    if (const LinearLora::Term *term =
+            lora && tensorTerm < lora->terms.size() ? tileTerm(*lora, tensorTerm++, s) : nullptr) {
       graph.add("gguf_decode_lora_" + std::string(s.name()) + "_m" + std::to_string(height) + "_" + epilogue,
                 {b.input, s.plane0, s.plane1Slot(), s.meta, output, partials, counters, aux, lora->t, term->b},
-                GgufDecodeLoraParams{{k, splits, n, s.columnOffset, config.spread},
-                                     loraTile(1, term->tOffset, 0, 0)},
+                GgufDecodeLoraParams{{k, splits, n, s.columnOffset, config.spread}, tileLora(*lora, 1, term->tOffset)},
                 tileGrid(s.outputSize), {GGUF_STAGED_THREADS, 1, 1});
       return;
     }
@@ -447,26 +472,15 @@ void Linear::addGgufStaged(metal::CommandGraph &graph, const LinearBuffers &b,
       graph.specialize(std::array<uint32_t, 4>{0, 0, 0, groups});
       return;
     }
-    // Each segment's correction, in dispatch order; a slot without one binds
-    // a B no tile reads.
-    GgufLora tile{};
-    std::vector<metal::MetalBuffer> corrections;
-    if (lora) {
-      tile = loraTile(0, 0, 0, 0);
-      for (size_t i = 0; i < order.size(); ++i)
-        if (const LinearLora::Term *term = loraTerm(size_t(order[i] - segments.data()), *order[i])) {
-          tile.flags |= 1u << i;
-          tile.t_offset[i] = term->tOffset;
-          corrections.resize(kFusedSegments, term->b);
-          corrections[i] = term->b;
-        }
-    }
-    if (tile.flags) {
+    // Each segment's correction, in dispatch order.
+    const FusedCorrections corrections = fusedCorrections(lora, order, segments);
+    if (corrections.tile.flags) {
       bindings.push_back(lora->t);
-      bindings.insert(bindings.end(), corrections.begin(), corrections.end());
+      bindings.insert(bindings.end(), corrections.b.begin(), corrections.b.end());
       // One row group, as the bf16 fused kernel runs.
       graph.add("gguf_decode_fused_lora_m" + std::to_string(height), std::move(bindings),
-                GgufDecodeFusedLoraParams{params, tile}, tileGrid(segmentColumns(p)), {GGUF_STAGED_THREADS, 1, 1});
+                GgufDecodeFusedLoraParams{params, corrections.tile}, tileGrid(segmentColumns(p)),
+                {GGUF_STAGED_THREADS, 1, 1});
     } else
       graph.add("gguf_decode_fused_m" + std::to_string(height), std::move(bindings), params,
                 tileGrid(segmentColumns(p)), {GGUF_STAGED_THREADS, 1, 1});
@@ -474,7 +488,8 @@ void Linear::addGgufStaged(metal::CommandGraph &graph, const LinearBuffers &b,
   };
   if (config.oneGateUpPass) {
     const auto [g, u] = onePassTensors(p, *gate);
-    const LinearLora::Term *gateTerm = lora ? loraTerm(0, g) : nullptr, *upTerm = lora ? loraTerm(1, u) : nullptr;
+    const LinearLora::Term *gateTerm = lora ? tileTerm(*lora, 0, g) : nullptr,
+                           *upTerm = lora ? tileTerm(*lora, 1, u) : nullptr;
     if (gateTerm || upTerm) {
       // A slot without a correction binds a B no tile reads.
       const metal::MetalBuffer &spare = gateTerm ? gateTerm->b : upTerm->b;
@@ -482,8 +497,8 @@ void Linear::addGgufStaged(metal::CommandGraph &graph, const LinearBuffers &b,
                 {b.input, g.plane0, g.plane1Slot(), g.meta, u.plane0, u.plane1Slot(), u.meta, b.output, partials,
                  counters, lora->t, gateTerm ? gateTerm->b : spare, upTerm ? upTerm->b : spare},
                 GgufDecodeLoraParams{{k, splits, n, u.columnOffset, config.spread},
-                                     loraTile((gateTerm ? 1u : 0u) | (upTerm ? 2u : 0u),
-                                              gateTerm ? gateTerm->tOffset : 0, upTerm ? upTerm->tOffset : 0, 0)},
+                                     tileLora(*lora, (gateTerm ? 1u : 0u) | (upTerm ? 2u : 0u),
+                                              gateTerm ? gateTerm->tOffset : 0, upTerm ? upTerm->tOffset : 0)},
                 {u.outputSize / GGUF_STAGED_COLUMNS, splits, 1}, {GGUF_GATE_UP_THREADS, 1, 1});
       return;
     }
@@ -676,35 +691,61 @@ void Linear::addGgufRegister(metal::CommandGraph &graph, const LinearBuffers &b,
 // tile order (heaviestFirst), where they take no epilogue and write bf16, as
 // the staged tile runs them: a narrow segment alone runs a grid too small to
 // fill the GPU (Inkling-2-Mini's [384 x 2304] relative scores, 12
-// threadgroups, at half its queries' rate on a 16-core M5 Pro).
+// threadgroups, at half its queries' rate on a 16-core M5 Pro). A dispatch
+// with a LoRA correction (LinearLora) runs its kernel's _lora instance
+// (gguf_column_lora_*, gguf_column_fused_lora), which adds it to its sums.
 void Linear::addGgufColumn(metal::CommandGraph &graph, const LinearBuffers &b, const Projection &p,
                            const LinearPlan &plan, const Projection *gate) const {
   const LinearWorkload w = plan.workload();
   const uint32_t splits = plan.configuration().splits;
   const auto [partials, counters] = splitScratch(b, splits);
   const std::vector<QuantizedSegment> &segments = p.blocks().segments;
-  const auto add = [&](std::string name, std::vector<metal::MetalBuffer> bindings, const QuantizedSegment &s) {
+  const LinearLora *lora = tileCorrections(b.lora, plan.storageRows());
+  // gguf_column_<kind>, or with corrections `first` and, of a gate/up, `second` gguf_column_lora_<kind>.
+  const auto add = [&](std::string_view kind, std::vector<metal::MetalBuffer> bindings, const QuantizedSegment &s,
+                       const LinearLora::Term *first = nullptr, const LinearLora::Term *second = nullptr) {
     bindings.insert(bindings.end(), {partials, counters});
-    graph.add(std::move(name), std::move(bindings),
-              GgufColumnParams{w.rows, w.matrix.inputSize, w.matrix.outputSize, s.columnOffset, s.formatId, splits},
-              {s.outputSize / GGUF_COLUMN_COLUMNS, splits, 1}, {GGUF_COLUMN_THREADS, 1, 1});
+    const GgufColumnParams params{w.rows, w.matrix.inputSize, w.matrix.outputSize, s.columnOffset, s.formatId, splits};
+    const metal::DispatchSize grid{s.outputSize / GGUF_COLUMN_COLUMNS, splits, 1};
+    if (first || second) {
+      // A slot without a correction binds a B no tile reads.
+      const metal::MetalBuffer &spare = first ? first->b : second->b;
+      bindings.push_back(lora->t);
+      bindings.push_back(first ? first->b : spare);
+      if (gate) bindings.push_back(second ? second->b : spare);
+      graph.add("gguf_column_lora_" + std::string(kind), std::move(bindings),
+                GgufMatrixLoraParams{params, tileLora(*lora, (first ? 1u : 0u) | (second ? 2u : 0u),
+                                                      first ? first->tOffset : 0, second ? second->tOffset : 0)},
+                grid, {GGUF_COLUMN_THREADS, 1, 1});
+    } else {
+      graph.add("gguf_column_" + std::string(kind), std::move(bindings), params, grid, {GGUF_COLUMN_THREADS, 1, 1});
+    }
     specializeFormats(graph, std::array{&s});
   };
   if (gate) {
     const auto [g, u] = onePassTensors(p, *gate);
-    add("gguf_column_gate_up", {b.input, g.plane0, g.plane1Slot(), g.meta, b.output, u.plane0, u.plane1Slot(), u.meta},
-        u);
+    add("gate_up", {b.input, g.plane0, g.plane1Slot(), g.meta, b.output, u.plane0, u.plane1Slot(), u.meta}, u,
+        lora ? tileTerm(*lora, 0, g) : nullptr, lora ? tileTerm(*lora, 1, u) : nullptr);
     return;
   }
   if (segments.size() > 1 && w.epilogue == LinearEpilogue::None && plan.destination() == FloatOutput::BFloat16) {
+    const std::vector<const QuantizedSegment *> order = heaviestFirst(segments);
     std::vector<metal::MetalBuffer> bindings{b.input};
     const GgufColumnFusedParams params = fusedSegments(
         GgufColumnFusedParams{w.rows, w.matrix.inputSize, w.matrix.outputSize, {0, 0, 0}, {0, 0, 0}, {0, 0, 0}, splits},
-        plan, heaviestFirst(segments), bindings);
+        plan, order, bindings);
     bindings.insert(bindings.end(), {b.output, partials, counters});
-    graph.add("gguf_column_fused", std::move(bindings), params, {segmentColumns(p) / GGUF_COLUMN_COLUMNS, splits, 1},
-              {GGUF_COLUMN_THREADS, 1, 1});
-    specializeFormats(graph, heaviestFirst(segments));
+    const metal::DispatchSize grid{segmentColumns(p) / GGUF_COLUMN_COLUMNS, splits, 1};
+    const FusedCorrections corrections = fusedCorrections(lora, order, segments);
+    if (corrections.tile.flags) {
+      bindings.push_back(lora->t);
+      bindings.insert(bindings.end(), corrections.b.begin(), corrections.b.end());
+      graph.add("gguf_column_fused_lora", std::move(bindings), GgufMatrixFusedLoraParams{params, corrections.tile},
+                grid, {GGUF_COLUMN_THREADS, 1, 1});
+    } else {
+      graph.add("gguf_column_fused", std::move(bindings), params, grid, {GGUF_COLUMN_THREADS, 1, 1});
+    }
+    specializeFormats(graph, order);
     return;
   }
   if (w.epilogue == LinearEpilogue::HyperMix) {
@@ -717,13 +758,16 @@ void Linear::addGgufColumn(metal::CommandGraph &graph, const LinearBuffers &b, c
     specializeFormats(graph, std::array{&s});
     return;
   }
-  for (const QuantizedSegment &s : segments) {
+  // Each tensor's correction, a term per segment (Linear::add).
+  for (size_t index = 0; index < segments.size(); ++index) {
+    const QuantizedSegment &s = segments[index];
+    const LinearLora::Term *term = lora && index < lora->terms.size() ? tileTerm(*lora, index, s) : nullptr;
     if (w.epilogue == LinearEpilogue::Residual) {
-      add("gguf_column_r", {b.input, s.plane0, s.plane1Slot(), s.meta, b.output, b.residual}, s);
+      add("r", {b.input, s.plane0, s.plane1Slot(), s.meta, b.output, b.residual}, s, term);
       continue;
     }
-    add(w.epilogue == LinearEpilogue::HyperLow ? "gguf_column_l" : kernelInstance("gguf_column_a", plan.destination()),
-        {b.input, s.plane0, s.plane1Slot(), s.meta, b.output}, s);
+    add(w.epilogue == LinearEpilogue::HyperLow ? "l" : kernelInstance("a", plan.destination()),
+        {b.input, s.plane0, s.plane1Slot(), s.meta, b.output}, s, term);
   }
 }
 
@@ -746,24 +790,7 @@ void Linear::addGgufMatrix(metal::CommandGraph &graph, const LinearBuffers &b, c
   const std::string rows = "_m" + std::to_string(groups.rows);
   const uint32_t storage = plan.storageRows();
   const std::vector<QuantizedSegment> &segments = p.blocks().segments;
-  const LinearLora *lora = b.lora;
-  if (lora && std::none_of(lora->terms.begin(), lora->terms.end(), [](const LinearLora::Term &t) { return bool(t.b); }))
-    lora = nullptr;
-  const auto loraTile = [&](uint32_t flags, uint32_t first, uint32_t second, uint32_t third) {
-    return GgufLora{lora->rank, lora->tStride, flags, {first, second, third}};
-  };
-  const auto loraTerm = [&](size_t index, const QuantizedSegment &s) -> const LinearLora::Term * {
-    const LinearLora::Term &term = lora->terms[index];
-    if (!term.b) return nullptr;
-    if (term.outputSize != s.outputSize) throw std::invalid_argument("a LoRA correction does not match its tensor");
-    requireBytes(term.b, uint64_t{s.outputSize} * lora->rank * 2, "LoRA B");
-    return &term;
-  };
-  if (lora) {
-    if (!lora->rank || lora->rank % GGUF_STAGED_STEP || lora->rows > storage)
-      throw std::invalid_argument("invalid LoRA corrections");
-    requireBytes(lora->t, uint64_t{storage} * lora->tStride * 2, "LoRA t");
-  }
+  const LinearLora *lora = tileCorrections(b.lora, storage);
   size_t tensorTerm = 0;
   const auto tensor = [&](const QuantizedSegment &s, char epilogue, const metal::MetalBuffer &output,
                           const metal::MetalBuffer &aux) {
@@ -771,10 +798,14 @@ void Linear::addGgufMatrix(metal::CommandGraph &graph, const LinearBuffers &b, c
     if (epilogue != 'a' && epilogue != 'l') bindings.push_back(aux);
     bindings.insert(bindings.end(), {partials, counters});
     const GgufColumnParams base{w.rows, w.matrix.inputSize, w.matrix.outputSize, s.columnOffset, s.formatId, splits};
-    if (const LinearLora::Term *term = lora && tensorTerm < lora->terms.size() ? loraTerm(tensorTerm++, s) : nullptr) {
+    if (const LinearLora::Term *term =
+            lora && tensorTerm < lora->terms.size() ? tileTerm(*lora, tensorTerm++, s) : nullptr) {
       bindings.insert(bindings.end(), {lora->t, term->b});
-      graph.add(std::string("gguf_matrix_lora_") + epilogue + rows, std::move(bindings),
-                GgufMatrixLoraParams{base, loraTile(1, term->tOffset, 0, 0)},
+      // An fp32 destination's plain tensor: gguf_matrix_lora_a_f32_m<rows>.
+      graph.add((epilogue == 'a' ? kernelInstance("gguf_matrix_lora_a", plan.destination())
+                                 : std::string("gguf_matrix_lora_") + epilogue) +
+                    rows,
+                std::move(bindings), GgufMatrixLoraParams{base, tileLora(*lora, 1, term->tOffset)},
                 {s.outputSize / GGUF_COLUMN_COLUMNS, splits, groups.groups}, {GGUF_COLUMN_THREADS, 1, 1});
       specializeFormats(graph, std::array{&s});
       return;
@@ -809,22 +840,12 @@ void Linear::addGgufMatrix(metal::CommandGraph &graph, const LinearBuffers &b, c
         GgufColumnFusedParams{w.rows, w.matrix.inputSize, w.matrix.outputSize, {0, 0, 0}, {0, 0, 0}, {0, 0, 0}, splits},
         plan, order, bindings);
     bindings.insert(bindings.end(), {b.output, partials, counters});
-    GgufLora tile{};
-    std::vector<metal::MetalBuffer> corrections;
-    if (lora) {
-      tile = loraTile(0, 0, 0, 0);
-      for (size_t i = 0; i < order.size(); ++i)
-        if (const LinearLora::Term *term = loraTerm(static_cast<size_t>(order[i] - segments.data()), *order[i])) {
-          if (corrections.empty()) corrections.assign(kFusedSegments, term->b);
-          tile.flags |= 1u << i;
-          tile.t_offset[i] = term->tOffset;
-          corrections[i] = term->b;
-        }
-    }
-    if (tile.flags) {
+    const FusedCorrections corrections = fusedCorrections(lora, order, segments);
+    if (corrections.tile.flags) {
       bindings.push_back(lora->t);
-      bindings.insert(bindings.end(), corrections.begin(), corrections.end());
-      graph.add("gguf_matrix_fused_lora" + rows, std::move(bindings), GgufMatrixFusedLoraParams{params, tile},
+      bindings.insert(bindings.end(), corrections.b.begin(), corrections.b.end());
+      graph.add("gguf_matrix_fused_lora" + rows, std::move(bindings),
+                GgufMatrixFusedLoraParams{params, corrections.tile},
                 {segmentColumns(p) / GGUF_COLUMN_COLUMNS, splits, groups.groups}, {GGUF_COLUMN_THREADS, 1, 1});
     } else {
       graph.add("gguf_matrix_fused" + rows, std::move(bindings), params,

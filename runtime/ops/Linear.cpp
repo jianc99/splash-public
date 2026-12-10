@@ -307,16 +307,20 @@ std::array<metal::MetalBuffer, 2> Linear::splitScratch(const LinearBuffers &buff
 
 bool Linear::takesLora(const LinearPlan &plan) const noexcept {
   const LinearConfig c = plan.configuration();
-  return (c.tile == LinearTile::GgufStaged || c.tile == LinearTile::GgufMatrix) && !c.decodeInt8 && !plan.rotated_ &&
-         plan.destination() == FloatOutput::BFloat16 && plan.workload().epilogue != LinearEpilogue::HyperLow &&
-         plan.workload().epilogue != LinearEpilogue::HyperMix;
+  const LinearEpilogue epilogue = plan.workload().epilogue;
+  // The column and matrix tiles' fp32 instances of a plain projection add it too (a vocabulary head's logits).
+  const bool destination = plan.destination() == FloatOutput::BFloat16 ||
+                           (c.tile != LinearTile::GgufStaged && epilogue == LinearEpilogue::None);
+  return (c.tile == LinearTile::GgufStaged || c.tile == LinearTile::GgufMatrix || c.tile == LinearTile::GgufColumn) &&
+         !c.decodeInt8 && !plan.rotated_ && destination && epilogue != LinearEpilogue::HyperLow &&
+         epilogue != LinearEpilogue::HyperMix;
 }
 
 PreparedInput Linear::addPlan(metal::CommandGraph &graph, LinearBuffers b, const Projection &p,
                               const LinearPlan &selected, const Projection *gate) const {
   const LinearWorkload w = selected.workload();
   if (b.lora && !takesLora(selected))
-    throw std::invalid_argument("only a staged bf16 decode plan adds LoRA corrections to its sums");
+    throw std::invalid_argument("only a staged, matrix or column decode plan adds LoRA corrections to its sums");
   const auto [n, k] = w.matrix;
   if ((w.epilogue == LinearEpilogue::GateUp) != (gate != nullptr))
     throw std::invalid_argument("a gate/up plan takes a gate projection and no other plan does");

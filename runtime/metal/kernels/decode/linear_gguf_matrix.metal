@@ -287,14 +287,14 @@ kernel void gguf_matrix_u_m16(GGUF_MATRIX_ARGS, device bfloat *output [[buffer(4
   threadgroup gguf_matrix::Shared shared;
   gguf_matrix::project_hyper_mix(input, {w0, w1, meta}, normalized, output, p, group.x, group.z, sg, lane, shared);
 }
-#define GGUF_MATRIX_LORA_PLAIN(Name, F)                                                                        \
-  kernel void Name(GGUF_MATRIX_ARGS, device bfloat *output [[buffer(4)]], GGUF_MATRIX_SPLIT_ARGS(5),           \
+#define GGUF_MATRIX_LORA_PLAIN(Name, Out, F)                                                                   \
+  kernel void Name(GGUF_MATRIX_ARGS, device Out *output [[buffer(4)]], GGUF_MATRIX_SPLIT_ARGS(5),              \
                    device const bfloat *t [[buffer(7)]], device const bfloat4 *lb [[buffer(8)]],               \
                    constant GgufMatrixLoraParams &q [[buffer(9)]], GGUF_MATRIX_THREAD_ARGS) {                  \
     threadgroup gguf_matrix::SharedLora shared;                                                                \
-    gguf_matrix::project<EpNone, F, bfloat>(input, {w0, w1, meta}, input, output, partials, counters, q.base,  \
-                                            group.x, group.y, group.z, sg, lane, shared,                       \
-                                            gguf_matrix::MatrixLora{t, lb, q.lora, 0});                        \
+    gguf_matrix::project<EpNone, F, Out>(input, {w0, w1, meta}, input, output, partials, counters, q.base,     \
+                                         group.x, group.y, group.z, sg, lane, shared,                          \
+                                         gguf_matrix::MatrixLora{t, lb, q.lora, 0});                           \
   }
 #define GGUF_MATRIX_LORA_AUX(Name, Ep, F)                                                                      \
   kernel void Name(GGUF_MATRIX_ARGS, device bfloat *output [[buffer(4)]], device const bfloat *aux [[buffer(5)]], \
@@ -328,7 +328,8 @@ kernel void gguf_matrix_u_m16(GGUF_MATRIX_ARGS, device bfloat *output [[buffer(4
   GGUF_MATRIX_AUX(gguf_matrix_r_m##R, EpResidual, F)                                                           \
   GGUF_MATRIX_AUX(gguf_matrix_g_m##R, EpUpWithGate, F)                                                         \
   GGUF_MATRIX_FUSED(gguf_matrix_fused_m##R, F)                                                                 \
-  GGUF_MATRIX_LORA_PLAIN(gguf_matrix_lora_a_m##R, F)                                                           \
+  GGUF_MATRIX_LORA_PLAIN(gguf_matrix_lora_a_m##R, bfloat, F)                                                   \
+  GGUF_MATRIX_LORA_PLAIN(gguf_matrix_lora_a_f32_m##R, float, F)                                                \
   GGUF_MATRIX_LORA_AUX(gguf_matrix_lora_r_m##R, EpResidual, F)                                                 \
   GGUF_MATRIX_LORA_AUX(gguf_matrix_lora_g_m##R, EpUpWithGate, F)                                               \
   GGUF_MATRIX_FUSED_LORA(gguf_matrix_fused_lora_m##R, F)

@@ -276,6 +276,47 @@ void loraShapes() {
   }
 }
 
+// The decode tiles that add a LoRA update in their own kernels (Linear::takesLora): a decode step's one or two rows
+// on the column tile, plain, residual, a one-pass gate/up and a fused projection, into bf16 and the vocabulary
+// head's fp32; three to 128 rows on the matrix tile, fp32 among them; and the staged tile into bf16 alone. The
+// hyper-connection epilogues and the register tile leave it to lora_tile.
+void loraTiles() {
+  const Projection one = blockProjection(2048, 2048, 1), fused = blockProjection(3072, 2048, 3);
+  Projection head = blockProjection(248320, 2048, 1);
+  head.destination = FloatOutput::Float32;
+  for (const uint32_t family : {9U, 10U, 11U}) {
+    const Linear linear = gpu(family, 16, StepKind::Decode);
+    for (const uint32_t rows : {1U, 2U}) {
+      const std::string at = "family " + std::to_string(family) + ", " + std::to_string(rows) + " rows";
+      for (const LinearEpilogue epilogue : {LinearEpilogue::None, LinearEpilogue::Residual}) {
+        const LinearPlan plan = linear.plan(one, rows, epilogue);
+        require(plan.configuration().tile == LinearTile::GgufColumn && linear.takesLora(plan),
+                "the column tile adds a projection's update in its kernel, " + at);
+      }
+      require(linear.takesLora(linear.plan(one, rows, LinearEpilogue::GateUp, &one)),
+              "the column tile adds a gate/up pair's updates in its one pass, " + at);
+      require(linear.takesLora(linear.plan(fused, rows)), "the column tile adds a fused projection's updates, " + at);
+      const LinearPlan logits = linear.plan(head, rows);
+      require(logits.destination() == FloatOutput::Float32 && logits.configuration().tile == LinearTile::GgufColumn &&
+                  linear.takesLora(logits),
+              "the column tile adds the vocabulary head's update to its fp32 logits, " + at);
+      require(!linear.takesLora(linear.plan(one, rows, LinearEpilogue::HyperLow)),
+              "the hyper-connection low step leaves its update to lora_tile, " + at);
+    }
+    if (family < 10) continue;
+    for (const uint32_t rows : {3U, 16U, 64U, 128U}) {
+      const LinearPlan logits = linear.plan(head, rows);
+      require(logits.configuration().tile == LinearTile::GgufMatrix && linear.takesLora(logits),
+              "the matrix tile adds the vocabulary head's update to its fp32 logits at " + std::to_string(rows) +
+                  " rows");
+    }
+  }
+  const LinearWorkload staged{{248320, 2048}, 8, LinearEpilogue::None};
+  require(!Linear(simulatedDevice(10, 16), Int8Activations::On, StepKind::Decode)
+               .takesLora(Linear::plan(staged, LinearConfig{.tile = LinearTile::GgufStaged}, FloatOutput::Float32)),
+          "the staged tile has no fp32 instance that adds an update");
+}
+
 void sideBySidePlans() {
   for (const uint32_t format : {GGUF_FMT_Q80, GGUF_FMT_Q4K, GGUF_FMT_IQ4XS, GGUF_FMT_AF4G64}) {
     const Projection tensor = blockProjection(1024, 2304, 1, format);
@@ -1759,6 +1800,7 @@ int main(int argc, char **argv) {
     sideBySidePlans();
     prefillInt8Rule();
     loraShapes();
+    loraTiles();
     if (std::string_view(argv[1]) == "--cpu") {
       std::cout << "Linear CPU plans: PASS\n";
       return 0;

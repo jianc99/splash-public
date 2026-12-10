@@ -34,7 +34,10 @@ struct GgufDecodeFusedLoraParams {
 };
 static_assert(sizeof(GgufDecodeFusedLoraParams) == 76, "GGUF fused LoRA decode parameters are 76 bytes on both sides");
 
-// The matrix decode tile with fused LoRA updates (kernels/decode/linear_gguf_matrix.metal).
+// The matrix and column decode tiles with fused LoRA updates (gguf_matrix_lora_*, gguf_matrix_fused_lora_m*,
+// kernels/decode/linear_gguf_matrix.metal; gguf_column_lora_*, gguf_column_fused_lora,
+// kernels/decode/linear_gguf_column.metal): the tile's parameters and its corrections, a one-pass column gate/up's
+// gate's (0) and up's (1).
 struct GgufMatrixLoraParams {
   GgufColumnParams base;
   GgufLora lora;
