@@ -99,7 +99,7 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def do_POST(self):
-        # GPU use, its percent written for the test to read; refused as a server before 1.8.1
+        # GPU use, its percent written for the test to read; refused as an earlier version's server
         # refuses it where the test writes "refuse-gpu-share"; busy (503) once where it writes
         # "busy-gpu-share"; taken by an engine in a long command (202) where it writes
         # "later-gpu-share".

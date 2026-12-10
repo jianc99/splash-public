@@ -125,7 +125,7 @@ minutes, then at about 4,100-4,300, instead of about 7,500 (an M5 Max Mac
 Studio's stay at their floor). It is the one option a
 model takes while it runs: a change
 reaches the running server at once through `POST /v1/gpu-share`, and asks no
-restart, unless the server refuses it, as one before 1.8.1 does, when it
+restart, unless the server refuses it, as an earlier version's does, when it
 applies at the next start ([GPU share](internals.md#gpu-share)). It offers a model only those its family can use, and passes
 no other: at launch it runs `install/families.py`, which reports for each
 family it serves, from the engine's `families` command and the options' own
