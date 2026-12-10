@@ -1828,7 +1828,10 @@ The DFlash2 draft runs without the adapter: its layers are its own, and with
 an `lm_head` module it keeps the head's weights alone. Its proposals are
 checked by the adapted target as always, so the output is the adapted
 model's; where the adapter moves the target's choices, fewer of them are
-accepted.
+accepted. With the `lm_head` adapter of
+`LPFchan/Qwen4-35B-A3B-Multilingual-Fix-LoRA` (rank 37, which moved the
+top token at 2% of the positions tested), Qwen4-35B-A3B's draft took as many
+as without it, the paired differences 1.5 points or less, within their noise.
 
 An adapter costs its own size in memory at BF16 with its rank rounded up to
 a multiple of 32 (a rank-8 adapter takes four times its own BF16 size), about
@@ -1837,7 +1840,13 @@ scratch and of the Neural Engine split's own rows, and some speed: with a
 rank-16 adapter on every module and `lm_head`, a decode step of Qwen3.6-35B-A3B
 or Qwen3.8-27B GGUF takes 5-7% longer on an M6 and 5-10% longer on an M5
 Max at 1 to 16 rows, up to 12% at four lanes of Qwen3.8-27B
-([how it runs](internals.md#lora-updates)).
+([how it runs](internals.md#lora-updates)). That `lm_head` adapter alone took
+30.6 MiB (its rank rounded up to 64) and a decode of Qwen4-35B-A3B
+UD-Q4_K_M 3-4% longer on a 48 GB M5 Pro, one request at a time, against
+the 1% that reading its B and the logits' F32 rows once more takes by
+bandwidth; what the rest goes to is not measured. The adapter's memory stays
+while the model idles: `--idle-release` and `POST /v1/memory/release` give
+back the weights, not the adapter.
 
 ## Splash packages
 
