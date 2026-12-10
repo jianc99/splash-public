@@ -200,8 +200,10 @@ std::vector<SyntheticTensor> mlxTargetTensors(const Layout &layout, Quantization
 // floatQuantized): as Model Optimizer does, NVFP4's .weight beside the F32
 // tensor scale weight_scale_2 and FP8 with one F32 weight_scale, or as
 // compressed-tensors does, NVFP4's .weight_packed beside the F32
-// weight_global_scale [1] (1 / g) and FP8 with a BF16 weight_scale per row.
-enum class FloatCheckpoint { ModelOptimizer, CompressedTensors };
+// weight_global_scale [1] (1 / g) and FP8 with a BF16 weight_scale per row;
+// or as transformers' fine-grained FP8 does (Qwen's FP8 releases), every
+// quantized module FP8 with a BF16 weight_scale_inv per 128 x 128 block.
+enum class FloatCheckpoint { ModelOptimizer, CompressedTensors, FineGrainedFp8 };
 
 // The tensors of a target of layout in NVFP4 and FP8, as `checkpoint` saves
 // them, which model/SafetensorsImage.cpp reads by transformers names: bf16
@@ -221,7 +223,10 @@ std::vector<SyntheticTensor> floatTargetTensors(const Layout &layout, Format for
   };
   const bool compressed = checkpoint == FloatCheckpoint::CompressedTensors;
   const auto quantized = [&](const std::string &module, uint64_t rows, uint64_t columns) {
-    if (format(module) == GGUF_FMT_NVFP4) {
+    if (checkpoint == FloatCheckpoint::FineGrainedFp8) {
+      result.push_back({module + ".weight", "F8_E4M3", {rows, columns}});
+      result.push_back({module + ".weight_scale_inv", "BF16", {(rows + 127) / 128, columns / 128}});
+    } else if (format(module) == GGUF_FMT_NVFP4) {
       result.push_back({module + (compressed ? ".weight_packed" : ".weight"), "U8", {rows, columns / 2}});
       result.push_back({module + ".weight_scale", "F8_E4M3", {rows, columns / 16}});
       if (compressed)

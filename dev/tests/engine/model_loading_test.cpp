@@ -1118,6 +1118,99 @@ void testSyntheticFloatMoeModel(MetalBackend &backend, const std::filesystem::pa
             "streamableWeights is not what a " + name + " MoE target loads");
 }
 
+// The planned rows of `module` among the repacks of images.
+splash::model::gguf::TensorRows plannedRows(const std::vector<splash::model::gguf::Image> &images,
+                                            const std::string &module) {
+    for (const splash::model::gguf::Image &image : images)
+        for (const splash::model::gguf::Repack &repack : image.repacks)
+            for (const splash::model::gguf::TensorRows &rows : repack.sources)
+                if (rows.name == module) return rows;
+    throw std::runtime_error("no planned rows of " + module);
+}
+
+// A target of transformers names in fine-grained FP8, as Qwen's FP8 releases
+// store it (E4M3 values beside a BF16 weight_scale_inv per 128 x 128 block),
+// loads every quantized module, the routed and shared experts' too, as
+// FP8_128 under its block scales: row r's block b scaled by value (r / 128,
+// b), a grid of ceil(rows / 128) rows of columns / 128 values. F32 scales
+// (Qwen4-35B-A3B-FP8's experts') and Model Optimizer's FP8_PB_WO export,
+// [ceil(rows / 128), 1, columns / 128, 1], plan alike; a grid of another
+// shape is refused. streamableWeights plans the bytes it loads.
+void testSyntheticFineGrainedFp8(MetalBackend &backend, const std::filesystem::path &root) {
+    using splash::test::FloatCheckpoint;
+    const auto fp8128 = [](const std::string &) -> uint32_t { return GGUF_FMT_FP8128; };
+    const std::vector<uint32_t> blocks{GGUF_FMT_FP8128};
+    const Qwen3_8Layout dense = syntheticTarget();
+    std::vector<SyntheticTensor> tensors = splash::test::floatTargetTensors(dense, fp8128, FloatCheckpoint::FineGrainedFp8);
+    const ModelDescriptor descriptor = writeBlockModel(root / "dense", dense, tensors);
+    const uint64_t planned = streamableWeights(root / "dense", descriptor, {}).loadedBytes;
+    {
+        const auto model = loadModel(backend, root / "dense", descriptor);
+        const auto &weights = std::get<Qwen3_8Weights>(model.target);
+        const auto &gdn = std::get<QwenGdnWeights>(weights.layers[0].mixer);
+        const auto &attention = std::get<QwenAttentionWeights>(weights.layers[3].mixer);
+        require(segmentFormats(gdn.inputProjection) ==
+                        std::vector<uint32_t>{GGUF_FMT_FP8128, GGUF_FMT_FP8128,
+                                              splash::ops::QuantizedSegment::kFloat32} &&
+                    segmentFormats(gdn.outputProjection) == blocks &&
+                    segmentFormats(attention.inputProjection) ==
+                        std::vector<uint32_t>{GGUF_FMT_FP8128, GGUF_FMT_FP8128, GGUF_FMT_FP8128} &&
+                    segmentFormats(attention.outputProjection) == blocks &&
+                    segmentFormats(weights.layers[1].gateProjection) == blocks &&
+                    segmentFormats(weights.layers[1].upProjection) == blocks &&
+                    segmentFormats(weights.layers[1].downProjection) == blocks &&
+                    segmentFormats(weights.logitsProjection) == blocks &&
+                    weights.tokenEmbedding.rows().formatId == GGUF_FMT_BF16,
+                "a fine-grained FP8 target did not load its modules as FP8_128");
+        require(declaredBytes(weights.files) + declaredBytes(model.draft.files) == planned,
+                "streamableWeights is not what a fine-grained FP8 target loads");
+    }
+    // Each scale's grid, as each convention stores it.
+    const auto scaleOf = [&](std::vector<SyntheticTensor> shard) {
+        splash::test::writeSyntheticShard(root / "dense" / "target" / "model.safetensors", shard);
+        const splash::model::SafetensorsCheckpoint safetensors(root / "dense" / "target");
+        return plannedRows(splash::model::safetensors::planImages(
+                               safetensors, dense, splash::model::safetensors::normStorage(safetensors, dense)),
+                           "lm_head");
+    };
+    const auto withScale = [&](std::string dtype, std::vector<uint64_t> shape) {
+        std::vector<SyntheticTensor> shard = tensors;
+        for (SyntheticTensor &tensor : shard)
+            if (tensor.name == "lm_head.weight_scale_inv") tensor.dtype = dtype, tensor.shape = shape;
+        return shard;
+    };
+    const uint64_t hidden = dense.hiddenSize, vocabulary = dense.vocabularySize;
+    for (const auto &[dtype, shape] : std::initializer_list<std::pair<std::string, std::vector<uint64_t>>>{
+             {"BF16", {vocabulary / 128, hidden / 128}},
+             {"F32", {vocabulary / 128, hidden / 128}},
+             {"F32", {vocabulary / 128, 1, hidden / 128, 1}}}) {
+        const splash::model::gguf::TensorRows head = scaleOf(withScale(dtype, shape));
+        require(head.type == kQuantFormats[GGUF_FMT_FP8128].ggml_type && head.scale.rowsPerValue == 128 &&
+                    head.scale.blocks == hidden / 128 && head.scale.bfloat16 == (dtype == "BF16") &&
+                    !head.scale.reciprocal && head.scale.bytes == vocabulary / 128 * hidden / 128 * (dtype == "BF16" ? 2 : 4),
+                "a fine-grained FP8 head's " + dtype + " block scales are not read as its grid");
+    }
+    rejects([&] { scaleOf(withScale("BF16", {vocabulary / 64, hidden / 64})); },
+            "source tensor type or shape does not match: lm_head.weight_scale_inv",
+            "a grid of 64 x 64 blocks was read as 128 x 128 blocks");
+    rejects([&] { scaleOf(withScale("F8_E4M3", {vocabulary / 128, hidden / 128})); },
+            "source tensor type or shape does not match: lm_head.weight_scale_inv",
+            "an F8_E4M3 grid of scales was read");
+
+    const auto moe = syntheticTarget<Qwen3_6MoeLayout>();
+    const ModelDescriptor moeDescriptor = writeBlockModel(
+        root / "moe", moe, splash::test::floatTargetTensors(moe, fp8128, FloatCheckpoint::FineGrainedFp8));
+    const uint64_t moePlanned = streamableWeights(root / "moe", moeDescriptor, {}).loadedBytes;
+    const auto model = loadModel(backend, root / "moe", moeDescriptor);
+    const auto &weights = std::get<Qwen3_6MoeWeights>(model.target);
+    for (const auto &layer : weights.layers)
+        for (const splash::ops::BlockExpertProjection *projection : {&layer.ffn.gate, &layer.ffn.up, &layer.ffn.down})
+            require(projection->routed.formatId == GGUF_FMT_FP8128 && projection->shared.formatId == GGUF_FMT_FP8128,
+                    "a fine-grained FP8 MoE did not load its experts as FP8_128");
+    require(declaredBytes(weights.files) + declaredBytes(model.draft.files) == moePlanned,
+            "streamableWeights is not what a fine-grained FP8 MoE target loads");
+}
+
 // An MLX MoE target loads as block images: the experts in mixed formats, the
 // routed gate projection nvfp4 with each expert's global_scale, which divided
 // by 6 * 448 is its expert scale, the routed up projection BF16 values MXFP8
@@ -1948,6 +2041,7 @@ int main(int argc, const char *argv[]) {
             testSyntheticFloatModel(production, temporary.path() / (at + "-model"), checkpoint);
             testSyntheticFloatMoeModel(production, temporary.path() / (at + "-moe-model"), checkpoint);
         }
+        testSyntheticFineGrainedFp8(production, temporary.path() / "fine-grained-fp8");
         std::cout << "PASS model-loading\n";
     } catch (const std::exception &error) {
         std::cerr << "FAIL: unexpected exception: " << error.what() << '\n';
