@@ -13,7 +13,7 @@ using namespace metal;
 // its code offset Zero (0 but for the linear formats with a zero point), the
 // Group of elements one coefficient covers (32, 16 when the halves of a group
 // have their own, or every group of a meta unit when they share one: MLX
-// affine's 64 and 128, PQ2_0's 128, Q2_0's 64, FP8's and BF16's 256) and
+// affine's 64 and 128, PQ2_0's and FP8_128's 128, Q2_0's 64, FP8's and BF16's 256) and
 //   load(plane0, plane1) -> Payload, loadMeta(meta) -> Meta
 //   chunk(Payload, c) -> Chunk
 //   loadChunk(plane0, plane1, c) -> Chunk, the same chunk read on its own
@@ -504,10 +504,10 @@ struct FmtNVFP464 {
     return {float2(quant_e4m3_pair(quant_byte_pairs(pair).x)) * (128.0f * mt.g)};
   }
 };
-// FP8: plane0 E4M3 values (bytes 8c..8c+7 = chunk c, as Q8_0's); meta the tensor's FP32 scale g. value = g * e4m3,
-// whose scale is 256 g.
-struct FmtFP8 {
-  QUANT_FORMAT(GGUF_FMT_FP8, QuantFloat8, 0, 32 * MetaGroups, false);
+// FP8 and its form of 128-element blocks (format F): plane0 E4M3 values (bytes 8c..8c+7 = chunk c, as Q8_0's); meta
+// the FP32 scale g of the unit's 256 elements (FP8_128's 128). value = g * e4m3, whose scale is 256 g.
+template <uint F> struct FmtFloat8 {
+  QUANT_FORMAT(F, QuantFloat8, 0, 32 * MetaGroups, false);
   struct Payload { uint4 a; uint4 b; }; typedef uint2 Chunk; typedef float Meta;
   static Payload load(device uchar *p0, device uchar *) { return {*((device uint4 *)p0), *((device uint4 *)(p0 + 16))}; }
   static Meta loadMeta(device uchar *m) { return *((device float *)m); }
@@ -516,6 +516,8 @@ struct FmtFP8 {
   static uint2 values(Chunk q) { return q; }
   static QuantCoef coef(Meta g, ushort) { return {float2(256.0f * g)}; }
 };
+typedef FmtFloat8<GGUF_FMT_FP8> FmtFP8;
+typedef FmtFloat8<GGUF_FMT_FP8128> FmtFP8128;
 // MXFP8: FP8's planes; meta the E8M0 exponent e of the group, as MXFP4's. value = 2^(e - 127) e4m3, whose scale is
 // quant_mxfp8_scale(e).
 struct FmtMXFP8 {
@@ -614,7 +616,7 @@ QUANT_AFFINE_GROUPS(8)
   X(FmtAF5G64, af5g64) X(FmtAF5G128, af5g128) X(FmtAF6G32, af6g32) X(FmtAF6G64, af6g64) X(FmtAF6G128, af6g128)    \
   X(FmtAF8G32, af8g32) X(FmtAF8G64, af8g64) X(FmtAF8G128, af8g128) X(FmtNVFP4, nvfp4) X(FmtFP8, fp8)            \
   X(FmtQ50, q50) X(FmtQ51, q51) X(FmtBF16, bf16) X(FmtQ20, q20) X(FmtNVFP464, nvfp464) X(FmtMXFP8, mxfp8)      \
-  X(FmtBF1664, bf1664)
+  X(FmtBF1664, bf1664) X(FmtFP8128, fp8128)
 #define QUANT_FORMATS(X) QUANT_REGISTER_FORMATS(X) X(FmtF16, f16) X(FmtF1664, f1664)
 
 // Runs body(F()) with the format type of run-time format id `format` (GGUF_FMT_*), for kernels whose tiles pick

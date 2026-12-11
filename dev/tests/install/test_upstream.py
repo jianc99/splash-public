@@ -1087,7 +1087,8 @@ class UpstreamTest(unittest.TestCase):
         required = (
             r"this model requires an MLX checkpoint \(affine 2, 3, 4, 5, 6 or 8 bits "
             r"in groups of 32, 64 or 128, mxfp4, mxfp8 or nvfp4\), an NVFP4 or FP8 "
-            r"checkpoint of Model Optimizer or compressed-tensors, or a supported GGUF"
+            r"checkpoint of Model Optimizer or compressed-tensors, a fine-grained FP8 "
+            r"checkpoint, or a supported GGUF"
         )
         formats = (
             r"; MLX weights load as affine 2, 3, 4, 5, 6 or 8 bits in groups of 32, "
@@ -1132,7 +1133,7 @@ class UpstreamTest(unittest.TestCase):
                     }
                 },
                 "quantization_config is W4A8_AWQ; Model Optimizer weights load as "
-                "NVFP4, W4A16_NVFP4 or FP8",
+                "NVFP4, W4A16_NVFP4, FP8 or FP8_PB_WO",
             ),
             (
                 "mxfp4-g64",
@@ -1274,8 +1275,8 @@ class UpstreamTest(unittest.TestCase):
                 transformers_release,
                 r"this model requires an MLX checkpoint \(affine 2, 3, 4, 5, 6 or 8 "
                 r"bits in groups of 32, 64 or 128, mxfp4, mxfp8 or nvfp4\), an NVFP4 or "
-                r"FP8 checkpoint of Model Optimizer or compressed-tensors, or a "
-                r"supported GGUF",
+                r"FP8 checkpoint of Model Optimizer or compressed-tensors, a "
+                r"fine-grained FP8 checkpoint, or a supported GGUF",
             ),
             (
                 "mlx-community/Qwen3.5-4B-MLX-4bit",

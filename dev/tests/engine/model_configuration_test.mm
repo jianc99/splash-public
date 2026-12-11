@@ -435,8 +435,8 @@ void testQuantization(const std::filesystem::path &fixtures) {
            // checkpoint (GPTQ, AWQ, ...) states.
            {dense, R"("quantization": {)", R"("unused": {)",
             "this model requires an MLX checkpoint (affine 2, 3, 4, 5, 6 or 8 bits in groups of 32, 64 or 128, mxfp4, "
-            "mxfp8 or nvfp4), an NVFP4 or FP8 checkpoint of Model Optimizer or compressed-tensors, or a supported "
-            "GGUF"},
+            "mxfp8 or nvfp4), an NVFP4 or FP8 checkpoint of Model Optimizer or compressed-tensors, a fine-grained FP8 "
+            "checkpoint, or a supported GGUF"},
            {dense, R"("bits": 4)", R"("bits": 7)",
             "quantization is affine 7-bit in groups of 64; MLX weights load as affine 2, 3, 4, 5, 6 or 8 bits in "
             "groups of 32, 64 or 128, or as mxfp4, mxfp8 or nvfp4"},
@@ -499,6 +499,13 @@ void testQuantization(const std::filesystem::path &fixtures) {
            {dense, R"("quant_algo": "NVFP4", "group_size": 16, "ignore": ["mtp*", "model.visual*"])"},
            {dense, R"("quant_algo": "W4A16_NVFP4", "group_size": 16)"},
            {dense, R"("quant_algo": "FP8")"},
+           // FP8 in 128 x 128 blocks, of the group size stated or not, and by the name early composed
+           // Qwen3.8-Flash-Next checkpoints give it.
+           {dense, R"("quant_algo": "FP8_PB_WO")"},
+           {dense, R"("quant_algo": "MIXED_PRECISION", "quantized_layers": {"lm_head": {"quant_algo": "FP8_PB_WO", )"
+                   R"("group_size": 128}, "model.language_model.layers.0.mlp.experts": {"quant_algo": "NVFP4", )"
+                   R"("group_size": 16}})"},
+           {dense, R"("quant_algo": "FP8_BLOCK_SCALES")"},
            {moe, moeLayers("")},
            {moe, R"("quant_algo": "NVFP4", "ignore": ["mtp*", "*mlp.gate", "*shared_expert_gate"])"},
            // Projections left unquantized.
@@ -515,7 +522,9 @@ void testQuantization(const std::filesystem::path &fixtures) {
   };
   for (const RefusedModelOptimizer &refused : std::initializer_list<RefusedModelOptimizer>{
            {dense, R"("quant_algo": "W4A8_AWQ")",
-            "quantization_config is W4A8_AWQ; Model Optimizer weights load as NVFP4, W4A16_NVFP4 or FP8"},
+            "quantization_config is W4A8_AWQ; Model Optimizer weights load as NVFP4, W4A16_NVFP4, FP8 or FP8_PB_WO"},
+           {dense, R"("quant_algo": "FP8_PB_WO", "group_size": 64)",
+            "quantization_config is FP8_PB_WO in blocks of 64; Model Optimizer block FP8 loads in blocks of 128"},
            {dense, R"("quant_algo": "NVFP4", "group_size": 32)", "quantization_config is NVFP4 in groups of 32"},
            {dense, R"("quant_algo": "MIXED_PRECISION", "quantized_layers": {"lm_head": {"quant_algo": "INT4_AWQ"}})",
             "quantization_config quantized_layers lm_head is INT4_AWQ"},
@@ -552,6 +561,13 @@ void testQuantization(const std::filesystem::path &fixtures) {
   static_cast<void>(inspect(compressedTensors(dense, fp8Group + ", " + ffn, ignore)));
   static_cast<void>(inspect(compressedTensors(moe, fp8Group + ", " + ffn, ignore)));
   static_cast<void>(inspect(compressedTensors(dense, nvfp4Group(R"(["Linear"])"), "[]")));
+  // FP8 in 128 x 128 blocks, as llm-compressor's FP8_BLOCK scheme writes it.
+  const auto fp8Blocks = [](std::string_view structure) {
+    return R"("group_0": {"format": "float-quantized", "targets": ["Linear"], "weights": {"num_bits": 8, )"
+           R"("type": "float", "strategy": "block", "block_structure": )" +
+           std::string(structure) + R"(, "group_size": null, "symmetric": true, "actorder": null}})";
+  };
+  static_cast<void>(inspect(compressedTensors(dense, fp8Blocks("[128, 128]"), "[]")));
   // Projections left unquantized: the head, and the experts' down projections.
   static_cast<void>(inspect(compressedTensors(dense, fp8Group + ", " + ffn, R"(["lm_head"])")));
   static_cast<void>(inspect(compressedTensors(
@@ -577,9 +593,44 @@ void testQuantization(const std::filesystem::path &fixtures) {
             "groups of 32"},
            {dense, nvfp4Group(R"(["Linear"])", R"("group_size": 16, "actorder": "group")"), "[]",
             "quantization_config config_groups group_1 is asymmetric or ordered by activation groups"},
+           {dense, fp8Blocks("[64, 64]"), "[]",
+            "quantization_config config_groups group_0 is float-quantized: float 8-bit by block; compressed-tensors "
+            "weights load as NVFP4 (nvfp4-pack-quantized: float 4-bit by tensor_group in groups of 16) or FP8 "
+            "(float-quantized: float 8-bit by channel, tensor or block of [128, 128])"},
        })
     refuses(compressedTensors(refused.model, refused.groups, refused.ignore), refused.error,
             "a compressed-tensors quantization was accepted with " + refused.groups);
+  // transformers' fine-grained FP8, as Qwen's FP8 releases state it: E4M3 in
+  // 128 x 128 blocks, its scales float or ue8m0, the block size stated or
+  // not (transformers' default) or null (a scale per tensor). Another block
+  // size, value format or scale format is refused.
+  const auto fineGrained = [&](const SourceModel &model, std::string_view quantization) {
+    return withQuantizationConfig(model, R"({"quant_method": "fp8", )" + std::string(quantization) + "}");
+  };
+  for (const auto &[model, accepted] : std::initializer_list<std::pair<const SourceModel &, std::string_view>>{
+           {dense, R"("activation_scheme": "dynamic", "fmt": "e4m3", "weight_block_size": [128, 128], )"
+                   R"("modules_to_not_convert": ["lm_head", "model.visual.blocks.0.attn.proj"])"},
+           {moe, R"("weight_per_tensor": false, "act_per_tensor": false, "activation_scheme": "dynamic", )"
+                 R"("weight_block_size": [128, 128])"},
+           {dense, R"("activation_scheme": "dynamic")"},
+           {dense, R"("weight_block_size": null, "scale_fmt": "float")"},
+           {dense, R"("weight_block_size": [128, 128], "scale_fmt": "ue8m0")"},
+       })
+    static_cast<void>(inspect(fineGrained(model, accepted)));
+  struct RefusedFineGrained final {
+    std::string_view quantization, error;
+  };
+  for (const RefusedFineGrained &refused : std::initializer_list<RefusedFineGrained>{
+           {R"("weight_block_size": [64, 64])",
+            "quantization_config weight_block_size must be [128, 128]; fine-grained FP8 loads in blocks of 128 x 128"},
+           {R"("weight_block_size": [1, 128])", "quantization_config weight_block_size must be [128, 128]"},
+           {R"("weight_block_size": 128)", "quantization_config weight_block_size must be [128, 128]"},
+           {R"("fmt": "e5m2")", "quantization_config fmt is e5m2; fine-grained FP8 loads E4M3 weights"},
+           {R"("scale_fmt": "e4m3")", "quantization_config scale_fmt is e4m3; fine-grained FP8 loads scales of float "
+                                      "or ue8m0"},
+       })
+    refuses(fineGrained(dense, refused.quantization), refused.error,
+            "a fine-grained FP8 quantization was accepted with " + std::string(refused.quantization));
 }
 
 // The vision tower the record names is the family's, over RGB patches of two

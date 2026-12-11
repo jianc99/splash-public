@@ -1274,6 +1274,116 @@ void checkMlxSources(MetalBackend &backend, const std::filesystem::path &directo
   }
 }
 
+// A block-scaled FP8 tensor as transformers' fine-grained FP8 stores it
+// (Qwen's FP8 releases): F8_E4M3 values [rows, K] beside an F32 or BF16
+// weight_scale_inv [ceil(rows / 128), K / 128], the g of each 128 x 128
+// block, read back into FP8_128's native rows, their planes and their F32
+// values, e4m3 times its block's scale in fp32 bit for bit: row r's value in
+// column c under the scale of block (r / 128, c / 128), as llama.cpp's
+// converter (dequant_simple, which repeats each scale over its block and
+// crops the grid to the tensor) and the block FP8 GEMMs of vLLM and SGLang
+// read a grid, and as transformers' Fp8Dequantize._dequantize_one reads one
+// of whole blocks. Its 192 rows end in a part block of 64; it is read whole,
+// as two column windows of 384 inputs (a shared expert's down projection in
+// slices, gguf::TensorRows::windows), each window's block scales those of its
+// columns, and as its rows from 64 on (a module's second part,
+// TensorRows::first), which take the scales of both block rows.
+void checkBlockFp8Sources(MetalBackend &backend, const std::filesystem::path &directory) {
+  std::mt19937 rng(11);
+  const QuantFormat &layout = kQuantFormats[FP8128];
+  const uint32_t rows = 192, K = 768, blocks = K / 128, blockRows = (rows + 127) / 128, width = K / 2;
+  for (const bool bfloat16 : {false, true}) {
+    std::vector<uint8_t> native = makeNative(FP8128, rows, K, rng), grid;
+    std::vector<float> scales(size_t(blockRows) * blocks);
+    for (float &g : scales) {
+      g = std::uniform_real_distribution<float>(0.00002f, 0.00012f)(rng);
+      if (bfloat16) {
+        const uint16_t bits = f2bf(g);
+        g = bf2f(bits);
+        grid.insert(grid.end(), {uint8_t(bits), uint8_t(bits >> 8)});
+      } else {
+        const auto *bytes = reinterpret_cast<const uint8_t *>(&g);
+        grid.insert(grid.end(), bytes, bytes + 4);
+      }
+    }
+    setBlockScales(native, FP8128, K, [&](uint32_t r, uint32_t b) { return scales[r / 128 * blocks + b]; });
+    std::vector<uint8_t> values;
+    std::vector<float> blockValues(size_t(rows) * K);
+    for (uint32_t r = 0; r < rows; ++r)
+      for (uint32_t b = 0; b < blocks; ++b) {
+        const uint8_t *blk = native.data() + (size_t(r) * blocks + b) * layout.block_bytes + kFp8Values;
+        values.insert(values.end(), blk, blk + 128);
+        for (uint32_t e = 0; e < 128; ++e)
+          blockValues[size_t(r) * K + 128 * b + e] = e4m3(blk[e]) * scales[r / 128 * blocks + b];
+      }
+    const std::string name = std::string(bfloat16 ? "BF16" : "F32") + " block-scaled FP8";
+    const auto root = directory / ("fine-grained-fp8-" + std::string(bfloat16 ? "bf16" : "f32"));
+    splash::test::writeSyntheticShard(root / "model.safetensors",
+                                      {{"m.weight", "F8_E4M3", {rows, K}, values},
+                                       {"m.weight_scale_inv", bfloat16 ? "BF16" : "F32", {blockRows, blocks}, grid}});
+    const model::SafetensorsCheckpoint checkpoint(root);
+    const model::SourceTensor &weight = checkpoint.require("m.weight"), &g = checkpoint.require("m.weight_scale_inv");
+    model::gguf::TensorRows source{"m", layout.ggml_type, 0, rows, rowBytes(FP8128, K), {}, weight.file, {&weight}};
+    source.scale = {g.file, g.offset, g.bytes, 128, bfloat16, false, 1.0F, blocks};
+    std::vector<float> reference;
+    const Packed expected = repack(FP8128, native, rows, K, &reference);
+    check(reference == blockValues, name + ": the reference's values are e4m3 times their blocks' scales");
+    // Each window's rows: the native blocks of its columns.
+    std::vector<uint8_t> windows;
+    for (uint32_t w = 0; w < 2; ++w)
+      for (uint32_t r = 0; r < rows; ++r) {
+        const uint8_t *row = native.data() + size_t(r) * rowBytes(FP8128, K) + w * rowBytes(FP8128, width);
+        windows.insert(windows.end(), row, row + rowBytes(FP8128, width));
+      }
+    const Packed windowed = repack(FP8128, windows, 2 * rows, width, nullptr);
+    constexpr uint32_t kFirst = 64;
+    const Packed tail = repack(
+        FP8128, std::vector<uint8_t>(native.begin() + size_t(kFirst) * rowBytes(FP8128, K), native.end()),
+        rows - kFirst, K, nullptr);
+
+    model::gguf::ImageBuilder builder("fp8128.bin", 0, 0);
+    model::gguf::Repack planes = builder.planes(FP8128, rows, K, "m");
+    planes.sources.push_back(source);
+    const model::gguf::Repack whole = planes;
+    builder.repack(std::move(planes));
+    model::gguf::Repack slices = builder.planes(FP8128, 2 * rows, width, "m");
+    for (uint32_t w = 0; w < 2; ++w) {
+      model::gguf::TensorRows window = source;
+      window.windows = 2;
+      window.window = w;
+      slices.sources.push_back(window);
+    }
+    const model::gguf::Repack sliced = slices;
+    builder.repack(std::move(slices));
+    model::gguf::Repack part = builder.planes(FP8128, rows - kFirst, K, "m");
+    part.sources.push_back(source);
+    part.sources.back().first = kFirst;
+    part.sources.back().rows = rows - kFirst;
+    const model::gguf::Repack later = part;
+    builder.repack(std::move(part));
+    const uint64_t nativeAt = builder.section(native.size());
+    builder.copyAt(nativeAt, source, model::gguf::Conversion::None);
+    const uint64_t valuesAt = builder.section(reference.size() * 4);
+    builder.copyAt(valuesAt, source, model::gguf::Conversion::DequantizeToFloat32);
+    const model::gguf::Image plan = builder.finish();
+    const auto image = backend.allocateBuffer(plan.bytes, splash::metal::BufferStorage::Shared, "fp8128-image");
+    model::writeGgufImage(backend, image, plan);
+    const auto actual = model::contentsOf(image);
+    const auto holds = [&](uint64_t at, const std::vector<uint8_t> &bytes) {
+      return at + bytes.size() <= actual.size() && std::equal(bytes.begin(), bytes.end(), actual.begin() + at);
+    };
+    check(holds(whole.plane0, expected.w0) && holds(whole.meta, expected.meta), name + ": planes from its tensors");
+    check(holds(sliced.plane0, windowed.w0) && holds(sliced.meta, windowed.meta),
+          name + ": planes of two column windows, each under its blocks' scales");
+    check(holds(later.plane0, tail.w0) && holds(later.meta, tail.meta),
+          name + ": planes of its rows from 64 on, each under its block row's scales");
+    check(holds(nativeAt, native), name + ": native rows of its block scales and values");
+    std::vector<float> decoded(reference.size());
+    std::memcpy(decoded.data(), actual.data() + valuesAt, decoded.size() * 4);
+    check(decoded == blockValues, name + ": dequantized to e4m3 times their blocks' scales in F32");
+  }
+}
+
 // The tensors of a reference NVFP4 or FP8 tensor (makeNative) as Model
 // Optimizer and compressed-tensors store them, read back into the reference's
 // native rows, its planes and its F32 values. NVFP4: U8 codes [rows, K / 2]
@@ -1281,12 +1391,13 @@ void checkMlxSources(MetalBackend &backend, const std::filesystem::path &directo
 // Optimizer's F32 weight_scale_2 beside its .weight, compressed-tensors' F32
 // weight_global_scale 1 / g beside its .weight_packed; FP8: F8_E4M3 values
 // [rows, K] with Model Optimizer's F32 weight_scale g or compressed-tensors'
-// BF16 weight_scale [rows, 1], each row's g. And a transformers RMSNorm
-// weight w, read as the F32 1 + w.
+// BF16 weight_scale [rows, 1], each row's g, in FP8's blocks of 256 and, as
+// rows that are not whole 256-element blocks take it, FP8_128's of 128. And
+// a transformers RMSNorm weight w, read as the F32 1 + w.
 void checkFloatSources(MetalBackend &backend, const std::filesystem::path &directory) {
   std::mt19937 rng(7);
   for (const bool compressed : {false, true})
-    for (const Fmt f : {NVFP4, FP8}) {
+    for (const Fmt f : {NVFP4, FP8, FP8128}) {
       const QuantFormat &layout = kQuantFormats[f];
       const uint32_t rows = 96, K = 1280, blocks = K / layout.block_elements;
       // The rows padded with zero rows to whole tiles.
@@ -1305,6 +1416,8 @@ void checkFloatSources(MetalBackend &backend, const std::filesystem::path &direc
         setTensorScales(native, f, K, [&](uint32_t r) {
           return f == NVFP4 ? 1.0f / global : bf2f(uint16_t(rowScales[2 * r] | rowScales[2 * r + 1] << 8));
         });
+      else if (f == FP8128)   // Model Optimizer's one g for the tensor, where makeNative draws FP8_128's per block
+        setTensorScales(native, f, K, [g = blockScale(native.data(), 0)](uint32_t) { return g; });
       std::vector<uint8_t> codes, scales, scale(4);
       for (uint32_t r = 0; r < rows; ++r)
         for (uint32_t b = 0; b < blocks; ++b) {
@@ -1313,7 +1426,7 @@ void checkFloatSources(MetalBackend &backend, const std::filesystem::path &direc
             scales.insert(scales.end(), blk, blk + 16);
             codes.insert(codes.end(), blk + kNvfp4Codes, blk + kNvfp4Codes + 128);
           } else {
-            codes.insert(codes.end(), blk + kFp8Values, blk + kFp8Values + 256);
+            codes.insert(codes.end(), blk + kFp8Values, blk + kFp8Values + layout.block_elements);
           }
         }
       std::memcpy(scale.data(), native.data() + (f == NVFP4 ? kNvfp4Scale : 0), 4);
@@ -1334,13 +1447,13 @@ void checkFloatSources(MetalBackend &backend, const std::filesystem::path &direc
       splash::test::writeSyntheticShard(root / "model.safetensors", shard);
       const model::SafetensorsCheckpoint checkpoint(root);
       const model::SourceTensor &weight = checkpoint.require(f == NVFP4 && compressed ? "m.weight_packed" : "m.weight");
-      const model::SourceTensor &g = checkpoint.require(f == FP8      ? "m.weight_scale"
+      const model::SourceTensor &g = checkpoint.require(fp8(f)      ? "m.weight_scale"
                                                         : compressed ? "m.weight_global_scale"
                                                                      : "m.weight_scale_2");
       model::gguf::TensorRows source{"m", layout.ggml_type, 0, rows, rowBytes(f, K), {}, weight.file,
                                      {&weight, f == NVFP4 ? &checkpoint.require("m.weight_scale") : nullptr}};
       // compressed-tensors' NVFP4 holds 1 / g, and its FP8 each row's g.
-      source.scale = {g.file, g.offset, g.bytes, compressed && f == FP8 ? 1 : rows, g.dtype == "BF16",
+      source.scale = {g.file, g.offset, g.bytes, compressed && fp8(f) ? 1 : rows, g.dtype == "BF16",
                       compressed && f == NVFP4};
       std::vector<uint8_t> tile = native;
       tile.resize(size_t(tiled) * rowBytes(f, K), 0);
@@ -2157,6 +2270,7 @@ int main(int argc, char **argv) {
     guarded("the target loader", [&] { checkDenseTarget(backend, directory.path()); });
     guarded("MLX sources", [&] { checkMlxSources(backend, directory.path(), argv[3]); });
     guarded("NVFP4 and FP8 sources", [&] { checkFloatSources(backend, directory.path()); });
+    guarded("block-scaled FP8 sources", [&] { checkBlockFp8Sources(backend, directory.path()); });
     guarded("Inkling-2-Mini's checkpoints", [&] { checkInkling2Checkpoints(backend, directory.path()); });
     std::printf("%s (%d failures)\n", failures ? "GGUF preparation tests FAILED" : "GGUF preparation tests passed",
                 failures);

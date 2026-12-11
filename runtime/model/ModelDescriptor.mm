@@ -629,10 +629,17 @@ void requireMlxQuantization(NSDictionary *quantization) {
       require(quantization[module], "quantization " + std::string(module.UTF8String ?: ""), true);
 }
 
+// The rows and columns of the blocks of a block-scaled FP8 checkpoint the
+// images load (FP8_128, metal/abi/QuantFormat.h).
+constexpr uint32_t kFp8BlockSize = 128;
+
 // A Model Optimizer target's quantization, its config.json's
 // quantization_config of quant_method "modelopt": each layer it quantizes, by
 // its quantized_layers or else by its quant_algo, holds NVFP4 in groups of 16
-// (NVFP4, W4A16_NVFP4) or FP8 with a scale per tensor (FP8), which the block
+// (NVFP4, W4A16_NVFP4), FP8 with a scale per tensor (FP8) or FP8 with a scale
+// per 128 x 128 block (FP8_PB_WO, its group_size the block's, 128 unless
+// stated; FP8_BLOCK_SCALES, the name early Qwen3.8-Flash-Next checkpoints
+// give it, as vLLM's and SGLang's modelopt configs read), which the block
 // kernels read weights-only; a projection it leaves unquantized loads as Q8_0
 // or as stored, as --weights says (model/SafetensorsImage.hpp). Its activation and KV cache quantization play
 // no part: the kernels read activations in bf16 and keep Splash's own KV
@@ -641,9 +648,16 @@ void requireModelOptimizerQuantization(NSDictionary *quantization) {
   const auto requireAlgorithm = [](NSDictionary *entry, const std::string &label) {
     const std::string algorithm = requireString(entry, @"quant_algo", label + " quant_algo");
     if (algorithm == "FP8") return;
+    if (algorithm == "FP8_PB_WO" || algorithm == "FP8_BLOCK_SCALES") {
+      if (entry[@"group_size"] && requireWhole(entry[@"group_size"], label + " group_size") != kFp8BlockSize)
+        throw std::invalid_argument(label + " is " + algorithm + " in blocks of " +
+                                    std::to_string(requireWhole(entry[@"group_size"], label + " group_size")) +
+                                    "; Model Optimizer block FP8 loads in blocks of 128");
+      return;
+    }
     if (algorithm != "NVFP4" && algorithm != "W4A16_NVFP4")
       throw std::invalid_argument(label + " is " + algorithm +
-                                  "; Model Optimizer weights load as NVFP4, W4A16_NVFP4 or FP8");
+                                  "; Model Optimizer weights load as NVFP4, W4A16_NVFP4, FP8 or FP8_PB_WO");
     if (entry[@"group_size"] && requireWhole(entry[@"group_size"], label + " group_size") != 16)
       throw std::invalid_argument(label + " is NVFP4 in groups of " +
                                   std::to_string(requireWhole(entry[@"group_size"], label + " group_size")) +
@@ -662,9 +676,10 @@ void requireModelOptimizerQuantization(NSDictionary *quantization) {
 // quantization_config of quant_method "compressed-tensors" (llm-compressor's,
 // as unsloth's NVFP4 releases are): each config group's weights are NVFP4
 // (nvfp4-pack-quantized: float 4-bit by tensor_group in groups of 16) or FP8
-// (float-quantized: float 8-bit by channel or tensor), symmetric and in their
-// stored column order; a projection no group quantizes loads as Q8_0 or as
-// stored, as --weights says (model/SafetensorsImage.hpp). Its activation and KV cache schemes play no
+// (float-quantized: float 8-bit by channel, tensor or block, the block's
+// block_structure [128, 128]), symmetric and in their stored column order; a
+// projection no group quantizes loads as Q8_0 or as stored, as --weights says
+// (model/SafetensorsImage.hpp). Its activation and KV cache schemes play no
 // part.
 void requireCompressedTensorsQuantization(NSDictionary *quantization) {
   NSDictionary *groups = quantization[@"config_groups"];
@@ -687,14 +702,18 @@ void requireCompressedTensorsQuantization(NSDictionary *quantization) {
                                    : 0;
     const bool nvfp4 = groupFormat == "nvfp4-pack-quantized" && type == "float" && bits == 4 &&
                        strategy == "tensor_group" && groupSize == 16;
+    NSArray *blockStructure = stated(weights, @"block_structure");
+    const bool blocks128 = [blockStructure isKindOfClass:[NSArray class]] && blockStructure.count == 2 &&
+                           requireWhole(blockStructure[0], label + " weights block_structure") == kFp8BlockSize &&
+                           requireWhole(blockStructure[1], label + " weights block_structure") == kFp8BlockSize;
     const bool fp8 = groupFormat == "float-quantized" && type == "float" && bits == 8 &&
-                     (strategy == "channel" || strategy == "tensor");
+                     (strategy == "channel" || strategy == "tensor" || (strategy == "block" && blocks128));
     if (!nvfp4 && !fp8)
       throw std::invalid_argument(label + " is " + groupFormat + ": " + type + " " + std::to_string(bits) + "-bit by " +
                                   strategy + (groupSize ? " in groups of " + std::to_string(groupSize) : "") +
                                   "; compressed-tensors weights load as NVFP4 (nvfp4-pack-quantized: float 4-bit by "
-                                  "tensor_group in groups of 16) or FP8 (float-quantized: float 8-bit by channel or "
-                                  "tensor)");
+                                  "tensor_group in groups of 16) or FP8 (float-quantized: float 8-bit by channel, "
+                                  "tensor or block of [128, 128])");
     if ([weights[@"symmetric"] isEqual:@NO] || [weights[@"actorder"] isEqual:@"group"] ||
         [weights[@"actorder"] isEqual:@YES])
       throw std::invalid_argument(label + " is asymmetric or ordered by activation groups; Splash loads symmetric "
@@ -702,10 +721,41 @@ void requireCompressedTensorsQuantization(NSDictionary *quantization) {
   }
 }
 
+// A transformers fine-grained FP8 target's quantization, its config.json's
+// quantization_config of quant_method "fp8" (Qwen's FP8 releases): E4M3
+// weights (fmt e4m3, where stated) times a scale per 128 x 128 block
+// (weight_block_size, [128, 128] unless stated; null scales each tensor as a
+// whole), which the images load as FP8_128 and the block kernels read
+// weights-only (model/SafetensorsImage.hpp); the F32 or BF16 multipliers of
+// either scale_fmt, float or ue8m0 (powers of two), are those values. A
+// projection it leaves unquantized (modules_to_not_convert) loads as Q8_0 or
+// as stored, as --weights says. Its activation scheme plays no part.
+void requireFineGrainedFp8Quantization(NSDictionary *quantization) {
+  if (NSArray *block = stated(quantization, @"weight_block_size")) {
+    if (![block isKindOfClass:[NSArray class]] || block.count != 2 ||
+        requireWhole(block[0], "quantization_config weight_block_size") != kFp8BlockSize ||
+        requireWhole(block[1], "quantization_config weight_block_size") != kFp8BlockSize)
+      throw std::invalid_argument("quantization_config weight_block_size must be [128, 128]; fine-grained FP8 loads "
+                                  "in blocks of 128 x 128");
+  }
+  if (stated(quantization, @"fmt")) {
+    const std::string values = requireString(quantization, @"fmt", "quantization_config fmt");
+    if (values != "e4m3")
+      throw std::invalid_argument("quantization_config fmt is " + values + "; fine-grained FP8 loads E4M3 weights");
+  }
+  if (stated(quantization, @"scale_fmt")) {
+    const std::string scales = requireString(quantization, @"scale_fmt", "quantization_config scale_fmt");
+    if (scales != "float" && scales != "ue8m0")
+      throw std::invalid_argument("quantization_config scale_fmt is " + scales +
+                                  "; fine-grained FP8 loads scales of float or ue8m0");
+  }
+}
+
 // A safetensors target's quantization: MLX's "quantization" object, or the
-// quantization_config of Model Optimizer or compressed-tensors. A checkpoint
-// with none of them holds BF16 weights, or another method's that a
-// transformers quantization_config states (GPTQ, AWQ, ...).
+// quantization_config of Model Optimizer, compressed-tensors or transformers'
+// fine-grained FP8. A checkpoint with none of them holds BF16 weights, or
+// another method's that a transformers quantization_config states (GPTQ,
+// AWQ, ...).
 void requireQuantization(NSDictionary *config) {
   NSDictionary *mlxQuantization = config[@"quantization"];
   if ([mlxQuantization isKindOfClass:[NSDictionary class]]) return requireMlxQuantization(mlxQuantization);
@@ -714,11 +764,12 @@ void requireQuantization(NSDictionary *config) {
     if ([quantization[@"quant_method"] isEqual:@"modelopt"]) return requireModelOptimizerQuantization(quantization);
     if ([quantization[@"quant_method"] isEqual:@"compressed-tensors"])
       return requireCompressedTensorsQuantization(quantization);
+    if ([quantization[@"quant_method"] isEqual:@"fp8"]) return requireFineGrainedFp8Quantization(quantization);
   }
   throw std::invalid_argument("this model requires an MLX checkpoint (" + std::string(safetensors::kMlxAffineFormats) +
                               ", " + std::string(safetensors::kMlxFloatFormats) +
-                              "), an NVFP4 or FP8 checkpoint of Model Optimizer or compressed-tensors, or a supported "
-                              "GGUF");
+                              "), an NVFP4 or FP8 checkpoint of Model Optimizer or compressed-tensors, a fine-grained "
+                              "FP8 checkpoint, or a supported GGUF");
 }
 
 // A DFlash2 checkpoint's config: the draft's layout. Its attention heads

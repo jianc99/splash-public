@@ -13,7 +13,9 @@ make -j4
 ([MLX targets](models.md#mlx-targets)) such as `mlx-community/Qwen3.8-27B-4bit`, an NVFP4
 repository of Model Optimizer ([Model Optimizer targets](models.md#model-optimizer-targets))
 or compressed-tensors ([Compressed-tensors targets](models.md#compressed-tensors-targets))
-such as `nvidia/Qwen3.8-27B-NVFP4` or `unsloth/Qwen3.8-27B-NVFP4`, or a GGUF
+such as `nvidia/Qwen3.8-27B-NVFP4` or `unsloth/Qwen3.8-27B-NVFP4`, a fine-grained
+FP8 repository ([Fine-grained FP8 targets](models.md#fine-grained-fp8-targets))
+such as `Qwen/Qwen3.8-27B-FP8`, or a GGUF
 repository and variant, `OWNER/REPO:VARIANT`, such as
 `unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_M`.
 Splash identifies the model from its own metadata and pairs the DFlash2 draft
@@ -701,7 +703,8 @@ off` loads every expert, as a SIZE that holds them all does.
   them: each projection's codes, scales and biases, nine ranges an expert,
   and the repack kernel builds the slot's planes from them, bitwise those of
   the expert loaded whole. Experts a checkpoint stores otherwise (NVFP4 or FP8
-  with a tensor scale, rows the image permutes) are built on the CPU. At the
+  with a tensor scale, FP8 with block scales, rows the image permutes) are
+  built on the CPU. At the
   engine's 32 readers an SSD reads these ranges by their bytes: one range an
   expert reads within 3-12% of nine on a 48 GB M5 Pro and a 24 GB M6, so an
   MLX target streams at its experts' bytes, 3.1 MB an expert for

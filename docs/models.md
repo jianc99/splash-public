@@ -158,9 +158,12 @@ NVIDIA's Model Optimizer checkpoints (`quantization_config` with
 `nvidia/Qwen3.6-35B-A3B-NVFP4`, load as safetensors targets beside MLX's. Each
 layer they quantize, by `quantized_layers` or else by `quant_algo` for every
 layer the `ignore` patterns leave, must hold NVFP4 in groups of 16 (`NVFP4`,
-`W4A16_NVFP4`) or FP8 with one scale per tensor (`FP8`); any other algorithm
-is refused before any weight download, naming the layer, and a projection or
-the head they leave unquantized loads as an MLX target's does ([16-bit
+`W4A16_NVFP4`), FP8 with one scale per tensor (`FP8`) or FP8 with one scale
+per 128 × 128 block (`FP8_PB_WO`, its `group_size` 128 where stated, or
+`FP8_BLOCK_SCALES`, the name early Qwen3.8-Flash-Next checkpoints give it,
+which load as [fine-grained FP8 targets](#fine-grained-fp8-targets) do); any
+other algorithm is refused before any weight download, naming the layer, and
+a projection or the head they leave unquantized loads as an MLX target's does ([16-bit
 weights](#16-bit-weights)). An
 NVFP4 weight is `g * e4m3 * e2m1`: its
 E2M1 code (two per byte of `.weight`, U8), its 16 elements' E4M3 scale
@@ -169,7 +172,9 @@ weight is `g * e4m3`, its E4M3 value (`.weight`, F8_E4M3) and the tensor's
 FP32 `.weight_scale`. The kernels read them weights-only, as NVFP4 and FP8 rows
 of `runtime/metal/abi/QuantFormat.h` whose meta unit holds `g` beside the
 E4M3 scales, so every kernel decodes them through the format table alone;
-`.input_scale` and the KV cache quantization, which scale activations on
+FP8 rows of a multiple of 128 inputs but not of 256 take FP8's form of
+128-element blocks (`fp8128`, a `g` per 128 values), as NVFP4's take its
+64-element one. `.input_scale` and the KV cache quantization, which scale activations on
 NVIDIA GPUs, play no part. The checkpoints keep transformers' module names:
 `model.language_model.*`, `lm_head`, each routed expert a module
 `mlp.experts.<e>` of its own (stacked into one tensor's planes, each expert
@@ -207,8 +212,9 @@ llm-compressor's checkpoints (`quantization_config` with `quant_method`
 `unsloth/Qwen3.6-35B-A3B-NVFP4`, load as Model Optimizer's do. Each config
 group's weights must be NVFP4 (`nvfp4-pack-quantized`: float 4-bit by
 `tensor_group` in groups of 16) or FP8 (`float-quantized`: float 8-bit by
-`channel` or `tensor`), symmetric and in their stored column order; anything
-else is refused before any weight download, naming the group. A projection no
+`channel`, `tensor` or `block` of `block_structure` `[128, 128]`, as
+llm-compressor's `FP8_BLOCK` scheme writes it), symmetric and in their stored
+column order; anything else is refused before any weight download, naming the group. A projection no
 group quantizes, or one an `ignore` entry names, such as the BF16 head of
 RedHatAI's checkpoints, loads as an MLX target's does ([16-bit
 weights](#16-bit-weights)). An
@@ -216,7 +222,46 @@ NVFP4
 weight's codes are
 `.weight_packed`, its `g` the reciprocal of the F32 `.weight_global_scale`;
 an FP8 weight's F32 or BF16 `.weight_scale` is the tensor's `g` or, `[rows,
-1]`, each row's, which that row's meta units hold.
+1]`, each row's, which that row's meta units hold, or, `[ceil(rows / 128),
+columns / 128]`, each 128 × 128 block's, which loads as a [fine-grained FP8
+target's](#fine-grained-fp8-targets) does.
+
+## Fine-grained FP8 targets
+
+transformers' fine-grained FP8 checkpoints (`quantization_config` with
+`quant_method` `fp8`), as Qwen publishes the FP8 releases of every Qwen family
+(`Qwen/Qwen3.8-27B-FP8`, `Qwen/Qwen3.6-35B-A3B-FP8`, `Qwen/Qwen4-35B-A3B-FP8`,
+...) and RedHatAI and unsloth copy them, load as Model Optimizer's do. Their
+quantized weights are E4M3 values (`fmt` `e4m3` where stated) under one scale
+per 128 × 128 block (`weight_block_size` `[128, 128]`, transformers' default;
+`null` scales each tensor as a whole), F32 or BF16 multipliers of `scale_fmt`
+`float` or `ue8m0` (powers of two, which those types hold exactly; the
+F8_E8M0 grids transformers itself saves for `ue8m0` are a dtype Splash
+refuses); any other block size or value or scale format is refused before any
+weight download, and `activation_scheme` plays no part. A weight is `g * e4m3`
+for its E4M3 value (`.weight`, F8_E4M3) and the scale of its block,
+`.weight_scale_inv` `[ceil(rows / 128), columns / 128]` (F32 in
+Qwen4-35B-A3B-FP8's experts, BF16 in the others), as llama.cpp's converter
+(`dequant_simple`) and the block FP8 kernels of vLLM and SGLang read it: row
+`r`'s value in column `c` takes the scale of block `(r / 128, c / 128)`, a
+module's last block of rows only part of one (transformers' `Fp8Dequantize`
+reads a grid of whole blocks alike). Such rows load as FP8's form of
+128-element blocks (`fp8128`, 8.25 bits a weight), whose meta unit, four groups
+wide, holds the `g` of its 128 values, so the kernels read every scale of a row
+exactly, as stored, and the decode, prefill, MoE and gather tiles run it
+through the format table as they run FP8 (the Apple9 register tile at rows of
+a multiple of 256 inputs, the staged tile otherwise, as Qwen3.8-Flash-Next's
+expert down projections of 640). The checkpoints keep transformers' module
+names, each routed expert a module of its own, and
+leave `modules_to_not_convert` (the head, the token table, GDN alpha and beta,
+the router and shared-expert gate, the vision tower, and in Qwen4-35B-A3B and
+Qwen3.8-Flash-Next every projection but the experts') in BF16, which loads as
+an MLX target's 16-bit weights do ([16-bit weights](#16-bit-weights)). Qwen4's
+FP8 PLE table, E4M3 under one `ngram_embedding.weight_scale`, loads as
+RadixArk's does ([Model Optimizer targets](#model-optimizer-targets));
+Qwen3.8-Flash-Next-FP8's, of rows of 160 values, no whole 64-value BF16 block,
+is refused, naming the table, as is any checkpoint whose rows are not whole
+128-value blocks.
 
 ## Inkling 2's checkpoints
 
