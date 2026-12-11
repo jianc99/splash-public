@@ -599,10 +599,12 @@ size with a warning.
   cache while macOS reports normal pressure, and `auto` only while its
   file-backed pages are also at or above the floor, sampled every 100 ms while
   rows are read; otherwise rows read uncached, and the pages kept stay for
-  macOS to take back. `auto` reads so only an MLX checkpoint's table on a Mac
-  of 48 GB or more (`tableFileCacheOf`), and a GGUF's table, or any on a
-  smaller Mac, as `off`: a GGUF's row is one read, which its cached pages did
-  not make faster (Qwen4-35B-A3B UD-Q4_K_M on an M5 Max and a 48 GB M5 Pro),
+  macOS to take back. `auto` reads so only a table whose rows are built from
+  planes, an MLX checkpoint's, on a Mac of 48 GB or more (`tableFileCacheOf`),
+  and a table of rows as stored, a GGUF's or a checkpoint's 16-bit or E4M3
+  one, or any on a smaller Mac, as `off`: such a row is one read, which its
+  cached pages did not make faster (Qwen4-35B-A3B UD-Q4_K_M on an M5 Max and
+  a 48 GB M5 Pro),
   and on a 36 GB M5 Max, over one server's 33 agent turns of MLX 4-bit, the
   table's kept pages made macOS compress 2.0-2.5 million pages against
   0.25-0.32 million uncached, with the floor test letting the reads through.
