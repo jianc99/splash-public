@@ -204,15 +204,19 @@ class LocalModelTest(unittest.TestCase):
 
     def test_without_a_draft_the_familys_is_taken_from_the_hub_cache(self):
         target = self.gguf(self.root / "model" / "model-Q4_K_M.gguf")
+        # Splash ships no hf command, so the remedy says where it comes from.
         remedy = (
-            f"run 'hf download {MOE.draft_repo}', or pass a local {MOE.name} "
-            "DFlash2 draft directory with --draft-model on the command line or draft= in Python"
+            f"run 'hf download {MOE.draft_repo}' (hf comes with 'pip install -U "
+            f"huggingface_hub'), or pass a local {MOE.name} DFlash2 draft directory "
+            "with --draft-model on the command line or draft= in Python"
         )
         with self.assertRaisesRegex(
             models.ModelError,
-            f"cannot resolve {MOE.draft_repo}: no draft was given, and preparing "
-            "local files asks no Hub; the Hub cache records no commit for the "
-            f"default branch; {remedy}",
+            re.escape(
+                f"cannot resolve {MOE.draft_repo}: no draft was given, and preparing "
+                "local files asks no Hub; the Hub cache records no commit for the "
+                f"default branch; {remedy}"
+            ),
         ):
             self.prepare(target)
         cached_snapshot(
@@ -243,7 +247,8 @@ class LocalModelTest(unittest.TestCase):
         missing = "f" * 40
         self.cache_main(MOE.draft_repo, missing)
         with self.assertRaisesRegex(
-            models.ModelError, f"the Hub cache has no snapshot of {missing}; {remedy}"
+            models.ModelError,
+            re.escape(f"the Hub cache has no snapshot of {missing}; {remedy}"),
         ):
             self.prepare(target)
 
@@ -280,8 +285,8 @@ class LocalModelTest(unittest.TestCase):
             self.assertEqual(
                 output.getvalue(),
                 f"Drafting with {former}@{'b' * 12}, Qwen4-35B-A3B's former draft: "
-                f"the Hub cache lacks its draft, {own}; run 'hf download {own}' to "
-                "draft with it.\n",
+                f"the Hub cache lacks its draft, {own}; run 'hf download {own}' (hf "
+                "comes with 'pip install -U huggingface_hub') to draft with it.\n",
             )
             self.assertEqual(
                 assembly.verify(prepared)["sources"]["draft"],

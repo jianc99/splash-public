@@ -1054,7 +1054,8 @@ def make_frontend(
         # A runtime that runs engines serves what they announce.
         runtime.capabilities = capabilities
     # Unless a test passes its own, requests get the sampling the Qwen
-    # families publish, as the server serving one does.
+    # families but Qwen3.5-122B-A10B publish, as the server serving one does,
+    # with thinking or without.
     options.setdefault("sampling_defaults", dataclasses.asdict(families.QWEN_SAMPLING))
     if chat_templates is None:
         chat_templates = ChatTemplates(tokenizer)
