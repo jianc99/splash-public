@@ -849,7 +849,6 @@ void testImageRequestBeyondVisionStaysRequestScoped() {
     loop.announceReady(protocol::peer::kTestReady);
     auto image = request(9);
     image.imageSpans = {{8, 16, 8, 8, 1, 2}};
-    image.imagePixels.assign(image.imageSpans[0].pixelBytes(splash::ops::kImagePatchPixels), 1);
     for (const protocol::RequestFrame &frame : {image, request(1)}) {
       require(loop.receive(protocol::peer::serialize(frame)),
               "image request closed the native connection");
@@ -871,6 +870,64 @@ void testImageRequestBeyondVisionStaysRequestScoped() {
                 loop.statusSnapshot().submitted == 1,
             "image request reached admission or stopped the engine");
   }
+}
+
+// An image request arrives without pixels: the loop asks for those of the
+// image its start encodes and starts once they come, one frame an image.
+// Pixels of another size fail the request alone; those of a request that
+// ended are let go, and the stream goes on.
+void testTheLoopAsksForAnImagesPixels() {
+  engine::NativeLoopConfig config;
+  config.engine.maxContext = 1024;
+  LoopFixture fixture(config);
+  engine::NativeRuntime &loop = fixture.loop;
+  loop.announceReady(protocol::peer::kTestReady);
+  auto image = request(9);
+  image.imageSpans = {{8, 16, 8, 8, 1, 2}};
+  const std::vector<uint8_t> pixels(image.imageSpans[0].pixelBytes(splash::ops::kImagePatchPixels), 1);
+  const auto asked = [&](uint64_t id) {
+    for (uint32_t step = 0; step < 32; ++step)
+      static_cast<void>(loop.tick());
+    std::vector<protocol::PixelsRequestEvent> requests;
+    for (const auto &message : fixture.events())
+      if (const auto *pixelsRequest = std::get_if<protocol::PixelsRequestEvent>(&message))
+        requests.push_back(*pixelsRequest);
+    return requests.size() == 1 && requests[0] == protocol::PixelsRequestEvent{id, {0}} &&
+           loop.statusSnapshot().scheduler.prefilling == 0 && loop.statusSnapshot().scheduler.decoding == 0;
+  };
+  require(loop.receive(protocol::peer::serialize(image)), "the image request closed the connection");
+  require(asked(9), "the loop did not ask for the image's pixels once, before it started the request");
+  require(loop.receive(protocol::peer::serialize(protocol::ImagePixelsFrame{9, 0, pixels})),
+          "the image's pixels closed the connection");
+  runUntilIdle(loop);
+  const auto ended = [&](uint64_t id) {
+    std::optional<protocol::EngineEvent> end;
+    for (const auto &message : fixture.events())
+      if (const auto *done = std::get_if<protocol::DoneEvent>(&message); done && done->requestId == id)
+        end = message;
+      else if (const auto *error = std::get_if<protocol::ErrorEvent>(&message); error && error->requestId == id)
+        end = message;
+    return end;
+  };
+  require(ended(9) && std::holds_alternative<protocol::DoneEvent>(*ended(9)),
+          "the image request did not complete once its pixels came");
+
+  fixture.output.clear();
+  image.requestId = 10;
+  image.imageSpans[0].digestLo = 3;
+  require(loop.receive(protocol::peer::serialize(image)), "the image request closed the connection");
+  require(asked(10), "the loop did not ask for another image's pixels");
+  std::vector<uint8_t> shortPixels = pixels;
+  shortPixels.pop_back();
+  require(loop.receive(protocol::peer::serialize(protocol::ImagePixelsFrame{10, 0, shortPixels})) &&
+              loop.receive(protocol::peer::serialize(protocol::ImagePixelsFrame{10, 0, pixels})),
+          "the request's pixels closed the connection");
+  runUntilIdle(loop);
+  const std::optional<protocol::EngineEvent> refused = ended(10);
+  require(refused && std::holds_alternative<protocol::ErrorEvent>(*refused) &&
+              std::get<protocol::ErrorEvent>(*refused).code == "invalid_image_pixels" &&
+              loop.engineHealthy() && loop.statusSnapshot().submitted == 2,
+          "pixels of another size did not fail their request alone");
 }
 
 // A verify step can retain every row and add the terminal anchor; the wire
@@ -1439,6 +1496,7 @@ std::span<const test::TestCase> wireTests() {
       {"testOutOfVocabularyTokensStayRequestScoped", testOutOfVocabularyTokensStayRequestScoped},
       {"testAnnounceReadySendsTheReadyItIsGiven", testAnnounceReadySendsTheReadyItIsGiven},
       {"testImageRequestBeyondVisionStaysRequestScoped", testImageRequestBeyondVisionStaysRequestScoped},
+      {"testTheLoopAsksForAnImagesPixels", testTheLoopAsksForAnImagesPixels},
       {"testStepTokensFitTheWire", testStepTokensFitTheWire},
       {"testScoreRequestCompletesAfterFullPrompt", testScoreRequestCompletesAfterFullPrompt},
       {"testCancelledScoreReturnsEmptyLogits", testCancelledScoreReturnsEmptyLogits},

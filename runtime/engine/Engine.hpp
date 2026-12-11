@@ -55,6 +55,9 @@ struct EngineConfig final {
   // Patches per image the server's --max-image-pixels allows; zero rejects
   // images.
   uint32_t maxImagePatches = ops::kMaximumImagePatches;
+  // The side of an image grid's patches in pixels, which sizes an image's
+  // pixels (ModelCapabilities::imagePatchPixels).
+  uint32_t imagePatchPixels = ops::kImagePatchPixels;
   // Decode time owed for each unit of time a prefill runs while requests of
   // equal or higher priority decode. At 0.5 a stream keeps about a third of
   // its solo rate through a long prefill, which meanwhile takes 1.5x as long;
@@ -200,9 +203,8 @@ struct EngineSnapshot final {
   // Ended by their deadlines, counted neither cancelled nor failed (Engine::settle).
   uint64_t timedOut = 0;
   uint64_t failed = 0;
-  // Refused for the pixels of images they left out (image_pixels_needed), which
-  // the server sends again with them: not failed.
-  uint64_t pixelsNeeded = 0;
+  // The images whose pixels starts and resumes asked for (Engine::awaitsPixels).
+  uint64_t pixelsRequested = 0;
   uint64_t cacheHits = 0;
   uint64_t coldMisses = 0;
   uint64_t reusedTokens = 0;
@@ -265,7 +267,7 @@ struct EngineSnapshot final {
 // reports an invalid request with std::invalid_argument, which the caller
 // answers with that request's error. Any other exception out of submit(), and
 // every exception out of tick(), cancel(), stop(), failRequest(),
-// provideMask(), collectLandings() and flushRestorePoints(), is
+// provideMask(), providePixels(), collectLandings() and flushRestorePoints(), is
 // engine-fatal: NativeRuntime reports EngineUnhealthy and the process exits.
 // Code below them therefore does not roll back on an exception; the only
 // cleanup on that path is RAII teardown itself needs (state IO drains,
@@ -291,6 +293,13 @@ public:
   void stop(uint64_t requestId);
   void failRequest(uint64_t requestId, LaneOutcome outcome, std::string message);
   void provideMask(uint64_t requestId, std::span<const uint32_t> words, std::span<const uint32_t> forced);
+  // The pixels of the image of a request's span, by its index in the request,
+  // as the engine asks for them (EngineEventSink::pixelsRequested): the
+  // request starts once every image it asked for is there, and keeps them
+  // until it does. Pixels of an image it holds or of a span it does not
+  // have, or not of the image's size, fail the request (InvalidPixels); an
+  // unknown id is ignored.
+  void providePixels(uint64_t requestId, uint32_t span, std::vector<uint8_t> pixels);
   void setCompletionNotifier(std::function<void()> notifier);
 
   // While the weights are released or being restored (weightsHeld), a tick
@@ -500,6 +509,10 @@ private:
     uint64_t resumeKvTargetTokens = 0;
     ResourceWait resourceWait;
     ClaimHandle claim;
+    // The spans of the images whose pixels it asked for at its latest attempt
+    // to start (awaitsPixels), not yet there: admission passes it by until
+    // they are.
+    std::vector<uint32_t> pixelsAwaited;
     // The latest attempt to start it was refused memory, or the SSD cache's
     // quota of active KV. While the scheduler wants it, it holds back the
     // starts the scheduler wants after it that compete for it
@@ -1360,11 +1373,10 @@ private:
   // KV. One whose KV the SSD cache holds in less memory spills instead
   // (placement).
   [[nodiscard]] std::optional<LaneEnd> imagesFit(const Request &request, uint32_t restoredTokens) const;
-  // The refusal, before it takes anything, of a start or resume without the
-  // pixels of an image past the prefix it restores (ImageSpan::pixelsOmitted),
-  // naming the prefix of `letGo` tokens holding them where it lets that go.
-  [[nodiscard]] static std::optional<LaneEnd> pixelsNeeded(const Request &request, uint32_t restoredTokens,
-                                                           uint32_t letGo = 0);
+  // Whether a start or resume from `restoredTokens` waits for the pixels of
+  // images past that prefix it does not hold (ImageSpan::pixelsOmitted),
+  // which it then asks for once, before it takes anything.
+  [[nodiscard]] bool awaitsPixels(Request &request, uint32_t restoredTokens);
   // The end of a request that cannot fit even alone: what it could not
   // allocate and why, and its memoryShortfall; for a Resident lane, the
   // prompt tokens its KV and the free blocks beside hold it.

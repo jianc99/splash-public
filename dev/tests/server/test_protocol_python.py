@@ -90,25 +90,16 @@ def example_image_request():
         content_height=30,
         content_width=28,
     )
-    return replace(
-        example_request(),
-        prompt_tokens=(7, 3, 9),
-        image_spans=(span,),
-        image_pixels=bytes((i * 7 + 1) & 0xFF for i in range(span.pixel_bytes)),
-    )
+    return replace(example_request(), prompt_tokens=(7, 3, 9), image_spans=(span,))
 
 
-def example_omitted_image_request():
-    """The image request after an earlier image whose pixels it leaves out,
-    as protocol_test.cpp's: its pixels are the later image's alone."""
-    request = example_image_request()
-    earlier = p.ImageSpan(
-        1, 1, 2, 2, 0x99990000AAAABBBB, 0xCCCCDDDDEEEEFFFF, pixels_omitted=True
-    )
-    return replace(
-        request,
-        prompt_tokens=(7, 3, 3, 9),
-        image_spans=(earlier, replace(request.image_spans[0], offset=2)),
+def example_image_pixels():
+    """The pixels of example_image_request's image, as protocol_test.cpp's."""
+    (span,) = example_image_request().image_spans
+    return p.ImagePixelsFrame(
+        0x0123456789ABCDEF,
+        0,
+        bytes((i * 7 + 1) & 0xFF for i in range(span.pixel_bytes)),
     )
 
 
@@ -116,12 +107,7 @@ def example_inkling_image_request():
     """One token of Inkling's image: 2x2 patches of 20 pixels, its own 33 x
     37 of them."""
     span = p.ImageSpan(1, 1, 2, 2, 7, 9, content_height=33, content_width=37, patch=20)
-    return replace(
-        example_request(),
-        prompt_tokens=(7, 3, 9),
-        image_spans=(span,),
-        image_pixels=bytes((i * 5 + 3) & 0xFF for i in range(span.pixel_bytes)),
-    )
+    return replace(example_request(), prompt_tokens=(7, 3, 9), image_spans=(span,))
 
 
 def example_score_request():
@@ -152,7 +138,7 @@ def client_messages():
     return {
         "request": example_request(),
         "request_image": example_image_request(),
-        "request_image_omitted": example_omitted_image_request(),
+        "image_pixels": example_image_pixels(),
         "request_score": example_score_request(),
         "request_ignore_eos": example_ignore_eos_request(),
         "request_progress": example_progress_request(),
@@ -219,6 +205,7 @@ def engine_events():
         "mask_request_verify": p.MaskRequestEvent(
             91, 7, 4, (101, 102, 103), (p.NO_PARENT, 0, 0)
         ),
+        "pixels_request": p.PixelsRequestEvent(91, (0, 2, 3)),
         "done": p.DoneEvent(
             91, p.FinishReason.STOP, 4096, 512, 1000, 2000, 3500, (), 64, 350, 280, 50
         ),
@@ -405,7 +392,6 @@ class ProtocolPythonTests(unittest.TestCase):
                 image_spans=tuple(
                     replace(span, offset=index) for index in range(count)
                 ),
-                image_pixels=image.image_pixels * count,
             )
 
         most = images(1024)
@@ -596,21 +582,63 @@ class ProtocolPythonTests(unittest.TestCase):
                     lambda invalid=invalid: p.serialize_message(invalid),
                 )
 
-    def test_request_frame_copies_pixels_once(self):
+    def test_image_pixels_frame_copies_pixels_once(self):
+        span = p.ImageSpan(1, 56 * 48, 112, 96, 1, 2)
+        pixels = p.ImagePixelsFrame(
+            91, 3, bytes(range(256)) * (span.pixel_bytes // 256)
+        )
+        tracemalloc.start()
+        try:
+            frame = p.serialize_message(pixels)
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        self.assertLessEqual(peak, len(frame) + 1024 * 1024)
+        payload = struct.pack("<QI", 91, 3) + pixels.pixels
+        header = struct.pack(
+            p._HEADER.format,
+            b"SPLH",
+            p.PROTOCOL_VERSION,
+            int(p.FrameType.IMAGE_PIXELS),
+            len(payload),
+        )
+        self.assertEqual(frame, header + payload)
+        ((message, _raw),) = native_peer.ClientFrameReader().feed(frame)
+        self.assertEqual(message, pixels)
+
+    def test_an_image_pixels_frame_names_a_request_and_holds_pixels(self):
+        for invalid, code in (
+            (p.ImagePixelsFrame(0, 0, b"\0"), p.IssueCode.INVALID_REQUEST_ID),
+            (p.ImagePixelsFrame(91, 0, b""), p.IssueCode.INVALID_PAYLOAD_LENGTH),
+            (p.ImagePixelsFrame(91, 1 << 32, b"\0"), p.IssueCode.INVALID_REQUEST_ID),
+        ):
+            with self.subTest(invalid=invalid):
+                self.assert_protocol_error(
+                    p.FailureClass.REQUEST_ERROR
+                    if invalid.request_id
+                    else p.FailureClass.PROTOCOL_FATAL,
+                    code,
+                    lambda invalid=invalid: p.serialize_message(invalid),
+                )
+
+    def test_a_pixels_request_names_ascending_spans(self):
+        for spans in ((), (2, 2), (3, 1)):
+            with self.subTest(spans=spans):
+                with self.assertRaises(p.ProtocolError):
+                    decode_event(
+                        native_peer.serialize_event(p.PixelsRequestEvent(91, spans))
+                    )
+        event = p.PixelsRequestEvent(91, (0, 2, 1023))
+        self.assertEqual(decode_event(native_peer.serialize_event(event)), event)
+
+    def test_request_frame_layout(self):
         span = p.ImageSpan(1, 56 * 48, 112, 96, 1, 2)
         request = replace(
             example_request(),
             prompt_tokens=tuple(range(span.tokens + 2)),
             image_spans=(span,),
-            image_pixels=bytes(range(256)) * (span.pixel_bytes // 256),
         )
-        tracemalloc.start()
-        try:
-            frame = p.serialize_message(request)
-            _, peak = tracemalloc.get_traced_memory()
-        finally:
-            tracemalloc.stop()
-        self.assertLessEqual(peak, len(frame) + 1024 * 1024)
+        frame = p.serialize_message(request)
         payload = (
             struct.pack(
                 p._REQUEST.format,
@@ -647,9 +675,7 @@ class ProtocolPythonTests(unittest.TestCase):
                 span.content_width,
                 span.digest_lo,
                 span.digest_hi,
-                0,
             )
-            + request.image_pixels
             + struct.pack("<2I", *request.thinking_budget.end)
             + struct.pack("<2I", *request.thinking_budget.start)
         )
@@ -698,11 +724,7 @@ class ProtocolPythonTests(unittest.TestCase):
                 p.IssueCode.INVALID_COUNT,
             ),
             (
-                replace(
-                    base,
-                    image_spans=(p.ImageSpan(0, 1, 2, 2, 1, 2),),
-                    image_pixels=bytes(48),
-                ),
+                replace(base, image_spans=(p.ImageSpan(0, 1, 2, 2, 1, 2),)),
                 p.IssueCode.INVALID_COUNT,
             ),
         )
@@ -835,7 +857,7 @@ class ProtocolPythonTests(unittest.TestCase):
 
     def test_an_inkling_image_request_round_trips_with_its_patch_side(self):
         request = example_inkling_image_request()
-        self.assertEqual(len(request.image_pixels), 4800)
+        self.assertEqual(request.image_spans[0].pixel_bytes, 4800)
         ((message, _raw),) = native_peer.ClientFrameReader(patch=20).feed(
             p.serialize_message(request)
         )
@@ -858,43 +880,19 @@ class ProtocolPythonTests(unittest.TestCase):
         whole = replace(span, content_height=40, content_width=40)
         p.serialize_message(replace(request, image_spans=(whole,)))
 
-    def test_the_kv_page_is_the_engine_s(self):
-        # The server reads which images the engine keeps for a conversation's
-        # next turn by the engine's KV page (NativeBackend._finalize).
-        geometry = ROOT / "runtime/metal/abi/ExecutionGeometry.h"
-        self.assertIn(
-            f"#define SPLASH_TARGET_KV_BLOCK_TOKENS {p.KV_PAGE_TOKENS}u\n",
-            geometry.read_text(),
+    def test_a_request_s_fingerprint_names_its_images(self):
+        # An engine failure counts a request and its re-run against one
+        # fingerprint, which its images' spans are part of.
+        request = example_image_request()
+        (span,) = request.image_spans
+        self.assertEqual(
+            p.request_fingerprint(replace(request, request_id=7, seed=3)),
+            p.request_fingerprint(request),
         )
-
-    def test_a_request_carries_the_pixels_of_the_images_it_does_not_omit(self):
-        # The engine's rule (imageSpansValidationError): the pixels are those
-        # of the images whose pixels the request does not leave out.
-        request = example_omitted_image_request()
-        carried, omitted = request.image_spans[1], request.image_spans[0]
-        self.assertEqual(len(request.image_pixels), carried.pixel_bytes)
-        self.assertEqual(omitted.carried_pixel_bytes, 0)
-        both = replace(
-            request, image_pixels=bytes(omitted.pixel_bytes) + request.image_pixels
-        )
-        issue = self.assert_protocol_error(
-            p.FailureClass.REQUEST_ERROR,
-            p.IssueCode.INVALID_COUNT,
-            lambda: p.serialize_message(both),
-        )
-        self.assertIn("do not match the image grids", issue.message)
-        # Its retry with every image's pixels is the same request: an engine
-        # failure counts both against one fingerprint.
-        resent = replace(
-            both,
-            image_spans=tuple(
-                replace(span, pixels_omitted=False) for span in request.image_spans
-            ),
-        )
-        p.serialize_message(resent)
-        self.assertEqual(p.request_fingerprint(resent), p.request_fingerprint(request))
         self.assertNotEqual(
-            p.request_fingerprint(replace(request, image_spans=(carried,))),
+            p.request_fingerprint(
+                replace(request, image_spans=(replace(span, digest_lo=1),))
+            ),
             p.request_fingerprint(request),
         )
 
@@ -952,23 +950,14 @@ class ProtocolPythonTests(unittest.TestCase):
             )[0],
             1,
         )
-        # Offset, tokens, grid, the image's own pixels, digest, flags.
+        # Offset, tokens, grid, the image's own pixels, digest; the thinking
+        # end and start tokens follow the spans, and no pixels.
         self.assertEqual(
-            struct.unpack_from("<IIIIIIQQI", wire, span_offset),
-            (1, 1, 2, 2, 30, 28, 0x1111222233334444, 0x5555666677778888, 0),
+            struct.unpack_from("<IIIIIIQQ", wire, span_offset),
+            (1, 1, 2, 2, 30, 28, 0x1111222233334444, 0x5555666677778888),
         )
-        # The thinking end and start tokens follow the pixels.
-        self.assertEqual(wire[span_offset + 44 : -16], image.image_pixels)
+        self.assertEqual(len(wire), span_offset + 40 + 16)
         self.assertEqual(decode_client(wire), image)
-        # An image whose pixels the request leaves out says so in its flags,
-        # and only the other image's pixels follow the spans.
-        omitted = example_omitted_image_request()
-        wire = p.serialize_message(omitted)
-        span_offset += 4
-        self.assertEqual(struct.unpack_from("<I", wire, span_offset + 40)[0], 1)
-        self.assertEqual(struct.unpack_from("<I", wire, span_offset + 84)[0], 0)
-        self.assertEqual(wire[span_offset + 88 : -16], omitted.image_pixels)
-        self.assertEqual(decode_client(wire), omitted)
 
     def test_thinking_budget_follows_the_cache_salt(self):
         offset = p.FRAME_HEADER_BYTES + OFFSET["thinking_tokens"]

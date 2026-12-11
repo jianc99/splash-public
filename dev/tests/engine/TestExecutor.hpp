@@ -216,11 +216,18 @@ private:
 // records.
 class Executor final : public model::Model {
   // As the runtime's activation: the engine activates no request without the
-  // pixels of an image past the prefix it restores (Engine::pixelsNeeded).
-  static void requirePixels(const ModelRequest &request) {
-    for (const ImageSpan &span : request.images)
+  // pixels of an image past the prefix it restores (Engine::awaitsPixels),
+  // which it holds in span order, its grid's each.
+  void requirePixels(const ModelRequest &request) {
+    uint64_t held = 0;
+    for (const ImageSpan &span : request.images) {
       if (span.pixelsOmitted && span.end() > request.restoredTokens)
         throw std::logic_error("an image without its pixels lies past the restored prefix");
+      held += span.carriedPixelBytes(splash::ops::kImagePatchPixels);
+    }
+    if (held != request.imagePixels.size())
+      throw std::logic_error("a request's pixels are not its images'");
+    lastImagePixels.assign(request.imagePixels.begin(), request.imagePixels.end());
   }
 
 public:
@@ -907,8 +914,10 @@ public:
   uint32_t beginAttempts = 0;
   // The request of the latest begin(), for hooks that refuse only some.
   uint64_t lastBeginId = 0;
-  // The restored prefix the latest begin() or resume() activated with.
+  // The restored prefix the latest begin() or resume() activated with, and
+  // the image pixels it held.
   uint32_t lastRestoredTokens = 0;
+  std::vector<uint8_t> lastImagePixels;
   // Begins the budget refuses, and resumes the host refuses.
   uint32_t deniedBegins = 0;
   uint32_t suspensions = 0;

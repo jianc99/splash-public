@@ -5,7 +5,7 @@ import json
 import secrets
 import threading
 from contextlib import contextmanager
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from functools import partial
 from itertools import count
 from pathlib import Path
@@ -30,7 +30,6 @@ from .documents import render_files
 from .errors import (
     APIError,
     ContextLengthError,
-    FrameSizeError,
     RequestValidationError,
     field_error,
     remaining_request_time,
@@ -162,8 +161,8 @@ def _head_tokens(messages, tools, tokens, openings):
 class RenderedPrompt:
     text: str
     tokens: list[int]
-    # Prepared, or described without their pixels where the engine was sent
-    # them (Frontend._prepare_images), and their data URLs.
+    # Described without their pixels (Frontend._prepare_images), and their
+    # data URLs.
     images: list
     image_urls: list[str]
     image_positions: list[int]
@@ -381,16 +380,7 @@ class Frontend:
             "mode": self.strict_thinking,
             **self.backend.strict_thinking_stats(),
         }
-        status["image_cache"] = {
-            **self.images.stats(),
-            # The images the engine was sent, whose pixels requests leave
-            # out, and the requests sent again with them as it no longer held
-            # them.
-            "sent_images": self.backend.sent_images.count(
-                self.backend.runtime.restart_count
-            ),
-            "pixel_resends": self.backend.pixel_resends,
-        }
+        status["image_cache"] = self.images.stats()
         status["tokenizer_cache"] = self.prompt_tokenizer.stats()
         status["latency"] = self.latencies.snapshot()
         return status
@@ -407,113 +397,43 @@ class Frontend:
             if part.get("type") == "image_url"
         ]
 
-    def _prepare_images(
-        self, messages, deadline, *, check_context=True, sent_salt=None
-    ):
-        """Prepared images in template render order (_image_urls). With the
-        cache salt of a request the engine is to run, `sent_salt`, an image
-        the engine running now was sent under it (SentImages) is described
-        without its pixels, which the request leaves out, and is not decoded
-        where the image cache remembers it. An image the request holds again
-        carries them each time after the first: a turn's screenshot of a
-        screen that did not change lies past the prefix that holds the one
-        before."""
+    def _prepare_images(self, messages, deadline, *, check_context=True):
+        """The images in template render order (_image_urls), described
+        without their pixels, which the engine asks for those it encodes
+        (_image_pixels): one the image cache remembers is not decoded."""
         urls = self._image_urls(messages)
         limit = wire.MAX_IMAGE_SPANS
         if len(urls) > limit:
             raise APIError(400, f"requests support at most {limit} images")
-        prepared = self.images.request_batch()
-        sent = None
-        if sent_salt is not None and urls:
-            sent = partial(
-                self.backend.sent_images.holds,
-                self.backend.runtime.restart_count,
-                sent_salt,
-            )
-        seen = set()
-        tokens = pixel_bytes = 0
+        described = []
+        tokens = 0
         for url in urls:
             # An image can take a few hundred milliseconds to decode; an
             # expired request starts no more of them.
             remaining_request_time(deadline)
             try:
-                payload = image_input.decode_data_url(url)
-                key = self.images.key(payload, self.max_image_pixels)
-                image = self.images.described(key) if sent and key not in seen else None
-                seen.add(key)
-                if image is None or not sent(image):
-                    image = self.images.prepare(payload, self.max_image_pixels, key)
-                tokens += image.tokens
-                pixel_bytes += len(image.pixels)
-                self._check_image_request_size(
-                    tokens,
-                    len(prepared) + 1,
-                    pixel_bytes,
-                    check_context=check_context,
-                    image_tokens_only=True,
+                image = self.images.describe(
+                    image_input.decode_data_url(url), self.max_image_pixels
                 )
-                prepared.append(image)
-            except image_input.ImageCapacityError as error:
-                raise APIError(503, str(error), "frontend_overloaded") from error
             except image_input.ImageError as error:
                 raise APIError(400, str(error)) from error
-        return prepared
+            tokens += image.tokens
+            if check_context and tokens >= self.max_context:
+                raise ContextLengthError(
+                    tokens, self.max_context - 1, image_tokens_only=True
+                )
+            described.append(image)
+        return described
 
-    def _resent_images(self, urls, spans, prompt_tokens, deadline):
-        """A request's image spans and pixels with every image's, where it
-        left some out (pixels_omitted), and their charge against the in-flight
-        image budget: what its one retry sends where the engine no longer held
-        them (NativeBackend). From the image cache, which decodes again only
-        the images it let go of, under a preparation slot as a request
-        prepares. Raises what the request would have met with them all:
-        FrameSizeError where they exceed the request frame."""
-        self._check_image_request_size(
-            prompt_tokens,
-            len(spans),
-            sum(span.pixel_bytes for span in spans),
-            check_context=False,
-        )
-        with self.preparation(deadline):
-            prepared = self.images.request_batch()
-            for url in urls:
-                remaining_request_time(deadline)
-                try:
-                    prepared.append(
-                        self.images.prepare(
-                            image_input.decode_data_url(url), self.max_image_pixels
-                        )
-                    )
-                except image_input.ImageCapacityError as error:
-                    raise APIError(503, str(error), "frontend_overloaded") from error
-                except image_input.ImageError as error:
-                    raise APIError(400, str(error)) from error
-            spans = tuple(replace(span, pixels_omitted=False) for span in spans)
-            return spans, b"".join(image.pixels for image in prepared), prepared
-
-    def _check_image_request_size(
-        self,
-        tokens,
-        image_count,
-        pixel_bytes,
-        *,
-        check_context=True,
-        image_tokens_only=False,
-    ):
-        if check_context and tokens >= self.max_context:
-            raise ContextLengthError(
-                tokens, self.max_context - 1, image_tokens_only=image_tokens_only
-            )
-        # A thinking budget's end tokens follow, at most this many, and the
-        # tokens a model that opens its reasoning itself opens it with.
-        frame_bytes = (
-            wire.REQUEST_FIXED_BYTES
-            + 4 * tokens
-            + wire.IMAGE_SPAN_BYTES * image_count
-            + pixel_bytes
-            + 4 * (wire.MAX_THINKING_END_TOKENS + len(self.chat_format.think_start_ids))
-        )
-        if frame_bytes > wire.MAX_FRAME_PAYLOAD_BYTES:
-            raise FrameSizeError(frame_bytes, wire.MAX_FRAME_PAYLOAD_BYTES)
+    def _image_pixels(self, urls, index):
+        """The pixels of a request's image `index`, whose data URL urls
+        holds, which the engine asked for (runtime.PixelProvider): from the
+        image cache, which decodes again only an image it let go of."""
+        try:
+            payload = image_input.decode_data_url(urls[index])
+            return self.images.prepare(payload, self.max_image_pixels).pixels
+        except image_input.ImageError as error:
+            raise APIError(400, str(error)) from error
 
     @staticmethod
     def _image_token_count(prompt_tokens, prepared):
@@ -522,17 +442,10 @@ class Frontend:
 
     def _expand_image_pads(self, prompt_tokens, prepared, positions):
         """Widens the template's single placeholder per image to the image's
-        merged token count and returns the spans the engine injects into, and
-        the pixels of the images prepared with theirs: a described image's
-        span leaves them out."""
+        merged token count and returns the spans the engine injects into."""
         token_count = self._image_token_count(prompt_tokens, prepared)
-        # Validate lengths before expanding tokens or copying repeated pixels.
-        # HTTP body and image-cache limits do not bound decoded request size.
-        self._check_image_request_size(
-            token_count,
-            len(prepared),
-            sum(len(image.pixels) for image in prepared),
-        )
+        if token_count >= self.max_context:
+            raise ContextLengthError(token_count, self.max_context - 1)
         expanded, spans, cursor = [], [], 0
         pad_id = self.tokenizer.convert_tokens_to_ids(self.chat_format.image_pad)
         for position, image in zip(positions, prepared):
@@ -548,14 +461,12 @@ class Frontend:
                     content_height=image.content_height,
                     content_width=image.content_width,
                     patch=image.patch,
-                    pixels_omitted=not image.pixels,
                 )
             )
             expanded.extend([pad_id] * image.tokens)
             cursor = position + 1
         expanded.extend(prompt_tokens[cursor:])
-        pixels = b"".join(image.pixels for image in prepared)
-        return expanded, tuple(spans), pixels
+        return expanded, tuple(spans)
 
     def request_deadline(self, body, started_at):
         timeout = body.get("timeout")
@@ -905,11 +816,9 @@ class Frontend:
         *,
         check_context=True,
         add_generation_prompt=True,
-        send=False,
     ):
-        """The prompt rendered and tokenized, with its images; where the
-        engine is to run it (`send`), those it was sent are described without
-        their pixels (_prepare_images)."""
+        """The prompt rendered and tokenized, with its images described
+        (_prepare_images)."""
         chat_template = self.chat_templates.select(prompt.tools)
         messages, tools, source = prompt.messages, prompt.tools, chat_template.source
         # A later declaration is no system message the template must accept.
@@ -939,10 +848,7 @@ class Frontend:
         }
         with self.latencies.measure("images"):
             images = self._prepare_images(
-                messages,
-                deadline,
-                check_context=check_context,
-                sent_salt=cache_salt if send else None,
+                messages, deadline, check_context=check_context
             )
         remaining_request_time(deadline)
         try:
@@ -969,10 +875,6 @@ class Frontend:
         except APIError:
             raise
         except Exception as error:
-            # A failed template leaves Jinja's reference cycles holding this
-            # frame until the cycle collector runs: the images go no further,
-            # so their charge ends here.
-            images.release()
             frame = error.__traceback__
             template_frame = None
             while True:
@@ -1080,7 +982,7 @@ class Frontend:
                 "ignore_eos cannot be combined with constrained tool calls, "
                 "tool_choice none or structured output",
             )
-        rendered = self._render_prompt(prompt, deadline, options.cache_salt, send=True)
+        rendered = self._render_prompt(prompt, deadline, options.cache_salt)
         prompt_tokens, prepared_images = rendered.tokens, rendered.images
         image_positions, thinking = rendered.image_positions, rendered.thinking
         constraint = None
@@ -1112,30 +1014,11 @@ class Frontend:
                 json.dumps(tools, sort_keys=True, separators=(",", ":")).encode()
             ).hexdigest()[:8]
             tools_signature = (len(tools), digest)
-        image_spans, image_pixels, resend_images = (), b"", None
-        resend_bytes, resend_past_frame = 0, False
+        image_spans = ()
         if prepared_images:
-            prompt_tokens, image_spans, image_pixels = self._expand_image_pads(
+            prompt_tokens, image_spans = self._expand_image_pads(
                 prompt_tokens, prepared_images, image_positions
             )
-            if any(span.pixels_omitted for span in image_spans):
-                resend_images = partial(
-                    self._resent_images,
-                    rendered.image_urls,
-                    image_spans,
-                    len(prompt_tokens),
-                    deadline,
-                )
-                resend_bytes = sum(map(len, rendered.image_urls))
-                try:
-                    self._check_image_request_size(
-                        len(prompt_tokens),
-                        len(image_spans),
-                        sum(span.pixel_bytes for span in image_spans),
-                        check_context=False,
-                    )
-                except FrameSizeError:
-                    resend_past_frame = True
         remaining_request_time(deadline)
         requested = body.get("max_completion_tokens", body.get("max_tokens"))
         if output_field is None:
@@ -1185,11 +1068,15 @@ class Frontend:
             response_format=body.get("response_format"),
             constraint=constraint,
             image_spans=image_spans,
-            image_pixels=image_pixels,
-            image_owner=prepared_images if prepared_images else None,
-            resend_images=resend_images,
-            resend_bytes=resend_bytes,
-            resend_past_frame=resend_past_frame,
+            # Made here, not held in a local: a template's error keeps this
+            # frame in reference cycles until the cycle collector runs, and
+            # what gives the pixels holds their charged sources.
+            pixel_provider=(
+                partial(self._image_pixels, rendered.image_urls)
+                if image_spans
+                else None
+            ),
+            image_source_bytes=sum(map(len, rendered.image_urls)),
             tools_signature=tools_signature,
             generation_prompt_tokens=rendered.generation_prompt_tokens,
             head_tokens=rendered.head_tokens,

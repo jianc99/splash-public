@@ -645,7 +645,6 @@ def busy(status: dict) -> bool:
         + requests.get("cancelled", 0)
         + requests.get("timed_out", 0)
         + requests.get("failed", 0)
-        + requests.get("pixels_needed", 0)
     )
 
 

@@ -189,29 +189,30 @@ RequestFrame exampleRequest() {
   return request;
 }
 
+// An image of the request's span, as a decoded request holds it: without its
+// pixels, which the engine asks for.
+ImageSpan exampleSpan(uint32_t offset, uint64_t digestLo, uint64_t digestHi, uint32_t contentHeight = 0,
+                      uint32_t contentWidth = 0) {
+  ImageSpan span{offset, 1, 2, 2, digestLo, digestHi, contentHeight, contentWidth};
+  span.pixelsOmitted = true;
+  return span;
+}
+
 RequestFrame exampleImageRequest() {
   RequestFrame request = exampleRequest();
   request.promptTokens = {7, 3, 9};
   // Its own pixels 30 x 28 of the grid's 32 x 32, as test_protocol_python.py's.
-  request.imageSpans = {
-      {1, 1, 2, 2, 0x1111222233334444ULL, 0x5555666677778888ULL, 30, 28}};
-  request.imagePixels.resize(request.imageSpans[0].pixelBytes(splash::ops::kImagePatchPixels));
-  for (size_t index = 0; index < request.imagePixels.size(); ++index) {
-    request.imagePixels[index] = static_cast<uint8_t>(index * 7 + 1);
-  }
+  request.imageSpans = {exampleSpan(1, 0x1111222233334444ULL, 0x5555666677778888ULL, 30, 28)};
   return request;
 }
 
-// The image request after an earlier image whose pixels it leaves out, as
-// test_protocol_python.py's: its pixels are the later image's alone.
-RequestFrame exampleOmittedImageRequest() {
-  RequestFrame request = exampleImageRequest();
-  request.promptTokens = {7, 3, 3, 9};
-  request.imageSpans.front().offset = 2;
-  ImageSpan earlier{1, 1, 2, 2, 0x99990000aaaabbbbULL, 0xccccddddeeeeffffULL};
-  earlier.pixelsOmitted = true;
-  request.imageSpans.insert(request.imageSpans.begin(), earlier);
-  return request;
+// The pixels of exampleImageRequest's image, as test_protocol_python.py's.
+ImagePixelsFrame exampleImagePixels() {
+  ImagePixelsFrame pixels{0x0123456789abcdefULL, 0, {}};
+  pixels.pixels.resize(exampleImageRequest().imageSpans[0].pixelBytes(splash::ops::kImagePatchPixels));
+  for (size_t index = 0; index < pixels.pixels.size(); ++index)
+    pixels.pixels[index] = static_cast<uint8_t>(index * 7 + 1);
+  return pixels;
 }
 
 RequestFrame exampleScoreRequest() {
@@ -242,7 +243,7 @@ const std::vector<std::pair<std::string, ClientMessage>> &clientMessages() {
   static const std::vector<std::pair<std::string, ClientMessage>> messages{
       {"request", exampleRequest()},
       {"request_image", exampleImageRequest()},
-      {"request_image_omitted", exampleOmittedImageRequest()},
+      {"image_pixels", exampleImagePixels()},
       {"request_score", exampleScoreRequest()},
       {"request_ignore_eos", exampleIgnoreEosRequest()},
       {"request_progress", exampleProgressRequest()},
@@ -291,6 +292,7 @@ const std::vector<std::pair<std::string, EngineEvent>> &engineEvents() {
       {"mask_request_initial", MaskRequestEvent{91, 6, 4, {}, {}}},
       // A verify block's tree: the anchor, and two rows that follow it.
       {"mask_request_verify", MaskRequestEvent{91, 7, 4, {101, 102, 103}, {kNoMaskParent, 0, 0}}},
+      {"pixels_request", PixelsRequestEvent{91, {0, 2, 3}}},
       {"done", DoneEvent{91, EngineFinishReason::Stop, 4096, 512, 1000, 2000,
                          3500, {}, 64, {350, 280, 50}}},
       {"done_scored", DoneEvent{91, EngineFinishReason::Stop, 4096, 0, 1000, 0,
@@ -394,8 +396,6 @@ void testRequestRoundTrip() {
   CHECK(test, roundTrip(request) == request);
   RequestFrame withImage = exampleImageRequest();
   CHECK(test, roundTrip(withImage) == withImage);
-  RequestFrame omitted = exampleOmittedImageRequest();
-  CHECK(test, roundTrip(omitted) == omitted);
   RequestFrame progress = exampleProgressRequest();
   CHECK(test, roundTrip(progress) == progress);
 }
@@ -454,9 +454,7 @@ void testScoreRequestAndDoneLogits() {
   expectRequestIssue(test, withOutput, IssueCode::InvalidCount);
 
   RequestFrame withImage = request;
-  withImage.imageSpans = {
-      {0, 1, 2, 2, 0x1111222233334444ULL, 0x5555666677778888ULL}};
-  withImage.imagePixels.resize(withImage.imageSpans[0].pixelBytes(splash::ops::kImagePatchPixels));
+  withImage.imageSpans = {exampleSpan(0, 0x1111222233334444ULL, 0x5555666677778888ULL)};
   expectRequestIssue(test, withImage, IssueCode::InvalidCount);
 
   RequestFrame constrained = request;
@@ -649,28 +647,48 @@ void testLargeIncrementalFrameHasNoGeometricCapacitySlack() {
     CHECK(test, step.frame->payload.size() == 8);
 }
 
-// A request's image pixels are most of its frame: decoding keeps them in the
-// frame's buffer instead of copying them out.
-void testImagePixelsMoveOutOfThePayload() {
-  constexpr std::string_view test = "image pixels move out of the payload";
-  RequestFrame expected = exampleImageRequest();
-  expected.imageSpans[0].gridHeight = 64;
-  expected.imageSpans[0].gridWidth = 32;
-  expected.imageSpans[0].tokens = 32 * 16;
-  expected.promptTokens.assign(expected.imageSpans[0].tokens + 2, 7);
-  expected.imagePixels.resize(expected.imageSpans[0].pixelBytes(splash::ops::kImagePatchPixels));
-  for (size_t index = 0; index < expected.imagePixels.size(); ++index)
-    expected.imagePixels[index] = static_cast<uint8_t>(index * 13 + 5);
-  CHECK(test, expected.imagePixels.size() >= 1024 * 1024);
+// An image's pixels are its frame: decoding keeps them in the frame's buffer
+// instead of copying them out. A frame holds one image's at most, of the
+// most patches in the tower's patches, and names a request; the engine checks
+// the rest against the span (Engine::providePixels).
+void testImagePixelsFrame() {
+  constexpr std::string_view test = "image pixels frame";
+  ImagePixelsFrame expected{91, 3, {}};
+  expected.pixels.resize(ImageSpan{0, 512, 64, 32}.pixelBytes(splash::ops::kImagePatchPixels));
+  for (size_t index = 0; index < expected.pixels.size(); ++index)
+    expected.pixels[index] = static_cast<uint8_t>(index * 13 + 5);
+  CHECK(test, expected.pixels.size() >= 1024 * 1024);
   Frame frame = singleFrame(peer::serialize(expected), kLimits);
   const uint8_t *buffer = frame.payload.data();
   auto decoded = decodeFrame(std::move(frame), kLimits);
   CHECK(test, decoded);
   if (!decoded)
     return;
-  const auto &request = std::get<RequestFrame>(*decoded.value);
-  CHECK(test, request.imagePixels.data() == buffer);
-  CHECK(test, request == expected);
+  const auto &pixels = std::get<ImagePixelsFrame>(*decoded.value);
+  CHECK(test, pixels.pixels.data() == buffer);
+  CHECK(test, pixels == expected);
+
+  // The largest image of 20-pixel patches (Inkling's) fits its frame, and
+  // not one of 16-pixel ones; no frame holds a byte more, or no pixels.
+  ProtocolLimits inkling;
+  inkling.imagePatchPixels = 20;
+  ImagePixelsFrame largest{91, 0, std::vector<uint8_t>(splash::ops::kMaximumImagePatches * 20 * 20 * 3, 1)};
+  const auto wide = decodeClient(peer::serialize(largest), inkling);
+  CHECK(test, wide && std::get<ImagePixelsFrame>(*wide.value).pixels.size() == largest.pixels.size());
+  CHECK(test, parserIssue(peer::serialize(largest), kLimits).code == IssueCode::FrameTooLarge);
+  largest.pixels.push_back(1);
+  CHECK(test, parserIssue(peer::serialize(largest), inkling).code == IssueCode::FrameTooLarge);
+  const ProtocolIssue empty = parserIssue(peer::serialize(ImagePixelsFrame{91, 0, {}}), kLimits);
+  CHECK(test, empty.failureClass == FailureClass::ProtocolFatal && empty.code == IssueCode::InvalidPayloadLength);
+  const auto unnamed = decodeClient(peer::serialize(ImagePixelsFrame{0, 0, {1, 2, 3}}), kLimits);
+  CHECK(test, !unnamed && unnamed.issue->failureClass == FailureClass::ProtocolFatal &&
+                  unnamed.issue->code == IssueCode::InvalidRequestId);
+
+  // The engine asks for distinct spans, ascending, of a named request.
+  expectEventIssue(test, PixelsRequestEvent{91, {}}, IssueCode::InvalidCount);
+  expectEventIssue(test, PixelsRequestEvent{91, {2, 2}}, IssueCode::InvalidCount);
+  expectEventIssue(test, PixelsRequestEvent{91, {3, 1}}, IssueCode::InvalidCount);
+  expectEventIssue(test, PixelsRequestEvent{0, {0}}, IssueCode::InvalidRequestId);
 }
 
 void testHeaderFailures() {
@@ -825,7 +843,6 @@ void testPromptAndImageSpanRejections() {
   auto withSpan = [&](auto change) {
     RequestFrame result = image;
     change(result.imageSpans[0]);
-    result.imagePixels.resize(result.imageSpans[0].pixelBytes(splash::ops::kImagePatchPixels));
     return result;
   };
   expectRequestIssue(test,
@@ -851,12 +868,12 @@ void testPromptAndImageSpanRejections() {
   expectRequestIssue(test, withGrid(splash::ops::kMaximumImagePatches / 2 + 2),
                      IssueCode::InvalidCount);
   // A grid whose patch count would wrap to zero in 32 bits, as its pixel
-  // bytes do in 64, with no tokens or pixels.
+  // bytes do in 64, with no tokens.
   const RequestFrame wrapped = withSpan([](ImageSpan &span) {
     span.gridHeight = span.gridWidth = 1U << 28;
     span.tokens = 0;
   });
-  CHECK(test, wrapped.imagePixels.empty());
+  CHECK(test, wrapped.imageSpans[0].pixelBytes(splash::ops::kImagePatchPixels) == 0);
   expectRequestIssue(test, wrapped, IssueCode::InvalidCount);
   expectRequestIssue(test, withSpan([](ImageSpan &span) { span.tokens = 2; }),
                      IssueCode::InvalidCount);
@@ -869,11 +886,7 @@ void testPromptAndImageSpanRejections() {
                      IssueCode::InvalidCount);
   RequestFrame overlapping = image;
   overlapping.imageSpans.push_back(image.imageSpans[0]);
-  overlapping.imagePixels.resize(2 * image.imagePixels.size());
   expectRequestIssue(test, overlapping, IssueCode::InvalidCount);
-  RequestFrame shortPixels = image;
-  shortPixels.imagePixels.pop_back();
-  expectRequestIssue(test, shortPixels, IssueCode::InvalidPayloadLength);
   RequestFrame twoImages = overlapping;
   twoImages.imageSpans[0].offset = 0;
   CHECK(test, roundTrip(twoImages) == twoImages);
@@ -887,35 +900,27 @@ void testPromptAndImageSpanRejections() {
     result.imageSpans.assign(count, image.imageSpans[0]);
     for (uint32_t index = 0; index < count; ++index)
       result.imageSpans[index].offset = index;
-    result.imagePixels.assign(count * image.imagePixels.size(), 5);
     return result;
   };
   const RequestFrame most = images(1024);
   CHECK(test, roundTrip(most) == most);
   expectRequestIssue(test, images(1025), IssueCode::LimitExceeded);
-  // A request carries the pixels of the images it does not leave out, and
-  // those alone; its other spans' flags are none the protocol defines.
-  const RequestFrame omitted = withSpan([](ImageSpan &span) { span.pixelsOmitted = true; });
-  expectRequestIssue(test, omitted, IssueCode::InvalidPayloadLength);
-  RequestFrame withoutPixels = omitted;
-  withoutPixels.imagePixels.clear();
-  CHECK(test, roundTrip(withoutPixels) == withoutPixels);
-  std::vector<uint8_t> undefinedFlag = peer::serialize(image);
-  undefinedFlag[kFrameHeaderBytes + kRequestFixedBytes + 4 * image.promptTokens.size() + 40] = 2;
-  const auto refused = decodeClient(undefinedFlag, kLimits);
+  // A span is its 40 bytes: no flags, and no pixels after the spans.
+  std::vector<uint8_t> trailing = peer::serialize(image);
+  trailing.insert(trailing.begin() + kFrameHeaderBytes + kRequestFixedBytes + 4 * image.promptTokens.size() + 40,
+                  {0, 0, 0, 0});
+  trailing[8] += 4;
+  const auto refused = decodeClient(trailing, kLimits);
   CHECK(test, !refused && refused.issue && refused.issue->failureClass == FailureClass::RequestError &&
-                  refused.issue->code == IssueCode::InvalidEnumValue && refused.issue->requestId == image.requestId);
-  // A tower of 20-pixel patches (Inkling's) takes its grids' pixels in
-  // them: 16-pixel ones are a short payload, and its own decode whole.
+                  refused.issue->code == IssueCode::InvalidPayloadLength && refused.issue->requestId == image.requestId);
+  // A tower of 20-pixel patches (Inkling's) bounds its images' content by
+  // them.
   ProtocolLimits inkling;
   inkling.imagePatchPixels = 20;
-  expectRequestIssue(test, image, IssueCode::InvalidPayloadLength, inkling);
-  RequestFrame wide = image;
-  wide.imagePixels.resize(image.imageSpans[0].pixelBytes(20), 3);
-  CHECK(test, wide.imagePixels.size() == 40 * 40 * 3);
+  const RequestFrame wide = withSpan([](ImageSpan &span) { span.contentHeight = 40; });
+  expectRequestIssue(test, wide, IssueCode::InvalidCount);
   auto decoded = decodeClient(peer::serialize(wide), inkling);
   CHECK(test, decoded && std::get<RequestFrame>(std::move(*decoded.value)) == wide);
-  expectRequestIssue(test, wide, IssueCode::InvalidPayloadLength);
   ProtocolLimits none = inkling;
   none.imagePatchPixels = 0;
   CHECK(test, validateLimits(none).has_value());
@@ -1386,7 +1391,7 @@ int main(int argc, char **argv) {
     testClientAndEventStreams();
     testOneByteIncrementalParsing();
     testLargeIncrementalFrameHasNoGeometricCapacitySlack();
-    testImagePixelsMoveOutOfThePayload();
+    testImagePixelsFrame();
     testHeaderFailures();
     testTruncationAtEveryBoundary();
     testMalformedPayloadClassification();

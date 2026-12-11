@@ -153,10 +153,25 @@ class MaskComputationFailed(EngineRuntimeError):
         return MaskComputationFailed(*self.args, retryable=self.retryable)
 
 
+class PixelsUnavailable(EngineRuntimeError):
+    """The pixels of an image the engine asked for could not be provided:
+    `cause` is the provider's error, which the request ends with."""
+
+    def __init__(self, cause: BaseException):
+        super().__init__(str(cause))
+        self.cause = cause
+
+    def restate(self) -> PixelsUnavailable:
+        return PixelsUnavailable(self.cause)
+
+
 # A mask request's masks and its forced tokens (wire.MaskResponseFrame).
 MaskProvider: TypeAlias = Callable[
     [wire.MaskRequestEvent], tuple[bytes, tuple[int, ...]]
 ]
+# The pixels of the image of a request's span, by its index in the request
+# (wire.ImagePixelsFrame), which the engine asked for.
+PixelProvider: TypeAlias = Callable[[int], bytes]
 EventCallback: TypeAlias = Callable[["RuntimeCall", wire.EngineEvent], None]
 CompletionCallback: TypeAlias = Callable[["RuntimeCall"], None]
 # The failure, the seconds the engine served, the fingerprints of the requests
@@ -213,12 +228,16 @@ class GenerationRequest:
     mask_provider: MaskProvider | None
     # What identifies its content across retries (protocol.request_fingerprint).
     fingerprint: bytes
+    # What gives the pixels of its images; None for a text-only request.
+    pixel_provider: PixelProvider | None = None
 
     def __post_init__(self):
         if (self.frame.constraint is wire.ConstraintMode.TOKEN_MASK) != (
             self.mask_provider is not None
         ):
             raise ValueError("a token-mask request needs exactly one mask provider")
+        if bool(self.frame.image_spans) != (self.pixel_provider is not None):
+            raise ValueError("an image request needs exactly one pixel provider")
 
 
 class RuntimeCall:
@@ -236,15 +255,17 @@ class RuntimeCall:
         self._client = client
         self.request_id = request_id
         self.generation = generation
-        # The counts native events are checked against, not the request:
-        # its pixels must not outlive the written frame.
+        # The counts native events are checked against, not the request,
+        # whose prompt need not outlive the written frame.
         frame = request.frame
         self._prompt_tokens = len(frame.prompt_tokens)
         self._logical_max = frame.logical_max_output_tokens
         self._score_tokens = len(frame.score_tokens)
+        self._image_spans = len(frame.image_spans)
         self._return_progress = bool(frame.flags & wire.RequestFlag.RETURN_PROGRESS)
         self.fingerprint = request.fingerprint
         self.mask_provider = request.mask_provider
+        self.pixel_provider = request.pixel_provider
         self._on_event = on_event
         self._on_complete = on_complete
         self._event = threading.Event()
@@ -254,7 +275,9 @@ class RuntimeCall:
         self._start: wire.StartEvent | None = None
         self._progress: wire.PromptProgressEvent | None = None
         self._next_token_offset = 0
-        self._mask_error: MaskComputationFailed | None = None
+        # Why a mask or an image's pixels the engine asked for were not
+        # sent: the call ends with it.
+        self._provider_error: MaskComputationFailed | PixelsUnavailable | None = None
         self._callback_error: BaseException | None = None
         self._end_requested = False
         self._end_timer = None
@@ -392,10 +415,12 @@ class RuntimeCall:
         self._emit(event)
         return None
 
-    def _record_mask_error(self, error: MaskComputationFailed) -> None:
+    def _record_provider_error(
+        self, error: MaskComputationFailed | PixelsUnavailable
+    ) -> None:
         with self._lock:
-            if not self._event.is_set() and self._mask_error is None:
-                self._mask_error = error
+            if not self._event.is_set() and self._provider_error is None:
+                self._provider_error = error
 
     def _check_done(self, done: wire.DoneEvent) -> wire.DoneEvent:
         with self._lock:
@@ -462,9 +487,11 @@ class RuntimeCall:
                 )
             return done
 
-    def _terminal_mask_error(self) -> MaskComputationFailed | None:
+    def _terminal_provider_error(
+        self,
+    ) -> MaskComputationFailed | PixelsUnavailable | None:
         with self._lock:
-            return self._mask_error
+            return self._provider_error
 
     def _set_terminal(
         self,
@@ -478,6 +505,8 @@ class RuntimeCall:
             self._result = result
             self._error = error
             self._on_event = None
+            # The engine asks for no more of its images' pixels.
+            self.pixel_provider = None
             callback, self._on_complete = self._on_complete, None
             self._event.set()
             if self._end_timer is not None:
@@ -550,6 +579,11 @@ class MultiplexedRuntime:
         self._mask_executor = ThreadPoolExecutor(
             max_workers=mask_workers,
             thread_name_prefix="splash-mask",
+        )
+        # Gives the pixels of the images the engine asks for, each a cache
+        # lookup or a decode.
+        self._pixel_executor = ThreadPoolExecutor(
+            thread_name_prefix="splash-image-pixels"
         )
 
         self._state_lock = threading.RLock()
@@ -907,6 +941,7 @@ class MultiplexedRuntime:
             self._stderr_relay = None
             self._ready_message = None
         self._mask_executor.shutdown(wait=True, cancel_futures=True)
+        self._pixel_executor.shutdown(wait=True, cancel_futures=True)
 
     def kill(self) -> None:
         """SIGKILL the engine now, without waiting for its graceful exit.
@@ -1493,10 +1528,18 @@ class MultiplexedRuntime:
                 )
             self._submit_mask(call, message)
             return
+        if isinstance(message, wire.PixelsRequestEvent):
+            call = self._require_call(generation, message.request_id)
+            if call.pixel_provider is None or message.spans[-1] >= call._image_spans:
+                raise ProtocolFatal(
+                    "native requested pixels of an image the request does not have"
+                )
+            self._submit_pixels(call, message)
+            return
         if isinstance(message, wire.DoneEvent):
             call = self._require_call(generation, message.request_id)
             result = call._check_done(message)
-            if error := call._terminal_mask_error():
+            if error := call._terminal_provider_error():
                 self._finish_call(call, error=error)
             else:
                 self._finish_call(call, result=result)
@@ -1611,8 +1654,38 @@ class MultiplexedRuntime:
         future.add_done_callback(complete)
 
     def _mask_failed(self, call: RuntimeCall, error: MaskComputationFailed) -> None:
-        call._record_mask_error(error)
+        call._record_provider_error(error)
         call.cancel()
+
+    def _submit_pixels(self, call: RuntimeCall, event: wire.PixelsRequestEvent) -> None:
+        """Send the pixels of each image the engine asked for, a frame each,
+        off the reader thread; a failure ends the request with it."""
+        provider = call.pixel_provider
+
+        def send():
+            try:
+                for span in event.spans:
+                    if call.end_requested or call.done:
+                        return
+                    frame = wire.ImagePixelsFrame(call.request_id, span, provider(span))
+                    encoded = wire.serialize_message(frame)
+                    del frame
+                    if call.end_requested or call.done:
+                        return
+                    self._write_bytes(encoded, call.generation, call=call)
+                    del encoded
+            except BaseException as error:
+                # Its facts alone: its frames hold the images' bytes.
+                call._record_provider_error(
+                    PixelsUnavailable(error.with_traceback(None))
+                )
+                call.cancel()
+
+        try:
+            self._pixel_executor.submit(send)
+        except RuntimeError as error:
+            call._record_provider_error(PixelsUnavailable(error))
+            call.cancel()
 
     def _finish_call(
         self,

@@ -871,7 +871,8 @@ std::string runtimeStatusJson(const StatusStart &start, const StatusSample &samp
           .field("total_residual_wait_ms", executorTelemetry.totalConstrainedMaskWaitSeconds * 1000.0);
     });
     w.object("images", [&] {
-      w.field("encodes", executorTelemetry.imageEncodes)
+      w.field("pixels_requested", core.pixelsRequested)
+          .field("encodes", executorTelemetry.imageEncodes)
           .field("embedding_reuses", executorTelemetry.imageEmbeddingReuses)
           .field("embedding_evictions", executorTelemetry.imageEmbeddingEvictions)
           .field("arena_bytes", executorTelemetry.visionArenaBytes)
@@ -888,8 +889,7 @@ std::string runtimeStatusJson(const StatusStart &start, const StatusSample &samp
           .field("completed", core.completed)
           .field("cancelled", core.cancelled)
           .field("timed_out", core.timedOut)
-          .field("failed", core.failed)
-          .field("pixels_needed", core.pixelsNeeded);
+          .field("failed", core.failed);
     });
     w.key("metrics");
     writeMetrics(w, sample.metrics, core);

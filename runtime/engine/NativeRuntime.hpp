@@ -154,7 +154,10 @@ private:
   bool handleStatus(const protocol::StatusRequestFrame &status);
   bool handleRelease(const protocol::ReleaseRequestFrame &release);
   bool handleGpuShare(const protocol::GpuShareFrame &share);
-  bool handleMaskIssue(protocol::ProtocolIssue issue);
+  bool handlePixels(protocol::ImagePixelsFrame &pixels);
+  // A mask response's or image's pixels' frame that names a request but
+  // breaks its rules fails that request, if it still runs.
+  bool handleResponseIssue(protocol::ProtocolIssue issue, LaneOutcome outcome);
   bool handleIssue(protocol::ProtocolIssue issue);
   void requestError(uint64_t requestId, std::string code, std::string message,
                     bool retryable = false, uint32_t retryAfterSeconds = 0,
@@ -175,6 +178,7 @@ private:
   void firstTokenParts(uint64_t requestId, const TtftParts &parts) override;
   void tokens(uint64_t requestId, std::span<const uint32_t> values) override;
   void maskRequested(const ModelMaskRequest &request) override;
+  void pixelsRequested(uint64_t requestId, std::span<const uint32_t> spans) override;
   void completed(uint64_t requestId, EngineFinishReason reason, bool bounded,
                  uint32_t promptTokens, uint32_t completionTokens,
                  uint32_t deduplicatedTokens,

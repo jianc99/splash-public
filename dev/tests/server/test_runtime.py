@@ -904,6 +904,102 @@ class RuntimeTests(unittest.TestCase):
                 self.assertEqual(healthy.result(1.0).completion_tokens, 3)
                 self.assertTrue(runtime.ready)
 
+    def image_request(self, provider):
+        """A request of two images, a token each, whose pixels `provider`
+        gives."""
+        spans = tuple(wire.ImageSpan(index, 1, 2, 2, index, 9) for index in (1, 2))
+        return request(
+            10, prompt_tokens=(5, 6, 6, 7), image_spans=spans, pixel_provider=provider
+        )
+
+    def test_the_pixels_the_engine_asks_for_go_one_image_a_frame(self):
+        given = []
+
+        def provider(span):
+            given.append((span, threading.current_thread().name))
+            return bytes([span]) * (2 * 16 * 2 * 16 * 3)
+
+        factory = FakeFactory()
+        runtime = engine_runtime.MultiplexedRuntime(
+            process_factory=factory, eager_start=True
+        )
+        self.addCleanup(runtime.close)
+        process = factory.processes[0]
+        call = runtime.submit(self.image_request(provider))
+        (written,) = process.stdin.wait_for(wire.RequestFrame)
+        self.assertEqual(len(written.image_spans), 2)
+        process.send(wire.PixelsRequestEvent(call.request_id, (0, 1)))
+        frames = process.stdin.wait_for(wire.ImagePixelsFrame, count=2)
+        self.assertEqual(
+            [(frame.request_id, frame.span, frame.pixels[:1]) for frame in frames],
+            [(call.request_id, 0, b"\0"), (call.request_id, 1, b"\1")],
+        )
+        self.assertEqual([span for span, _ in given], [0, 1])
+        self.assertTrue(given[0][1].startswith("splash-image-pixels"))
+        send_success(process, call)
+        self.assertEqual(call.result(1.0).completion_tokens, 3)
+
+    def test_pixels_that_cannot_be_given_end_their_request_alone(self):
+        cause = ValueError("the image cannot be decoded again")
+
+        def provider(_span):
+            raise cause
+
+        factory = FakeFactory()
+        runtime = engine_runtime.MultiplexedRuntime(
+            process_factory=factory, eager_start=True
+        )
+        self.addCleanup(runtime.close)
+        process = factory.processes[0]
+        call = runtime.submit(self.image_request(provider))
+        healthy = runtime.submit(request(40))
+        process.send(wire.PixelsRequestEvent(call.request_id, (1,)))
+        cancel = process.stdin.wait_for(wire.CancelFrame)[0]
+        self.assertEqual(cancel.request_id, call.request_id)
+        process.send(
+            wire.DoneEvent(
+                call.request_id, wire.FinishReason.CANCELLED, 4, 0, 0, 0, 10, ()
+            )
+        )
+        with self.assertRaises(engine_runtime.PixelsUnavailable) as failed:
+            call.result(1.0)
+        self.assertIs(failed.exception.cause, cause)
+        self.assertEqual(process.stdin.messages(wire.ImagePixelsFrame), [])
+        send_success(process, healthy)
+        self.assertEqual(healthy.result(1.0).completion_tokens, 3)
+        self.assertTrue(runtime.ready)
+
+    def test_pixels_of_an_image_a_request_does_not_have_are_protocol_fatal(self):
+        for submitted, span in ((request(10), 0), (self.image_request(bytes), 2)):
+            with self.subTest(span=span):
+                factory = FakeFactory()
+                runtime = engine_runtime.MultiplexedRuntime(
+                    process_factory=factory, eager_start=True
+                )
+                self.addCleanup(runtime.close)
+                call = runtime.submit(submitted)
+                factory.processes[0].send(
+                    wire.PixelsRequestEvent(call.request_id, (span,))
+                )
+                with self.assertRaisesRegex(
+                    engine_runtime.ProtocolFatal,
+                    "pixels of an image the request does not have",
+                ):
+                    call.result(1.0)
+                self.assertFalse(runtime.ready)
+
+    def test_an_image_request_and_its_pixel_provider_go_together(self):
+        spans = (wire.ImageSpan(1, 1, 2, 2, 1, 9),)
+        for image_spans, pixel_provider in ((spans, None), ((), bytes)):
+            with self.subTest(image_spans=image_spans):
+                with self.assertRaisesRegex(ValueError, "exactly one pixel provider"):
+                    request(
+                        10,
+                        prompt_tokens=(5, 6, 7),
+                        image_spans=image_spans,
+                        pixel_provider=pixel_provider,
+                    )
+
     def test_token_mask_mode_and_provider_go_together(self):
         def provider(_event):
             return b""

@@ -55,7 +55,7 @@ from server.chat_templates import (
     ChatTemplates,
 )
 from server.dialects import scoring
-from server.errors import APIError, FrameSizeError
+from server.errors import APIError
 from server.tokenization import PromptTokenizer
 
 TEMPLATE = (
@@ -2107,21 +2107,6 @@ class InklingServingTests(fixtures.HarnessTestCase):
             [bool(frame.flags & wire.RequestFlag.THINKING_RETURNS) for frame in frames],
             [False, True],
         )
-
-    def test_the_request_size_limit_counts_the_opening_tokens(self):
-        # A frame holds the prompt, the longest thinking end and the two
-        # tokens the model opens its reasoning with.
-        frontend = self.harness().app
-        limit = (
-            wire.REQUEST_FIXED_BYTES + 4 * 10 + 4 * (wire.MAX_THINKING_END_TOKENS + 2)
-        )
-        with mock.patch.object(wire, "MAX_FRAME_PAYLOAD_BYTES", limit):
-            frontend._check_image_request_size(10, 0, 0)
-        with (
-            mock.patch.object(wire, "MAX_FRAME_PAYLOAD_BYTES", limit - 1),
-            self.assertRaises(FrameSizeError),
-        ):
-            frontend._check_image_request_size(10, 0, 0)
 
     def test_chat_completions_read_the_reasoning_and_the_answer(self):
         harness = self.harness(

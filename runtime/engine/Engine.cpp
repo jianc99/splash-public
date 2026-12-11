@@ -786,12 +786,13 @@ bool Engine::admitQueued(double now) {
   // before that priority is done (belowRunnable): it waits for scheduling,
   // unprobed, and takes no lane, neither a free one nor a lower resident's.
   // A start backing off from a refusal stays a candidate, ranked by its last
-  // probe; one backing off from a lane wait, or restoring its prefix, is left
-  // as it is.
+  // probe; one backing off from a lane wait, restoring its prefix or waiting
+  // for its images' pixels, is left as it is.
   std::vector<PrefillAdmission> candidates;
   for (const uint64_t id : order) {
     Request &active = request(id);
-    if (active.restore || scheduler_.suspended(id) || !admissionTries(active, tier, draining))
+    if (active.restore || !active.pixelsAwaited.empty() || scheduler_.suspended(id) ||
+        !admissionTries(active, tier, draining))
       continue;
     const bool ready = resourceRetryReady(active, now);
     if (!ready && !active.refusedResources)
@@ -918,11 +919,13 @@ bool Engine::admitQueued(double now) {
   // that waits for scheduling holds them back too: resumed into the lane it
   // takes once it leads, they would replay for nothing below it and yield
   // that lane again. A held resume is not tried: it keeps no retry time,
-  // and its wait limit starts again at its next attempt.
+  // and its wait limit starts again at its next attempt. One waiting for its
+  // images' pixels is left as it is.
   std::optional<uint64_t> holding = refused ? refused : refusedQuota;
   for (const uint64_t id : order) {
     Request &active = request(id);
-    if (!scheduler_.suspended(id) || active.restore || !admissionTries(active, tier, draining))
+    if (!scheduler_.suspended(id) || active.restore || !active.pixelsAwaited.empty() ||
+        !admissionTries(active, tier, draining))
       continue;
     if (holding || startWaits) {
       active.resourceWait.retryMilliseconds = 0.0;
@@ -1057,11 +1060,10 @@ bool Engine::admit(Request &active, double now) {
     scheduler_.waitForPrefix(active.request.id);
     return false;
   }
-  if (std::optional<LaneEnd> refusal = pixelsNeeded(active, lookup.resumeBoundary())) {
-    settle(active, std::move(*refusal));
-    return true;
-  }
-  // A prefix wait is not an attempt: a refusal stands until the next one.
+  if (awaitsPixels(active, lookup.resumeBoundary()))
+    return false;
+  // A prefix or pixel wait is not an attempt: a refusal stands until the next
+  // one.
   active.refusedResources = false;
   // Each attempt to start a request decides where its KV lives, the
   // placement admission made for it (admitQueued), and a resume keeps it;
@@ -1117,10 +1119,8 @@ bool Engine::admit(Request &active, double now) {
   bool droppedLease = false;
   if (!state.admission.granted() && lookup.state && memoryDenied(state.admission) &&
       judge(state.denial, active.request.id) == Verdict::Fail) {
-    if (std::optional<LaneEnd> refusal = pixelsNeeded(active, 0, lookup.resumeBoundary())) {
-      settle(active, std::move(*refusal));
-      return true;
-    }
+    if (awaitsPixels(active, 0))
+      return false;
     lookup = {};
     droppedLease = true;
     state = allocate(begin, spec, Refusal::Waits);
@@ -1199,9 +1199,14 @@ bool Engine::admit(Request &active, double now) {
     waitForResources(active, now, kv.denial);
     return false;
   }
-  // Admitted, it waits for nothing.
+  // Admitted, it waits for nothing. Its lane's image rows hold the pixels it
+  // staged, which it lets go of: a later start or resume asks for those it
+  // needs again (awaitsPixels).
   active.resourceWait = {};
   governor().ledger().setWaiting(active.claim.id, false);
+  for (ImageSpan &span : active.request.images)
+    span.pixelsOmitted = true;
+  std::vector<uint8_t>().swap(active.request.imagePixels);
   DraftContextPlan draft = configureDraftStatePlan(
       active, resumeBoundary, lookup.junctionBoundary);
   std::unique_ptr<StateRestore> transfer;
@@ -2222,10 +2227,9 @@ void Engine::settle(Request &active, LaneEnd end) {
   }
   // A request its deadline ended counts timed out, whatever end it reports.
   if (end.outcome != LaneOutcome::Stopped)
-    ++(end.timedOut                                        ? counters_.timedOut
-       : end.outcome == LaneOutcome::Cancelled         ? counters_.cancelled
-       : end.outcome == LaneOutcome::ImagePixelsNeeded ? counters_.pixelsNeeded
-                                                       : counters_.failed);
+    ++(end.timedOut                                ? counters_.timedOut
+       : end.outcome == LaneOutcome::Cancelled ? counters_.cancelled
+                                               : counters_.failed);
   if (end.outcome == LaneOutcome::Cancelled)
     finish(active, EngineFinishReason::Cancelled, {});
   else if (end.outcome == LaneOutcome::Stopped)
@@ -2259,20 +2263,43 @@ std::string Engine::memoryShortfall(const Request &active, const std::optional<R
   return message;
 }
 
-std::optional<Engine::LaneEnd> Engine::pixelsNeeded(const Request &active, uint32_t restoredTokens, uint32_t letGo) {
-  const auto missing = std::ranges::find_if(active.request.images, [&](const ImageSpan &span) {
-    return span.pixelsOmitted && span.end() > restoredTokens;
-  });
-  if (missing == active.request.images.end())
-    return std::nullopt;
-  return LaneEnd{.outcome = LaneOutcome::ImagePixelsNeeded,
-                 .message = "the request carries no pixels for the image at prompt tokens " +
-                            std::to_string(missing->offset) + "-" + std::to_string(missing->end()) +
-                            (letGo ? ", which only the cached prefix of " + std::to_string(letGo) +
-                                         " tokens it found holds, a prefix it lets go for the memory it needs"
-                                   : ", which the cached prefix of " + std::to_string(restoredTokens) +
-                                         " tokens it restores does not hold") +
-                            "; refused before it took any memory"};
+bool Engine::awaitsPixels(Request &active, uint32_t restoredTokens) {
+  std::vector<uint32_t> spans;
+  for (uint32_t index = 0; index < active.request.images.size(); ++index) {
+    const ImageSpan &span = active.request.images[index];
+    if (span.pixelsOmitted && span.end() > restoredTokens)
+      spans.push_back(index);
+  }
+  if (spans.empty())
+    return false;
+  counters_.pixelsRequested += spans.size();
+  events_.pixelsRequested(active.request.id, spans);
+  active.pixelsAwaited = std::move(spans);
+  return true;
+}
+
+void Engine::providePixels(uint64_t id, uint32_t index, std::vector<uint8_t> pixels) {
+  const auto found = requests_.find(id);
+  if (found == requests_.end() || found->second.finalized || found->second.pendingEnd)
+    return;
+  Request &active = found->second;
+  std::vector<ImageSpan> &images = active.request.images;
+  const uint32_t patchPixels = config_.imagePatchPixels;
+  if (index >= images.size() || !images[index].pixelsOmitted ||
+      pixels.size() != images[index].pixelBytes(patchPixels)) {
+    settle(active, {LaneOutcome::InvalidPixels,
+                    "the pixels sent for image span " + std::to_string(index) +
+                        " are not those of an image the request lacks"});
+    return;
+  }
+  // The request holds its images' pixels in span order.
+  uint64_t offset = 0;
+  for (uint32_t before = 0; before < index; ++before)
+    offset += images[before].carriedPixelBytes(patchPixels);
+  std::vector<uint8_t> &held = active.request.imagePixels;
+  held.insert(held.begin() + static_cast<ptrdiff_t>(offset), pixels.begin(), pixels.end());
+  images[index].pixelsOmitted = false;
+  std::erase(active.pixelsAwaited, index);
 }
 
 std::optional<Engine::LaneEnd> Engine::imagesFit(const Request &active, uint32_t restoredTokens) const {
