@@ -119,9 +119,10 @@ MetalBuffer bf16Buffer(MetalBackend &backend, const std::vector<float> &values) 
   return upload(backend, bits.data(), bits.size() * 2);
 }
 
-// Attaches an update of `rank` to `p`: a module on each segment `updated` names, of B scaled by `scale`.
+// Attaches an update of `rank` to `p`: a module on each segment `updated` names, of B scaled by `scale`; with `live`,
+// a module of `live` ranks padded to `rank` with zeros, as the adapter pads its modules to whole steps.
 Update attach(MetalBackend &backend, Projection &p, uint32_t rank, const std::vector<bool> &updated,
-              float scale = 0.5f) {
+              float scale = 0.5f, uint32_t live = 0) {
   const std::vector<QuantizedSegment> &segments = p.blocks().segments;
   Update update{rank, {}, {}};
   ProjectionLora lora;
@@ -134,8 +135,13 @@ Update attach(MetalBackend &backend, Projection &p, uint32_t rank, const std::ve
     if (!updated[index]) continue;
     // A of a magnitude that leaves t near one at dense inputs of a thousand values.
     update.a.push_back(bf16Values(uint64_t{rank} * p.inputSize, 0.1f));
-    stacked.insert(stacked.end(), update.a.back().begin(), update.a.back().end());
     update.b.back() = bf16Values(uint64_t{segments[index].outputSize} * rank, scale);
+    if (live) {
+      std::fill(update.a.back().begin() + uint64_t{live} * p.inputSize, update.a.back().end(), 0.0f);
+      for (uint32_t n = 0; n < segments[index].outputSize; ++n)
+        std::fill_n(update.b.back().begin() + uint64_t{n} * rank + live, rank - live, 0.0f);
+    }
+    stacked.insert(stacked.end(), update.a.back().begin(), update.a.back().end());
     lora.segments[index] = {bf16Buffer(backend, update.b.back()), lora.slots++};
   }
   lora.a = QuantizedSegment::rows(GGUF_FMT_BF16, lora.slots * rank, p.inputSize, bf16Buffer(backend, stacked));
@@ -604,6 +610,227 @@ void float32Head(MetalBackend &backend) {
 }
 
 
+// ---------------------------------------------------------------- the tiles that add the update in their kernels
+// A plan's outputs as floats, of a bf16 or an fp32 destination, and the kernels it ran.
+struct Ran final {
+  std::vector<float> values;
+  std::vector<std::string> kernels;
+};
+Ran runKernels(MetalBackend &backend, const Linear &linear, const LinearPlan &plan, const Projection &p,
+               const Projection *gate, const std::vector<float> &x, const std::vector<float> &residual,
+               const std::string &label) {
+  const LinearWorkload w = plan.workload();
+  const uint32_t storage = plan.storageRows();
+  LinearScratchSize size = scratchSize(linear, plan, p, w.rows);
+  if (gate) size.include(linear.scratchSize(gate->shape(), w.rows));
+  const Scratch scratch(backend, size);
+  const Guarded input = rowsOf(backend, x, p.inputSize, w.rows, storage);
+  const Guarded aux = rowsOf(backend, residual, p.outputSize, residual.empty() ? 0 : w.rows,
+                             residual.empty() ? 0 : storage);
+  const bool float32 = plan.destination() == FloatOutput::Float32;
+  const Guarded output(backend, uint64_t{storage} * p.outputSize * (float32 ? 4 : 2), 0xFF);
+  const Guarded gateScratch(backend, plan.gateScratchBytes(), 0xFF);
+  CommandGraph graph;
+  static_cast<void>(linear.add(graph,
+                               {.input = input.view, .output = output.view, .residual = aux.view,
+                                .gateScratch = gateScratch.view, .scratch = scratch.bindings()},
+                               p, plan, gate));
+  Ran ran;
+  for (const auto &dispatch : graph.dispatches()) ran.kernels.push_back(dispatch.pipelineName);
+  static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+  if (!scratch.intact() || !input.intact() || !aux.intact() || !output.intact() || !gateScratch.intact())
+    fail(label + ": a write past a buffer");
+  const uint64_t count = uint64_t{w.rows} * p.outputSize;
+  ran.values.resize(count);
+  for (uint64_t i = 0; i < count; ++i)
+    ran.values[i] = float32 ? static_cast<const float *>(output.view.contents())[i]
+                            : bf16ToFloat(static_cast<const uint16_t *>(output.view.contents())[i]);
+  return ran;
+}
+
+// The plan's kernels add the update themselves: no lora_tile, lora_tile_f32 or lora_swiglu_tile after them, and
+// one of their _lora instances.
+void requireTileAdds(const Ran &ran, const std::string &label) {
+  bool adds = false;
+  for (const std::string &kernel : ran.kernels) {
+    if (kernel.rfind("lora_", 0) == 0) fail(label + ": " + kernel + " adds the update after the plan");
+    adds |= kernel.find("_lora") != std::string::npos && kernel.rfind("gguf_float", 0) != 0;
+  }
+  if (!adds) fail(label + ": no kernel of the plan adds the update");
+}
+
+// Each output of an fp32 plan within the rounding of t of the plain plan's plus the fp64 correction.
+void checkFloat32(const std::vector<float> &plain, const std::vector<float> &updated, const Corrections &want,
+                  const std::string &label) {
+  for (size_t i = 0; i < plain.size(); ++i) {
+    const double value = double(plain[i]) + want.value[i];
+    const double tol = want.bound[i] + 1e-5 * (std::fabs(plain[i]) + std::fabs(want.value[i])) + 1e-5;
+    if (!std::isfinite(updated[i]) || !(std::fabs(double(updated[i]) - value) <= tol))
+      fail(label + ": output " + std::to_string(i) + " is " + std::to_string(updated[i]) + ", not " +
+           std::to_string(value) + " within " + std::to_string(tol));
+  }
+}
+
+// Column and matrix plans of `p` at `rank` (of `live` ranks): the outputs the plain plan's plus the correction, the
+// update added in the plan's own kernels, and with B zero every bit the plain plan's.
+void tileCase(MetalBackend &backend, const Linear &linear, const LinearPlan &plan, const Projection &bare,
+              const std::vector<bool> &updated, uint32_t rank, uint32_t live, const std::string &label) {
+  const LinearWorkload w = plan.workload();
+  Projection p = bare;
+  // B of a few ranks scaled to a correction of many's size, which stands above the outputs' rounding.
+  const Update update = attach(backend, p, rank, updated, live ? 0.5f * float(std::max(1u, 32u / live)) : 0.5f, live);
+  Projection zero = bare;
+  static_cast<void>(attach(backend, zero, rank, updated, 0.0f, live));
+  const std::vector<float> x = activations(w.rows, p.inputSize);
+  std::vector<float> residual;
+  if (w.epilogue == LinearEpilogue::Residual) residual = activations(w.rows, p.outputSize, kResidualMagnitude);
+  const Ran plain = runKernels(backend, linear, plan, bare, nullptr, x, residual, label);
+  const Ran ran = runKernels(backend, linear, plan, p, nullptr, x, residual, label);
+  requireTileAdds(ran, label);
+  const Corrections want = corrections(p, update, x, w.rows);
+  if (plan.destination() == FloatOutput::Float32) {
+    checkFloat32(plain.values, ran.values, want, label);
+  } else {
+    std::vector<uint16_t> before(plain.values.size()), after(ran.values.size());
+    for (size_t i = 0; i < before.size(); ++i) {
+      before[i] = floatToBf16(plain.values[i]);
+      after[i] = floatToBf16(ran.values[i]);
+    }
+    checkUpdate(before, after, want, residual, w.rows, p.outputSize, label);
+  }
+  const Ran zeros = runKernels(backend, linear, plan, zero, nullptr, x, residual, label + " B zero");
+  for (size_t i = 0; i < plain.values.size(); ++i)
+    if (std::bit_cast<uint32_t>(zeros.values[i]) != std::bit_cast<uint32_t>(plain.values[i])) {
+      fail(label + ": an update whose B is zero changes output " + std::to_string(i));
+      break;
+    }
+}
+
+// A one-pass gate/up of `rows` rows on the column tile: h = bf16(up + B t) silu(bf16(gate + B t)) of the plain gate's
+// and up's sums, the updates added in the pass's kernel, and with B zero every bit the plain pass's.
+void gateUpCase(MetalBackend &backend, const Linear &linear, uint32_t rows, uint32_t splits, bool gateUpdated,
+                const std::string &label) {
+  constexpr uint32_t K = 2048, N = 192;
+  const Fmt affine = Fmt(GGUF_FMT_AF4G64);
+  const Projection bareGate = projection({tensor(backend, affine, N, K)}), bareUp = projection({tensor(backend, affine, N, K)});
+  Projection gate = bareGate, up = bareUp, zeroGate = bareGate, zeroUp = bareUp;
+  // A gate without a module holds no update.
+  const Update gateUpdate = gateUpdated ? attach(backend, gate, 32, {true}, 0.25f) : Update{};
+  const Update upUpdate = attach(backend, up, 32, {true});
+  if (gateUpdated) static_cast<void>(attach(backend, zeroGate, 32, {true}, 0.0f));
+  static_cast<void>(attach(backend, zeroUp, 32, {true}, 0.0f));
+  LinearConfig c = config(LinearTile::GgufColumn, splits);
+  c.oneGateUpPass = true;
+  const LinearPlan plan = Linear::plan({{N, K}, rows, LinearEpilogue::GateUp}, c, FloatOutput::BFloat16);
+  const std::vector<float> x = activations(rows, K);
+  const Ran plain = runKernels(backend, linear, plan, bareUp, &bareGate, x, {}, label);
+  const Ran ran = runKernels(backend, linear, plan, up, &gate, x, {}, label);
+  requireTileAdds(ran, label);
+  const LinearPlan single = Linear::plan({{N, K}, rows, LinearEpilogue::None}, config(LinearTile::GgufColumn, splits),
+                                         FloatOutput::BFloat16);
+  const Ran g0 = runKernels(backend, linear, single, bareGate, nullptr, x, {}, label),
+            u0 = runKernels(backend, linear, single, bareUp, nullptr, x, {}, label);
+  const Corrections dg = gateUpdated ? corrections(gate, gateUpdate, x, rows)
+                                     : Corrections{std::vector<double>(uint64_t{rows} * N), std::vector<double>(uint64_t{rows} * N)};
+  const Corrections du = corrections(up, upUpdate, x, rows);
+  for (uint64_t i = 0; i < uint64_t{rows} * N; ++i) {
+    const double g = g0.values[i] + dg.value[i], u = u0.values[i] + du.value[i];
+    const double gBound = ulpBf16(g0.values[i]) + dg.bound[i], uBound = ulpBf16(u0.values[i]) + du.bound[i];
+    const double want = u * silu(g);
+    const double bound = std::fabs(silu(g)) * uBound + 1.1 * (std::fabs(u) + uBound) * gBound + ulpBf16(float(want)) +
+                         1e-3 * std::fabs(want);
+    if (!(std::fabs(ran.values[i] - want) <= bound)) {
+      fail(label + ": intermediate " + std::to_string(i) + " is " + std::to_string(ran.values[i]) + ", not " +
+           std::to_string(want) + " within " + std::to_string(bound));
+      break;
+    }
+  }
+  const Ran zeros = runKernels(backend, linear, plan, zeroUp, &zeroGate, x, {}, label + " B zero");
+  if (zeros.values != plain.values) fail(label + ": an update whose B is zero changes the pass's rows");
+}
+
+void tilesAddUpdate(MetalBackend &backend) {
+  const Linear linear(backend.capabilities(), Int8Activations::On, StepKind::Decode);
+  constexpr uint32_t K = 2048, N = 192;
+  const Fmt affine = Fmt(GGUF_FMT_AF4G64);
+  // The column tile at one and two rows, every K split, of formats of the GGUF and MLX families, at ranks of one
+  // step and two, padded.
+  for (const Fmt f : {Q4K, affine, IQ2XXS, Q80})
+    for (const LinearEpilogue epilogue : {LinearEpilogue::None, LinearEpilogue::Residual})
+      for (const uint32_t rows : {1u, 2u})
+        for (const uint32_t splits : {1u, 2u, 4u, 8u}) {
+          const auto [rank, live] = splits == 1 ? std::pair{32u, 1u} : splits == 2 ? std::pair{32u, 16u}
+                                    : splits == 4 ? std::pair{64u, 33u} : std::pair{64u, 64u};
+          tileCase(backend, linear,
+                   Linear::plan({{N, K}, rows, epilogue}, config(LinearTile::GgufColumn, splits), FloatOutput::BFloat16),
+                   projection({tensor(backend, f, N, K)}), {true}, rank, live,
+                   std::string("column ") + fmtName(f) + (epilogue == LinearEpilogue::None ? " plain" : " residual") +
+                       " rows " + std::to_string(rows) + " splits " + std::to_string(splits) + " rank " +
+                       std::to_string(live));
+        }
+  section("column: one tensor, Q4_K, af4g64, IQ2_XXS and Q8_0, plain and residual, at 1 and 2 rows and 1-8 splits, "
+          "ranks 1, 16, 33 and 64: the tile adds B t, within t's rounding of the fp64 correction, a zero B no bit");
+
+  // Fused projections of two and three tensors of two formats, some without a module.
+  for (const uint32_t rows : {1u, 2u})
+    for (const uint32_t splits : {1u, 4u}) {
+      const std::string at = " rows " + std::to_string(rows) + " splits " + std::to_string(splits);
+      const LinearPlan three = Linear::plan({{256, K}, rows, LinearEpilogue::None},
+                                            config(LinearTile::GgufColumn, splits), FloatOutput::BFloat16);
+      tileCase(backend, linear, three,
+               projection({tensor(backend, Q4K, 128, K), tensor(backend, affine, 64, K), tensor(backend, Q4K, 64, K)}),
+               {true, false, true}, 64, 0, "column fused three" + at);
+      const LinearPlan two = Linear::plan({{192, K}, rows, LinearEpilogue::None},
+                                          config(LinearTile::GgufColumn, splits), FloatOutput::BFloat16);
+      tileCase(backend, linear, two, projection({tensor(backend, Q80, 128, K), tensor(backend, Q4K, 64, K)}),
+               {false, true}, 32, 0, "column fused two" + at);
+    }
+  section("column: fused projections of two and three tensors in two formats, some without a module");
+
+  for (const uint32_t rows : {1u, 2u})
+    for (const uint32_t splits : {1u, 4u})
+      for (const bool gateUpdated : {true, false})
+        gateUpCase(backend, linear, rows, splits, gateUpdated,
+                   std::string("column gate/up") + (gateUpdated ? "" : ", up alone,") + " rows " +
+                       std::to_string(rows) + " splits " + std::to_string(splits));
+  section("column: a one-pass gate/up, both updated and the up alone, at 1 and 2 rows and 1 and 4 splits");
+
+  // The vocabulary head's fp32 logits: the column tile at one and two rows, the matrix tile at 3 to 128 rows in one
+  // row group and two, where the family has it.
+  for (const uint32_t rows : {1u, 2u})
+    for (const uint32_t splits : {1u, 8u}) {
+      Projection head = projection({tensor(backend, affine, N, K)});
+      head.destination = FloatOutput::Float32;
+      tileCase(backend, linear,
+               Linear::plan({{N, K}, rows, LinearEpilogue::None}, config(LinearTile::GgufColumn, splits),
+                            FloatOutput::Float32),
+               head, {true}, 64, 33, "fp32 column rows " + std::to_string(rows) + " splits " + std::to_string(splits));
+    }
+  if (linear.calibration().projection.matrixSplits)
+    for (const uint32_t rows : {3u, 5u, 16u, 17u, 33u, 64u, 65u, 80u, 128u})
+      for (const uint32_t splits : {1u, 4u}) {
+        Projection head = projection({tensor(backend, Q4K, N, K)});
+        head.destination = FloatOutput::Float32;
+        tileCase(backend, linear,
+                 Linear::plan({{N, K}, rows, LinearEpilogue::None}, config(LinearTile::GgufMatrix, splits),
+                              FloatOutput::Float32),
+                 head, {true}, 32, 16,
+                 "fp32 matrix rows " + std::to_string(rows) + " splits " + std::to_string(splits));
+      }
+  // The device's own plans of a decode step's head.
+  for (const uint32_t rows : {1u, 2u, 16u}) {
+    Projection head = projection({tensor(backend, affine, N, K)});
+    head.destination = FloatOutput::Float32;
+    const LinearPlan plan = linear.plan(head, rows);
+    if (linear.takesLora(plan))
+      tileCase(backend, linear, plan, head, {true}, 32, 0, "fp32 device plan rows " + std::to_string(rows));
+  }
+  section(linear.calibration().projection.matrixSplits
+              ? "fp32 head: the column tile at 1 and 2 rows and the matrix tile at 3-128 rows add the update to the "
+                "logits"
+              : "fp32 head: the column tile at 1 and 2 rows adds the update to the logits");
+}
+
 // ---------------------------------------------------------------- the adapter
 std::vector<uint8_t> floats(const std::vector<float> &values, const std::string &dtype) {
   std::vector<uint8_t> bytes;
@@ -925,6 +1152,7 @@ int main(int argc, char **argv) {
       swiGlu(backend, Linear(backend.capabilities(), Int8Activations::On, StepKind::Decode), StepKind::Decode);
       sharedKernels(backend);
       float32Head(backend);
+      tilesAddUpdate(backend);
       adapter(backend);
     } catch (const std::exception &e) {
       std::cerr << "lora-projection: FAIL: " << e.what() << '\n';

@@ -1614,28 +1614,38 @@ weight's rounding, so the update stays a second, low-rank product.
 
 Every path first writes `t = A x` of the plan's input, one dispatch for all the tensors of a
 projection or of a gate/up pair (`lora::addDown`): a decode step's few rows on a kernel that runs one
-fragment of rows a threadgroup, a chunk's on the float projection. The staged and matrix decode tiles
-then add `B t` to their own sums before rounding or epilogues (`gguf_decode_lora_*`,
-`gguf_matrix_lora_*`, `gguf_matrix_fused_lora_*`), so the tile's store and epilogue are the plain
-tile's and an update of zeros changes no bit; a decode step of more than 64 rows adds it in each of
-the tile's two row groups, its gate plan and its up plan each with their own. A plan on any other
-tile, a chunk's int8 prefill tile and a decode step's column tile among them, writes its sums as
-without the update, and a tile kernel after it adds `B t` by the same matmul where the value that
-depends on the sum is rounded (`lora_tile`, `lora_swiglu_tile`): a residual plan's sums go to the
+fragment of rows a threadgroup, a chunk's on the float projection. The column, staged and matrix
+decode tiles then add `B t` to their own sums before rounding or epilogues (`gguf_column_lora_*`,
+`gguf_column_fused_lora`, `gguf_decode_lora_*`, `gguf_matrix_lora_*`, `gguf_matrix_fused_lora_*`; the
+column tile in its first K partition, each simdgroup its share of the rank, before the parts meet),
+so the tile's store and epilogue are the plain tile's and an update of zeros changes no bit; a decode
+step of more than 64 rows adds it in each of the tile's two row groups, its gate plan and its up plan
+each with their own. A plan on any other tile, a chunk's int8 prefill tile and a decode step's int8,
+rotated and hyper-connection plans among them, writes its sums as without the update, and a tile
+kernel after it adds `B t` by the same matmul where the value that depends on the sum is rounded
+(`lora_tile`, `lora_swiglu_tile`): a residual plan's sums go to the
 scratch and take the residual with the update; a gate and an up are multiplied with theirs; and rows
 that are stored as they are, the attention's packed q, k and v, are rounded again with a dither of
 one unit, since on the grid they were rounded to a correction below half a unit would be lost whole.
 The rows `t` and those sums are linear scratch of the arenas, sized from the projections' shapes
 (`ProjectionShape::loraValues`).
 
-The vocabulary head's update is added to its fp32 logits in place (`lora_tile_f32`), and the
-draft's head is the target's without it, as the draft runs without the adapter. A GDN layer's modules
-update its packed input's q|k|v and z segments and its output projection, whose A takes a GGUF's
-tiled value-head order (`QwenGdnWeights::outputHeadOrder`). A Qwen4 MoE's shared expert runs inside
-the MoE passes, which have no update; where an adapter names it, the passes read zeros for its
-planes (views of one region of the adapter's buffer, which `loraAdapterBytes` counts) and the target
-runs the shared expert as a dense FFN of its own beside them (`Qwen4ExpTarget::addPrefillExperts`),
-gated by the block's scalar gate, into the branch the combine reads.
+The vocabulary head's update is added to its fp32 logits by the column and matrix tiles that run
+it (their fp32 instances, `gguf_column_lora_a_f32` and `gguf_matrix_lora_a_f32_m*`), on any other
+tile in place after it (`lora_tile_f32`), and the draft's head is the target's without it, as the
+draft runs without the adapter. A GDN layer's modules update its packed input's q|k|v and z segments
+and its output projection, whose A takes a GGUF's tiled value-head order
+(`QwenGdnWeights::outputHeadOrder`). A Qwen4 MoE's shared expert runs inside
+the MoE passes. Where an adapter names it, a decode step's passes run its update themselves
+(`MoeConfig::sharedUpdate`), reading the planes the adapter's dense projections keep: one `A x` of
+its gate and up before the routing, each one's `B t` added to the shared tiles' gate and up values
+before the activation (the passes' `_lora` instances), and down's `B (A h)`, `h` its intermediate,
+times the shared route's weight in the combine (`moe_combine_lora`). A prefill chunk's passes read
+zeros for its planes (views of one region of the adapter's buffer, which `loraAdapterBytes` counts),
+and the target runs the shared expert as a dense FFN of its own beside them
+(`Qwen4ExpTarget::addPrefillExperts`), gated by the block's scalar gate, into the branch the combine
+reads. The shared expert of a layer the adapter leaves runs in the plain passes over its own
+segments.
 
 Without an adapter none of this runs: the LoRA kernels are instances of their own, the plain
 kernels compile as before (`kernel_identity` compares every one equal to a library without them),

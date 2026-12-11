@@ -52,6 +52,7 @@
 // `gguf-moe METALLIB chained-stress N` runs the chained passes against their
 // passes apart alone, N times on fresh rows (chainedStress), under shader
 // validation as float-stress runs.
+// `gguf-moe METALLIB shared-lora` runs the shared-expert LoRA update's checks alone (sharedUpdate).
 // `gguf-moe METALLIB float-stress N` runs the native rows' check alone N
 // times, on fresh rows each time, for a failure one run may not show. Run it
 // as test-engine-metal runs the test, under shader validation, beside a
@@ -1574,6 +1575,379 @@ int moe(MetalBackend &backend) {
   return failures;
 }
 
+// ---------------------------------------------------------------- shared-expert LoRA update in the passes
+// A decode step's plan of a block whose shared expert a runtime LoRA adapter updates (MoeConfig::sharedUpdate): its
+// gate/up pass adds B_g t_g and B_u t_u to the shared tiles' bf16 gate and up values before the activation, t the
+// rows lora::addDown writes (here bf16 values of their own), and the combine adds the shared route's weight times
+// B_d (A_d h), the passes reading the shared expert's dense projections' planes (BlockMoeWeights::sharedLora) while
+// the shared segments beside the routed ones hold zeros, as the adapter leaves them (model/LoraAdapter).
+// - Each pass's shared route inside the fp64 interval of PEFT's y = W x + B (A x) with the base rounded as the plain
+//   pass rounds it, and every row's output inside the fp64 weighted sum over the GPU's own expert outputs plus the
+//   shared route's weight times B_d (A_d h) of its intermediate h.
+// - With every B zero, every output bitwise the plain plan's over the block's shared planes.
+// - A block the adapter leaves (an adapter of some layers' shared experts), in the plan of a step that updates
+//   others: its plain passes over its own shared segments, every output bitwise the plain plan's.
+// - Decode steps of 1 to 16 rows (8-row tiles to 8 rows, in one K partition and in two, 16-row tiles past them),
+//   ragged steps of 20, 37, 64, 100 and 128 rows on 8- and 32-row tiles, verify steps of lanes around rows of no
+//   lane (which route to the shared expert alone), each chained and apart and both narrow (rows in place) and
+//   gathered; shared gate, up and down in one of six formats, and gate and up in two (the _mixed
+//   passes); ranks 16 and 33 (padded to 32 and 64) and each projection its own, an update of up and down alone and of
+//   down alone.
+struct SharedLora {
+  uint32_t gateRank = 0, upRank = 0, downRank = 0;  // the padded ranks; 0: no update
+  uint32_t gateUsed = 0, upUsed = 0, downUsed = 0;  // the adapter's ranks, the rest zero padding
+};
+// A shared projection of `t` as the adapter wraps it (model/LoraAdapter sharedProjection), with an update of rank
+// `rank` (`used` of them nonzero) of B rows `b` ([rows][rank], bf16 values) and A rows `a` ([rank][inputs]).
+Projection sharedDense(MetalBackend &backend, const Tensor &t, uint32_t rank, const std::vector<float> &b,
+                       const std::vector<float> &a, uint32_t seed) {
+  Projection projection(t.segment.outputSize, t.segment.inputSize, splash::ops::BlockWeights{{t.segment}});
+  if (!rank) return projection;
+  splash::ops::ProjectionLora update;
+  update.rank = rank;
+  update.slots = 1;
+  update.seed = seed;
+  update.a = QuantizedSegment::rows(GGUF_FMT_BF16, rank, t.segment.inputSize, bfloatBuffer(backend, a, "lora-a"));
+  update.segments = {{bfloatBuffer(backend, b, "lora-b"), 0}};
+  projection.lora = std::move(update);
+  return projection;
+}
+// `count` bf16 values: the first `used` of each `width` normal of scale `scale`, the rest zero.
+std::vector<float> loraValues(uint64_t count, uint32_t width, uint32_t used, float scale) {
+  std::normal_distribution<float> normal(0.0f, scale);
+  std::vector<float> values(count);
+  for (uint64_t i = 0; i < count; ++i) values[i] = i % width < used ? bf16(normal(rng)) : 0.0f;
+  return values;
+}
+// The rows t as lora::addDown lays them out of (gate, up): the gate's values, then the up's.
+struct SharedLoraLayout {
+  uint32_t gateRank, upRank;
+  [[nodiscard]] uint32_t stride() const { return gateRank + upRank; }
+  [[nodiscard]] uint32_t upOffset() const { return gateRank; }
+};
+struct SharedRun {
+  std::vector<uint16_t> output;
+};
+int sharedUpdate(MetalBackend &backend) {
+  if (kShape.compiledRouting() != &splash::ops::kCompiledMoeRoutings.front()) {
+    printf("shared-expert LoRA: no _lora passes of the build's routing\n");
+    return 0;
+  }
+  int failures = 0;
+  constexpr uint32_t kMostRows = 128;
+  Buffers b;
+  b.input = activations(uint64_t{kMaximumRows} * kHidden);
+  b.residual = activations(uint64_t{kMaximumRows} * kHidden);
+  for (float &v : b.residual) v = bf16(0.1f * v);
+  b.moe.input = bfloatBuffer(backend, b.input, "moe-input");
+  b.moe.residual = bfloatBuffer(backend, b.residual, "moe-residual");
+  b.moe.output = zeros(backend, uint64_t{kMaximumRows} * kHidden * 2, "moe-output");
+  MoeShape updated = kShape;
+  updated.sharedLora = true;
+  // The plans: {rows, tile, partitions, narrow}, each chained and apart.
+  struct Step {
+    uint32_t rows;
+    MoeExpertTile tile;
+    uint8_t partitions;
+    bool narrow;
+  };
+  std::vector<Step> steps;
+  for (uint32_t rows = 1; rows <= 16; ++rows) {
+    const MoeExpertTile tile = rows <= 8 ? MoeExpertTile::M8 : MoeExpertTile::M16;
+    steps.push_back({rows, tile, 1, true});
+    if (rows <= 8) steps.push_back({rows, tile, 2, rows % 2 == 0});
+    if (rows % 3 == 0) steps.push_back({rows, tile, 1, false});
+  }
+  for (const uint32_t rows : {20u, 37u, 64u, 100u, 128u}) {
+    steps.push_back({rows, MoeExpertTile::M32, 1, false});
+    if (rows <= 64) steps.push_back({rows, MoeExpertTile::M8, 1, false});
+  }
+  const auto planOf = [&](const MoeShape &shape, const Step &step, bool chained, bool update) {
+    MoeConfig config{step.tile};
+    config.gateUpPartitions = config.downPartitions = step.partitions;
+    config.narrowRows = step.narrow ? MOE_NARROW_ROWS : 0;
+    config.chainedPasses = chained;
+    config.sharedUpdate = update;
+    return MoE::plan(shape, step.rows, config);
+  };
+  // One run of `plan` over `weights`, t in `t`: its output rows, and the checks of the shared routes against the
+  // fp64 model where `lora` (its B and A values) is given.
+  struct Values {
+    std::vector<float> gateB, upB, downB, downA;
+  };
+  // A verify step's lanes (MoeBuffers::lanes): its rows of no lane route to the shared expert alone.
+  std::vector<SplashLaneRows> lanes;
+  const auto run = [&](const Model &m, const BlockMoeWeights &weights, const MoePlan &plan, const MetalBuffer &t,
+                       const std::vector<float> &tValues, const SharedLora &lora, const Values *values,
+                       const std::string &label) {
+    const uint32_t rows = plan.rows();
+    allocate(backend, b, plan);
+    b.moe.sharedLora = {t, SharedLoraLayout{lora.gateRank, lora.upRank}.stride(), {0, lora.gateRank}};
+    b.moe.lanes = uint32_t(lanes.size());
+    b.moe.laneRows =
+        lanes.empty() ? MetalBuffer{} : upload(backend, lanes.data(), lanes.size() * sizeof(SplashLaneRows), "lanes");
+    std::vector<bool> laneRow(rows, lanes.empty());
+    for (const SplashLaneRows &lane : lanes) std::fill_n(laneRow.begin() + lane.first, lane.rows, true);
+    std::memset(b.moe.output.contents(), 0, b.moe.output.sizeBytes());
+    std::memset(b.moe.scratch.tileCount.contents(), 0xff, b.moe.scratch.tileCount.sizeBytes());
+    CommandGraph graph;
+    splash::test::addMoeStep(graph, b.moe, weights, plan);
+    // The plan's passes: the _lora gate/up or chained pass where gate or up is updated, moe_combine_lora where down is.
+    bool loraPass = false, loraCombine = false;
+    for (const ComputeDispatch &dispatch : graph.dispatches()) {
+      loraPass |= dispatch.pipelineName.starts_with("moe_expert_gguf") && dispatch.pipelineName.ends_with("_lora");
+      loraCombine |= dispatch.pipelineName == "moe_combine_lora";
+    }
+    if (plan.configuration().sharedUpdate &&
+        (loraPass != (lora.gateRank || lora.upRank) || loraCombine != (lora.downRank != 0)))
+      fail(label + ": the plan's passes do not take the update of each projection it has");
+    static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+    SharedRun result{std::vector<uint16_t>(uint64_t{rows} * kHidden)};
+    std::memcpy(result.output.data(), b.moe.output.contents(), result.output.size() * 2);
+    if (!values) return result;
+    const auto *routing = static_cast<const float *>(b.moe.scratch.routingWeights.contents());
+    const auto *routeRows = static_cast<const uint32_t *>(b.moe.scratch.routeRows.contents());
+    const auto *intermediate = static_cast<const __bf16 *>(b.moe.scratch.expertIntermediate.contents());
+    const auto *down = static_cast<const __bf16 *>(b.moe.scratch.expertOutput.contents());
+    const auto *output = static_cast<const __bf16 *>(b.moe.output.contents());
+    const SharedLoraLayout layout{lora.gateRank, lora.upRank};
+    for (uint32_t r = 0; r < rows; ++r) {
+      const float *x = b.input.data() + uint64_t{r} * kHidden;
+      const uint32_t shared = r * kRoutes + kTopK, grouped = routeRows[shared];
+      // A row of no lane routes to the shared expert alone, as a verified grouping routes it.
+      require(grouped != ~0u, label + ": a row's shared route is not grouped");
+      for (uint32_t slot = 0; slot < kTopK; ++slot)
+        require((routeRows[r * kRoutes + slot] != ~0u) == laneRow[r],
+                label + ": a routed route of row " + std::to_string(r) + " is grouped where its row has no lane");
+      const float *tr = tValues.data() + uint64_t{r} * layout.stride();
+      // The shared route's intermediate: Act(bf16(W_u x) + B_u t_u, bf16(W_g x) + B_g t_g) rounded to bf16, the base
+      // inside its fp64 interval (projectionBound), the updates' fp32 sums within 2^-20 of their magnitudes.
+      std::vector<float> h(kIntermediate);
+      for (uint32_t n = 0; n < kIntermediate; ++n) {
+        const Dot g = dot(x, m.shared[0].row(n), kHidden), u = dot(x, m.shared[1].row(n), kHidden);
+        const auto delta = [&](const std::vector<float> &bRows, uint32_t rank, uint32_t offset) {
+          double sum = 0, magnitude = 0;
+          for (uint32_t j = 0; j < rank; ++j) {
+            sum += double(bRows[uint64_t{n} * rank + j]) * tr[offset + j];
+            magnitude += std::fabs(double(bRows[uint64_t{n} * rank + j]) * tr[offset + j]);
+          }
+          return std::pair{sum, magnitude};
+        };
+        const auto [dg, mg] = delta(values->gateB, lora.gateRank, 0);
+        const auto [du, mu] = delta(values->upB, lora.upRank, layout.upOffset());
+        const double eg = projectionBound(g, true), eu = projectionBound(u, true);
+        const double sg = std::ldexp(mg + std::fabs(g.value) + std::fabs(dg), -20),
+                     su = std::ldexp(mu + std::fabs(u.value) + std::fabs(du), -20);
+        const double g0 = bf16(g.value - eg) + dg - sg, g1 = bf16(g.value + eg) + dg + sg;
+        double s0 = std::min(gateFactor(g0), gateFactor(g1)), s1 = std::max(gateFactor(g0), gateFactor(g1));
+        if (g0 < kGateArgmin && g1 > kGateArgmin) s0 = gateFactor(kGateArgmin);
+        double lo = 1e300, hi = -1e300;
+        for (const double sc : {s0, s1})
+          for (const double uc : {upFactor(bf16(u.value - eu) + du - su), upFactor(bf16(u.value + eu) + du + su)}) {
+            lo = std::min(lo, uc * sc);
+            hi = std::max(hi, uc * sc);
+          }
+        const double slack = std::ldexp(std::max(std::fabs(lo), std::fabs(hi)), -8) + 1e-7;
+        h[n] = float(intermediate[uint64_t{grouped} * kIntermediate + n]);
+        if (!(h[n] >= bf16(lo - slack) && h[n] <= bf16(hi + slack)))
+          fail(label + ": shared gate/up of row " + std::to_string(r) + " column " + std::to_string(n) + ": " +
+               std::to_string(h[n]) + " outside [" + std::to_string(lo) + ", " + std::to_string(hi) + "]");
+      }
+      // The shared route's down over its intermediate, then the row's output: the weighted sum of the GPU's expert
+      // outputs plus the shared route's weight times B_d (A_d h), t_d = A_d h in fp32 (within 2^-24 n of its
+      // magnitude), the sum in fp32.
+      std::vector<double> td(lora.downRank), tdError(lora.downRank);
+      for (uint32_t j = 0; j < lora.downRank; ++j) {
+        double magnitude = 0;
+        for (uint32_t i = 0; i < kIntermediate; ++i) {
+          td[j] += double(values->downA[uint64_t{j} * kIntermediate + i]) * h[i];
+          magnitude += std::fabs(double(values->downA[uint64_t{j} * kIntermediate + i]) * h[i]);
+        }
+        tdError[j] = std::ldexp(magnitude * kIntermediate, -24);
+      }
+      for (uint32_t c = 0; c < kHidden; ++c) {
+        const Dot y = dot(h.data(), m.shared[2].row(c), kIntermediate);
+        const float gotDown = float(down[uint64_t{grouped} * kHidden + c]);
+        if (!inside(gotDown, y.value, projectionBound(y, true)))
+          fail(label + ": shared down of row " + std::to_string(r) + " column " + std::to_string(c) + " outside fp64");
+        double expected = b.residual[uint64_t{r} * kHidden + c], magnitude = std::fabs(expected), loraError = 0;
+        for (uint32_t slot = 0; slot < kRoutes; ++slot) {
+          const uint32_t route = r * kRoutes + slot, at = routeRows[route];
+          if (at == ~0u) continue;
+          const double term = double(routing[route]) * float(down[uint64_t{at} * kHidden + c]);
+          expected += term;
+          magnitude += std::fabs(term);
+        }
+        double update = 0, updateMagnitude = 0;
+        for (uint32_t j = 0; j < lora.downRank; ++j) {
+          const double bv = values->downB[uint64_t{c} * lora.downRank + j];
+          update += bv * td[j];
+          updateMagnitude += std::fabs(bv * td[j]);
+          loraError += std::fabs(bv) * tdError[j];
+        }
+        const double w = routing[shared];
+        expected += w * update;
+        const double e = std::ldexp(magnitude + std::fabs(w) * updateMagnitude, -20) + std::fabs(w) * loraError;
+        const float got = float(output[uint64_t{r} * kHidden + c]);
+        if (!inside(got, expected, e))
+          fail(label + ": output of row " + std::to_string(r) + " column " + std::to_string(c) + ": " +
+               std::to_string(got) + " outside fp64 " + std::to_string(expected) + " +- " + std::to_string(e));
+      }
+    }
+    return result;
+  };
+  // The format sets: the shared expert's three projections in one format each, the routed experts' in Q4_K/Q4_K/
+  // Q8_0, and one of shared gate and up in two formats (_mixed).
+  std::vector<std::array<Fmt, 6>> sets;
+  for (const char *name : {"q4k", "q80", "mxfp4", "af4g64", "iq2xxs", "bf16"})
+    if (testedFormat(fmtNamed(name)))
+      sets.push_back({fmtNamed("q4k"), fmtNamed("q4k"), fmtNamed("q80"), fmtNamed(name), fmtNamed(name),
+                      fmtNamed(name)});
+  sets.push_back({fmtNamed("q4k"), fmtNamed("q4k"), fmtNamed("q80"), fmtNamed("q80"), fmtNamed("q4k"), fmtNamed("q6k")});
+  // A down format whose column unit divides the intermediate (makeModel's fitting).
+  std::erase_if(sets, [](const std::array<Fmt, 6> &set) {
+    return kIntermediate % quant_column_unit(kQuantFormats[set[5]].block_elements) != 0;
+  });
+  // The updates: ranks 16 and 33 (padded to 32 and 64) and each projection its own; up and down alone; down alone.
+  const std::array<SharedLora, 3> loras{SharedLora{32, 64, 32, 16, 33, 16}, SharedLora{0, 32, 64, 0, 16, 33},
+                                        SharedLora{0, 0, 32, 0, 0, 16}};
+  for (const std::array<Fmt, 6> &formats : sets) {
+    const Model m = makeModel(backend, kShape, formats);
+    const std::string names = formatNames(m);
+    uint32_t runs = 0;
+    const int before = failures;
+    for (size_t li = 0; li < loras.size(); ++li) {
+      const SharedLora &lora = loras[li];
+      if (li && formats != sets.front() && formats != sets.back()) break;
+      const SharedLoraLayout layout{lora.gateRank, lora.upRank};
+      // B of each projection (scaled so its update is of the order of the base) and down's A; t of every row.
+      Values values{loraValues(uint64_t{kIntermediate} * lora.gateRank, lora.gateRank, lora.gateUsed, 0.05f),
+                    loraValues(uint64_t{kIntermediate} * lora.upRank, lora.upRank, lora.upUsed, 0.05f),
+                    loraValues(uint64_t{kHidden} * lora.downRank, lora.downRank, lora.downUsed, 0.05f),
+                    loraValues(uint64_t{lora.downRank} * kIntermediate, kIntermediate,
+                               kIntermediate, 0.05f)};
+      for (uint32_t j = lora.downUsed; j < lora.downRank; ++j)
+        std::fill_n(values.downA.begin() + uint64_t{j} * kIntermediate, kIntermediate, 0.0f);
+      const uint32_t stride = std::max(layout.stride(), 4u);
+      std::vector<float> tValues = loraValues(uint64_t{kMostRows + 32} * stride, stride, stride, 1.0f);
+      for (uint64_t i = 0; i < tValues.size(); ++i) {
+        const uint32_t j = uint32_t(i % stride);
+        if ((j < lora.gateRank && j >= lora.gateUsed) || (j >= lora.gateRank && j - lora.gateRank >= lora.upUsed))
+          tValues[i] = 0.0f;
+      }
+      const MetalBuffer t = bfloatBuffer(backend, tValues, "lora-t");
+      // The adapted block: dense projections over the shared planes, the shared segments zero (sharedLora).
+      const auto adapted = [&](bool zeroB) {
+        BlockMoeWeights w = m.weights;
+        const auto zero = [&](const std::vector<float> &v) { return zeroB ? std::vector<float>(v.size()) : v; };
+        w.sharedGateProjection = sharedDense(backend, m.shared[0], lora.gateRank, zero(values.gateB),
+                                             loraValues(uint64_t{lora.gateRank} * kHidden, kHidden, kHidden, 0.05f), 1);
+        w.sharedUpProjection = sharedDense(backend, m.shared[1], lora.upRank, zero(values.upB),
+                                           loraValues(uint64_t{lora.upRank} * kHidden, kHidden, kHidden, 0.05f), 2);
+        w.sharedDownProjection = sharedDense(backend, m.shared[2], lora.downRank, zero(values.downB), values.downA, 3);
+        w.sharedLora = true;
+        for (BlockExpertProjection *p : {&w.gate, &w.up, &w.down}) {
+          QuantizedSegment &segment = p->shared;
+          for (MetalBuffer *plane : {&segment.plane0, &segment.plane1, &segment.meta})
+            if (plane->sizeBytes()) *plane = zeros(backend, plane->sizeBytes(), "moe-zeroed-shared");
+        }
+        return w;
+      };
+      const BlockMoeWeights withUpdate = adapted(false), zeroUpdate = adapted(true);
+      // The passes refuse rows t that are not of the block's gate and up updates: none, or another update's.
+      if (lora.gateRank || lora.upRank) {
+        const MoePlan plan = planOf(updated, steps.front(), false, true);
+        allocate(backend, b, plan);
+        const uint32_t stride = SharedLoraLayout{lora.gateRank, lora.upRank}.stride();
+        for (const splash::ops::LoraRows &rows :
+             {splash::ops::LoraRows{}, splash::ops::LoraRows{t, stride + 32, {0, lora.gateRank}}}) {
+          b.moe.sharedLora = rows;
+          CommandGraph graph;
+          try {
+            splash::test::addMoeStep(graph, b.moe, withUpdate, plan);
+            fail(names + ": the passes took rows t of " + std::to_string(rows.stride) + " values a row");
+          } catch (const std::invalid_argument &) {
+          }
+        }
+      }
+      for (const Step &step : steps)
+        for (const bool chained : {false, true}) {
+          if (li && step.rows % 4 != 1 && step.rows <= 16) continue;
+          const std::string label = names + " rank " + std::to_string(lora.gateUsed) + "/" +
+                                    std::to_string(lora.upUsed) + "/" + std::to_string(lora.downUsed) + " rows " +
+                                    std::to_string(step.rows) + " m" + std::to_string(unsigned(step.tile)) +
+                                    (step.partitions > 1 ? "k2" : "") + (step.narrow ? " narrow" : " gathered") +
+                                    (chained ? " chained" : " apart");
+          const MoePlan plan = planOf(updated, step, chained, true);
+          if (plan.narrow() != step.narrow) fail(label + ": the plan is not as narrow as asked");
+          static_cast<void>(run(m, withUpdate, plan, t, tValues, lora, &values, label));
+          // B = 0: bitwise the plain plan over the block's own shared planes.
+          const SharedRun zero = run(m, zeroUpdate, plan, t, tValues, lora, nullptr, label + " B=0");
+          const SharedRun plain =
+              run(m, m.weights, planOf(kShape, step, chained, false), t, tValues, lora, nullptr, label + " plain");
+          if (zero.output != plain.output) {
+            printf("  %s: with B = 0 the output differs from the plain plan's FAIL\n", label.c_str());
+            ++failures;
+          }
+          if (!li && run(m, m.weights, plan, t, tValues, {}, nullptr, label + " left").output != plain.output) {
+            printf("  %s: a block the adapter leaves differs from the plain plan's FAIL\n", label.c_str());
+            ++failures;
+          }
+          ++runs;
+        }
+      // Verify steps of lanes whose rows lie around rows of no lane: 37 rows gathered onto 8- and 32-row tiles, 16 rows
+      // in place on 16-row tiles.
+      for (const auto &[rows, layout] :
+           {std::pair{37u, std::vector<SplashLaneRows>{{0, 8}, {8, 5}, {16, 7}, {26, 8}}},
+            std::pair{16u, std::vector<SplashLaneRows>{{0, 5}, {8, 6}}}}) {
+        lanes = layout;
+        for (const Step step : {Step{rows, rows > 16 ? MoeExpertTile::M8 : MoeExpertTile::M16, 1, rows <= 16},
+                                Step{rows, MoeExpertTile::M32, 1, false}})
+          for (const bool chained : {false, true}) {
+            const std::string label = names + " rank " + std::to_string(lora.gateUsed) + "/" +
+                                      std::to_string(lora.upUsed) + "/" + std::to_string(lora.downUsed) + " lanes of " +
+                                      std::to_string(rows) + " rows m" + std::to_string(unsigned(step.tile)) +
+                                      (chained ? " chained" : " apart");
+            const MoePlan plan = planOf(updated, step, chained, true);
+            static_cast<void>(run(m, withUpdate, plan, t, tValues, lora, &values, label));
+            const SharedRun zero = run(m, zeroUpdate, plan, t, tValues, lora, nullptr, label + " B=0");
+            const SharedRun plain =
+                run(m, m.weights, planOf(kShape, step, chained, false), t, tValues, lora, nullptr, label + " plain");
+            if (zero.output != plain.output) {
+              printf("  %s: with B = 0 the output differs from the plain plan's FAIL\n", label.c_str());
+              ++failures;
+            }
+            if (!li && run(m, m.weights, plan, t, tValues, {}, nullptr, label + " left").output != plain.output) {
+              printf("  %s: a block the adapter leaves differs from the plain plan's FAIL\n", label.c_str());
+              ++failures;
+            }
+            ++runs;
+          }
+        lanes.clear();
+      }
+    }
+    printf("%-36s shared-expert LoRA in the passes: %u plans (1-16, 20, 37, 64, 100, 128 rows, lanes of 37 and 16; "
+           "chained and apart; narrow and gathered), shared routes and outputs inside fp64, B = 0 and a block the "
+           "adapter leaves bitwise the plain passes %s\n",
+           names.c_str(), runs, failures > before ? "FAIL" : "ok");
+  }
+  // A plan of the update is refused where no kernel runs it: prefill's 64-row tiles, the int8 passes, a shape no
+  // adapter updates.
+  for (const auto &[label, shape, config] :
+       {std::tuple{"64-row tiles", updated, MoeConfig{MoeExpertTile::M64}},
+        std::tuple{"a shape without the update", kShape, MoeConfig{MoeExpertTile::M8}}}) {
+    MoeConfig c = config;
+    c.sharedUpdate = true;
+    try {
+      static_cast<void>(MoE::plan(shape, 64, c));
+      printf("  shared-expert LoRA: a plan on %s is not refused FAIL\n", label);
+      ++failures;
+    } catch (const std::invalid_argument &) {
+    }
+  }
+  return failures;
+}
+
 // Concentrated and skewed loads: a router whose expert e scores 4 x[e], and
 // rows whose first kExperts inputs rank the experts, the first at 1, the next
 // expert at 0.5. When experts outnumber hidden columns, paired experts read
@@ -2165,13 +2539,20 @@ int main(int argc, const char *argv[]) {
   @autoreleasepool {
     const bool stress = argc == 4 && std::string(argv[2]) == "float-stress";
     const bool chained = argc == 4 && std::string(argv[2]) == "chained-stress";
-    if (argc != 2 && !stress && !chained) {
-      std::cerr << "usage: gguf-moe <production-and-test.metallib> [float-stress|chained-stress <iterations>]\n";
+    const bool sharedLora = argc == 3 && std::string(argv[2]) == "shared-lora";
+    if (argc != 2 && !stress && !chained && !sharedLora) {
+      std::cerr << "usage: gguf-moe <production-and-test.metallib> [float-stress|chained-stress <iterations>|"
+                   "shared-lora]\n";
       return 2;
     }
     try {
       MetalBackend backend(argv[1]);
       if (chained) return chainedStress(backend, std::atoi(argv[3])) ? 1 : 0;
+      if (sharedLora) {
+        const int failures = sharedUpdate(backend);
+        std::cout << (failures ? "gguf_moe_test shared-lora: FAIL\n" : "gguf_moe_test shared-lora: PASS\n");
+        return failures ? 1 : 0;
+      }
       if (stress) {
         const int iterations = std::atoi(argv[3]);
         int failed = 0;
@@ -2193,7 +2574,8 @@ int main(int argc, const char *argv[]) {
                                          {{0, 8}, {8, 5}, {13, 2}, {15, 1}, {16, 7}, {23, 3}, {26, 8}, {34, 1}}) +
                            laneRowsRoute(backend, "rows of no lane around lanes of 6/2/3/1/4/5/1/7", 60,
                                          {{2, 6}, {10, 2}, {18, 3}, {21, 1}, {26, 4}, {33, 5}, {40, 1}, {50, 7}}) +
-                           chunkedSlots(backend) + int8Experts(backend) + stagedTiles(backend, argv[1]);
+                           chunkedSlots(backend) + int8Experts(backend) + stagedTiles(backend, argv[1]) +
+                           sharedUpdate(backend);
       if (failures) {
         std::cerr << "gguf_moe_test: " << failures << " failures\n";
         return 1;

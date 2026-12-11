@@ -1867,16 +1867,16 @@ or Qwen3.8-27B GGUF takes 5-7% longer on an M6 and 5-10% longer on an M5
 Max at 1 to 16 rows, up to 12% at four lanes of Qwen3.8-27B
 ([how it runs](internals.md#lora-updates)). On Qwen4-35B-A3B UD-Q4_K_M a
 rank-16 adapter on its 250 attention, GDN and shared-expert modules makes a
-decode cycle 7-19% longer on an M5 Pro (17-19% at one or two rows), most of it
-the fixed cost of the 400 to 650 small dispatches it adds rather than its
-bytes; the shared expert, which then runs as an FFN of its own beside the MoE
-pass, takes 60-70% of it. The `lm_head` adapter above took 30.6 MiB (its rank
-rounded up to 64) and a decode of Qwen4-35B-A3B UD-Q4_K_M 3-4% longer on a
-48 GB M5 Pro, one request at a time: its kernels add the 1% that reading its B
-and the logits' F32 rows once more takes by bandwidth, and the rest is its
-cycles' fewer tokens. The adapter's memory stays while the model idles:
-`--idle-release` and `POST /v1/memory/release` give back the weights, not the
-adapter.
+decode cycle 3-13% longer on an M5 Pro (8-9% at one row), most of it the fixed
+cost of the small dispatches it adds rather than its bytes; a decode step runs
+the shared expert's update inside the MoE passes, where running the shared
+expert as an FFN of its own beside them took 16-17% at one row. The `lm_head`
+adapter above took 30.6 MiB (its rank rounded up to 64) and a decode of
+Qwen4-35B-A3B UD-Q4_K_M 3-4% longer on a 48 GB M5 Pro, one request at a time:
+its kernels add the 1% that reading its B and the logits' F32 rows once more
+takes by bandwidth, and the rest is its cycles' fewer tokens. The adapter's
+memory stays while the model idles: `--idle-release` and
+`POST /v1/memory/release` give back the weights, not the adapter.
 
 ## Splash packages
 

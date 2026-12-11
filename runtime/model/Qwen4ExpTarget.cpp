@@ -281,6 +281,20 @@ void Qwen4ExpTarget::addPrefillLayer(PrefillStep &step, uint32_t index) const {
       },
       layer.mixer);
   addMix(step, layer.ffnHyper, b.normalized, true);
+  // A decode step's passes add a runtime LoRA adapter's updates of the shared
+  // expert (its MoE plan's sharedUpdate) from the rows t = A x of its gate
+  // and up, one dispatch for both, into the linear scratch's rows t: between
+  // here and the gate/up pass no projection runs through Linear, which writes
+  // them (the router is a float projection of its own, ops::MoE::addRoutes),
+  // and no other step's layer, a decode step running alone.
+  const ops::BlockMoeWeights &ffn = layer.ffn;
+  step.ffn.sharedLora = {};
+  if (step.moe->configuration().sharedUpdate && (ffn.sharedGateProjection.lora || ffn.sharedUpProjection.lora)) {
+    if (!step.singleStep) throw std::logic_error("a shared-expert update's rows t of a step beside others");
+    step.ffn.sharedLora = ops::lora::addDown(step.graph, linear(step), b.normalized, rows,
+                                             &ffn.sharedGateProjection.lora, &ffn.sharedUpProjection.lora,
+                                             step.buffers.linearScratch.loraDown, rows <= ops::kMaximumStagedRows);
+  }
   ops::MoE::addRouting(step.graph, step.ffn, layer.ffn, *step.moe);
 }
 
@@ -347,11 +361,12 @@ const ops::BlockMoeWeights *Qwen4ExpTarget::moe(uint32_t index) const { return &
 void Qwen4ExpTarget::addPrefillExperts(PrefillStep &step, uint32_t index) const {
   const Qwen4Scratch &h = step.scratch;
   ops::MoE::addRouted(step.graph, step.ffn, applications_[index]->ffn, *step.moe);
-  if (applications_[index]->ffn.sharedLora) {
-    // A runtime LoRA adapter updates the shared expert: the MoE passes read
-    // its zeroed segments (model/LoraAdapter), so this dense FFN adds the
-    // shared expert to the routed branch, scaled by the scalar gate where
-    // the block has one.
+  if (applications_[index]->ffn.sharedLora && !step.moe->configuration().sharedUpdate) {
+    // A runtime LoRA adapter updates the shared expert, which a prefill
+    // chunk's MoE passes read zeroed (model/LoraAdapter), so this dense FFN
+    // adds the shared expert to the routed branch, scaled by the scalar gate
+    // where the block has one; a decode step's passes run it with its
+    // updates (addPrefillLayer).
     const ops::BlockMoeWeights &ffn = applications_[index]->ffn;
     const ops::Linear &linear = this->linear(step);
     const ops::LinearScratch scratch = step.buffers.linearScratch;
