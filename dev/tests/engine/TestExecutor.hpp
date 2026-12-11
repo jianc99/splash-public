@@ -70,6 +70,8 @@ private:
 struct OffloadControl {
   bool ready = false;
   bool released = false;
+  // The tier's write budget is spent: no state leaves RAM through a write (CompositeState::canOffload).
+  bool spent = false;
 };
 
 // A state write in flight; its disk copy is a DiskState.
@@ -102,7 +104,7 @@ public:
   }
   uint64_t bytes() const noexcept override { return 64; }
   bool writable() const noexcept override { return true; }
-  bool canOffload() const noexcept override { return true; }
+  bool canOffload() const noexcept override { return !control_->spent; }
   std::unique_ptr<StateOffload> offload(std::function<void()>) const override {
     return std::make_unique<OffloadTicket>(control_);
   }
@@ -644,6 +646,7 @@ public:
     if (!requests.at(id).resident || !tokens || tokens % engine::KvCache::pageTokens)
       throw std::logic_error("a state was reserved off a resident lane's page boundary");
     ++reservationAttempts;
+    lastReservationId = id;
     if (reservationObserver)
       reservationObserver();
     if (deniedReservations) {
@@ -926,6 +929,8 @@ public:
   std::function<void()> beginObserver;
   std::function<void()> reservationObserver;
   std::function<bool()> reservationRoom;
+  // The request of the latest reserveState(), for a reservationRoom that refuses only some.
+  uint64_t lastReservationId = 0;
   metal::AllocationFailure reservationFailure = metal::AllocationFailure::EngineBudget;
   std::function<bool()> beginGrowthBlocked;
   // While this says so, a resume is refused memory for the engine's budget,

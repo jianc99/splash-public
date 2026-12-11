@@ -891,14 +891,14 @@ Cache::Walk Cache::walkFor(const VictimQuery &query) const {
   // The walk leaves out what the claim may not take (takeRights): a device
   // or a page need's reclaims take many victims, so nothing is marked. Every
   // walk keeps the chain a start's placement reuses (VictimQuery::kept), the
-  // lanes' reply states its claim does not take (VictimQuery::keptStates), and
+  // lanes' states its claim does not take (VictimQuery::keptStates), and
   // the Index runway (Walk::keeps), where landed pages move without an
   // allocation (moveLandedPages), a lane's release among them.
   walk.scope.upTo = rights.inUse ? ReclaimClass::InUse : ReclaimClass::Ordinary;
   walk.keepResumePoint = rights.certainReuse == Reuse::None;
   walk.restored = rights.certainReuse == Reuse::All ? nullptr : &wanted_;
   walk.reused = query.kept;
-  walk.replies = &query.keptStates;
+  walk.laneStates = &query.keptStates;
   walk.timing = rights.waitsForWrites ? ReclaimTiming::CanWait : ReclaimTiming::Immediate;
   walk.keepRunway = rights.reserves == Reserves::None;
   walk.hostRefused = need.hostRefused;
@@ -1322,8 +1322,8 @@ std::vector<uint64_t> Cache::keptStates(const Walk &walk) const {
   for (const RestoredChains *chains : {walk.restored, walk.reused})
     if (chains)
       kept.insert(kept.end(), chains->states().begin(), chains->states().end());
-  if (walk.replies)
-    kept.insert(kept.end(), walk.replies->begin(), walk.replies->end());
+  if (walk.laneStates)
+    kept.insert(kept.end(), walk.laneStates->begin(), walk.laneStates->end());
   return kept;
 }
 

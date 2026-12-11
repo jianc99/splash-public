@@ -484,15 +484,15 @@ NOTE_ALLOWANCE: dict[str, int] = {
 # 35,857 adds 1, a comment's, for the KV beside a start's images that
 # placement counts as imagesFit does: its prompt's through the command that
 # writes the images' last rows, not its whole prompt's (Engine::placement).
-# 35,941 adds 84 for a decoding lane's reply state as the lane's own memory
-# (#1155): the state its reply's next capture retires, or before its chain has
-# one the state its start resumed from at an earlier reply's end, which every
-# claim's walk keeps but in-service work that can wait, critical pressure and
-# the lane's own capture in the cycle sure to reach its page
-# (Engine::replyState, TakeRights::replyChains, VictimSource::statesKept), and
-# /status's count of the pages whose capture memory refused
-# (cache.reply_capture_refusals).
-ENGINE_LINE_BUDGET = 35_941
+# 35,942 adds 85 for the one state each lane in service owns (#1155): its
+# seed, else its latest checkpoint, which every claim's walk keeps but
+# in-service work that can wait, critical pressure's claims but optional work,
+# and the lane's own reply capture in the cycle sure to reach its page
+# (Engine::laneState, TakeRights::laneStates, VictimSource::statesKept), in
+# place of the pin a capture's claim held on the running lanes' checkpoints;
+# and /status's count of the reply pages no state was published at
+# (cache.reply_pages_uncaptured).
+ENGINE_LINE_BUDGET = 35_942
 C_LIKE_SUFFIXES = SOURCE_SUFFIXES | {".swift"}
 HASH_COMMENT_SUFFIXES = {"", ".sh", ".bash", ".fish", ".mk", ".yml", ".yaml", ".toml"}
 C_LIKE_COMMENT = re.compile(

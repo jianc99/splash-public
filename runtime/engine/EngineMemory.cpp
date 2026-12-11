@@ -818,21 +818,16 @@ void Engine::reserveReplyCapture(Request &active, std::vector<StateCapture> &sta
   const uint32_t output = active.outputLimit - (held - active.promptTokens);
   if (page - held > std::min(model::ExecutionLimits::targetVerifyRows, output))
     return;
-  // In one attempt a reply at the wall keeps no state. The claim spares the
-  // running lanes' recovery points (pinned), which the cache's order gives
-  // up before an idle conversation's lost state, so that an optional capture
-  // takes no lane's way back; and it walks once a page. A cycle one token
-  // short of the page is sure to reach it, as every cycle keeps a row: there
-  // the claim walks again, and its own lane's reply state, which the state
-  // it captures retires, is its to take last (#1155: short of the host's
-  // margin a reply kept no state, as the host refuses a capture as growth).
+  // In one attempt a reply at the wall keeps no state. The claim, optional
+  // work, takes no lane's state (laneState) and walks once a page. A cycle
+  // one token short of the page is sure to reach it, as every cycle keeps a
+  // row: there it walks again and takes its own lane's state too, whose
+  // buffers the state it captures takes, as a prefill's does from its lane
+  // (publishStateBoundary; #1155: the host refuses captures short of its
+  // margin). It reaches that state where it reaches a recovery point: with
+  // no tier writing, before an idle conversation's newest state.
   const bool sure = page - held == 1;
   const bool claims = active.captureRefusedAt != page || sure;
-  std::vector<CompositeStateLease> recoveryPoints;
-  for (const auto &[_, lane] : requests_)
-    if (claims && lane.lane && !lane.finalized && lane.latestCheckpoint && !(sure && &lane == &active))
-      if (std::optional<CompositeStateLease> pin = cache_.pinState(lane.latestCheckpoint.kvBlock))
-        recoveryPoints.push_back(std::move(*pin));
   std::shared_ptr<StateReservation> buffers;
   ClaimSpec spec = stateClaim(active, StateClass::Checkpoint, supersedes);
   spec.replyCapture = sure;
@@ -843,7 +838,6 @@ void Engine::reserveReplyCapture(Request &active, std::vector<StateCapture> &sta
         return StateBuffers{.ok = buffers != nullptr, .allocationFailure = refusal};
       },
       spec, claims ? Refusal::Settled : Refusal::SettledOnce));
-  counters_.replyCaptureRefusals += claims && !buffers && active.captureRefusedAt != page;
   active.captureRefusedAt = claims && !buffers ? page : active.captureRefusedAt;
   if (buffers) {
     states.push_back({page, std::move(buffers)});
@@ -1313,10 +1307,10 @@ FreeResult Engine::EngineVictims::take(const VictimQuery &query, const Victim &v
 
 std::vector<uint64_t> Engine::EngineVictims::statesKept(const VictimQuery &query) const {
   std::vector<uint64_t> kept;
-  if (query.rights.replyChains || !engine_.model_.capturesInDecode())
+  if (query.rights.laneStates)
     return kept;
   for (const auto &[id, active] : engine_.requests_)
-    if (const uint64_t state = engine_.replyState(active); state && id != query.rights.ownReplyState)
+    if (const uint64_t state = engine_.laneState(active); state && id != query.rights.ownReplyState)
       kept.push_back(state);
   return kept;
 }
