@@ -691,15 +691,17 @@ class ImageRequestTest(HarnessTestCase):
         )
 
     def test_image_count_is_checked_before_decoding(self):
+        # A request carries 1,024 images, the engine's count; the 1,025th is
+        # refused before any is decoded.
         app = self.harness(FakeRuntime(), tokenizer=ImagePadTokenizer()).app
         part = image_message()["content"][1]
-        limit = native_wire.MAX_IMAGE_SPANS
+        limit = 1024
         messages = [
             {"role": "user", "content": [part] * limit},
             {"role": "tool", "content": [part]},
         ]
         with mock.patch.object(images, "decode_data_url") as decode:
-            with self.assertRaisesRegex(api.APIError, f"at most {limit} images"):
+            with self.assertRaisesRegex(api.APIError, "at most 1024 images"):
                 app._prepare_images(messages, FOREVER, check_context=False)
             decode.assert_not_called()
         self.assertEqual(app.images.stats()["request_bytes"], 0)
@@ -960,13 +962,14 @@ class ImageRequestTest(HarnessTestCase):
         )
 
     def test_a_messages_request_past_an_image_limit_names_its_oldest(self):
-        # 65 images, the oldest in a tool result as Claude Code's Read sends
-        # one: the refusal names that block, which Claude Code then replaces
-        # with a note. 64 are taken, as before. The same holds past the
-        # request frame's limit on the images' pixels.
+        # 1,025 images, the oldest in a tool result as Claude Code's Read
+        # sends one: the refusal names that block, which Claude Code then
+        # replaces with a note. 1,024 are taken. The same holds past the
+        # request frame's limit on the images' pixels, which the refusal
+        # tells apart from the context's.
         runtime = FakeRuntime(Plan([[4]]), Plan([[4]]))
         harness = self.harness(
-            runtime, tokenizer=ImagePadTokenizer(), max_context=65536
+            runtime, tokenizer=ImagePadTokenizer(), max_context=131072
         )
         media_type, _, data = png_data_url((30, 200, 30)).partition(";base64,")
         image = {
@@ -1010,17 +1013,17 @@ class ImageRequestTest(HarnessTestCase):
 
         for path in ("/v1/messages", "/v1/messages/count_tokens"):
             with self.subTest(path=path):
-                status, _, refused = harness.request("POST", path, body(65))
+                status, _, refused = harness.request("POST", path, body(1025))
                 self.assertEqual(status, 400, refused)
                 self.assertEqual(
                     json.loads(refused)["error"]["message"],
                     "messages.2.content.0.tool_result.content.1.image: "
-                    "requests support at most 64 images",
+                    "requests support at most 1024 images",
                 )
         self.assertEqual(runtime.requests, [])
-        status, _, taken = harness.request("POST", "/v1/messages", body(64))
+        status, _, taken = harness.request("POST", "/v1/messages", body(1024))
         self.assertEqual(status, 200, taken)
-        self.assertEqual(len(runtime.requests[0].frame.image_spans), 64)
+        self.assertEqual(len(runtime.requests[0].frame.image_spans), 1024)
         # The oldest in a user's own content.
         plain = anthropic_body(
             messages=[
@@ -1028,39 +1031,40 @@ class ImageRequestTest(HarnessTestCase):
                 {"role": "assistant", "content": "yes"},
                 {"role": "user", "content": [{"type": "text", "text": "these"}, image]},
                 {"role": "assistant", "content": "seen"},
-                {"role": "user", "content": [image] * 64},
+                {"role": "user", "content": [image] * 1024},
             ]
         )
         status, _, refused = harness.request("POST", "/v1/messages", plain)
         self.assertEqual(status, 400, refused)
         self.assertEqual(
             json.loads(refused)["error"]["message"],
-            "messages.2.content.1.image: requests support at most 64 images",
+            "messages.2.content.1.image: requests support at most 1024 images",
         )
         # Three images where the frame holds the pixels of two; two PDF pages
         # alone have no image block to name.
         pixel_bytes = len(images.prepare(base64.b64decode(data)).pixels)
-        with mock.patch.object(
-            native_wire, "MAX_FRAME_PAYLOAD_BYTES", 5 * pixel_bytes // 2
-        ):
+        limit = 5 * pixel_bytes // 2
+        frame = (
+            r"images exceed the request size limit: \d+ bytes > "
+            f"{limit} bytes a request to the engine holds, mostly the images' "
+            "pixels; compact the conversation or remove older images$"
+        )
+        with mock.patch.object(native_wire, "MAX_FRAME_PAYLOAD_BYTES", limit):
             for path in ("/v1/messages", "/v1/messages/count_tokens"):
                 with self.subTest(path=path):
                     status, _, refused = harness.request("POST", path, body(3))
                     self.assertEqual(status, 400, refused)
-                    self.assertEqual(
+                    self.assertRegex(
                         json.loads(refused)["error"]["message"],
-                        "messages.2.content.0.tool_result.content.1.image: "
-                        "images exceed the request size limit",
+                        r"^messages\.2\.content\.0\.tool_result\.content\.1\."
+                        "image: " + frame,
                     )
             pages = {"role": "user", "content": [document_block(pdf_bytes(pages=2))]}
             status, _, refused = harness.request(
                 "POST", "/v1/messages", anthropic_body(messages=[pages])
             )
             self.assertEqual(status, 400, refused)
-            self.assertEqual(
-                json.loads(refused)["error"]["message"],
-                "images exceed the request size limit",
-            )
+            self.assertRegex(json.loads(refused)["error"]["message"], "^" + frame)
             status, _, taken = harness.request("POST", "/v1/messages", body(2))
         self.assertEqual(status, 200, taken)
         self.assertEqual(len(runtime.requests[1].frame.image_spans), 2)

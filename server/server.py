@@ -602,8 +602,8 @@ class FrontendHandler(BaseHTTPRequestHandler):
         """What a request may carry, which a client can check an attachment
         against before it sends: its bytes (--max-request-size); its images,
         a PDF's pages counted among them; an image's bytes, source pixels and longer
-        side over its shorter; a PDF's bytes, which the request's PDFs share,
-        and its pages."""
+        side over its shorter; a PDF's bytes and pages, which the request's
+        PDFs share."""
         return {
             "request_bytes": self.server.max_request_bytes,
             "images": MAX_IMAGE_SPANS,

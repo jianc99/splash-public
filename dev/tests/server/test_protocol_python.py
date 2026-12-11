@@ -372,6 +372,38 @@ class ProtocolPythonTests(unittest.TestCase):
             astuple(p.SUPERVISION),
         )
 
+    def test_a_request_carries_the_images_the_engine_takes(self):
+        """MAX_IMAGE_SPANS is the engine's maxImageSpans, as the golden's
+        image_spans line holds it: 1,024 images, a token each here, and no
+        more."""
+        self.assertEqual(
+            struct.unpack("<I", read_golden()["image_spans"]), (p.MAX_IMAGE_SPANS,)
+        )
+        image = example_image_request()
+        (span,) = image.image_spans
+
+        def images(count):
+            return replace(
+                image,
+                prompt_tokens=(7,) * (count + 1),
+                image_spans=tuple(
+                    replace(span, offset=index) for index in range(count)
+                ),
+                image_pixels=image.image_pixels * count,
+            )
+
+        most = images(1024)
+        ((message, _raw),) = native_peer.ClientFrameReader().feed(
+            p.serialize_message(most)
+        )
+        self.assertEqual(message, most)
+        issue = self.assert_protocol_error(
+            p.FailureClass.REQUEST_ERROR,
+            p.IssueCode.LIMIT_EXCEEDED,
+            lambda: p.serialize_message(images(1025)),
+        )
+        self.assertIn("image span count", issue.message)
+
     def test_ready_and_start_failure_validation(self):
         """Warming counts its steps, Ready names its tokens and the start
         failure its class, each within what the engine may send."""

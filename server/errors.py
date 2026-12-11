@@ -38,11 +38,18 @@ class RequestValidationError(APIError):
 
 class FrameSizeError(APIError):
     """Images whose pixels, with the rest of the request, exceed the frame
-    that carries a request to the engine (wire.MAX_FRAME_PAYLOAD_BYTES).
-    Messages names its oldest image block in the refusal."""
+    that carries a request to the engine (wire.MAX_FRAME_PAYLOAD_BYTES),
+    worded with both sizes and what an agent can do: this is not the
+    context's limit, which the prompt's tokens may be well within. Messages
+    names its oldest image block in the refusal."""
 
-    def __init__(self):
-        super().__init__(400, "images exceed the request size limit")
+    def __init__(self, frame_bytes, maximum_bytes):
+        super().__init__(
+            400,
+            f"images exceed the request size limit: {frame_bytes} bytes > "
+            f"{maximum_bytes} bytes a request to the engine holds, mostly the "
+            "images' pixels; compact the conversation or remove older images",
+        )
 
 
 def remaining_request_time(deadline):
