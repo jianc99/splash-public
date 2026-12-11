@@ -1013,10 +1013,11 @@ void AneFfn::join(metal::CommandGraph &graph) {
   if (step->done) graph.wait(handoff_.event(), step->done);
   const uint32_t tiles = (step->rows + ANE_FFN_TILE - 1) / ANE_FFN_TILE, rank = shape_.rank, rows = step->rows,
                  partialStride = memory_.partial.strideBytes / uint32_t{sizeof(_Float16)};
+  const AneFfnJoinParams params{shape_.hidden, partialStride, rows, shape_.hidden + rank};
   const metal::DispatchSize grid{tiles, shape_.hidden / ANE_FFN_TILE, 1}, threads{ANE_FFN_TILE, ANE_FFN_TILE_ROWS, 1};
   if (!rank) {
     graph.add("ane_ffn_join", {step->output, memory_.partial.buffer, memory_.tokenScale.buffer, memory_.status},
-              AneFfnJoinParams{shape_.hidden, partialStride, rows}, grid, threads);
+              params, grid, threads);
     return;
   }
   // LoRA: down's t of both parts, then B t beside the ANE's part of the sums.
@@ -1031,7 +1032,7 @@ void AneFfn::join(metal::CommandGraph &graph) {
                lora::floatTile(linear_, rows, shape_.hidden, rank));
   graph.add("ane_ffn_join_lora",
             {step->output, memory_.partial.buffer, memory_.tokenScale.buffer, memory_.status, memory_.loraDelta},
-            AneFfnJoinLoraParams{shape_.hidden, partialStride, rows, shape_.hidden + rank}, grid, threads);
+            params, grid, threads);
 }
 
 metal::CommandTicket AneFfn::commit(const metal::CommandGraph &graph, metal::CommandCompletion completion) {
