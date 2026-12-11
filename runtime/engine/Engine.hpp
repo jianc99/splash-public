@@ -12,6 +12,7 @@
 
 #include <array>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <limits>
 #include <optional>
@@ -1389,6 +1390,14 @@ private:
   void finish(Request &request, EngineFinishReason reason,
               std::span<const float> optionLogits);
   void finishFailure(Request &request, LaneEnd end);
+  // How a request leaves service, and what it passes its states on to
+  // (passOn): a suspension to its queued request, an end to its conversation,
+  // idle until its next turn, a failure too, of its prompt alone.
+  enum class Leaving : uint8_t { Suspended, Ended, Failed };
+  void passOn(Request &request, Leaving leaving);
+  // Names the idle conversations' chains to the cache (Cache::setIdleChains),
+  // those whose states all went dropped.
+  void markIdleChains();
   // Gives back what a lane holds: the command between its passes that
   // holds it, given up, its planned state boundaries, its
   // state (keepContinuation keeps the model's host continuation of a
@@ -1416,6 +1425,14 @@ private:
   EngineEventSink &events_;
   Scheduler scheduler_;
   std::unordered_map<uint64_t, Request> requests_;
+  // The newest conversations whose requests ended, newest first, a lane's
+  // count at most: the states their next turns go on from, their prompts'
+  // replay points and their replies' last states (passOn).
+  struct IdleConversation final {
+    uint64_t point = 0;
+    uint64_t reply = 0;
+  };
+  std::deque<IdleConversation> idle_;
   // Pressure preempted work, a lane is still resident, and memory is still
   // short (the host admits no growth, or allocationFailed_), up to the
   // drain's end.

@@ -502,7 +502,12 @@ NOTE_ALLOWANCE: dict[str, int] = {
 # place of the recovery points the cache guessed, the tails' newest state of
 # each lane and the kept states each query carried; and one way a state sure
 # to be published takes the buffers of the one it retires (Engine::yieldState).
-ENGINE_LINE_BUDGET = 36_005
+# 36,047 adds 42 for one rule of a lane leaving service (Engine::passOn): its
+# queued request keeps its reply's newest state whatever its length, and its
+# conversation, idle, holds its next turn's states among the newest a lane's
+# count of conversations (Cache::setIdleChains), in place of the one resume
+# point the state cache guessed.
+ENGINE_LINE_BUDGET = 36_047
 C_LIKE_SUFFIXES = SOURCE_SUFFIXES | {".swift"}
 HASH_COMMENT_SUFFIXES = {"", ".sh", ".bash", ".fish", ".mk", ".yml", ".yaml", ".toml"}
 C_LIKE_COMMENT = re.compile(

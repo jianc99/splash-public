@@ -66,11 +66,13 @@ bool WriteBehind::demanded(uint64_t demandBytes) const {
   // ledger judges a claim by (MemoryLedger::bound): copies ahead are
   // demanded where that count does not cover the claims ahead. A lower
   // bound would copy ahead where the ledger takes what frees at once and
-  // reaches no uncopied cache.
+  // reaches no uncopied cache. It keeps what a pool's growth keeps: the
+  // newest idle conversation's states and the queued requests' chains.
   uint64_t covered = cache_.copyingAheadBytes();
   if (covered >= demandBytes)
     return false;
-  const VictimQuery query{.need = {.bytes = demandBytes}};
+  const VictimQuery query{.rights = {.certainReuse = TakeRights::CertainReuse::OlderIdle},
+                          .need = {.bytes = demandBytes}};
   for (std::optional<Victim> unit = cache_.peek(query, nullptr); unit; unit = cache_.peek(query, &*unit)) {
     if (!unit->later)
       covered += unit->bytes;

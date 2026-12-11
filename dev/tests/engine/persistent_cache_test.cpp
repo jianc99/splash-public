@@ -2480,9 +2480,11 @@ void testCopiesFollowDemandNotAWindow() {
   const uint64_t point = process.cachePrompt(1, promptOf(1000, 2))[1];
   process.publish(point);
   writes.published(point, WriteBehind::kMinimumTokens, 0.0);
-  // Another conversation's point, which the test copies ahead itself.
+  // Another conversation's point, which the test copies ahead itself, the newest idle conversation's, which a
+  // pool's growth keeps.
   const uint64_t other = process.cachePrompt(2, promptOf(2000, 1))[0];
   process.publish(other);
+  test::markIdle(process.cache, {other});
   // An extent is a page here: the empty ones but the runway go at once.
   const uint64_t atOnce = uint64_t{process.pool.freePageCount() - 1} * process.pool.bytesPerPage();
   require(!writes.run(kDelay, uint64_t{4 * atOnce}, true) && !process.tier.demotions && !writes.nextWakeup(),

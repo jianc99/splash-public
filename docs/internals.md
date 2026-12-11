@@ -2566,19 +2566,19 @@ step 4.
 **Who takes what**, derived in one function (`takeRights`) whose `TakeRights`
 every source of units reads (`MemoryLedger::Order`, `Cache::walkFor`):
 
-| Claimant | Cache that frees now | Cache that frees once its write lands | Rebuilt caches | Pass command, own conversion | Lanes' landed pages | Pools above their floors | Resume point | Queued chains | In use | Next lane's buffers | Lanes' states |
+| Claimant | Cache that frees now | Cache that frees once its write lands | Rebuilt caches | Pass command, own conversion | Lanes' landed pages | Pools above their floors | Idle conversations | Queued chains | In use | Next lane's buffers | Lanes' states |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | `InService`, can wait | yes | yes | yes | yes | its own, and its priority's or lower | yes | yes | yes | where it reaches them | last, for KV | yes |
 | `InService`, immediate | yes | no | yes | no | no | no | yes | yes | no | no | no |
 | `Start` | yes | yes | yes | no | its priority's or lower | no | yes | yes | no | no | under critical pressure |
-| `Optional` of a request | yes | no | yes | no | no | no | yes | no | no | no | no |
+| `Optional` of a request | yes | no | yes | no | no | no | no | no | no | no | no |
 | `Optional` KV its lane takes anyway (`laneNeeds`) | yes | no | yes | no | its own | no | yes | no | no | no | no |
 | `Optional` of the engine's own, of no request | no | no | no | no | no | no | no | no | no | no | no |
-| `Growth` | yes | no | no | no | no | no | no | no | no | no | no |
-| `Host` with a deficit | yes | yes | yes | no | every lane's under warning pressure; none at normal | no | while a start it refused waits | while a start it refused waits, but those starts' own | no | no | no |
+| `Growth` | yes | no | no | no | no | no | but the newest's | no | no | no | no |
+| `Host` with a deficit | yes | yes | yes | no | every lane's under warning pressure; none at normal | no | but the newest's; all while a start it refused waits | while a start it refused waits, but those starts' own | no | no | no |
 | `Host` of a released engine | yes | yes | yes | no | none: no lane runs | no | yes | yes | no | no | none: no lane runs |
 | `Host` under critical pressure | yes | no | yes | no | every lane's | yes | yes | yes | yes | first | yes |
-| A need the host refused | in place | no | yes | no | its own, in place | no | as its class | a start's; under critical pressure | no | no | under critical pressure, but optional work's |
+| A need the host refused | in place | no | yes | no | its own, in place | no | yes | a start's; under critical pressure | no | no | under critical pressure, but optional work's |
 
 Under critical pressure every claim that takes units takes the next lane's buffers
 first, with the idle ones, and the empty extent the next request starts from,
@@ -2596,14 +2596,24 @@ releases its own lane's pages itself: a cut costs the command's fixed work
 again, on Qwen3.8-Flash-Next a pass of the routed experts, which stream, and 14
 cuts made a 237K-token prompt past the memory wall 8% slower to its first token.
 
-The resume point is the newest ordinary state in RAM (`StateCache::resumePoint`),
-the one a conversation's next turn most likely resumes from; the chains queued
-requests will restore are of certain reuse too. Only the KV of the lanes in
-service is never taken: every other claim takes certain reuse in its recency
-order, starts and the host's pass among them, but a pool's growth, which takes
-none, and optional work, which takes the resume point alone. Kept from starts
-and the host's pass, queued chains made sessions arriving together take turns
-(#758). The host's own pass takes certain reuse only while a start it refused
+Each conversation holds what its next step goes on from, as vLLM, SGLang,
+llama.cpp and mlx-lm keep each conversation's newest state with no one point
+for all: a lane in service its lane's state
+([below](#replay-points-and-checkpoints)), a queued request the chain it will
+restore, and the newest conversations whose requests ended, as many as the
+model runs lanes, the states their next turns go on from, the prompt's replay
+point and the reply's last state, rendered back or not, as no client tells
+before its next turn, the prompt's alone for a failed turn, which a retry sends
+again (`Engine::passOn`, `Cache::setIdleChains`). A conversation leaves the
+idle list as its next turn starts from a state it held, or as newer ones push
+it out. Only the KV of the lanes in service is never taken: every other claim
+takes the queued chains and the idle conversations' states in its recency
+order, starts and in-service work among them, but optional work, which takes
+none, but for the KV its lane takes anyway, which takes the idle
+conversations', and a pool's growth and the host's pass for its margin, which
+take the idle conversations' but the newest's, as 1.8.1 kept one resume point
+(the newest ordinary state in RAM). Kept from starts and the host's pass,
+queued chains made sessions arriving together take turns (#758). The host's own pass takes certain reuse only while a start it refused
 waits, and then not the chains those starts restore themselves, or at critical
 pressure. Room made for a start never takes what the start restores, as vLLM's
 and SGLang's admissions keep a request's own hits: in #1155's band each pass
@@ -2622,7 +2632,7 @@ pass is the host's pass for the whole cache, certain reuse too
 gives back its cache as well as its weights. Every state a reclaim takes
 from RAM, but a reply's opportunistic state
 (below), is written to the SSD cache first while the tier takes the write, with
-the KV it restores through, so a resume point or a queued chain that goes keeps
+the KV it restores through, so an idle conversation's state or a queued chain that goes keeps
 its SSD copy: its turn starts with a restore read rather than a prefill. With
 no SSD cache it is dropped and prefilled again.
 
@@ -3330,8 +3340,8 @@ resumes from once its KV holds a token past it, and the last, once the request
 ends, is the reply's state: the point a next request whose prompt renders the
 reply back token for token resumes from, that of a reply cancelled or ended by a
 stop sequence too, as far as the prompt renders it back. The prompt's replay
-point stays the point its conversation resumes from, the one reclaim keeps as
-the resume point and the SSD cache copies ahead, which a retry or a next prompt
+point stays the point its conversation resumes from, which its idle
+conversation holds and the SSD cache copies ahead, which a retry or a next prompt
 that renders the reply otherwise resumes from. Resumed from a reply's
 state, a next turn holds the reply's rows as its decode computed them, not as
 a prefill of its prompt would: a GDN target's decode runs the recurrence a
@@ -3379,13 +3389,16 @@ write-behind takes as it takes the replay point, so its next turn resumes there
 after a reclaim too, from the SSD; each later turn that renders the one before
 back keeps its own, and one that does not leaves its reply's opportunistic
 again. Each conversation is judged by its own chain, so clients of both kinds
-share a server. A suspended lane whose reply holds at least
-`WriteBehind::kMinimumTokens` past its prompt's replay point keeps its reply's
-newest state (`StateCache::keepReply`), whatever its client: the point it
-resumes from, which a reclaim meanwhile writes, once, and which its next capture
-after the resume retires. A shorter reply's checkpoints stay opportunistic: once
-they went, the lane replays its reply from its prompt's replay point, as one
-that captured none. A lane suspended right after the cycle that captured the
+share a server. A lane leaves service by one rule (`Engine::passOn`): suspended,
+it keeps its reply's newest state (`StateCache::keepReply`), whatever its client
+and its reply's length, the point its queued request resumes from, which a
+reclaim meanwhile writes, once, and which its next capture after the resume
+retires (1.8.1 left one under `WriteBehind::kMinimumTokens` past the replay
+point opportunistic, and the lane then replayed its whole reply); ended, its
+conversation turns idle and holds its replay point and its reply's last state,
+an opportunistic one among them, which the claims that take idle conversations'
+states take first (step 1 above), so a chat client that renders no reply back
+loses nothing it kept before. A lane suspended right after the cycle that captured the
 page its KV ends at resumes below that state whichever it keeps, as a resume
 replays a token at least. A decoding lane's latest state retires
 only once the next is published, beside which its cycle holds that next state's
@@ -4229,7 +4242,7 @@ state's and its window parts', from rank 0 and the rank-1 copies used before
 its own, never a point's only copy; a Spill lane's active KV, and the limit as
 it shrinks, from every point; a copy in use from rank 3 too. With nothing worth
 less left the write is refused and its item leaves without a copy. What a queued or running
-request restores from, the resume point and every block of a wanted chain are
+request restores from, an idle conversation's states and every block of a wanted chain are
 never given up for a copy; only a running lane's active KV takes them. A copy
 that holds the only window K/V of a point on the SSD is not redundant: it goes
 with its point. While redundant copies went before all history, their pages'

@@ -901,10 +901,12 @@ void testPreemptedReplyKeepsItsDeepestState() {
   require(events.starts.back() == 128, "the next turn did not resume at the reply's deepest state");
 }
 
-// A preempted reply's checkpoint, which its lane's resume restores from if
-// memory holds it, is as opportunistic as a running one's: reclaim drops it
-// rather than writing it to the SSD tier.
-void testPreemptedReplyCheckpointIsDropped() {
+// A preempted reply's newest state, which its lane's resume or its next turn
+// goes on from, is its queued request's whatever the reply's length
+// (Engine::passOn): reclaim writes it to the SSD tier, once, rather than drop
+// it. 1.8.1 dropped one short of WriteBehind::kMinimumTokens past the prompt's
+// replay point.
+void testAShortPreemptedReplyKeepsItsNewestState() {
   test::EngineHarness h({.pages = 512});
   Executor &executor = h.model;
   engine::Engine &engine = h.engine;
@@ -920,18 +922,18 @@ void testPreemptedReplyCheckpointIsDropped() {
   require(h.cache.snapshot().stateCache.checkpointEntries > 0, "the preempted reply kept no checkpoint");
   reclaimUpToInUse(h.cache);
   const StateCacheSnapshot cached = h.cache.snapshot().stateCache;
-  require(cached.offloads == 0 && cached.checkpointEntries == 0,
-          "reclaim wrote a preempted reply's checkpoint rather than dropping it");
+  require(cached.offloads == 1, "reclaim did not write a short preempted reply's newest state once (" +
+                                    std::to_string(cached.offloads) + " writes)");
   for (const uint64_t id : {1, 5, 11, 12, 13})
     engine.cancel(id, 0.0);
   tickUntil(h, now, [&] { return idle(engine); }, "the requests did not end");
 }
 
-// A lane suspended with a reply WriteBehind::kMinimumTokens past its prompt's replay point keeps its newest reply
-// state (Cache::keepReply), whatever its client: a reclaim meanwhile writes it, once, rather than drop it, and the
-// lane resumes from it, not from its prompt's replay point (32), which would replay its whole reply. A shorter
-// reply's state is dropped (testPreemptedReplyCheckpointIsDropped). The suspension comes mid-page, as a resume
-// replays a token at least: a state at the page the lane's KV ends at serves its next turn, not its resume.
+// A suspended lane keeps its newest reply state (Cache::keepReply), whatever its client and its reply's length
+// (testAShortPreemptedReplyKeepsItsNewestState): a reclaim meanwhile writes it, once, rather than drop it, and the
+// lane resumes from it, not from its prompt's replay point (32), which would replay its whole reply. The suspension
+// comes mid-page, as a resume replays a token at least: a state at the page the lane's KV ends at serves its next
+// turn, not its resume.
 void testALongPreemptedReplyKeepsItsNewestState() {
   test::EngineHarness h({.pages = 512});
   Executor &executor = h.model;
@@ -3769,7 +3771,7 @@ std::span<const test::TestCase> requestsTests() {
       {"testReplyStateResumesTheNextTurn", testReplyStateResumesTheNextTurn},
       {"testReplyStatesFollowSpeculativeCycles", testReplyStatesFollowSpeculativeCycles},
       {"testPreemptedReplyKeepsItsDeepestState", testPreemptedReplyKeepsItsDeepestState},
-      {"testPreemptedReplyCheckpointIsDropped", testPreemptedReplyCheckpointIsDropped},
+      {"testAShortPreemptedReplyKeepsItsNewestState", testAShortPreemptedReplyKeepsItsNewestState},
       {"testALongPreemptedReplyKeepsItsNewestState", testALongPreemptedReplyKeepsItsNewestState},
       {"testRunningReplyCheckpointIsDropped", testRunningReplyCheckpointIsDropped},
       {"testEndedReplyKeepsItsLastCheckpoint", testEndedReplyKeepsItsLastCheckpoint},

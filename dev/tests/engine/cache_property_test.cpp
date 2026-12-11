@@ -189,6 +189,7 @@ public:
   // from a stream of their own, so that the pinned seeds keep the claims they were found with.
   bool keepsLaneStates_ = false;
   uint64_t keptLaneStates = 0;
+  uint64_t idleKept = 0;
   // Releases of whole extents for bytes (releaseExtents): those taken, those whose last extent the free Full pages
   // beside completed, those beside transfers in flight, and those that freed less than their count where the runway
   // held less than an extent before, or where the runway's refill was refused and moved fewer pages.
@@ -309,6 +310,21 @@ public:
                                                     : std::vector<std::span<const uint64_t>>{});
     }
     const bool wantedResident = !wanted.empty() && cache_.stateResident(wanted.back());
+    // An idle conversation's chain at random, on another base's prefix, the newest's or an older one's
+    // (Cache::setIdleChains): optional work keeps it, growth and the host's pass for its margin the newest's, and
+    // the claims that take it take it.
+    std::vector<uint64_t> idle;
+    const bool newestIdle = std::bernoulli_distribution(0.5)(keptRandom_);
+    if (usedStates_ && std::bernoulli_distribution(0.5)(keptRandom_)) {
+      const std::span<const uint32_t> base = bases_[keptRandom_() % bases_.size()];
+      const CacheProbe probe = cache_.probe(base.first((keptRandom_() % (maximumPages_ - 2) + 1) * KvCache::pageTokens + 1), {});
+      idle.assign(probe.restoredChain().begin(), probe.restoredChain().end());
+      cache_.setIdleChains({idle}, newestIdle ? 1 : 0);
+    }
+    const bool idleResident = !idle.empty() && cache_.stateResident(idle.back());
+    const bool keepsIdle = query.rights.certainReuse == TakeRights::CertainReuse::None ||
+                           (query.rights.certainReuse == TakeRights::CertainReuse::OlderIdle && newestIdle);
+    idleKept += idleResident && keepsIdle ? 1 : 0;
     // A unit's measure: bytes for a device need, pages of its form for a
     // page need, buffers for a state need.
     // In place, the pages of its form it keeps free, and beside them the
@@ -571,8 +587,12 @@ public:
       cache_.setLaneStates(id, 0, 0);
     require(takesCertain || !wantedResident || cache_.stateResident(wanted.back()),
             "a claim that does not take what is of certain reuse took the state a waiting request restores");
+    require(!keepsIdle || !idleResident || cache_.stateResident(idle.back()),
+            "a claim that keeps the idle conversations' states took one");
     if (!wanted.empty())
       cache_.setWantedChains({});
+    if (!idle.empty())
+      cache_.setIdleChains({}, 0);
   }
 
 private:
@@ -1050,7 +1070,7 @@ void testRandomRuns(const Seeds &seeds) {
 // was never credited gives its bytes now).
 void testTakeNeverExceedsPeek(const Seeds &seeds) {
   uint64_t steps = 0, exact = 0, shortOf = 0, exactNoWrite = 0, shortNoWrite = 0, quotaTakes = 0, bounded = 0,
-           inPlace = 0, kept = 0;
+           inPlace = 0, kept = 0, idleKept = 0;
   bool inPlaceNeeds = true;
   // The ranges' claims keep lanes' states at random; the pinned seeds run as they were found.
   bool laneStates = true;
@@ -1082,6 +1102,7 @@ void testTakeNeverExceedsPeek(const Seeds &seeds) {
     bounded += run.boundedCounts;
     inPlace += run.inPlaceClaims;
     kept += run.keptLaneStates;
+    idleKept += run.idleKept;
   };
   for (const bool usedStates : {false, true})
     for (const Kind kind : kKinds)
@@ -1169,7 +1190,8 @@ void testTakeNeverExceedsPeek(const Seeds &seeds) {
             << " and " << shortNoWrite << " of those needing no write, each Pending or Netted); " << quotaTakes
             << " takes that wrote freed window units through the quota's copies given up (Quota); " << bounded
             << " counts stopped short of the full count once they covered the need; " << inPlace
-            << " device claims in place; " << kept << " lanes' states kept by claims that do not take them\n";
+            << " device claims in place; " << kept << " lanes' states and " << idleKept
+            << " idle conversations' kept by claims that do not take them\n";
 }
 
 } // namespace

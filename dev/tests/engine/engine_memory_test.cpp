@@ -623,7 +623,9 @@ void testPassedCheckpointLeavesTheJunctionItsOwnClass() {
   test::TestKvStorage storage(1024, 4096, 4);
   KvPool pool(storage, 0);
   engine::Cache resources(pool, nullptr, nullptr);
+  // One lane: the idle conversations' states the junction may not take are the newest's alone.
   Executor executor(1);
+  executor.lanes = 1;
   executor.stateTier = std::make_shared<OffloadControl>();
   executor.stateTier->ready = true;
   Events events;
@@ -5710,9 +5712,9 @@ void testResumedLaneKeepsThePromptReplayPoint() {
   require(resources.snapshot().stateCache.checkpointEntries == 0 &&
               resources.probe(history, {}).cachedTokens() == 32,
           "the history's point outlasted the prompt's");
-  // A shrink that keeps the resume point, a pool's growth's, keeps the
-  // prompt's point.
-  while (test::takeStep(resources, {.cls = ClaimClass::Growth}, {.bytes = 1}).gave()) {
+  // The host's pass for its margin, which keeps the newest idle
+  // conversation's states, keeps the prompt's point, the other's goes.
+  while (test::takeStep(resources, {.cls = ClaimClass::Host}, {.bytes = 1}).gave()) {
   }
   // The next turn keeps the text before the generation prompt.
   std::vector<uint32_t> next(35, static_cast<uint32_t>(id));

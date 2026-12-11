@@ -462,9 +462,9 @@ void testPageReachFollowsItsRule() {
     bool candidate = false;  // a RAM copy a reclaim may take
     bool ram = false;        // the state has a RAM copy
     uint32_t wanted = 0;
+    uint32_t idle = 0;
   };
   std::vector<Reference> blocks(1);
-  uint64_t resumePoint = 0;
   std::mt19937 random(733);
   const auto pick = [&](uint64_t last) { return random() % (last + 1); };
   const auto resident = [&](uint64_t id) { return blocks[id].live && blocks[id].page != KvCache::noPage; };
@@ -505,7 +505,7 @@ void testPageReachFollowsItsRule() {
     }
     case 2:
       if (entry && !entry->used && !entry->held && !entry->moving && !entry->state && !entry->wanted &&
-          id != resumePoint && !hasChild(id, false)) {
+          !entry->idle && !hasChild(id, false)) {
         cache.erase(id);
         entry->live = false;
       }
@@ -534,9 +534,9 @@ void testPageReachFollowsItsRule() {
     case 6:
       if (!entry || !resident(id) || entry->moving)
         break;
-      // A RAM copy and the resume point sit on a page.
+      // A RAM copy sits on a page.
       if (entry->copied && !entry->used && !entry->held && !hasChild(id, true) &&
-          !(entry->keeps & (bit(Keep::Writer) | bit(Keep::UsedWriter))) && id != resumePoint && pick(1)) {
+          !(entry->keeps & (bit(Keep::Writer) | bit(Keep::UsedWriter))) && pick(1)) {
         cache.dropPage(id);
         entry->page = KvCache::noPage;
       } else {
@@ -566,15 +566,15 @@ void testPageReachFollowsItsRule() {
     case 8:
       if (entry && (entry->wanted || flip)) {
         const bool added = !entry->wanted || pick(1);
-        cache.countWanted(id, added);
+        cache.countChain(Keep::Wanted, id, added);
         added ? ++entry->wanted : --entry->wanted;
       }
       break;
     case 9:
-      if (entry || flip) {
-        const uint64_t to = entry && entry->state && resident(id) ? id : 0;
-        cache.moveResumePoint(resumePoint, to);
-        resumePoint = to;
+      if (entry && (entry->idle || flip)) {
+        const bool added = !entry->idle || pick(1);
+        cache.countChain(Keep::Idle, id, added);
+        added ? ++entry->idle : --entry->idle;
       }
       break;
     }
@@ -582,7 +582,7 @@ void testPageReachFollowsItsRule() {
     // A walk: its reasons, some states it keeps, and the state it writes.
     KvCache::Keeps mask = bit(Keep::Busy);
     for (const Keep keep : {Keep::Moving, Keep::Uncopied, Keep::Writer, Keep::UsedWriter, Keep::Used, Keep::Wanted,
-                            Keep::ResumePoint})
+                            Keep::Idle})
       if (pick(1))
         mask |= bit(keep);
     std::vector<uint64_t> keptStates;
@@ -617,7 +617,7 @@ void testPageReachFollowsItsRule() {
         const bool gone = afterWrite && below == stateWritten;
         const KvCache::Keeps keeps = static_cast<KvCache::Keeps>(
             (gone ? state.keeps & ~(bit(Keep::Writer) | bit(Keep::UsedWriter)) : state.keeps) |
-            (state.wanted ? bit(Keep::Wanted) : 0) | (below == resumePoint ? bit(Keep::ResumePoint) : 0));
+            (state.wanted ? bit(Keep::Wanted) : 0) | (state.idle ? bit(Keep::Idle) : 0));
         if (keeps & mask)
           return true;
         needed = needed || (state.state && (state.needed || gone));
@@ -663,7 +663,7 @@ void testPageReachFollowsItsRule() {
         if (resident(below) && (at.used || at.held || filled(at)))
           return false;
         const KvCache::Keeps keeps = static_cast<KvCache::Keeps>(
-            at.keeps | (at.wanted ? bit(Keep::Wanted) : 0) | (below == resumePoint ? bit(Keep::ResumePoint) : 0));
+            at.keeps | (at.wanted ? bit(Keep::Wanted) : 0) | (at.idle ? bit(Keep::Idle) : 0));
         if (idle && (keeps & chains))
           return false;
       }

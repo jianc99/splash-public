@@ -398,11 +398,11 @@ public:
   // not in use or in use, which leaves RAM only through a write while the
   // tier takes one and needs its chain from then on. Used: the state at it
   // is in use, which a reclaim of the ordinary class keeps. Wanted: a chain
-  // a waiting request restores ends at it (countWanted). ResumePoint: the
-  // resume point (moveResumePoint). A request that holds a page holds every
-  // page above it, so the chains of Used, Wanted and ResumePoint count no
-  // page from one a request holds up.
-  enum class Keep : uint8_t { Busy, Moving, Uncopied, Writer, UsedWriter, Used, Wanted, ResumePoint };
+  // a waiting request restores ends at it (countWanted). Idle: a chain an
+  // idle conversation goes on from ends at it (countIdle). A request that
+  // holds a page holds every page above it, so the chains of Used, Wanted
+  // and Idle count no page from one a request holds up.
+  enum class Keep : uint8_t { Busy, Moving, Uncopied, Writer, UsedWriter, Used, Wanted, Idle };
   static constexpr size_t kKeeps = 8;
   // A set of Keep reasons.
   using Keeps = uint8_t;
@@ -412,7 +412,7 @@ public:
   // The reasons a reclaim keeps a chain for.
   static constexpr Keeps kChainKeeps =
       static_cast<Keeps>(1u << static_cast<unsigned>(Keep::Used) | 1u << static_cast<unsigned>(Keep::Wanted) |
-                         1u << static_cast<unsigned>(Keep::ResumePoint));
+                         1u << static_cast<unsigned>(Keep::Idle));
   // What the state at a block asks of the KV it restores through: its
   // reasons, Writer or UsedWriter, Used, or none; whether it needs the KV
   // as it is: every state but a RAM copy a reclaim may take without a disk
@@ -434,10 +434,9 @@ public:
   // none of whose reasons they hold.
   [[nodiscard]] Keeps keeps(uint64_t blockId) const;
   // Cache names, as they change, the chains requests waiting to start
-  // restore, each by its last block: one more or one less ends at the block.
-  void countWanted(uint64_t blockId, bool added) noexcept;
-  // StateCache names the resume point as it moves (0 for none).
-  void moveResumePoint(uint64_t from, uint64_t to) noexcept;
+  // restore (Wanted) or idle conversations go on from (Idle), each by its
+  // last block: one more or one less ends at the block.
+  void countChain(Keep keep, uint64_t blockId, bool added) noexcept;
   // Of each form, in pages (its base page and its unit, if it holds one,
   // each block), what a reclaim's walk that leaves the pages `mask` names
   // in place reaches; the units of `released` blocks, whose last pins the
@@ -598,13 +597,12 @@ public:
   // Blocks a state's tail holds (countRamState), and those that hold a unit.
   [[nodiscard]] uint32_t pinnedBlocks() const noexcept { return pinnedBlocks_; }
   [[nodiscard]] uint32_t windowUnits() const noexcept { return windowUnits_; }
-  // What the cache was told of a block (setStateMarks, countWanted,
-  // moveResumePoint).
+  // What the cache was told of a block (setStateMarks, countChain).
   struct Marks final {
     StateMarks state;
     bool stateInRam = false;
     uint32_t wanted = 0;
-    bool resumePoint = false;
+    uint32_t idle = 0;
     friend bool operator==(const Marks &, const Marks &) = default;
   };
   // Tests: std::logic_error unless every block's links, counts, form, unit
@@ -694,7 +692,7 @@ private:
     // leaf (LeafKind).
     bool stateInRam = false;
     uint32_t wanted = 0;
-    bool resumePoint = false;
+    uint32_t idle = 0;
     Keeps keepsHere = 0;
     Keeps keeps = 0;
     bool needed = false;

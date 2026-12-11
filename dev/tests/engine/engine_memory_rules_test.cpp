@@ -1036,6 +1036,28 @@ void testANonCapturingLanesCheckpointIsItsState() {
   band.runUntil([&] { return h.events.usage.contains(1); }, "the turn did not complete");
 }
 
+// #1155: a conversation's first turn, which renders no reply back yet, leaves its next turn its reply's last state
+// through the host's passes short of its margin: the newest conversation whose request ended holds its prompt's replay
+// point and its reply's last state (Engine::passOn), which the host's pass for its margin keeps, as 1.8.1 kept one
+// resume point, while an older conversation's states go. Turn 2, rendering turn 1's reply back, resumes at its last
+// page (352). Under 1.8.1 the reply's last state stayed opportunistic, the first the host's pass took: turn 2 resumed
+// at turn 1's replay point (32) and prefilled the whole reply again.
+void testAFirstTurnsReplyStateOutlivesTheHostsPasses() {
+  ReplyBand band;
+  test::EngineHarness &h = band.h;
+  const std::vector<uint32_t> older = band.converse(9, tokensFrom(50'001), 300);
+  const std::vector<uint32_t> prompt = band.converse(1, tokensFrom(1), 300);
+  band.shortHost(true);
+  for (uint32_t each = 0; each < 8; ++each)
+    band.step();
+  band.shortHost(false);
+  require(!h.cache.stateResident(test::stateAt(h.cache, older, 352)),
+          "fixture: the host's passes left the older conversation's reply state");
+  static_cast<void>(band.converse(2, renderedBack(prompt), 1));
+  require(band.start(2) == 352, "turn 2 resumed at " + std::to_string(band.start(2)) +
+                                    ", not at turn 1's reply's last page, 352");
+}
+
 // #1155: two replies decoding side by side short of the host's margin each keep their own state: neither's capture
 // takes the other's, and each next turn resumes at its reply's last page (352).
 void testTwoRepliesKeepTheirStatesFromEachOtherShortOfTheMargin() {
@@ -2767,7 +2789,8 @@ void testCopiesAheadForRegrowthStayWithinAUnit() {
     // An Immediate claim reached uncopied cache: copies ahead pay
     // (MemoryLedger::copyDemand), the lanes asking for none.
     MemoryLedger &ledger = host.governor.ledger();
-    const ClaimId reached = ledger.open({.cls = ClaimClass::Optional, .requestId = 1, .timing = NeedTiming::Immediate});
+    const ClaimId reached =
+        ledger.open({.cls = ClaimClass::Optional, .requestId = 1, .timing = NeedTiming::Immediate, .laneNeeds = true});
     static_cast<void>(ledger.free(reached, {.pages = 1}, 0, MemoryPressure::Normal));
     ledger.close(reached);
     require(host.governor.copyDemand() && !tier.demotions, "no claim reached uncopied cache");
@@ -2830,6 +2853,7 @@ std::span<const test::TestCase> rulesTests() {
       {"testAReplyAboveTheMarginKeepsItsChainWhileIdleStatesLast", testAReplyAboveTheMarginKeepsItsChainWhileIdleStatesLast},
       {"testAFirstTurnStartsItsChainShortOfTheMargin", testAFirstTurnStartsItsChainShortOfTheMargin},
       {"testANonCapturingLanesCheckpointIsItsState", testANonCapturingLanesCheckpointIsItsState},
+      {"testAFirstTurnsReplyStateOutlivesTheHostsPasses", testAFirstTurnsReplyStateOutlivesTheHostsPasses},
       {"testASeedThatIsACheckpointOutlivesItsPrefillShortOfTheMargin",
        testASeedThatIsACheckpointOutlivesItsPrefillShortOfTheMargin},
       {"testAResumedReplyKeepsItsStateThroughItsReplayShortOfTheMargin",
