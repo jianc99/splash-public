@@ -4613,6 +4613,16 @@ std::shared_ptr<StateReservation> Runtime::reserveState(uint64_t requestId, uint
   return impl_->states.reserve(refusal);
 }
 
+std::shared_ptr<StateReservation> Runtime::reserveLaneState(uint64_t requestId, uint32_t tokens,
+                                                            metal::AllocationFailure &refusal) {
+  const uint32_t lane = residentLane(requestId);
+  if (!tokens || tokens % kv::kPageTokens)
+    throw std::invalid_argument("a state boundary is page-aligned");
+  return impl_->states.reserveLane(lane, refusal);
+}
+
+void Runtime::releaseLaneState(const CompositeState &state) { impl_->states.releaseLaneState(state); }
+
 bool Runtime::capturesInDecode() const noexcept { return impl_->capturesInDecode(); }
 
 std::shared_ptr<const CompositeState> Runtime::snapshot(uint64_t requestId) {
@@ -4646,8 +4656,9 @@ std::optional<uint32_t> Runtime::statesToActivate() const noexcept {
   return impl_->states.statesToActivate();
 }
 
-uint64_t Runtime::idleBufferBytes(uint32_t evictedStates, bool afterStart, bool keepLane) const noexcept {
-  return impl_->states.idleBytes(evictedStates, afterStart, keepLane);
+uint64_t Runtime::idleBufferBytes(uint32_t evictedStates, bool afterStart, bool keepLane,
+                                  bool laneSlots) const noexcept {
+  return impl_->states.idleBytes(evictedStates, afterStart, keepLane, laneSlots);
 }
 
 uint64_t Runtime::startStateBytes() const noexcept { return impl_->states.startBytes(); }
@@ -4698,8 +4709,8 @@ ModelMemoryAdmission Runtime::reserveSpilledReads(uint64_t requestId, SpilledRea
   return impl_->blockCache->reserveLane(lane);
 }
 
-uint64_t Runtime::releaseIdleBuffer(bool keepLane) noexcept {
-  return impl_->states.releaseOneIdle(keepLane);
+uint64_t Runtime::releaseIdleBuffer(bool keepLane, bool laneSlots) noexcept {
+  return impl_->states.releaseOneIdle(keepLane, laneSlots);
 }
 
 std::optional<std::string>
@@ -5345,14 +5356,15 @@ namespace {
 // The lane state of a model of `descriptor` in `stateFormat` and the arenas
 // of its geometry `without` sharded selection's scratch or `with` it, as
 // `sharded`, and the bytes that scratch adds to the arenas without it.
-ModelMemoryPlan memoryPlanOf(const ModelDescriptor &descriptor, ops::GdnStateFormat stateFormat,
+ModelMemoryPlan memoryPlanOf(const ModelDescriptor &descriptor, ops::GdnStateFormat stateFormat, bool cachedCodes,
                              const RuntimeGeometry &without, const RuntimeGeometry &with, bool sharded,
                              const ops::ExecutionPlans &operators) {
   CompositeStateLayout states = descriptor.stateLayout;
   states.target.format = stateFormat;
+  states.target.cachedCodes = cachedCodes;
   const RuntimeGeometry &geometry = sharded ? with : without;
   const uint64_t tables = decodePageTableBytes(geometry, operators, 1);
-  return {states.laneBytes(),
+  return {states.reservedBytes(ExecutionLimits::laneSlots),
           plannedPrefillBytes(geometry, operators),
           plannedDecodeBytes(geometry, operators),
           geometry.target.lanes,
@@ -5368,22 +5380,24 @@ ModelMemoryPlan plannedRuntimeMemory(const LoadedModel &model,
                                      const ops::ExecutionPlans &operators,
                                      kv::Format kvFormat,
                                      ops::GdnStateFormat stateFormat, StreamedParts parts, uint32_t lanes,
-                                     bool shardedSelection) {
+                                     bool shardedSelection, bool cachedCodes) {
   requireCompatibleModel(model);
   const auto geometry = [&](bool sharded) {
     return RuntimeGeometry::from(model, kvFormat, stateFormat, parts, lanes, sharded);
   };
-  return memoryPlanOf(model.descriptor, stateFormat, geometry(false), geometry(true), shardedSelection, operators);
+  return memoryPlanOf(model.descriptor, stateFormat, cachedCodes, geometry(false), geometry(true), shardedSelection,
+                      operators);
 }
 
 ModelMemoryPlan plannedRuntimeMemory(const ModelDescriptor &descriptor, const QwenTargetGeometry &target,
                                      const ops::ExecutionPlans &operators, kv::Format kvFormat,
                                      ops::GdnStateFormat stateFormat, StreamedParts parts, uint32_t lanes,
-                                     bool shardedSelection) {
+                                     bool shardedSelection, bool cachedCodes) {
   const auto geometry = [&](bool sharded) {
     return RuntimeGeometry::from(descriptor, descriptor.draft, target, kvFormat, stateFormat, parts, lanes, sharded);
   };
-  return memoryPlanOf(descriptor, stateFormat, geometry(false), geometry(true), shardedSelection, operators);
+  return memoryPlanOf(descriptor, stateFormat, cachedCodes, geometry(false), geometry(true), shardedSelection,
+                      operators);
 }
 
 bool ModelMemoryPlan::holdShardedSelection(uint32_t askedTokens, uint32_t heldTokens) {

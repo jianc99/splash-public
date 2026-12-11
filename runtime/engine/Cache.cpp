@@ -619,12 +619,14 @@ Cache::TailHold::~TailHold() {
 
 void Cache::publishCompositeState(uint64_t kvBlock,
                                   std::shared_ptr<const CompositeState> state,
-                                  bool checkpoint, std::optional<uint64_t> lane) {
+                                  bool checkpoint, std::optional<uint64_t> lane, bool owned) {
   const std::optional<KvCache::TailUnits> units = tailUnits(kvBlock, lane);
   if (!units)
     throw std::logic_error("a state's tail holds a block without its window unit");
+  if (owned && !lane)
+    throw std::logic_error("a lane's state is published by its lane");
   const KvCache::DeferredReleases scope{kv_};
-  states_.publishCompositeState(kvBlock, std::move(state), checkpoint, *units);
+  states_.publishCompositeState(kvBlock, std::move(state), checkpoint, *units, owned ? *lane : 0);
 }
 
 bool Cache::publishStateToDisk(uint64_t kvBlock, const StateWriter &write, bool checkpoint,
@@ -644,9 +646,12 @@ bool Cache::stateResident(uint64_t kvBlock) const noexcept {
   return states_.stateResident(kvBlock);
 }
 
-bool Cache::retireCheckpointState(StateCheckpoint checkpoint) noexcept {
-  return states_.retireCheckpointState(checkpoint);
+bool Cache::retireState(uint64_t kvBlock) noexcept {
+  const StateCheckpoint checkpoint = states_.checkpointState(kvBlock);
+  return checkpoint && states_.retireCheckpointState(checkpoint);
 }
+
+const CompositeState *Cache::ramState(uint64_t kvBlock) const noexcept { return states_.ram(kvBlock); }
 
 // Page admission: pages come from the pool, which grows by an extent when
 // the governor admits one. Making room is the caller's reclaim; a page that
@@ -894,7 +899,7 @@ Cache::Walk Cache::walkFor(const VictimQuery &query) const {
   // the Index runway (Walk::keeps), where landed pages move without an
   // allocation (moveLandedPages), a lane's release among them.
   walk.scope.upTo = rights.inUse ? ReclaimClass::InUse : ReclaimClass::Ordinary;
-  walk.keepResumePoint = rights.certainReuse == Reuse::None;
+  walk.lanes = rights.laneStates;
   walk.restored = rights.certainReuse == Reuse::All ? nullptr : &wanted_;
   walk.reused = query.kept;
   walk.timing = rights.waitsForWrites ? ReclaimTiming::CanWait : ReclaimTiming::Immediate;
@@ -962,8 +967,8 @@ std::optional<Cache::WalkUnit> Cache::nextUnit(const Walk &walk, WalkCursor &cur
     const std::optional<Unit> last = std::exchange(cursor.last, std::nullopt);
     switch (cursor.phase) {
     case Phase::Checkpoints: {
-      // The checkpoints no running lane recovers from, oldest first: they
-      // save the least. A lane's recovery point leaves by use.
+      // The checkpoints, oldest first: they save the least. A lane's own
+      // states are in none of them.
       if (scope.pagesOnly) {
         moveOn(phaseAfter(walk, Phase::Checkpoints));
         continue;
@@ -974,8 +979,6 @@ std::optional<Cache::WalkUnit> Cache::nextUnit(const Walk &walk, WalkCursor &cur
       } else if (last == Unit::Checkpoint) {
         cursor.state = states_.checkpointCandidate(cursor.lastCandidate);
       }
-      while (cursor.state && recoveryPoint(cursor.state->id))
-        cursor.state = states_.checkpointCandidate(cursor.state);
       if (cursor.state)
         return give(Unit::Checkpoint, *cursor.state);
       moveOn(phaseAfter(walk, Phase::Checkpoints));
@@ -1056,14 +1059,8 @@ std::optional<Cache::WalkUnit> Cache::nextUnit(const Walk &walk, WalkCursor &cur
       const bool split = !history;
       const Pass pass = cursor.pass;
       const auto stateAfter = [&](std::optional<CacheEvictionCandidate> after) {
-        if (pass == Pass::Recovery) {
-          auto checkpoint = states_.checkpointCandidate(after);
-          while (checkpoint && !recoveryPoint(checkpoint->id))
-            checkpoint = states_.checkpointCandidate(checkpoint);
-          return checkpoint;
-        }
         const auto next = [&](std::optional<CacheEvictionCandidate> each) {
-          return inUse ? states_.inUseCandidate(each) : states_.ordinaryCandidate(each);
+          return inUse ? states_.inUseCandidate(each, walk.lanes) : states_.ordinaryCandidate(each);
         };
         auto state = next(after);
         while (state && ((!inUse && !ordinaryTakes(walk, state->id, history)) ||
@@ -1081,14 +1078,14 @@ std::optional<Cache::WalkUnit> Cache::nextUnit(const Walk &walk, WalkCursor &cur
       const KvCache::LeafWalk leaves{
           .inUse = inUse, .withStateInRam = scope.pagesOnly, .copiedOnly = pass == Pass::NoLoss && !demotes};
       const auto leafFrom = [&](uint64_t after) -> std::optional<CacheEvictionCandidate> {
-        if (pass == Pass::Recovery || (pass == Pass::Lost && takesCacheWrites()))
+        if (pass == Pass::Lost && takesCacheWrites())
           return std::nullopt;
         std::optional<CacheEvictionCandidate> each = kv_.leafCandidate(leaves, after);
         while (each && pass == Pass::Lost && kv_.copyHoldsPages(each->id))
           each = kv_.leafCandidate(leaves, each->id);
         return each;
       };
-      const Unit stateUnit = pass == Pass::Recovery ? Unit::Checkpoint : state;
+      const Unit stateUnit = state;
       if (!cursor.started) {
         // A page scan takes a state only where it sits on the leaf that goes
         // next.
@@ -1115,7 +1112,7 @@ std::optional<Cache::WalkUnit> Cache::nextUnit(const Walk &walk, WalkCursor &cur
       // What a unit of the phase waits for holds back the rest of it.
       if (split && pass != Pass::Lost)
         cursor = WalkCursor{.phase = cursor.phase,
-                            .pass = pass == Pass::NoLoss && !inUse ? Pass::Recovery : Pass::Lost,
+                            .pass = Pass::Lost,
                             .statesHeld = cursor.statesHeld,
                             .demotionsHeld = cursor.demotionsHeld};
       else
@@ -1147,12 +1144,10 @@ Cache::WalkCursor Cache::cursorAfter(Unit unit, uint64_t block) const {
     return WalkCursor{.phase = Phase::Done};
   const Phase phase = unit == Unit::State       ? (freeHistory(block) ? Phase::History : Phase::ByUse)
                       : unit == Unit::UsedState ? Phase::InUse
-                      : recoveryPoint(block)    ? Phase::ByUse
                                                 : Phase::Checkpoints;
   using Pass = WalkCursor::Pass;
   return WalkCursor{.phase = phase,
                     .pass = phase != Phase::ByUse && phase != Phase::InUse ? Pass::NoLoss
-                            : unit == Unit::Checkpoint                     ? Pass::Recovery
                             : lostOnLeaving(block)                         ? Pass::Lost
                                                                            : Pass::NoLoss,
                     .started = true,
@@ -1184,8 +1179,9 @@ void Cache::holdAfter(const Walk &walk, WalkCursor &cursor, uint64_t staged) con
   const bool inUse = cursor.phase == Phase::InUse;
   const CacheEvictionCandidate at = cursor.lastCandidate;
   const bool atState = cursor.last == Unit::State || cursor.last == Unit::UsedState;
-  for (std::optional<CacheEvictionCandidate> state = inUse ? states_.inUseCandidate() : states_.ordinaryCandidate();
-       state; state = inUse ? states_.inUseCandidate(state) : states_.ordinaryCandidate(state)) {
+  for (std::optional<CacheEvictionCandidate> state =
+           inUse ? states_.inUseCandidate({}, walk.lanes) : states_.ordinaryCandidate();
+       state; state = inUse ? states_.inUseCandidate(state, walk.lanes) : states_.ordinaryCandidate(state)) {
     const Pass pass = lostOnLeaving(state->id) ? Pass::Lost : Pass::NoLoss;
     const bool before =
         pass < cursor.pass ||
@@ -1202,16 +1198,14 @@ void Cache::holdAfter(const Walk &walk, WalkCursor &cursor, uint64_t staged) con
 
 bool Cache::kept(const WalkUnit &unit, const Walk &walk) const {
   const uint64_t block = unit.candidate.id;
-  const bool resumePoint = walk.keepResumePoint && block == states_.resumePoint();
   switch (unit.unit) {
   case Unit::Checkpoint:
   case Unit::State:
-    return resumePoint || walk.keepsState(block);
+  case Unit::Tail:
+    return walk.keepsState(block);
   case Unit::LeafState:
   case Unit::UsedLeafState:
-    return resumePoint || walk.keepsBlock(block);
-  case Unit::Tail:
-    return resumePoint || walk.keepsState(block);
+    return walk.keepsBlock(block);
   case Unit::Leaf:
   case Unit::UsedLeaf:
     return walk.keepsBlock(block);
@@ -1263,11 +1257,6 @@ bool Cache::freeHistory(uint64_t block, const std::unordered_set<uint64_t> &gone
   return superseded(block, gone) && !releaseMode(block, gone).writes;
 }
 
-bool Cache::recoveryPoint(uint64_t block) const {
-  return pool_.pageActive(kv_.page(block)) && !states_.onDisk(block) && !states_.reclaimWrites(block) &&
-         !superseded(block);
-}
-
 Cache::WalkCursor::Phase Cache::phaseAfter(const Walk &walk, WalkCursor::Phase phase) const {
   using Phase = WalkCursor::Phase;
   // The order of giving up, one table for the walk and its count: the
@@ -1293,7 +1282,7 @@ Cache::WalkCursor::Phase Cache::phaseAfter(const Walk &walk, WalkCursor::Phase p
 }
 
 bool Cache::certainReuse(uint64_t block) const {
-  return block == states_.resumePoint() || std::ranges::find(wanted_.states(), block) != wanted_.states().end();
+  return std::ranges::find(wanted_.states(), block) != wanted_.states().end();
 }
 
 Cache::StateReclaim Cache::stateReclaim(const Walk &walk, uint64_t block, uint64_t staged,
@@ -1315,8 +1304,6 @@ Cache::StateReclaim Cache::stateReclaim(const Walk &walk, uint64_t block, uint64
 
 std::vector<uint64_t> Cache::keptStates(const Walk &walk) const {
   std::vector<uint64_t> kept;
-  if (const uint64_t point = walk.keepResumePoint ? states_.resumePoint() : 0)
-    kept.push_back(point);
   for (const RestoredChains *chains : {walk.restored, walk.reused})
     if (chains)
       kept.insert(kept.end(), chains->states().begin(), chains->states().end());
@@ -1330,13 +1317,11 @@ KvCache::Keeps Cache::keptChains(const Walk &walk, ReclaimClass upTo) noexcept {
     chains |= KvCache::keepBit(Keep::Used);
   if (walk.restored)
     chains |= KvCache::keepBit(Keep::Wanted);
-  if (walk.keepResumePoint)
-    chains |= KvCache::keepBit(Keep::ResumePoint);
   return chains;
 }
 
 uint64_t Cache::stagedState(const Walk &walk) const {
-  return states_.reclaims(walk.scope.upTo == ReclaimClass::InUse, keptStates(walk)).staged;
+  return states_.reclaims(walk.scope.upTo == ReclaimClass::InUse, walk.lanes, keptStates(walk)).staged;
 }
 
 StateEviction Cache::reclaimState(const Walk &walk, uint64_t block) {
@@ -1525,30 +1510,6 @@ std::optional<CacheEvictionCandidate> Cache::nextTailRelease(const Walk &walk, T
   const bool writes = walk.writes && walk.timing == ReclaimTiming::CanWait;
   // Of the releases a count made before (`released`), those that evicted
   // their states (`evicted`): a demoted point stays a state, on the SSD.
-  // Behind the lanes, of each running lane's chain its newest state, of
-  // those the releases before it leave, which the lane resumes from should
-  // it be preempted.
-  std::unordered_set<uint64_t> laneKept;
-  if (stage == TailRelease::BehindLanes)
-    for (const auto &[_, active] : requests_) {
-      const std::vector<uint64_t> &chain = active.cachedBlocks;
-      const auto holds = [&](uint64_t block) {
-        ++searchVisits_;
-        return states_.contains(block) && !evicted.contains(block);
-      };
-      if (const auto newest = std::find_if(chain.rbegin(), chain.rend(), holds); newest != chain.rend())
-        laneKept.insert(*newest);
-    }
-  // The resume point once the releases before have gone: the newest
-  // ordinary state in RAM left, else the newest checkpoint
-  // (StateCache::resumePoint), found from the newest down.
-  uint64_t resumePoint = 0;
-  for (const bool checkpoint : {false, true})
-    for (auto state = states_.newestCandidate(checkpoint); state && !resumePoint && walk.keepResumePoint;
-         state = states_.newestCandidate(checkpoint, state)) {
-      ++searchVisits_;
-      resumePoint = released.contains(state->id) ? 0 : state->id;
-    }
   // A point only on the SSD holds units only while their window parts are
   // not written, which a reclaim writes (Unit::Unwritten): it leaves for
   // them, with its copy, where its copy does not stay (copyStays). The
@@ -1577,8 +1538,8 @@ std::optional<CacheEvictionCandidate> Cache::nextTailRelease(const Walk &walk, T
     } else if (countDemotes && supersededMemo_->demoted.contains(id) && !evicted.contains(id)) {
       onlyOnDisk = !copyStays(id, evicted);
     }
-    if ((released.contains(id) && !onlyOnDisk) || laneKept.contains(id) || walk.keepsState(id) ||
-        (walk.keepResumePoint && id == resumePoint) || (stage == TailRelease::History && !superseded(id, evicted)))
+    if ((released.contains(id) && !onlyOnDisk) || walk.keepsState(id) ||
+        (stage == TailRelease::History && !superseded(id, evicted)))
       return std::nullopt;
     const ReleaseMode mode = releaseMode(id, evicted);
     if (!writes && mode.writes)
@@ -1828,31 +1789,24 @@ Cache::ReleasedUnits Cache::releasedUnits(const Walk &walk, ReclaimClass upTo, u
     return releaseMode(block, evicted).evict || !states_.onDisk(block);
   };
   const auto leftOver = [&](uint64_t block) { return !released.contains(block); };
-  // The checkpoints no lane recovers from.
+  // The checkpoints.
   const auto checkpoints = [&] {
     for (auto state = states_.checkpointCandidate(); state && !stop;
          state = states_.checkpointCandidate(state), ++searchVisits_)
-      if (leftOver(state->id) && drops(state->id) && !kept({Unit::Checkpoint, *state}, now) &&
-          !recoveryPoint(state->id))
+      if (leftOver(state->id) && drops(state->id) && !kept({Unit::Checkpoint, *state}, now))
         release(state->id, evicts(state->id));
   };
   // A phase of states by use, as the walk goes over it (ordinaryTakes): the
   // history that serves the need; the states by use, those whose leaving
-  // loses nothing first (WalkCursor::lost), the running lanes' recovery
-  // points among the lost; and what is in use.
+  // loses nothing first (WalkCursor::lost); and what is in use, the lanes'
+  // states last where the walk reaches them.
   const auto byUse = [&](bool inUse, bool history) {
     const auto next = [&](std::optional<CacheEvictionCandidate> each) {
-      return inUse ? states_.inUseCandidate(each) : states_.ordinaryCandidate(each);
+      return inUse ? states_.inUseCandidate(each, now.lanes) : states_.ordinaryCandidate(each);
     };
     for (const bool lost : {false, true}) {
       if (lost && history)
         return;
-      if (lost && !inUse)
-        for (auto state = states_.checkpointCandidate(); state && !stop;
-             state = states_.checkpointCandidate(state), ++searchVisits_)
-          if (leftOver(state->id) && recoveryPoint(state->id) && drops(state->id) &&
-              !kept({Unit::Checkpoint, *state}, now))
-            release(state->id, evicts(state->id));
       for (auto state = next(std::nullopt); state && !stop; state = next(state), ++searchVisits_)
         if (leftOver(state->id) && (history || lostOnLeaving(state->id) == lost) && drops(state->id) &&
             !kept({inUse ? Unit::UsedState : Unit::State, *state}, now) &&
@@ -1930,7 +1884,8 @@ Cache::ReleasedUnits Cache::releasedUnits(const Walk &walk, ReclaimClass upTo, u
       if (waits(state->id, Unit::State))
         later(state->id);
     if (upTo == ReclaimClass::InUse)
-      for (auto state = states_.inUseCandidate(); state; state = states_.inUseCandidate(state), ++searchVisits_)
+      for (auto state = states_.inUseCandidate({}, walk.lanes); state;
+           state = states_.inUseCandidate(state, walk.lanes), ++searchVisits_)
         if (waits(state->id, Unit::UsedState))
           later(state->id);
   }
@@ -2166,12 +2121,12 @@ Cache::ReclaimReach Cache::reach(const Walk &walk, ReclaimClass upTo) const {
   const uint32_t extent = pool_.extentPages();
   const bool inUse = upTo == ReclaimClass::InUse;
   // The states the walk keeps beside those in use, which it passes over:
-  // the resume point and the states the chains it keeps restore from.
+  // the states the chains it keeps restore from.
   const std::vector<uint64_t> kept = keptStates(walk);
   // The states the walk takes free now when they need no write; the first
   // that needs one while no write holds the staging buffer frees at once
   // (written); the others wait for that buffer.
-  const StateCache::Reclaims states = states_.reclaims(inUse, kept);
+  const StateCache::Reclaims states = states_.reclaims(inUse, walk.lanes, kept);
   ReclaimReach taken;
   taken.now.states = states.now;
   taken.written.states = states.staged ? 1 : 0;
@@ -2262,6 +2217,7 @@ Cache::ReclaimReach Cache::reach(const Walk &walk, ReclaimClass upTo) const {
       const auto stateGoes = [&](uint64_t block) {
         return !states_.stateResident(block) || (stagedGone && block == states.staged) ||
                (states_.reclaimable(block) && (inUse || !states_.inUse(block)) &&
+                (walk.lanes || !states_.owner(block)) &&
                 std::ranges::find(kept, block) == kept.end() &&
                 stateReclaim(first, block).when == StateReclaim::When::Now);
       };
@@ -2851,8 +2807,7 @@ std::optional<Cache::Victim> Cache::takeOldest(const Walk &walk,
     switch (unit->unit) {
     case Unit::Checkpoint:
       // One whose write must wait for the one in flight ends the
-      // checkpoints, holding back nothing else; a recovery point, a state
-      // by use, holds back the newer states of its phase.
+      // checkpoints, holding back nothing else.
       if (phase == Phase::Checkpoints) {
         cursor = WalkCursor{.phase = phaseAfter(walk, cursor.phase)};
         break;
@@ -3730,12 +3685,11 @@ void Cache::checkInvariants() const {
       throw std::logic_error(std::string("cache invariant broken: ") + what);
   };
   checkKept();
-  // The KV cache counts what each block's state asks of its KV, the
-  // waiting chains that end at it and the resume point, as they are.
+  // The KV cache counts what each block's state asks of its KV and the
+  // waiting chains that end at it, as they are.
   std::unordered_map<uint64_t, uint32_t> wanted;
   for (const uint64_t last : wanted_.states())
     ++wanted[last];
-  const uint64_t point = states_.resumePoint();
   kv_.checkInvariants([this](uint64_t block) { return states_.onDisk(block); },
                       [&](uint64_t block) {
                         // A state in RAM sits on resident KV (KvCache::pageReach).
@@ -3744,8 +3698,7 @@ void Cache::checkInvariants() const {
                         const auto chains = wanted.find(block);
                         return KvCache::Marks{.state = states_.marks(block),
                                               .stateInRam = states_.stateResident(block),
-                                              .wanted = chains == wanted.end() ? 0 : chains->second,
-                                              .resumePoint = block == point};
+                                              .wanted = chains == wanted.end() ? 0 : chains->second};
                       },
                       // A walk takes a resident leaf by what restores
                       // through it, in use or not, the state at it in RAM,

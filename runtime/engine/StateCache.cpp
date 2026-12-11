@@ -158,7 +158,7 @@ void StateCache::unuse(uint64_t kvBlock) noexcept {
 
 void StateCache::publishCompositeState(uint64_t kvBlock,
                                        std::shared_ptr<const CompositeState> state,
-                                       bool checkpoint, const KvCache::TailUnits &units) {
+                                       bool checkpoint, const KvCache::TailUnits &units, uint64_t owner) {
   if (!state || !state->bytes()) {
     throw std::invalid_argument("composite state payload is empty");
   }
@@ -179,6 +179,7 @@ void StateCache::publishCompositeState(uint64_t kvBlock,
 
   Entry &entry = publicationEntry(kvBlock, checkpoint);
   entry.ram = std::move(state);
+  entry.owner = owner;
   kv_.countRamState(kvBlock, true, units);
   bytes_ += stateBytes;
   if (entry.checkpoint)
@@ -228,28 +229,35 @@ bool StateCache::retireCheckpointState(StateCheckpoint checkpoint) noexcept {
   return erase(checkpoint.kvBlock, true).evicted;
 }
 
-void StateCache::markReply(StateCheckpoint checkpoint) noexcept {
-  const auto found = entries_.find(checkpoint.kvBlock);
-  if (found == entries_.end() || !found->second.checkpoint || found->second.publication != checkpoint.publication)
+void StateCache::markReply(uint64_t kvBlock) noexcept {
+  const auto found = entries_.find(kvBlock);
+  if (found == entries_.end() || !found->second.checkpoint)
     return;
-  found->second.reply = Reply::Opportunistic;
+  found->second.reply = true;
   // A reclaim no longer writes it: it leaves its order of writes.
-  reindex(checkpoint.kvBlock, found->second);
+  reindex(kvBlock, found->second);
 }
 
-void StateCache::keepReply(StateCheckpoint checkpoint) noexcept {
-  const auto found = entries_.find(checkpoint.kvBlock);
-  if (found == entries_.end() || found->second.publication != checkpoint.publication ||
-      found->second.reply != Reply::Opportunistic)
+uint64_t StateCache::owner(uint64_t kvBlock) const noexcept {
+  const auto found = entries_.find(kvBlock);
+  return found == entries_.end() || found->second.invalid ? 0 : found->second.owner;
+}
+
+bool StateCache::owns(uint64_t requestId) const noexcept {
+  for (std::optional<CacheEvictionCandidate> at = owned_.oldest(); at; at = owned_.next(*at))
+    if (entries_.at(at->id).owner == requestId)
+      return true;
+  return false;
+}
+
+void StateCache::disown(uint64_t kvBlock) noexcept {
+  const auto found = entries_.find(kvBlock);
+  if (found == entries_.end() || !found->second.owner)
     return;
-  found->second.reply = Reply::Kept;
-  reindex(checkpoint.kvBlock, found->second);
-}
-
-bool StateCache::checkpointPinned(StateCheckpoint checkpoint) const noexcept {
-  const auto found = entries_.find(checkpoint.kvBlock);
-  return found != entries_.end() && found->second.checkpoint &&
-         found->second.publication == checkpoint.publication && found->second.pins;
+  found->second.owner = 0;
+  if (!found->second.pins)
+    found->second.lastUsed = recency_.next();
+  reindex(kvBlock, found->second);
 }
 
 void StateCache::makeOrdinary(uint64_t kvBlock, Entry &entry) {
@@ -259,7 +267,7 @@ void StateCache::makeOrdinary(uint64_t kvBlock, Entry &entry) {
   --checkpointEntries_;
   checkpointBytes_ -= entry.ram ? entry.ram->bytes() : 0;
   entry.checkpoint = false;
-  entry.reply = Reply::None;
+  entry.reply = false;
   // A crash before the next clean stop must not leave it a checkpoint the
   // next process retires.
   if (entry.disk && !entry.invalid)
@@ -269,18 +277,6 @@ void StateCache::makeOrdinary(uint64_t kvBlock, Entry &entry) {
 bool StateCache::contains(uint64_t kvBlock) const noexcept {
   const auto found = entries_.find(kvBlock);
   return found != entries_.end() && !found->second.invalid;
-}
-
-uint64_t StateCache::resumePoint() const noexcept {
-  // Speculative protection keeps the newest ordinary publication, such as
-  // the point of a request that just finished, and a checkpoint only without
-  // one: checkpoints can survive cancellation but remain disposable. A state
-  // in use needs no such protection: only a claim that reaches InUse takes
-  // it (ReclaimClass), after everything else.
-  std::optional<CacheEvictionCandidate> newest = ordinary_.newest();
-  if (!newest)
-    newest = checkpoints_.newest();
-  return newest ? newest->id : 0;
 }
 
 bool StateCache::ordinary(uint64_t kvBlock) const noexcept {
@@ -299,6 +295,11 @@ uint64_t StateCache::bytes(uint64_t kvBlock) const noexcept {
 bool StateCache::stateResident(uint64_t kvBlock) const noexcept {
   const auto found = entries_.find(kvBlock);
   return found != entries_.end() && found->second.ram != nullptr;
+}
+
+const CompositeState *StateCache::ram(uint64_t kvBlock) const noexcept {
+  const auto found = entries_.find(kvBlock);
+  return found == entries_.end() ? nullptr : found->second.ram.get();
 }
 
 bool StateCache::onDisk(uint64_t kvBlock) const noexcept {
@@ -354,8 +355,14 @@ StateCache::ordinaryCandidate(const std::optional<CacheEvictionCandidate> &after
 }
 
 std::optional<CacheEvictionCandidate>
-StateCache::inUseCandidate(const std::optional<CacheEvictionCandidate> &after) const noexcept {
-  return oldestOf(inUse_, after);
+StateCache::inUseCandidate(const std::optional<CacheEvictionCandidate> &after, bool lanes) const noexcept {
+  // The states in use, then the lanes'; a candidate taken meanwhile leaves
+  // its order, and those of the lanes after it go oldest first again.
+  if (after && owner(after->id))
+    return lanes ? owned_.next(*after) : std::nullopt;
+  if (std::optional<CacheEvictionCandidate> next = oldestOf(inUse_, after))
+    return next;
+  return lanes ? owned_.oldest() : std::nullopt;
 }
 
 std::optional<CacheEvictionCandidate>
@@ -369,6 +376,8 @@ StateCache::Order StateCache::orderOf(uint64_t kvBlock) const noexcept {
   if (found == entries_.end() || inUse(kvBlock))
     return Order::None;
   const Entry &target = found->second;
+  if (target.owner)
+    return Order::None;
   if (candidate(kvBlock, target))
     return Order::Ram;
   return target.disk && !target.ram && !writing(kvBlock) && !target.pins && !target.invalid ? Order::DiskOnly
@@ -454,23 +463,26 @@ bool StateCache::takesWrite(bool inUse) const noexcept {
   return found != entries_.end() && found->second.ram->canOffload();
 }
 
-StateCache::Reclaims StateCache::reclaims(bool inUse, std::span<const uint64_t> kept) const {
+StateCache::Reclaims StateCache::reclaims(bool inUse, bool lanes, std::span<const uint64_t> kept) const {
   Reclaims result{.writes = takesWrite(false), .usedWrites = inUse && takesWrite(true)};
   std::vector<uint64_t> keeps(kept.begin(), kept.end());
   std::ranges::sort(keeps);
   keeps.erase(std::ranges::unique(keeps).begin(), keeps.end());
-  auto candidates = static_cast<uint32_t>(checkpoints_.size() + ordinary_.size() + (inUse ? inUse_.size() : 0));
+  auto candidates = static_cast<uint32_t>(checkpoints_.size() + ordinary_.size() + (inUse ? inUse_.size() : 0) +
+                                          (inUse && lanes ? owned_.size() : 0));
   auto writers = static_cast<uint32_t>((result.writes ? checkpointWrites_.size() + ordinaryWrites_.size() : 0) +
                                        (result.usedWrites ? inUseWrites_.size() : 0));
   for (const uint64_t kvBlock : keeps) {
     ++reclaimVisits_;
     const auto found = entries_.find(kvBlock);
-    if (found == entries_.end() || !candidate(kvBlock, found->second) || this->inUse(kvBlock))
+    if (found == entries_.end() || !candidate(kvBlock, found->second) || this->inUse(kvBlock) ||
+        found->second.owner)
       continue;
     --candidates;
     writers -= result.writes && writer(found->second) ? 1 : 0;
   }
-  // The walk's order: checkpoints, ordinary states, states in use.
+  // The walk's order: checkpoints, ordinary states, states in use, then the
+  // lanes', which no reclaim writes.
   if (!pending_ && writers) {
     for (const RecencyOrder *order : {&checkpointWrites_, &ordinaryWrites_, &inUseWrites_}) {
       if (order == &inUseWrites_ ? !result.usedWrites : !result.writes)
@@ -500,21 +512,18 @@ bool StateCache::candidate(uint64_t kvBlock, const Entry &target) const noexcept
 
 KvCache::StateMarks StateCache::marks(uint64_t kvBlock, const Entry &target) const noexcept {
   using Keep = KvCache::Keep;
-  const bool used = inUse(kvBlock) && !target.invalid;
+  // A lane's state is its lane's in use: it needs its KV, which its lane
+  // holds.
+  const bool used = (inUse(kvBlock) || target.owner) && !target.invalid;
+  const bool candidate = this->candidate(kvBlock, target) && !target.owner;
   // A RAM copy a reclaim may take without a disk copy leaves through a write
   // where the tier can take one, and else with no copy: in neither case
   // does it need its KV as it is.
-  const bool leaves = candidate(kvBlock, target) && !target.disk;
+  const bool leaves = candidate && !target.disk;
   KvCache::Keeps keeps = used ? KvCache::keepBit(Keep::Used) : 0;
   if (leaves && writer(target))
     keeps |= KvCache::keepBit(used ? Keep::UsedWriter : Keep::Writer);
-  return {.keeps = keeps, .needed = !leaves, .candidate = candidate(kvBlock, target)};
-}
-
-void StateCache::markResumePoint() noexcept {
-  const uint64_t point = resumePoint();
-  if (point != resumeMarked_)
-    kv_.moveResumePoint(std::exchange(resumeMarked_, point), point);
+  return {.keeps = keeps, .needed = !leaves, .candidate = candidate};
 }
 
 StateEviction StateCache::reclaimOutcome(uint64_t kvBlock) const noexcept {
@@ -664,7 +673,6 @@ StateEviction StateCache::erase(uint64_t kvBlock, bool retirement) noexcept {
   entries_.erase(found);
   kv_.setStateMarks(kvBlock, {}, false);
   kv_.historyChanged(kvBlock, KvCache::Change::State);
-  markResumePoint();
   if (ram)
     kv_.countRamState(kvBlock, false);
   kv_.countState(kvBlock, false, inUse(kvBlock));
@@ -803,8 +811,8 @@ void StateCache::labelDisk(uint64_t kvBlock, const Entry &target) const {
 }
 
 // RAM copies wait for eviction in one order per class: checkpoints,
-// ordinary states, states in use, those a reclaim writes (writer) in an
-// order of the class's writes too. Disk copies wait for replacement as
+// ordinary states, states in use, the lanes' states, those a reclaim writes
+// (writer) in an order of the class's writes too. Disk copies wait for replacement as
 // redundant copies or as the only copy, of a state in use or not. A pinned
 // or invalid entry, a copy being written, or a RAM copy a write reads, is in
 // no order.
@@ -814,7 +822,11 @@ void StateCache::reindex(uint64_t kvBlock, Entry &target) noexcept {
   RecencyOrder::unlink(target.writeNode);
   const bool used = inUse(kvBlock);
   if (candidate(kvBlock, target)) {
-    (used ? inUse_ : target.checkpoint ? checkpoints_ : ordinary_).link(target.ramNode, target.lastUsed, kvBlock);
+    (target.owner ? owned_
+     : used       ? inUse_
+     : target.checkpoint ? checkpoints_
+                         : ordinary_)
+        .link(target.ramNode, target.lastUsed, kvBlock);
     if (writer(target))
       (used ? inUseWrites_ : target.checkpoint ? checkpointWrites_ : ordinaryWrites_)
           .link(target.writeNode, target.lastUsed, kvBlock);
@@ -826,7 +838,6 @@ void StateCache::reindex(uint64_t kvBlock, Entry &target) noexcept {
   // Every change of an entry ends here or in erase(): its class, its
   // copies, its write (Cache::superseded reads them).
   kv_.historyChanged(kvBlock, KvCache::Change::State);
-  markResumePoint();
 }
 
 void StateCache::discardRam(uint64_t kvBlock, Entry &target) noexcept {

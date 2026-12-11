@@ -32,9 +32,9 @@ bool PassCommand::allEnded() const {
 uint32_t PassCommand::captureBuffers() const noexcept {
   uint32_t buffers = 0;
   if (command_)
-    for (const ModelBatchItem &item : command_->items)
-      buffers += static_cast<uint32_t>(std::ranges::count_if(
-          item.stateCaptures, [](const StateCapture &capture) { return capture.reservation != nullptr; }));
+    for (const std::vector<LaneCapture> &captures : command_->captures)
+      buffers += static_cast<uint32_t>(
+          std::ranges::count_if(captures, [](const LaneCapture &capture) { return !capture.lane; }));
   return buffers;
 }
 

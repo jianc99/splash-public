@@ -389,7 +389,7 @@ model and memory allow.
 One plan sizes everything within the budget (`engine::planStreamedMemory`).
 Its floors come first: the weights that load, the arenas, the runtime
 reserves, the SSD cache's state staging (held while the cache takes writes),
-one lane's state and the KV runway,
+one lane's state with the two cached states it reserves, and the KV runway,
 the stores of the parts that stream at their smallest (or at the size
 `--expert-memory` or `--ple-memory` sets), and for a block-sparse
 target the floors of a request whose KV is on the SSD
@@ -452,7 +452,7 @@ scratch (8.4 MB at four lanes, 16.8 MB at eight); a start holds it only where
 its context reaches that length, and a relaunch of a `--max-context` past it
 whose plan now holds less gives it back. Where the plan reaches past 128K
 only without that scratch, it serves 128K, bound by `memory`. The resident context is one a lone request takes: its KV in whole
-extents beside its lane's state and what a target whose KV spills holds from
+extents beside its lane's state and the two cached states it reserves, and what a target whose KV spills holds from
 its start, the Index runway and the page tables the readers of spilled KV
 allocate. A block-sparse target's context therefore follows the free space of
 the cache's volume at a first start; a dense target's never does, nor does a block-sparse one's
@@ -877,7 +877,12 @@ which every lane holds and every cached state keeps, in memory and on the SSD.
 A cached state stores it as int8 codes, each block of 32 values of a row with
 a bf16 scale, whatever format the lanes run in: 47 MiB a state for 27B instead
 of 153 MiB in FP32, 20 MiB for 35B instead of 64 MiB, so memory and the
-[SSD cache](#ssd-cache) hold 3.25 times as many cached states. A restore
+[SSD cache](#ssd-cache) hold 3.25 times as many cached states. Each lane
+reserves two cached states as it starts, 40 MiB for 35B and 94 MiB for 27B, in
+which it captures the states it goes on from (its prompt's checkpoints and
+replay point, its reply's pages), so memory that runs short never takes them
+while it serves ([replay points](internals.md#replay-points-and-checkpoints)).
+A restore
 decodes the codes into the lane's state, so a cache hit continues from a state
 a little off the one it cached: restoring 40 cached prompts of code, chat and
 agent transcripts changed 27B's next-token distributions by a mean KL of

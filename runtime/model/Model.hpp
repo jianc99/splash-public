@@ -729,6 +729,14 @@ struct ExecutionLimits final {
   // The lanes a runtime runs unless its start asks for others
   // (RuntimeResourcesConfig::lanes).
   static constexpr uint32_t defaultLanes = SPLASH_DEFAULT_LANES;
+  // The cached states' buffers a lane in service holds beside its own, its
+  // slots, taken with them at its start (Model::reserveLaneState): the
+  // states it goes on from (its rolling checkpoints, the prompt's replay
+  // point, its reply's states) are captured in them, each published before
+  // the one it replaces retires, so that no capture of its own waits for
+  // memory. The memory plan counts them as the lane's
+  // (CompositeStateLayout::reservedBytes).
+  static constexpr uint32_t laneSlots = 2;
   // The startup runway of a runtime of `lanes` lanes in extents of
   // `extentPages` pages: the whole extents that hold warmupKvPages, and 16
   // pages a lane past the default's four. A start measures each lane count's
@@ -830,6 +838,8 @@ struct StateAllocationTracker final {
 // not cache or scheduler state. The engine consumes these values without
 // knowing the target or draft architecture that produced them.
 struct ModelMemoryPlan final {
+  // A lane in service's: its own buffers and its slots
+  // (ExecutionLimits::laneSlots).
   uint64_t laneStatePlannedAllocatedBytes = 0;
   uint64_t sharedPrefillPlannedAllocatedBytes = 0;
   uint64_t sharedDecodePlannedAllocatedBytes = 0;
@@ -998,6 +1008,20 @@ public:
   // `refusal` to the cause; the caller may release a cached state and retry.
   [[nodiscard]] virtual std::shared_ptr<StateReservation>
   reserveState(uint64_t requestId, uint32_t tokens, metal::AllocationFailure &refusal) = 0;
+  // The same for a state its lane goes on from (its rolling checkpoints, the
+  // prompt's replay point, its reply's states), in a free slot of the
+  // lane's (ExecutionLimits::laneSlots), which a lane's start takes
+  // with it and nothing else does; once sealed the state's buffers return
+  // to that slot when it goes. A lane with no free slot, one it let go of
+  // (releaseLaneState) or a reclaim under macOS's critical pressure took
+  // (releaseIdleBuffer), refills it as reserveState takes buffers, refused
+  // as it is.
+  [[nodiscard]] virtual std::shared_ptr<StateReservation>
+  reserveLaneState(uint64_t requestId, uint32_t tokens, metal::AllocationFailure &refusal) = 0;
+  // A state sealed in its lane's slot (reserveLaneState) is its lane's no
+  // more: its buffers return to the pool once it goes. A lane's end lets
+  // every such state go so, and its free slots. Nothing for any other.
+  virtual void releaseLaneState(const CompositeState &state) = 0;
   // Whether a decode cycle captures the state of the page its retained rows
   // reach (ModelBatchItem::stateCaptures), which keeps its lanes' draft
   // context windows current for those states to take.
@@ -1059,11 +1083,13 @@ public:
   // buffers it took from it before any of theirs frees memory. Zero where
   // the model does not describe its pool, which counts on no more than it
   // releases.
-  [[nodiscard]] virtual uint64_t idleBufferBytes(uint32_t evictedStates, bool afterStart,
-                                                 bool keepLane) const noexcept {
+  // With laneSlots, the lanes' free slots too (releaseIdleBuffer).
+  [[nodiscard]] virtual uint64_t idleBufferBytes(uint32_t evictedStates, bool afterStart, bool keepLane,
+                                                 bool laneSlots) const noexcept {
     static_cast<void>(evictedStates);
     static_cast<void>(afterStart);
     static_cast<void>(keepLane);
+    static_cast<void>(laneSlots);
     return 0;
   }
   // The state bytes a lane's start allocates: the buffers the idle pool
@@ -1098,8 +1124,10 @@ public:
   // Releases one pooled state buffer no lane holds (keepLane keeps those the
   // next lane starts from) and returns its bytes; zero when none is idle. One
   // buffer a call, so a denied allocation that retries between calls frees
-  // only what it needs. The model's other idle memory goes through pools().
-  [[nodiscard]] virtual uint64_t releaseIdleBuffer(bool keepLane) noexcept = 0;
+  // only what it needs. With laneSlots, once none is left, a lane's free
+  // slot (reserveLaneState), which only macOS's critical pressure takes. The
+  // model's other idle memory goes through pools().
+  [[nodiscard]] virtual uint64_t releaseIdleBuffer(bool keepLane, bool laneSlots) noexcept = 0;
   // The model's elastic memories, stable for its lifetime; none by default.
   [[nodiscard]] virtual std::span<ElasticPool *const> pools() noexcept { return {}; }
   // Why this request's mask is unusable, or nothing when the model took it:

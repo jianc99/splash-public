@@ -43,120 +43,13 @@ namespace {
 
 using splash::test::require;
 
-// With no cache slot a state goes straight to disk, one write at a time, and the next lane restores
-// it; a rolling checkpoint goes to disk the same way.
-void testStateWithoutACacheSlotGoesToDisk() {
-  test::TestKvStorage storage(1024, 4096, 4);
-  KvPool pool(storage, 0);
-  engine::Cache cache(pool, nullptr, nullptr);
-  Executor executor;
-  executor.deniedReservations = 1000;
-  executor.stateTier = std::make_shared<OffloadControl>();
-  executor.decodeFinishes = false;
-  Events events;
-  engine::Engine engine(test::engineConfig(), cache, executor, events);
-  guardReleases(storage, engine);
-  const std::vector<uint32_t> first(65, 1);
-  auto decoding = request(1, first);
-  decoding.maxNewTokens = 4;
-  engine.submit(std::move(decoding));
-  double now = 1;
-  tickUntil(engine, now, [&] { return engine.snapshot().diskStatePublications == 1; },
-            "the first lane did not publish its state");
-  auto counters = engine.snapshot();
-  auto states = cache.snapshot().stateCache;
-  require(executor.diskSnapshots == 1 && counters.replayStatePublications == 1 &&
-              counters.diskStatePublications == 1 &&
-              counters.replayStatePublicationFailures == 0 &&
-              counters.recycledStatePublications == 0 && states.entries == 1 &&
-              states.bytes == 0 && states.diskBytes == 64 && states.offloads == 1,
-          "the state did not go straight to disk");
-  // The write is still in flight: the next boundary finds the staging
-  // buffer busy and is not retried.
-  engine.submit(request(2, std::vector<uint32_t>(65, 2)));
-  tickUntil(engine, now,
-            [&] { return engine.snapshot().replayStatePublicationFailures == 1; },
-            "the second lane did not reach its boundary");
-  require(events.completedCount == 0, "the first lane ended before the second boundary");
-  runUntilIdle(engine);
-  counters = engine.snapshot();
-  require(executor.diskSnapshots == 1 && counters.diskStatePublications == 1 &&
-              counters.replayStatePublicationFailures == 1 &&
-              events.completedCount == 2 && events.failedCount == 0,
-          "a second write started beside the one in flight");
-  executor.stateTier->ready = true;
-  static_cast<void>(engine.tick(1000));
-  states = cache.snapshot().stateCache;
-  require(states.entries == 1 && states.diskBytes == 64 && states.offloadFailures == 0,
-          "the write did not land");
-  // The prefix comes back from disk.
-  engine.submit(request(3, first));
-  static_cast<void>(engine.tick(1001));
-  require(executor.diskReads == 1 && executor.prefillRows == 130,
-          "the disk state was not read");
-  executor.restoreControl->ready = true;
-  runUntilIdle(engine);
-  require(executor.restored == 64 && executor.prefillRows == 131 &&
-              events.starts.back() == 64 &&
-              events.failedCount == 0,
-          "the prefix was not restored from the disk state");
-  // A rolling checkpoint denied a cache slot goes to disk like any state,
-  // and stays there beside the replay state of the same prompt, as the
-  // prompt's last checkpoint.
-  engine.submit(request(4, std::vector<uint32_t>(2 * kPrefillCheckpointTokens + 1, 4)));
-  runUntilIdle(engine);
-  counters = engine.snapshot();
-  require(counters.checkpointPublications == 1 &&
-              counters.checkpointPublicationFailures == 0 &&
-              counters.diskStatePublications == 3 && executor.diskSnapshots == 3 &&
-              counters.resources.stateCache.checkpointEntries == 1 &&
-              counters.resources.stateCache.checkpointRetirements == 0 &&
-              events.completedCount == 4 && events.failedCount == 0,
-          "the checkpoint did not go to disk and stay there");
-}
-
-// A state already on disk at the same block is deduplicated, not written again.
-void testStateAlreadyOnDiskIsDeduplicated() {
-  test::TestKvStorage storage(512, 4096, 4);
-  KvPool pool(storage, 0);
-  engine::Cache cache(pool, nullptr, nullptr);
-  Executor executor;
-  executor.deniedReservations = 1000;
-  executor.stateTier = std::make_shared<OffloadControl>();
-  executor.stateTier->ready = true;
-  Events events;
-  engine::Engine engine(test::engineConfig(), cache, executor, events);
-  guardReleases(storage, engine);
-  const std::vector<uint32_t> prompt(5001, 7);
-  auto producer = request(1, prompt);
-  producer.priority = RequestPriority::Background;
-  engine.submit(std::move(producer));
-  static_cast<void>(engine.tick(0));
-  auto duplicate = request(2, prompt);
-  duplicate.priority = RequestPriority::Foreground;
-  engine.submit(std::move(duplicate));
-  runUntilIdle(engine);
-  require(events.completedCount == 2 && events.failedCount == 0 &&
-              executor.prefillRows == 2 * prompt.size(),
-          "both lanes did not compute the prompt");
-  const auto counters = engine.snapshot();
-  require(executor.diskSnapshots == 1 && counters.diskStatePublications == 1 &&
-              counters.replayStatePublications == 1 &&
-              counters.deduplicatedStatePublications == 1,
-          "a state already on disk was counted as written");
-}
-
-// A long prefill's disk checkpoint outlives its cancelled request: a branch restores it rather than
-// replay, and keeps it.
-void testCancelledPrefillRecoversFromItsDiskCheckpoint() {
+// A long prefill's checkpoint outlives its cancelled request, which leaves it to the cache: a branch
+// restores it rather than replay, and keeps it.
+void testCancelledPrefillRecoversFromItsCheckpoint() {
   test::TestKvStorage storage(512, 4096, 4);
   KvPool pool(storage, 0);
   engine::Cache cache(pool, nullptr, nullptr);
   Executor executor(1);
-  executor.deniedReservations = 1000;
-  executor.stateTier = std::make_shared<OffloadControl>();
-  executor.stateTier->ready = true;
-  executor.restoreControl->promotionDenied = true;
   Events events;
   engine::Engine engine(test::engineConfig(), cache, executor, events);
   guardReleases(storage, engine);
@@ -169,21 +62,16 @@ void testCancelledPrefillRecoversFromItsDiskCheckpoint() {
   }
   auto counters = engine.snapshot();
   require(!engine.commandInFlight() && executor.requests.at(600).position == 6144 &&
-              counters.checkpointPublications == 1 && counters.diskStatePublications == 1 &&
-              counters.resources.stateCache.checkpointEntries == 1 &&
-              counters.resources.stateCache.bytes == 0,
-          "the checkpoint did not go to disk");
+              counters.checkpointPublications == 1 && counters.resources.stateCache.checkpointEntries == 1,
+          "the lane did not publish its checkpoint");
   engine.cancel(600, 0.0);
   runUntilIdle(engine);
   require(engine.snapshot().cancelled == 1 &&
               cache.snapshot().stateCache.checkpointEntries == 1,
-          "cancellation removed the disk checkpoint");
+          "cancellation removed the checkpoint");
   std::vector<uint32_t> branch(donor.begin(), donor.begin() + 6145);
   branch.back() = 62;
   engine.submit(request(601, branch));
-  static_cast<void>(engine.tick(1000));
-  require(executor.diskReads == 1, "the disk checkpoint was not read");
-  executor.restoreControl->ready = true;
   runUntilIdle(engine);
   counters = engine.snapshot();
   require(events.starts.back() == 4096 &&
@@ -191,214 +79,84 @@ void testCancelledPrefillRecoversFromItsDiskCheckpoint() {
               counters.completed == 1 && events.failedCount == 0 &&
               counters.resources.stateCache.checkpointEntries == 1 &&
               counters.resources.stateCache.checkpointRetirements == 0,
-          "the branch did not resume from the disk checkpoint and keep it");
+          "the branch did not resume from the checkpoint and keep it");
 }
 
-// A final state refused beside another lane's write leaves the disk checkpoint, and the next turn
-// resumes from it, whether the request was cancelled or completed.
-void testFailedFinalStateKeepsTheDiskCheckpoint() {
-  for (bool cancel : {true, false}) {
+// No checkpoint is planned within a prefill chunk of the replay boundary; one a chunk or more away
+// is published beside the replay state.
+void testNoCheckpointWithinAChunkOfTheReplayBoundary() {
+  const uint32_t chunk = model::ExecutionLimits::prefillTokenBudget;
+  for (uint32_t remaining : {32u, chunk - 32, chunk}) {
     test::TestKvStorage storage(512, 4096, 4);
     KvPool pool(storage, 0);
     engine::Cache cache(pool, nullptr, nullptr);
     Executor executor;
-    executor.deniedReservations = 1000;
-    executor.stateTier = std::make_shared<OffloadControl>();
-    executor.stateTier->ready = true;
-    executor.restoreControl->promotionDenied = true;
     Events events;
     engine::Engine engine(test::engineConfig(), cache, executor, events);
     guardReleases(storage, engine);
-    const std::vector<uint32_t> prompt(2 * kPrefillCheckpointTokens + 1, 65);
-    EngineRequest decoding = request(610, prompt);
-    decoding.maxNewTokens = 64;
-    engine.submit(decoding);
-    for (uint32_t step = 0; step < 128; ++step) {
-      static_cast<void>(engine.tick(step + 1));
-      if (!engine.commandInFlight() && executor.requests.at(610).position == 6144)
-        break;
-    }
-    auto counters = engine.snapshot();
-    require(!engine.commandInFlight() && executor.requests.at(610).position == 6144 &&
-                counters.checkpointPublications == 1 && counters.diskStatePublications == 1 &&
-                counters.resources.stateCache.checkpointEntries == 1,
-            "the checkpoint did not go to disk");
-    executor.stateTier->ready = false;
-    engine.submit(request(611, std::vector<uint32_t>(65, 66)));
-    for (uint32_t step = 0; step < 128 && !engine.snapshot().replayStatePublicationFailures;
-         ++step)
-      static_cast<void>(engine.tick(1000 + step));
-    counters = engine.snapshot();
-    require(counters.replayStatePublications == 1 &&
-                counters.replayStatePublicationFailures == 1 &&
-                counters.diskStatePublications == 2 && executor.diskSnapshots == 2 &&
-                events.failedCount == 0,
-            "the final state was not refused beside the other lane's write");
-    require(counters.resources.stateCache.checkpointEntries == 1 &&
-                counters.resources.stateCache.checkpointRetirements == 0,
-            "the final boundary retired the checkpoint it could not replace");
-    if (cancel)
-      engine.cancel(610, 0.0);
-    executor.stateTier->ready = true;
+    const std::vector<uint32_t> prompt(kPrefillCheckpointTokens + remaining + 1, 71);
+    engine.submit(request(1, prompt));
     runUntilIdle(engine);
-    require(engine.snapshot().completed == (cancel ? 1U : 2U) &&
-                cache.snapshot().stateCache.checkpointEntries == 1,
-            "the request's end removed the checkpoint its final state did not replace");
-    engine.submit(request(612, prompt));
-    static_cast<void>(engine.tick(2000));
+    const auto counters = engine.snapshot();
+    const uint64_t checkpoint = remaining >= chunk;
+    require(counters.checkpointPublications == checkpoint &&
+                counters.checkpointPublicationFailures == 0 &&
+                counters.replayStatePublications == 1 &&
+                counters.replayStatePublicationFailures == 0 &&
+                counters.resources.stateCache.entries == 1 + checkpoint &&
+                counters.resources.stateCache.checkpointEntries == checkpoint &&
+                events.completedCount == 1 && events.failedCount == 0,
+            "a checkpoint within a chunk of the replay boundary was planned or the final "
+            "state was lost");
     executor.restoreControl->ready = true;
+    engine.submit(request(2, prompt));
     runUntilIdle(engine);
-    counters = engine.snapshot();
-    require(events.starts.back() == 4096 &&
-                executor.restored == 4096 && counters.cancelled == (cancel ? 1U : 0U) &&
-                counters.completed == (cancel ? 2U : 3U) && events.failedCount == 0 &&
-                counters.resources.stateCache.checkpointEntries == 1 &&
-                counters.resources.stateCache.checkpointRetirements == 0,
-            "the next turn did not resume from the disk checkpoint and keep it");
+    require(events.starts.back() == prompt.size() - 1 &&
+                events.completedCount == 2 && events.failedCount == 0,
+            "skipping a checkpoint lost the final reusable prefix");
   }
 }
 
-// A disk checkpoint stays the recovery point until its successor is published; a retry resumes
-// from it.
-void testDiskCheckpointStaysUntilItsSuccessorIsPublished() {
+// A lane cancelled past a skipped near-final checkpoint resumes from the checkpoint before it.
+void testSkippedCheckpointKeepsPreviousRecoveryPoint() {
   test::TestKvStorage storage(512, 4096, 4);
   KvPool pool(storage, 0);
   engine::Cache cache(pool, nullptr, nullptr);
-  Executor executor;
-  executor.deniedReservations = 1000;
-  executor.stateTier = std::make_shared<OffloadControl>();
-  executor.stateTier->ready = true;
-  executor.restoreControl->promotionDenied = true;
+  Executor executor(1);
+  executor.restoreControl->ready = true;
   Events events;
   engine::Engine engine(test::engineConfig(), cache, executor, events);
   guardReleases(storage, engine);
-  // Checkpoints at 4096 and 8192, the replay point at 12288.
-  const std::vector<uint32_t> prompt(3 * kPrefillCheckpointTokens + 1, 67);
-  engine.submit(request(620, prompt));
+  const std::vector<uint32_t> prompt(2 * kPrefillCheckpointTokens + 33, 73);
+  engine.submit(request(1, prompt));
   for (uint32_t step = 0; step < 128; ++step) {
     static_cast<void>(engine.tick(step + 1));
-    if (!engine.commandInFlight() && executor.requests.at(620).position == 6144)
+    if (!engine.commandInFlight() &&
+        executor.requests.at(1).position == 2 * kPrefillCheckpointTokens)
       break;
   }
-  auto counters = engine.snapshot();
-  require(!engine.commandInFlight() && executor.requests.at(620).position == 6144 &&
-              counters.checkpointPublications == 1 && counters.diskStatePublications == 1 &&
-              counters.resources.stateCache.checkpointEntries == 1 &&
-              counters.resources.stateCache.bytes == 0,
-          "the checkpoint did not go to disk");
-  executor.stateTier->ready = false;
-  engine.submit(request(621, std::vector<uint32_t>(65, 68)));
-  for (uint32_t step = 0; step < 128 && !engine.snapshot().checkpointPublicationFailures; ++step)
-    static_cast<void>(engine.tick(1000 + step));
-  counters = engine.snapshot();
-  require(counters.checkpointPublicationFailures == 1 && counters.diskStatePublications == 2 &&
-              counters.checkpointPublications == 1 && events.failedCount == 0,
-          "the next checkpoint was not refused beside the other lane's write");
-  require(counters.resources.stateCache.checkpointEntries == 1 &&
-              counters.resources.stateCache.checkpointRetirements == 0 &&
-              cache.probe(prompt, {}).cachedTokens() == kPrefillCheckpointTokens,
-          "a checkpoint that was not published retired the one on disk");
-  engine.cancel(620, 0.0);
-  executor.stateTier->ready = true;
+  const auto before = engine.snapshot();
+  require(!engine.commandInFlight() &&
+              executor.requests.at(1).position == 2 * kPrefillCheckpointTokens &&
+              std::none_of(executor.plans.at(1).boundaries.begin(),
+                           executor.plans.at(1).boundaries.end(),
+                           [](const DraftBoundaryPlan &boundary) {
+                             return boundary.boundary == 2 * kPrefillCheckpointTokens;
+                           }) &&
+              before.checkpointPublications == 1 &&
+              before.checkpointPublicationFailures == 0 &&
+              before.resources.stateCache.checkpointEntries == 1 &&
+              before.resources.stateCache.checkpointRetirements == 0,
+          "a near-final checkpoint was planned or replaced its predecessor");
+  engine.cancel(1, 0.0);
   runUntilIdle(engine);
-  engine.submit(request(622, prompt));
-  static_cast<void>(engine.tick(2000));
-  executor.restoreControl->ready = true;
+  engine.submit(request(2, prompt));
   runUntilIdle(engine);
   require(events.starts.back() == kPrefillCheckpointTokens &&
-              executor.restored == kPrefillCheckpointTokens && events.failedCount == 0,
-          "the retry did not resume from the checkpoint on disk");
-}
-
-// No checkpoint is planned within a prefill chunk of the replay boundary; one a chunk or more away
-// is published, in RAM or on disk, beside the replay state.
-void testNoCheckpointWithinAChunkOfTheReplayBoundary() {
-  const uint32_t chunk = model::ExecutionLimits::prefillTokenBudget;
-  for (bool denyRam : {false, true}) {
-    for (uint32_t remaining : {32u, chunk - 32, chunk}) {
-      test::TestKvStorage storage(512, 4096, 4);
-      KvPool pool(storage, 0);
-      engine::Cache cache(pool, nullptr, nullptr);
-      Executor executor;
-      executor.deniedReservations = denyRam ? 1000 : 0;
-      executor.stateTier = std::make_shared<OffloadControl>();
-      executor.stateTier->ready = true;
-      Events events;
-      engine::Engine engine(test::engineConfig(), cache, executor, events);
-      guardReleases(storage, engine);
-      const std::vector<uint32_t> prompt(kPrefillCheckpointTokens + remaining + 1, 71);
-      engine.submit(request(1, prompt));
-      runUntilIdle(engine);
-      const auto counters = engine.snapshot();
-      const uint64_t checkpoint = remaining >= chunk;
-      require(counters.checkpointPublications == checkpoint &&
-                  counters.checkpointPublicationFailures == 0 &&
-                  counters.replayStatePublications == 1 &&
-                  counters.replayStatePublicationFailures == 0 &&
-                  executor.diskSnapshots == (denyRam ? 1 + checkpoint : 0) &&
-                  counters.resources.stateCache.entries == 1 + checkpoint &&
-                  counters.resources.stateCache.checkpointEntries == checkpoint &&
-                  events.completedCount == 1 && events.failedCount == 0,
-              "a checkpoint within a chunk of the replay boundary was planned or the final "
-              "state was lost");
-      executor.restoreControl->ready = true;
-      engine.submit(request(2, prompt));
-      runUntilIdle(engine);
-      require(events.starts.back() == prompt.size() - 1 &&
-                  events.completedCount == 2 && events.failedCount == 0,
-              "skipping a checkpoint lost the final reusable prefix");
-    }
-  }
-}
-
-// A lane cancelled past a skipped near-final checkpoint resumes from the checkpoint before it, in
-// RAM or on disk.
-void testSkippedCheckpointKeepsPreviousRecoveryPoint() {
-  for (bool disk : {false, true}) {
-    test::TestKvStorage storage(512, 4096, 4);
-    KvPool pool(storage, 0);
-    engine::Cache cache(pool, nullptr, nullptr);
-    Executor executor(1);
-    executor.deniedReservations = disk ? 1000 : 0;
-    executor.stateTier = std::make_shared<OffloadControl>();
-    executor.stateTier->ready = true;
-    executor.restoreControl->ready = true;
-    executor.restoreControl->promotionDenied = disk;
-    Events events;
-    engine::Engine engine(test::engineConfig(), cache, executor, events);
-    guardReleases(storage, engine);
-    const std::vector<uint32_t> prompt(2 * kPrefillCheckpointTokens + 33, 73);
-    engine.submit(request(1, prompt));
-    for (uint32_t step = 0; step < 128; ++step) {
-      static_cast<void>(engine.tick(step + 1));
-      if (!engine.commandInFlight() &&
-          executor.requests.at(1).position == 2 * kPrefillCheckpointTokens)
-        break;
-    }
-    const auto before = engine.snapshot();
-    require(!engine.commandInFlight() &&
-                executor.requests.at(1).position == 2 * kPrefillCheckpointTokens &&
-                std::none_of(executor.plans.at(1).boundaries.begin(),
-                             executor.plans.at(1).boundaries.end(),
-                             [](const DraftBoundaryPlan &boundary) {
-                               return boundary.boundary == 2 * kPrefillCheckpointTokens;
-                             }) &&
-                before.checkpointPublications == 1 &&
-                before.checkpointPublicationFailures == 0 &&
-                before.resources.stateCache.checkpointEntries == 1 &&
-                before.resources.stateCache.checkpointRetirements == 0 &&
-                executor.diskSnapshots == (disk ? 1 : 0),
-            "a near-final checkpoint was planned or replaced its predecessor");
-    engine.cancel(1, 0.0);
-    runUntilIdle(engine);
-    engine.submit(request(2, prompt));
-    runUntilIdle(engine);
-    require(events.starts.back() == kPrefillCheckpointTokens &&
-                engine.snapshot().cancelled == 1 && engine.snapshot().completed == 1 &&
-                events.failedCount == 0 &&
-                cache.snapshot().stateCache.checkpointEntries == 1,
-            "cancellation after a skipped checkpoint lost the earlier recovery point");
-  }
+              engine.snapshot().cancelled == 1 && engine.snapshot().completed == 1 &&
+              events.failedCount == 0 &&
+              cache.snapshot().stateCache.checkpointEntries == 1,
+          "cancellation after a skipped checkpoint lost the earlier recovery point");
 }
 
 // A lone lane whose growth needs a cached state written out waits for the write in flight, also
@@ -1323,7 +1081,8 @@ void testKvGrowthProceedsThroughDemotion() {
     auto lookup = cache.lookup(std::vector<uint32_t>(33, 12), {});
     cache.recordLookup(lookup);
   }
-  host.leaveRoom(0);
+  // Room for the lane's slots alone (Model::reserveLaneState).
+  host.leaveRoom(Executor::kLaneSlotBytes);
   storage.growthAllowed = [&](uint32_t) {
     if (transfer->released)
       return true;
@@ -2472,13 +2231,12 @@ private:
   std::shared_ptr<const model::DiskBudget> budget_;
 };
 
-// Two conversations take turns at a memory limit that holds their newest states and one more, beside the SSD
-// cache's state staging while its tier takes writes. Once the write budget is spent the staging goes back and the
-// engine keeps the states it keeps with no tier: the next turn captures its state as it does without one. When the
-// budget reopens the staging comes back before the tier takes a staged write, its room taken by use: the third
-// turn's state is the first conversation's newest point, which a finished request's last point alone supersedes
-// nothing below, so of three points no write can keep the one used longest ago leaves, the second conversation's,
-// whose next turn computes its prompt again while the first resumes at its newest.
+// Two conversations take turns at a memory limit that holds their newest states and one more, and the slot a turn's
+// start allocates beside the one the last lane left, beside the SSD cache's state staging while its tier takes
+// writes. Once the write budget is spent the staging goes back and the engine keeps the states it keeps with no tier:
+// the next turn captures its state as it does without one. When the budget reopens the staging comes back before the
+// tier takes a staged write, taking first the slot the last lane left idle, which costs no state: the second
+// conversation's next turn resumes at its point and the first at its newest.
 void testASpentWriteBudgetCostsStateMemoryNothing() {
   const auto keptStates = [](bool tiered, uint32_t untiered) {
     test::GovernedHost host;
@@ -2510,8 +2268,9 @@ void testASpentWriteBudgetCostsStateMemoryNothing() {
             "fixture: the conversations' first turns did not keep their states");
     if (tiered)
       writes.spend();
-    // The limit leaves one state's room beside the engine's memory without the staging.
-    host.leaveRoom(tiered ? 0 : BudgetedStaging::kBytes);
+    // The limit leaves one state's room beside the engine's memory without the staging, and the room of the slot
+    // a next turn's start allocates beside the one its last turn's lane left.
+    host.leaveRoom((tiered ? 0 : BudgetedStaging::kBytes) + State().bytes());
     static_cast<void>(host.governor.controlPass(now));
     turn(3, 129, 1);
     const uint32_t kept = cache.snapshot().stateCache.entries;
@@ -2524,17 +2283,17 @@ void testASpentWriteBudgetCostsStateMemoryNothing() {
       return kept;
     require(kept == untiered, "a spent write budget kept " + std::to_string(kept) + " states where no tier keeps " +
                                   std::to_string(untiered));
-    // The budget reopens. Growth takes the staging back by use, the state used longest ago, and the cache takes
-    // writes again: the second conversation's next turn starts over, the first resumes from its newest point.
+    // The budget reopens. Growth takes the staging back from the idle slot, and the cache takes writes again: each
+    // conversation's next turn resumes from its newest point.
     writes.refill();
     now += 1000.0 * kRegrowQuietSeconds;
     static_cast<void>(host.governor.controlPass(now));
     require(staging->held && cache.takesCacheWrites(), "the staging did not come back once the budget reopened");
     turn(4, 65, 2);
     turn(5, 129, 1);
-    require(events.starts.size() == 5 && events.starts[3] == 0 && events.starts[4] == 128 &&
+    require(events.starts.size() == 5 && events.starts[3] == 64 && events.starts[4] == 128 &&
                 events.failedCount == 0,
-            "taking the staging back took other than the state used longest ago: turns resumed at " +
+            "taking the staging back took a state before the idle slot: turns resumed at " +
                 std::to_string(events.starts.size() > 3 ? events.starts[3] : 0) + " and " +
                 std::to_string(events.starts.size() > 4 ? events.starts[4] : 0));
     return kept;
@@ -2670,11 +2429,7 @@ std::span<const test::TestCase> diskTests() {
       {"testDiskHitWithNoActiveMemory", testDiskHitWithNoActiveMemory},
       {"testABatchRefusalOfNothingOnItsWayBackHoldsNoOne", testABatchRefusalOfNothingOnItsWayBackHoldsNoOne},
       {"testAStartRefusedMemoryNothingReturnsIsAWaitingClaim", testAStartRefusedMemoryNothingReturnsIsAWaitingClaim},
-      {"testStateWithoutACacheSlotGoesToDisk", testStateWithoutACacheSlotGoesToDisk},
-      {"testStateAlreadyOnDiskIsDeduplicated", testStateAlreadyOnDiskIsDeduplicated},
-      {"testCancelledPrefillRecoversFromItsDiskCheckpoint", testCancelledPrefillRecoversFromItsDiskCheckpoint},
-      {"testFailedFinalStateKeepsTheDiskCheckpoint", testFailedFinalStateKeepsTheDiskCheckpoint},
-      {"testDiskCheckpointStaysUntilItsSuccessorIsPublished", testDiskCheckpointStaysUntilItsSuccessorIsPublished},
+      {"testCancelledPrefillRecoversFromItsCheckpoint", testCancelledPrefillRecoversFromItsCheckpoint},
       {"testNoCheckpointWithinAChunkOfTheReplayBoundary", testNoCheckpointWithinAChunkOfTheReplayBoundary},
       {"testSkippedCheckpointKeepsPreviousRecoveryPoint", testSkippedCheckpointKeepsPreviousRecoveryPoint},
       {"testACompletionBurstIsCopiedWithoutDelayingDecode", testACompletionBurstIsCopiedWithoutDelayingDecode},

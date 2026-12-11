@@ -125,7 +125,10 @@ struct QwenCachedBuffers final {
 // and a context window, a cached state a cached cell and a window. Both
 // return them here; idle buffers are released only by reclaim. A cached cell
 // is no lane's cell, nor the other way round. The empty cell of cells of no
-// bytes (QwenStateStorage) is never pooled.
+// bytes (QwenStateStorage) is never pooled. A lane's slots are a pool of
+// their own, of cached states' buffers (QwenStateStorage::Lane::slots):
+// `into` is the storage's, which takes what returns to them once the lane
+// let them go (released).
 struct QwenBufferPool final {
   std::vector<std::shared_ptr<QwenGdnCell>> cells;
   std::vector<std::shared_ptr<QwenGdnCell>> cachedCells;
@@ -133,6 +136,8 @@ struct QwenBufferPool final {
   std::vector<std::shared_ptr<DFlashContextWindow>> windows;
   // Cleared when the storage goes away; late returns then just free.
   bool open = true;
+  std::shared_ptr<QwenBufferPool> into;
+  bool released = false;
 
   // Takes back a cell to `into`, unless it is the empty cell.
   static void giveCell(std::vector<std::shared_ptr<QwenGdnCell>> &into, std::shared_ptr<QwenGdnCell> cell) {
@@ -141,6 +146,8 @@ struct QwenBufferPool final {
   }
   // Takes back the buffers of a cached state.
   void give(QwenCachedBuffers buffers) {
+    if (released)
+      return into->give(std::move(buffers));
     if (!open)
       return;
     giveCell(cachedCells, std::move(buffers.gdn));
@@ -183,6 +190,7 @@ public:
 private:
   QwenStateReservation(std::shared_ptr<QwenBufferPool> pool, QwenCachedBuffers buffers);
 
+  // The storage's pool, or a lane's slots.
   std::shared_ptr<QwenBufferPool> pool_;
   QwenCachedBuffers buffers_;
 
@@ -236,7 +244,9 @@ private:
         CompositeStateLayout layout, QwenLogicalLengths lengths,
         std::function<void()> completion);
 
-  std::shared_ptr<QwenBufferPool> pool_;
+  // Where its buffers return: the storage's pool, or its lane's slots until
+  // the lane lets it go (QwenStateStorage::releaseLaneState).
+  mutable std::shared_ptr<QwenBufferPool> pool_;
   QwenCachedBuffers buffers_;
   CompositeStateLayout layout_;
   QwenLogicalLengths lengths_;
@@ -274,14 +284,16 @@ public:
   [[nodiscard]] const std::vector<DFlashDraftRingLayer> &draft(uint32_t lane) const;
   [[nodiscard]] const metal::MetalBuffer &window(uint32_t lane) const;
 
-  // Activation takes pooled buffers and asks the governor once for all the
-  // pool lacks, together with `extraBytes` for what else the request's start
-  // allocates (`allocateExtra`, run first in the same admission). A start is
-  // only useful whole, so a refusal allocates nothing, leaves the pool as it
-  // was and retains its cause. Activation resets the logical lengths; a
-  // lane that starts from length zero clears its current cell with
-  // clearForColdStart before its first transition. Release returns the
-  // lane's buffers to the pool.
+  // Activation takes pooled buffers, the lane's slots among them
+  // (ExecutionLimits::laneSlots), and asks the governor once for all
+  // the pool lacks, together with `extraBytes` for what else the request's
+  // start allocates (`allocateExtra`, run first in the same admission). A
+  // start is only useful whole, so a refusal allocates nothing, leaves the
+  // pool as it was and retains its cause. Activation resets the logical
+  // lengths; a lane that starts from length zero clears its current cell
+  // with clearForColdStart before its first transition. Release returns the
+  // lane's buffers to the pool, its free slots among them, and with them the
+  // buffers of every state sealed in its slots once that state goes.
   [[nodiscard]] metal::AllocationResult
   tryActivateLane(uint32_t lane, uint64_t requestId, uint64_t extraBytes = 0,
                   const std::function<void()> &allocateExtra = {});
@@ -300,28 +312,34 @@ public:
 
   // Returns one pooled buffer to macOS, a lane's cell before a cached one,
   // cells before draft rings and rings before a window, keeping with
-  // keepLane the buffers the next lane starts from (keptForStart): what a
-  // reclaim step for a denied allocation releases. Zero when none is left to
-  // give. Active lanes and cached states are never moved or reclaimed.
-  [[nodiscard]] uint64_t releaseOneIdle(bool keepLane) noexcept;
+  // keepLane the buffers the next lane starts from (keptForStart), and with
+  // laneSlots then one of a lane's free slots, its cached cell before its
+  // window: what a reclaim step for a denied allocation releases. Zero when
+  // none is left to give. Active lanes and cached states are never moved or
+  // reclaimed.
+  [[nodiscard]] uint64_t releaseOneIdle(bool keepLane, bool laneSlots) noexcept;
   [[nodiscard]] uint32_t idleCells() const noexcept;
   [[nodiscard]] uint32_t idleCachedCells() const noexcept;
   [[nodiscard]] uint32_t idleRings() const noexcept;
   [[nodiscard]] uint32_t idleWindows() const noexcept;
   // What activating a lane lacks in the idle pool, in cached states: each
   // holds one cached cell and one context window, a lane two cells (none of
-  // the pool's when cells have no bytes), a window and the draft rings. No
+  // the pool's when cells have no bytes), a window, the draft rings and its
+  // slots' cached cells and windows. No
   // cached state holds a lane's cell or the rings: while the pool lacks
   // either, no number of states makes up the lack, and it gives no value.
   [[nodiscard]] std::optional<uint32_t> statesToActivate() const noexcept;
-  // What releaseOneIdle(keepLane), called until it gives none, releases
-  // once `evictedStates` more cached states have returned their cached cell
-  // and context window to the pool (QwenBufferPool::give), at the layout's
-  // sizes, which each allocation covers: with keepLane less what the next
-  // lane starts from (keptForStart), and cells of no bytes count none. With
-  // `afterStart`, of the pool a lane's activation leaves once it took its
-  // buffers from it first (startBytes).
-  [[nodiscard]] uint64_t idleBytes(uint32_t evictedStates, bool afterStart, bool keepLane) const noexcept;
+  // What releaseOneIdle(keepLane, laneSlots), called until it gives none,
+  // releases once `evictedStates` more cached states have returned their
+  // cached cell and context window to the pool (QwenBufferPool::give), at
+  // the layout's sizes, which each allocation covers: with keepLane less
+  // what the next lane starts from (keptForStart), and cells of no bytes
+  // count none. With `afterStart`, of the pool a lane's activation leaves
+  // once it took its buffers from it first (startBytes).
+  [[nodiscard]] uint64_t idleBytes(uint32_t evictedStates, bool afterStart, bool keepLane,
+                                   bool laneSlots) const noexcept;
+  // A lane's free slots.
+  [[nodiscard]] uint32_t freeSlots(uint32_t lane) const;
   // What a lane's activation allocates: its buffers that the idle pool
   // lacks.
   [[nodiscard]] uint64_t startBytes() const noexcept;
@@ -347,7 +365,9 @@ public:
   // The steps of a snapshot, for a state a command captures
   // (Model::reserveState): reserve() takes a cache slot, or returns nullptr
   // on capacity pressure with nothing allocated and the admission's cause
-  // in `refusal`; storeState() stores the lane's committed state into it,
+  // in `refusal`, and reserveLane() a free slot of the lane's, or without
+  // one refills it as reserve() takes a cache slot (Model::reserveLaneState);
+  // storeState() stores the lane's committed state into it,
   // running a command of the codec for its recurrent layers, which no other
   // command may be in flight beside; copyBeside() copies the rest alone,
   // the convolution rows, the auxiliary state and the context window, of a
@@ -355,6 +375,11 @@ public:
   // lane's context window alone; seal() moves the slot's buffers into the
   // cached state of `lengths`, which leaves the reservation empty.
   [[nodiscard]] std::shared_ptr<QwenStateReservation> reserve(metal::AllocationFailure &refusal);
+  [[nodiscard]] std::shared_ptr<QwenStateReservation> reserveLane(uint32_t lane, metal::AllocationFailure &refusal);
+  // A state sealed in a lane's slot is its lane's no more: its buffers
+  // return to the pool once it goes, and the lane refills the slot at its
+  // next reserveLane() (Model::releaseLaneState). Nothing for any other.
+  void releaseLaneState(const CompositeState &state) const;
   // The codec's quantize and decode of the lane's cell, its other cell
   // standing in for a cached one: what preparing their pipelines reads, which
   // nothing runs.
@@ -424,21 +449,25 @@ private:
     std::array<std::shared_ptr<QwenGdnCell>,
                CompositeStateLayout::kLaneGdnCells>
         gdn;
-    std::shared_ptr<QwenGdnCell> cached;
+    std::vector<std::shared_ptr<QwenGdnCell>> cached;
     std::shared_ptr<DFlashDraftRing> draft;
-    std::shared_ptr<DFlashContextWindow> window;
+    std::vector<std::shared_ptr<DFlashContextWindow>> windows;
   };
   struct Lane final {
     QwenLaneMetadata metadata;
+    // Its cells, rings and window: gdn, draft and windows' first.
     Buffers cells;
+    // Its free slots' buffers, and the pool its states' return to.
+    std::shared_ptr<QwenBufferPool> slots;
   };
   // Counts of the pool's buffers: a lane takes two GDN cells, the draft
-  // rings and a context window, and a cached state a cached cell and a
-  // window.
+  // rings, a context window and its slots, and a cached state a cached cell
+  // and a window.
   struct BufferCounts final {
     uint32_t cells = 0, cachedCells = 0, rings = 0, windows = 0;
   };
-  static constexpr BufferCounts kLaneBuffers{CompositeStateLayout::kLaneGdnCells, 0, 1, 1};
+  static constexpr BufferCounts kLaneBuffers{CompositeStateLayout::kLaneGdnCells, ExecutionLimits::laneSlots, 1,
+                                             1 + ExecutionLimits::laneSlots};
   static constexpr BufferCounts kStateBuffers{0, 1, 0, 1};
 
   [[nodiscard]] Lane &lane(uint32_t index);
@@ -453,6 +482,8 @@ private:
   acquire(BufferCounts counts, std::string_view label, Buffers &buffers, uint64_t extraBytes = 0,
           const std::function<void()> &allocateExtra = {});
   [[nodiscard]] BufferCounts idle() const noexcept;
+  // The lanes' free slots, as pooled buffers.
+  [[nodiscard]] BufferCounts slotsIdle() const noexcept;
   // The pooled buffers keepLane keeps for the next lane's start: a lane's
   // two cells, draft rings and window while no lane holds its own, and none
   // beside a lane that does (or one `afterStart` makes), whose own the next

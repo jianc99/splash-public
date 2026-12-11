@@ -1121,7 +1121,7 @@ WRITE_COUNTERS = (
     "cache.deduplicated_kv_tokens",
     "cache.lost_state_misses",
     "cache.lazy_junctions",
-    "cache.disk_state_publications",
+    "cache.reply_pages_uncaptured",
 )
 WRITE_GAUGES = (
     "memory_pressure",

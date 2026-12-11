@@ -28,20 +28,42 @@
 
 namespace splash::test {
 
+// A lane's slots (Model::reserveLaneState): its free ones while its lane is
+// resident; once it is not (`released`), the pool the buffers of the states
+// sealed in them return to. A lane's
+// start takes them with its footprint (Executor::laneBytes), each a state's
+// buffers, as the memory plan counts them as its lane's.
+struct LaneSlots final {
+  uint32_t free = 0;
+  bool released = false;
+  std::shared_ptr<uint64_t> pool;
+};
+
+// Where a captured state's buffers return once it goes: the model's pool,
+// or its lane's slots (Model::releaseLaneState moves them to the pool).
+struct StateHome final {
+  std::shared_ptr<uint64_t> pool;
+  std::shared_ptr<LaneSlots> slots;
+
+  void give(uint64_t bytes) const noexcept {
+    if (slots && !slots->released)
+      ++slots->free;
+    else if (const std::shared_ptr<uint64_t> &into = slots ? slots->pool : pool)
+      *into += bytes;
+  }
+};
+
 class State final : public CompositeState {
 public:
   State() = default;
   // A state a prefill command captured: once the cache lets go of it, its
   // buffers return to the model's pool, as QwenStateStorage's do.
-  explicit State(std::shared_ptr<uint64_t> pool) : pool_(std::move(pool)) {}
-  ~State() override {
-    if (pool_)
-      *pool_ += bytes();
-  }
+  explicit State(std::shared_ptr<uint64_t> pool) : home(StateHome{.pool = std::move(pool)}) {}
+  explicit State(StateHome where) : home(std::move(where)) {}
+  ~State() override { home.give(bytes()); }
   uint64_t bytes() const noexcept override { return 64; }
 
-private:
-  std::shared_ptr<uint64_t> pool_;
+  mutable StateHome home;
 };
 
 class DiskState final : public CompositeState {
@@ -55,21 +77,32 @@ public:
 // the model's pool.
 class Reservation final : public StateReservation {
 public:
-  explicit Reservation(std::shared_ptr<uint64_t> pool) : pool_(std::move(pool)) {}
+  // `dropped` counts the reservations no step sealed.
+  Reservation(StateHome home, std::shared_ptr<uint32_t> dropped)
+      : home_(std::move(home)), dropped_(std::move(dropped)) {}
   ~Reservation() override {
-    if (pool_)
-      *pool_ += State().bytes();
+    if (sealed_)
+      return;
+    home_.give(State().bytes());
+    ++*dropped_;
   }
-  // The pool the sealed state's buffers return to.
-  std::shared_ptr<uint64_t> seal() noexcept { return std::exchange(pool_, nullptr); }
+  // Where the sealed state's buffers return.
+  StateHome seal() noexcept {
+    sealed_ = true;
+    return std::move(home_);
+  }
 
 private:
-  std::shared_ptr<uint64_t> pool_;
+  StateHome home_;
+  std::shared_ptr<uint32_t> dropped_;
+  bool sealed_ = false;
 };
 
 struct OffloadControl {
   bool ready = false;
   bool released = false;
+  // The tier's write budget is spent: no state leaves RAM through a write (CompositeState::canOffload).
+  bool spent = false;
 };
 
 // A state write in flight; its disk copy is a DiskState.
@@ -94,24 +127,27 @@ class OffloadState final : public CompositeState {
 public:
   explicit OffloadState(std::shared_ptr<OffloadControl> control,
                         std::shared_ptr<uint64_t> pool = nullptr)
-      : control_(std::move(control)), pool_(std::move(pool)) {}
+      : home(StateHome{.pool = std::move(pool)}), control_(std::move(control)) {}
+  OffloadState(std::shared_ptr<OffloadControl> control, StateHome where)
+      : home(std::move(where)), control_(std::move(control)) {}
   ~OffloadState() override {
     control_->released = true;
-    if (pool_)
-      *pool_ += bytes();
+    home.give(bytes());
   }
   uint64_t bytes() const noexcept override { return 64; }
   bool writable() const noexcept override { return true; }
-  bool canOffload() const noexcept override { return true; }
+  bool canOffload() const noexcept override { return !control_->spent; }
   std::unique_ptr<StateOffload> offload(std::function<void()>) const override {
     return std::make_unique<OffloadTicket>(control_);
   }
   std::unique_ptr<StateOffload> persist(std::function<void()>) const override {
     return std::make_unique<OffloadTicket>(control_);
   }
+
+  mutable StateHome home;
+
 private:
   std::shared_ptr<OffloadControl> control_;
-  std::shared_ptr<uint64_t> pool_;
 };
 
 // A captured state whose copy a persistent tier writes while it stays in
@@ -120,7 +156,12 @@ private:
 // DiskState.
 class KeptState final : public CompositeState {
 public:
-  explicit KeptState(std::shared_ptr<OffloadControl> control) : control_(std::move(control)) {}
+  explicit KeptState(std::shared_ptr<OffloadControl> control, StateHome where = {})
+      : home(std::move(where)), control_(std::move(control)) {}
+  ~KeptState() override {
+    if (home.slots)
+      home.give(bytes());
+  }
   uint64_t bytes() const noexcept override { return 64; }
   bool writable() const noexcept override { return true; }
   bool canOffload() const noexcept override { return true; }
@@ -130,6 +171,9 @@ public:
   std::unique_ptr<StateOffload> persist(std::function<void()>) const override {
     return std::make_unique<OffloadTicket>(control_);
   }
+
+  // Its lane's slot it returns to; a KeptState of the pool frees nothing.
+  mutable StateHome home;
 
 private:
   std::shared_ptr<OffloadControl> control_;
@@ -259,6 +303,7 @@ public:
         requests.emplace(
             request.id,
             Request{.lane = lane,
+                    .slots = laneSlots(),
                     .resident = true,
                     .constrained =
                         request.constraint == ConstraintMode::TokenMask,
@@ -308,6 +353,7 @@ public:
         if (const metal::AllocationFailure refused = takeLaneState(); refused != metal::AllocationFailure::None)
           return {{}, StateFailure::MemoryPressure, refused};
         entry.lane = lane;
+        entry.slots = laneSlots();
         entry.resident = true;
         entry.position = 0;
         entry.replaying = true;
@@ -641,29 +687,40 @@ public:
   // `denyReservationAt`, and while `reservationRoom` reports no memory.
   std::shared_ptr<StateReservation> reserveState(uint64_t id, uint32_t tokens,
                                                  metal::AllocationFailure &refusal) override {
-    if (!requests.at(id).resident || !tokens || tokens % engine::KvCache::pageTokens)
+    return takeReservation(id, tokens, refusal, {.pool = evictedStateBytes}, memory != nullptr);
+  }
+  // A free slot of the lane's, refused nothing; without one, a refill
+  // refused as reserveState() refuses.
+  std::shared_ptr<StateReservation> reserveLaneState(uint64_t id, uint32_t tokens,
+                                                     metal::AllocationFailure &refusal) override {
+    const Request &entry = requests.at(id);
+    if (!entry.resident || !tokens || tokens % engine::KvCache::pageTokens)
       throw std::logic_error("a state was reserved off a resident lane's page boundary");
-    ++reservationAttempts;
-    if (reservationObserver)
-      reservationObserver();
-    if (deniedReservations) {
-      --deniedReservations;
-      refusal = reservationFailure;
-      return nullptr;
-    }
-    if (denyReservationAt == tokens || (reservationRoom && !reservationRoom())) {
-      refusal = reservationFailure;
-      return nullptr;
-    }
-    if (memory) {
-      if (const metal::AllocationResult result = takeStateBuffers(); !result) {
-        refusal = result.failure;
-        return nullptr;
-      }
-    }
+    ++laneReservations;
     refusal = metal::AllocationFailure::None;
-    ++reservations;
-    return std::make_shared<Reservation>(evictedStateBytes);
+    if (entry.slots->free) {
+      ++reservationAttempts;
+      if (reservationObserver)
+        reservationObserver();
+      ++reservations;
+      --entry.slots->free;
+      return std::make_shared<Reservation>(StateHome{.slots = entry.slots}, dropped_);
+    }
+    ++slotRefills;
+    return takeReservation(id, tokens, refusal, {.slots = entry.slots}, memory != nullptr);
+  }
+  void releaseLaneState(const CompositeState &state) override {
+    // The pool takes the buffers of a lane whose slots cost memory.
+    const auto rehome = [&](StateHome &home) {
+      if (home.slots)
+        home = {.pool = home.slots->pool};
+    };
+    if (const auto *captured = dynamic_cast<const State *>(&state))
+      rehome(captured->home);
+    else if (const auto *offloaded = dynamic_cast<const OffloadState *>(&state))
+      rehome(offloaded->home);
+    else if (const auto *kept = dynamic_cast<const KeptState *>(&state))
+      kept->home = {};
   }
   // The production model copies the lane's state at its position into
   // buffers it takes as reserveState() does; so does the fake, refusing as
@@ -701,17 +758,19 @@ public:
   // under KeptState), of the pool a start leaves with `afterStart`, less what
   // refills a lane's footprint with keepLane, else with the footprint pooled.
   // Nothing without `memory`.
-  uint64_t idleBufferBytes(uint32_t evictedStates, bool afterStart, bool keepLane) const noexcept override {
+  uint64_t idleBufferBytes(uint32_t evictedStates, bool afterStart, bool keepLane,
+                           bool laneSlots) const noexcept override {
     if (!memory)
       return 0;
     const LaneTake lane = afterStart ? laneTake() : LaneTake{};
     const uint64_t pooled = pooledLaneBytes - lane.pooled;
     const uint64_t each = keptTier ? 0 : State().bytes();
-    const uint64_t returned = *evictedStateBytes + uint64_t{evictedStates} * each;
+    const uint64_t returned = *evictedStateBytes - lane.reused + uint64_t{evictedStates} * each;
+    const uint64_t slots = laneSlots ? freeSlotBytes() : 0;
     if (!keepLane)
-      return reclaimableIdleStateBytes - lane.idle + pooled + returned;
+      return reclaimableIdleStateBytes - lane.idle + pooled + returned + slots;
     const uint64_t refill = std::min(returned, laneFootprintBytes - std::min(laneFootprintBytes, pooled));
-    return reclaimableIdleStateBytes - lane.idle + returned - refill;
+    return reclaimableIdleStateBytes - lane.idle + returned - refill + slots;
   }
   // A decoding lane's floor of the hot block cache, held until the lane is
   // suspended or ends, or a prefill's staging of the pages it reads; refused
@@ -740,13 +799,22 @@ public:
     staged = std::max(staged, need.pages);
     return {.ok = true};
   }
-  uint64_t releaseIdleBuffer(bool keepLane) noexcept override {
+  uint64_t releaseIdleBuffer(bool keepLane, bool laneSlots) noexcept override {
     keptLane = keepLane;
     poolStates(std::exchange(*evictedStateBytes, 0));
     if (!keepLane && pooledLaneBytes)
       return giveBackStates(std::exchange(pooledLaneBytes, 0));
-    const uint64_t released = giveBackStates(reclaimableIdleStateBytes);
+    uint64_t released = giveBackStates(reclaimableIdleStateBytes);
     reclaimableIdleStateBytes = 0;
+    // Then the lanes' free slots, which only macOS's critical pressure takes.
+    if (!released && laneSlots)
+      for (auto &[_, entry] : requests)
+        if (memory && entry.resident && entry.slots->free) {
+          ++slotsReleased;
+          --entry.slots->free;
+          released = giveBackStates(State().bytes());
+          break;
+        }
     reclaimedIdleStateBytes += released;
     if (released && kvGrowthBlocked)
       *kvGrowthBlocked = false;
@@ -842,6 +910,8 @@ public:
 
   struct Request {
     uint32_t lane = 0;
+    // Its lane's slots while it is resident.
+    std::shared_ptr<LaneSlots> slots;
     uint32_t position = 0;
     bool resident = false;
     bool replaying = false;
@@ -877,9 +947,17 @@ public:
   uint32_t diskReads = 0;
   uint32_t prefillRows = 0;
   uint32_t restored = 0;
-  // State reservations granted, and asked for.
+  // State reservations granted, and asked for, a lane's slots' among them;
+  // those a lane asked for, those that refilled a slot (reserveLaneState),
+  // and the lanes' free slots the reclaim under critical pressure released.
   uint32_t reservations = 0;
   uint32_t reservationAttempts = 0;
+  uint32_t laneReservations = 0;
+  uint32_t slotRefills = 0;
+  uint32_t slotsReleased = 0;
+  // Reservations no step sealed, whose buffers went back where they came
+  // from: the pool or their lane's slot.
+  [[nodiscard]] uint32_t droppedReservations() const noexcept { return *dropped_; }
   // Each state a step captured: its request, its boundary and the step's
   // end, past the boundary for one inside the step (a decode cycle's: the
   // tokens it stores).
@@ -938,12 +1016,17 @@ public:
       metal::AllocationFailure::EngineBudget;
   uint64_t reclaimableIdleStateBytes = 0;
   // The pooled buffers a lane starts from, up to laneFootprintBytes (one
-  // lane's state buffers); only a reclaim that does not keep the lane
-  // releases them. The buffers of states the cache let go of (at a reclaim)
+  // lane's state buffers but its slots'); only a reclaim that does not keep
+  // the lane releases them. The buffers of states the cache let go of (at a reclaim)
   // and of a lane that leaves (with memory) refill them, and the rest are
   // idle (reclaimableIdleStateBytes).
   uint64_t pooledLaneBytes = 0;
   uint64_t laneFootprintBytes = 0;
+  // A lane's slots, each a state's buffers (State::bytes).
+  static constexpr uint64_t kLaneSlotBytes = uint64_t{model::ExecutionLimits::laneSlots} * 64;
+  // A lane's start takes its footprint and, where the model holds memory,
+  // its slots' buffers (LaneSlots).
+  uint64_t laneBytes() const noexcept { return laneFootprintBytes + (memory ? kLaneSlotBytes : 0); }
   // The buffers of states the cache has let go of, and of reservations no
   // step sealed, until releaseIdleBuffer takes them into the pool.
   std::shared_ptr<uint64_t> evictedStateBytes = std::make_shared<uint64_t>(0);
@@ -1052,6 +1135,48 @@ public:
   }
 
 private:
+  // A state's buffers for a resident lane's page boundary, returning to
+  // `home`, or nullptr with the cause: refused for the next
+  // `deniedReservations` calls, at `denyReservationAt`, and while
+  // `reservationRoom` reports no memory. Taken as memory where `charged`.
+  std::shared_ptr<StateReservation> takeReservation(uint64_t id, uint32_t tokens, metal::AllocationFailure &refusal,
+                                                    StateHome home, bool charged) {
+    if (!requests.at(id).resident || !tokens || tokens % engine::KvCache::pageTokens)
+      throw std::logic_error("a state was reserved off a resident lane's page boundary");
+    ++reservationAttempts;
+    if (reservationObserver)
+      reservationObserver();
+    if (deniedReservations) {
+      --deniedReservations;
+      refusal = reservationFailure;
+      return nullptr;
+    }
+    if (denyReservationAt == tokens || (reservationRoom && !reservationRoom())) {
+      refusal = reservationFailure;
+      return nullptr;
+    }
+    if (charged) {
+      if (const metal::AllocationResult result = takeStateBuffers(); !result) {
+        refusal = result.failure;
+        return nullptr;
+      }
+    }
+    refusal = metal::AllocationFailure::None;
+    ++reservations;
+    return std::make_shared<Reservation>(std::move(home), dropped_);
+  }
+  // A lane's slots as its start takes them (takeLaneState): their buffers
+  // return to the pool once it ends.
+  std::shared_ptr<LaneSlots> laneSlots() const {
+    return std::make_shared<LaneSlots>(LaneSlots{.free = model::ExecutionLimits::laneSlots, .pool = evictedStateBytes});
+  }
+  uint64_t freeSlotBytes() const noexcept {
+    uint64_t bytes = 0;
+    for (const auto &[_, entry] : requests)
+      if (entry.resident)
+        bytes += uint64_t{entry.slots->free} * State().bytes();
+    return bytes;
+  }
   metal::AllocationResult allocateStates(uint64_t bytes) {
     if (!bytes)
       return {};
@@ -1092,25 +1217,29 @@ private:
     pooledLaneBytes += refill;
     reclaimableIdleStateBytes += bytes - refill;
   }
-  // A lane's state buffers, from the idle pooled ones first, then those a
-  // lane starts from, and what it allocates.
+  // A lane's state buffers, its slots' among them: its slots' from those of
+  // the states the cache let go of first (reused), as the production pool
+  // has them at once, then from the idle pooled ones, those a lane starts
+  // from, and what it allocates.
   struct LaneTake final {
-    uint64_t idle = 0, pooled = 0, allocated = 0;
+    uint64_t idle = 0, pooled = 0, allocated = 0, reused = 0;
   };
   LaneTake laneTake() const noexcept {
-    const uint64_t idle = std::min(reclaimableIdleStateBytes, laneFootprintBytes);
-    const uint64_t pooled = std::min(pooledLaneBytes, laneFootprintBytes - idle);
-    return {idle, pooled, laneFootprintBytes - idle - pooled};
+    const uint64_t reused = std::min(*evictedStateBytes, laneBytes() - laneFootprintBytes);
+    const uint64_t idle = std::min(reclaimableIdleStateBytes, laneBytes() - reused);
+    const uint64_t pooled = std::min(pooledLaneBytes, laneBytes() - reused - idle);
+    return {idle, pooled, laneBytes() - reused - idle - pooled, reused};
   }
   // Takes them: the cause of a refusal, or None.
   metal::AllocationFailure takeLaneState() {
-    if (!memory || !laneFootprintBytes)
+    if (!memory)
       return metal::AllocationFailure::None;
     const LaneTake take = laneTake();
     if (const metal::AllocationResult result = allocateStates(take.allocated); !result)
       return result.failure;
     reclaimableIdleStateBytes -= take.idle;
     pooledLaneBytes -= take.pooled;
+    *evictedStateBytes -= take.reused;
     return metal::AllocationFailure::None;
   }
   metal::AllocationResult allocateReads(uint64_t id, uint64_t bytes) {
@@ -1121,11 +1250,15 @@ private:
       spilledReadBytes[id] += bytes;
     return result;
   }
-  // A resident lane leaves: its state buffers go back to the pool and its
-  // reads' memory to the host.
+  // A resident lane leaves: its state buffers go back to the pool, its free
+  // slots' among them, and those of the states sealed in its slots once they
+  // go (StateHome), and its reads' memory to the host.
   void releaseLane(uint64_t id) {
+    LaneSlots &slots = *requests.at(id).slots;
+    slots.released = true;
+    const uint64_t free = uint64_t{std::exchange(slots.free, 0)} * State().bytes();
     if (memory)
-      poolStates(laneFootprintBytes);
+      poolStates(laneFootprintBytes + free);
     if (const auto found = spilledReadBytes.find(id); found != spilledReadBytes.end()) {
       memory->release("spilled_reads", found->second);
       spilledReadBytes.erase(found);
@@ -1190,12 +1323,12 @@ private:
   }
   // The state the step that captured it keeps in the reserved buffers.
   std::shared_ptr<const CompositeState> seal(Reservation &reservation) {
-    std::shared_ptr<uint64_t> pool = reservation.seal();
+    StateHome home = reservation.seal();
     if (keptTier)
-      return std::make_shared<KeptState>(keptTier);
+      return std::make_shared<KeptState>(keptTier, home.slots ? std::move(home) : StateHome{});
     if (offloadTier)
-      return std::make_shared<OffloadState>(offloadTier, std::move(pool));
-    return std::make_shared<State>(std::move(pool));
+      return std::make_shared<OffloadState>(offloadTier, std::move(home));
+    return std::make_shared<State>(std::move(home));
   }
   void applyRestore(uint64_t id, uint32_t length,
                     std::shared_ptr<const CompositeState> state,
@@ -1208,6 +1341,7 @@ private:
   }
 
   model::ElasticPool *pools_[1] = {};
+  std::shared_ptr<uint32_t> dropped_ = std::make_shared<uint32_t>(0);
   std::mt19937_64 noise_;
   std::optional<double> commandEnd_;
   std::function<void()> timedCompletion_;

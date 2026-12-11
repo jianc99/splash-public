@@ -18,8 +18,8 @@ public:
   ~Runtime() override;
   void checkHealth() override;
   [[nodiscard]] std::optional<uint32_t> statesToActivate() const noexcept override;
-  [[nodiscard]] uint64_t idleBufferBytes(uint32_t evictedStates, bool afterStart,
-                                         bool keepLane) const noexcept override;
+  [[nodiscard]] uint64_t idleBufferBytes(uint32_t evictedStates, bool afterStart, bool keepLane,
+                                         bool laneSlots) const noexcept override;
   [[nodiscard]] uint64_t startStateBytes() const noexcept override;
   [[nodiscard]] uint64_t imageStartBytes(const ModelRequest &request) const override;
   [[nodiscard]] CommandLimits commandLimits() const noexcept override;
@@ -52,6 +52,9 @@ public:
   decode(const BatchPlan &plan, std::span<const ModelBatchItem> items);
   [[nodiscard]] std::shared_ptr<StateReservation>
   reserveState(uint64_t requestId, uint32_t tokens, metal::AllocationFailure &refusal) override;
+  [[nodiscard]] std::shared_ptr<StateReservation>
+  reserveLaneState(uint64_t requestId, uint32_t tokens, metal::AllocationFailure &refusal) override;
+  void releaseLaneState(const CompositeState &state) override;
   [[nodiscard]] bool capturesInDecode() const noexcept override;
   [[nodiscard]] std::shared_ptr<const CompositeState>
   snapshot(uint64_t requestId) override;
@@ -62,7 +65,7 @@ public:
   [[nodiscard]] uint64_t hotFloorBytes(uint32_t lanes) const override;
   [[nodiscard]] uint64_t hotFloorShortfall(std::span<const uint64_t> requestIds) const override;
   [[nodiscard]] ModelMemoryAdmission reserveSpilledReads(uint64_t requestId, SpilledReadNeed need) override;
-  [[nodiscard]] uint64_t releaseIdleBuffer(bool keepLane) noexcept override;
+  [[nodiscard]] uint64_t releaseIdleBuffer(bool keepLane, bool laneSlots) noexcept override;
   [[nodiscard]] std::optional<std::string>
   provideMask(uint64_t requestId, std::span<const uint32_t> words, std::span<const uint32_t> forced) override;
   void end(uint64_t requestId) override;

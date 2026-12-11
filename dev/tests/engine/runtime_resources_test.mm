@@ -517,7 +517,7 @@ uint64_t minimumBytes(const RuntimeResourcesConfig &config) {
                                   arenas.sharedPrefillPlannedAllocatedBytes +
                                   arenas.sharedDecodePlannedAllocatedBytes + model::kPipelineReserveBytes +
                                   model::kRuntimeOverheadReserveBytes,
-                              config.model.stateLayout.laneBytes(),
+                              config.model.stateLayout.reservedBytes(model::ExecutionLimits::laneSlots),
                               config.model.targetKvLayout, config.lanes)
       .value();
 }
@@ -1045,7 +1045,7 @@ void testStartChecksTheReserveWithWhatItServes(const char *metallibPath) {
   // has given back a lane's state, the host refuses its next two checks, as
   // macOS would before it counts what Metal freed.
   id<MTLDevice> device = MTLCreateSystemDefaultDevice();
-  const uint64_t lane = config.resources.model.stateLayout.laneBytes();
+  const uint64_t lane = config.resources.model.stateLayout.reservedBytes(model::ExecutionLimits::laneSlots);
   uint64_t checked = 0;
   uint64_t peak = 0;
   int refused = 0;

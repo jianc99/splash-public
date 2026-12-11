@@ -134,7 +134,9 @@ struct DraftStateLayout final {
 // A lane holds two GDN cells, its draft rings and their context window; a
 // cached state one cached cell (GdnStateLayout::cachedCellBytes) and the
 // window, from which a restore that needs the rings computes them again. A
-// cell of no bytes takes no memory (QwenGdnCell).
+// cell of no bytes takes no memory (QwenGdnCell). A lane in service also
+// holds the buffers of cached states, its slots (ExecutionLimits::laneSlots,
+// QwenStateStorage::reserveLane).
 struct CompositeStateLayout final {
   static constexpr uint32_t kLaneGdnCells = 2;
 
@@ -150,6 +152,11 @@ struct CompositeStateLayout final {
   }
   [[nodiscard]] constexpr uint64_t cachedBytes() const noexcept {
     return target.cachedCellBytes() + draft.windowBytes();
+  }
+  // What a lane in service holds: its own buffers and `slots` cached
+  // states'.
+  [[nodiscard]] constexpr uint64_t reservedBytes(uint32_t slots) const noexcept {
+    return laneBytes() + slots * cachedBytes();
   }
 
   bool operator==(const CompositeStateLayout &) const = default;

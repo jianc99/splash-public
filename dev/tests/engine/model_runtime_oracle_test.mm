@@ -583,7 +583,7 @@ model::ElasticPool &poolNamed(model::Runtime &runtime, std::string_view name) {
 // rebuild (model::PoolState::rebuildOnly). Returns the bytes.
 uint64_t releaseIdle(model::Runtime &runtime) {
   uint64_t bytes = 0;
-  while (const uint64_t buffer = runtime.releaseIdleBuffer(false))
+  while (const uint64_t buffer = runtime.releaseIdleBuffer(false, false))
     bytes += buffer;
   for (model::ElasticPool *pool : runtime.pools())
     if (pool->state().rebuildOnly)
@@ -1083,7 +1083,7 @@ void requireAtomicImageAdmission(model::Runtime &executor,
     const uint64_t attemptBytes =
         ops::ImageEncoder::scratchBytes(model.vision.tensors.layout,
                                         span.gridHeight * span.gridWidth) +
-        imageClaimBytes(model, span) + states.layout().laneBytes();
+        imageClaimBytes(model, span) + states.layout().reservedBytes(model::ExecutionLimits::laneSlots);
     fault.remainingBytes = attemptBytes - 1;
     const StateAdmission denied = executor.begin(image.modelView());
     const uint64_t unspent = fault.remainingBytes;
@@ -1244,9 +1244,9 @@ void requireImageRowsAfterReclaim(model::Runtime &executor,
 
   // Free only pooled state, keeping the image cache. A cache-only request
   // must fit a fresh lane's state without recreating the reclaimed encoder.
-  while (states.releaseOneIdle(false)) {
+  while (states.releaseOneIdle(false, false)) {
   }
-  const uint64_t stateBytes = states.layout().laneBytes();
+  const uint64_t stateBytes = states.layout().reservedBytes(model::ExecutionLimits::laneSlots);
   const uint64_t beforeReuse = backend.memoryStats().allocatedBytes;
   request.id = 96;
   fault.remainingBytes = stateBytes;
@@ -1678,7 +1678,7 @@ void requireStatesCapturedInsideCommands(model::Runtime &executor, const metal::
     executor.end(id);
   // Later checks compare whole draft rings, which the pool would hand out
   // with what these long prompts left in them: they take fresh ones.
-  while (executor.releaseIdleBuffer(false)) {
+  while (executor.releaseIdleBuffer(false, false)) {
   }
   std::cout << "states_captured_inside_commands=PASS\n";
 }
@@ -1888,7 +1888,7 @@ void requirePrefillGroupMatchesItsChunks(model::Runtime &executor, const kv::Pag
   }
   executor.end(521);
   executor.end(522);
-  while (executor.releaseIdleBuffer(false)) {
+  while (executor.releaseIdleBuffer(false, false)) {
   }
   std::cout << "prefill_group_matches_its_chunks=PASS" << (vision ? " images=PASS" : " images=SKIP") << '\n';
 }
@@ -2117,7 +2117,7 @@ void requirePrefillPassesMatchWhole(model::Runtime &executor, const kv::PageStor
                     " differs from the command run whole");
     }
   }
-  while (executor.releaseIdleBuffer(false)) {
+  while (executor.releaseIdleBuffer(false, false)) {
   }
   std::cout << "prefill_passes_match_whole=PASS passes=3," << passes << (vision ? " images=PASS" : " images=SKIP")
             << " lanes=2\n";
@@ -2159,7 +2159,7 @@ void requireWeightReadsAreTheStoresAlone(model::Runtime &executor, const model::
   require(ticket->sample().work.weightReadBytes == decodeStore,
           "a decode's weight reads are not the bytes the expert store read for it alone");
   executor.end(id);
-  while (executor.releaseIdleBuffer(false)) {
+  while (executor.releaseIdleBuffer(false, false)) {
   }
   std::cout << "weight_reads=PASS warmup_experts=" << warmupStore << " warmup_table=" << warmupTable
             << " decode_experts=" << decodeStore << " decode_table=" << decodeTable << '\n';
@@ -2226,7 +2226,7 @@ void requireCapturesOutliveTheirItems(model::Runtime &executor,
             "a ticket dropped unconsumed did not give back its states' buffers");
   }
   executor.end(421);
-  while (executor.releaseIdleBuffer(false)) {
+  while (executor.releaseIdleBuffer(false, false)) {
   }
   std::cout << "captures_outlive_their_items=PASS\n";
 }
@@ -3736,7 +3736,7 @@ void requireCoveredImagesAreNotStaged(model::Runtime &executor,
     require(admission.granted() && !started.imageRowsBytes && !started.visionArenaBytes &&
                 started.imageEmbeddingReuses == reuses &&
                 backend.memoryStats().allocatedBytes ==
-                    before + states.layout().laneBytes(),
+                    before + states.layout().reservedBytes(model::ExecutionLimits::laneSlots),
             "a start staged an image its restored prefix covers");
     if (id == 115) {
       rejects([&] { static_cast<void>(executor.beginRestore(id, 32, beforeImage, true, {})); },
@@ -3771,7 +3771,7 @@ void requireRefusedStartKeepsItsRows(model::Runtime &executor,
                                      AllocationFault &fault) {
   releaseIdle(executor);
   const uint64_t originalBytes = backend.memoryStats().allocatedBytes;
-  const uint64_t laneBytes = states.layout().laneBytes();
+  const uint64_t laneBytes = states.layout().reservedBytes(model::ExecutionLimits::laneSlots);
   std::vector<uint32_t> prompt(128);
   for (uint32_t index = 0; index < prompt.size(); ++index)
     prompt[index] = 1 + index;
@@ -3807,14 +3807,14 @@ void requireRefusedStartKeepsItsRows(model::Runtime &executor,
               backend.memoryStats().allocatedBytes == beforeRetry + laneBytes + freshBytes,
           "the retry of a refused start built another encoder");
   executor.end(fresh.id);
-  while (executor.releaseIdleBuffer(false)) {
+  while (executor.releaseIdleBuffer(false, false)) {
   }
   require(releaseIdle(executor) == arenaBytes,
           "the idle encoder was not the only cache left");
   prefillChunk(executor, cached.id, 64,
                std::span<const uint32_t>(prompt).subspan(64), pages, ImageEncodes{backend, false});
   executor.end(cached.id);
-  while (executor.releaseIdleBuffer(false)) {
+  while (executor.releaseIdleBuffer(false, false)) {
   }
 
   // The same image's start, refused one byte short of its lane: it holds the
@@ -3868,7 +3868,7 @@ void requirePoolReleaseTakesOneUnit(model::Runtime &executor,
   executor.setDraftContextPlan(request.id, planDraftContext(0, prompt.size(), {}));
   prefillChunk(executor, request.id, 0, prompt, pageRange(120, 4), ImageEncodes{backend, true});
   executor.end(request.id);
-  while (executor.releaseIdleBuffer(false)) {
+  while (executor.releaseIdleBuffer(false, false)) {
   }
   const model::ModelTelemetry cached = executor.telemetry();
   require(cached.embeddingCacheBytes ==
@@ -3927,7 +3927,7 @@ void requireEncoderFitsItsImages(model::Runtime &executor,
 
   // The idle encoder does not cover a larger image, so that image's refused
   // start holds none of it and reclaim frees the arena before the retry.
-  while (executor.releaseIdleBuffer(false)) {
+  while (executor.releaseIdleBuffer(false, false)) {
   }
   const EngineRequest largest = imageRequest(126, {0, 64, 16, 16, 233, 523});
   fault.remainingBytes = 0;
@@ -6677,7 +6677,7 @@ public:
     const uint64_t lanePages = pagesFor(uint64_t{tokens} + decodeTokens);
     const auto extents = [&](uint64_t pages) { return (pages + extentPages_ - 1) / extentPages_; };
     const uint64_t extentSlots = uint64_t{extentPages_} << SPLASH_ATTENTION_LOCATION_BLOCK_BITS;
-    return 4 * states_.layout().laneBytes() +
+    return 4 * states_.layout().reservedBytes(model::ExecutionLimits::laneSlots) +
            (extents(4 * lanePages) - pool_.allocatedExtents(kv::PageForm::Full)) * kv_.extentBytes() +
            extents(2 * lanePages) * kv_.extentBytes(kv::PageForm::Index) + stream_.shortfallBytes(pagesFor(tokens)) +
            (shape_.requiredSlots(2) + extentSlots - 1) / extentSlots * cache_.extentBytes();
@@ -7669,10 +7669,11 @@ int main(int argc, char **argv) {
     constexpr uint64_t kMostCachedStates = 6;
     const model::CompositeStateLayout stateLayout = model.stateLayout(stateFormat, !exactCachedStates);
     const uint64_t pageBytes = kvLayout.bytesPerModelPage();
-    const uint64_t checksBytes = uint64_t{lanes} * stateLayout.laneBytes() +
+    const uint64_t checksBytes = uint64_t{lanes} * stateLayout.reservedBytes(model::ExecutionLimits::laneSlots) +
                                  kMostCachedStates * stateLayout.cachedBytes() + uint64_t{pageCount} * pageBytes;
     const auto checksContext = static_cast<uint32_t>(
-        (checksBytes - stateLayout.laneBytes() + pageBytes - 1) / pageBytes * kv::kPageTokens);
+        (checksBytes - stateLayout.reservedBytes(model::ExecutionLimits::laneSlots) + pageBytes - 1) / pageBytes *
+        kv::kPageTokens);
     // A dense target's prefill FFN splits with the Neural Engine as a start
     // splits it (engine::startAneFfn, engine::finishAneFfn, once the runtime
     // has prefilled a full chunk on the GPU alone), calibrated by the build's
@@ -7843,7 +7844,7 @@ int main(int argc, char **argv) {
     }
     require(static_cast<bool>(pages.allocateExtent(0)),
             "warmup runway fixture failed to recover its KV extent");
-    while (states.releaseOneIdle(false)) {
+    while (states.releaseOneIdle(false, false)) {
     }
     if (siblingsOnly) {
       requirePathsIgnoreTheirSiblings(executor, backend, pages, model.descriptor, targetTokens->samplingSeed, states);

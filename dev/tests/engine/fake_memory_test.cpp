@@ -255,13 +255,14 @@ void testTheModelAllocatesThroughMemory() {
   ModelRequest request;
   request.id = 1;
   request.maxNewTokens = 1;
-  require(model.begin(request).granted() && memory.held("states") == 256 * kMiB &&
-              model.heldStateBytes == 256 * kMiB,
+  // A lane's buffers and its slots.
+  constexpr uint64_t lane = 256 * kMiB + test::Executor::kLaneSlotBytes;
+  require(model.begin(request).granted() && memory.held("states") == lane && model.heldStateBytes == lane,
           "a lane's state buffers were not allocated");
   metal::AllocationFailure refusal;
   model.requests.at(1).position = 64;
-  require(model.reserveState(1, 64, refusal) && memory.held("states") == 256 * kMiB + 64,
-          "a state's buffers were not allocated");
+  const auto reserved = model.reserveState(1, 64, refusal);
+  require(reserved && memory.held("states") == lane + 64, "a state's buffers were not allocated");
   model.staleHotBytes = 16 * kMiB;
   const uint64_t id = 1;
   require(model.hotFloorShortfall(std::span(&id, 1)) == 64 * kMiB && model.stagingShortfall(1, 10) == 10 * kMiB,
@@ -274,14 +275,17 @@ void testTheModelAllocatesThroughMemory() {
   require(model.hotFloorShortfall(std::span(&id, 1)) == 0 && model.stagingShortfall(1, 12) == 2 * kMiB,
           "held reads still fall short");
   model.end(1);
-  require(memory.held("spilled_reads") == 0 && model.spilledReadBytes.empty() && model.pooledLaneBytes == 256 * kMiB,
+  require(memory.held("spilled_reads") == 0 && model.spilledReadBytes.empty() && model.pooledLaneBytes == 256 * kMiB &&
+              model.reclaimableIdleStateBytes == test::Executor::kLaneSlotBytes,
           "an ended lane kept its reads' memory or its buffers left the pool");
   request.id = 2;
-  require(model.begin(request).granted() && memory.held("states") == 256 * kMiB + 64 && !model.pooledLaneBytes,
+  require(model.begin(request).granted() && memory.held("states") == lane + 64 && !model.pooledLaneBytes,
           "a lane did not start from the pooled buffers");
   model.end(2);
-  require(model.releaseIdleBuffer(false) == 256 * kMiB &&
-              memory.held("states") == 64 && model.heldStateBytes == 64,
+  // The pooled buffers, then the idle: the lane's slots.
+  const uint64_t pooled = model.releaseIdleBuffer(false, false), idle = model.releaseIdleBuffer(false, false);
+  require(pooled == 256 * kMiB && idle == test::Executor::kLaneSlotBytes && memory.held("states") == 64 &&
+              model.heldStateBytes == 64,
           "a reclaim did not give the pooled buffers back");
   model.laneFootprintBytes = 7 * kGiB;
   request.id = 3;
@@ -310,18 +314,22 @@ void testEndedLanesLeaveOneLanesBuffersPooled() {
   request.maxNewTokens = 1;
   for (request.id = 1; request.id <= 4; ++request.id)
     require(model.begin(request).granted(), "a lane did not begin");
-  require(memory.held("states") == kGiB, "four lanes do not hold their buffers");
+  // Each lane's buffers and its slots.
+  constexpr uint64_t slots = test::Executor::kLaneSlotBytes;
+  require(memory.held("states") == kGiB + 4 * slots, "four lanes do not hold their buffers");
   for (uint64_t id = 1; id <= 4; ++id)
     model.end(id);
-  require(model.idleBufferBytes(0, false, true) == 768 * kMiB,
+  require(model.idleBufferBytes(0, false, true, false) == 768 * kMiB + 4 * slots,
           "ended lanes' buffers beyond one lane's are not idle: " +
-              std::to_string(model.idleBufferBytes(0, false, true)));
-  require(model.idleBufferBytes(0, false, false) == kGiB, "ended lanes' buffers without keeping a lane are not idle");
-  require(model.releaseIdleBuffer(true) == 768 * kMiB &&
+              std::to_string(model.idleBufferBytes(0, false, true, false)));
+  require(model.idleBufferBytes(0, false, false, false) == kGiB + 4 * slots,
+          "ended lanes' buffers without keeping a lane are not idle");
+  require(model.releaseIdleBuffer(true, false) == 768 * kMiB + 4 * slots &&
               memory.held("states") == 256 * kMiB && model.pooledLaneBytes == 256 * kMiB,
           "a reclaim that keeps the lane did not give back all but one lane's buffers");
+  // The next lane starts from those and allocates its slots.
   request.id = 5;
-  require(model.begin(request).granted() && memory.held("states") == 256 * kMiB && !model.pooledLaneBytes,
+  require(model.begin(request).granted() && memory.held("states") == 256 * kMiB + slots && !model.pooledLaneBytes,
           "the next lane did not start from the buffers kept");
 }
 

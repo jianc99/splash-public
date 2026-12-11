@@ -97,8 +97,9 @@ inline constexpr engine::ClaimSpec kInServiceGrowth{.cls = engine::ClaimClass::I
 // memory reclaim; Short when none gives anything, Pending when a transfer
 // in flight holds what it needs. The ledger's order across sources and its
 // stop at a pending unit are not part of it (freeFromCache has them).
-inline engine::FreeResult takeStep(engine::Cache &cache, const engine::ClaimSpec &spec, const engine::Need &need) {
-  const engine::VictimQuery query = test::query(spec, need);
+inline engine::FreeResult takeStep(engine::Cache &cache, const engine::ClaimSpec &spec, const engine::Need &need,
+                                   bool critical = false) {
+  const engine::VictimQuery query = test::query(spec, need, critical);
   engine::FreeResult result;
   for (std::optional<engine::Victim> unit = cache.peek(query, nullptr); unit; unit = cache.peek(query, &*unit)) {
     if (!query.rights.waitsForWrites && unit->later)
@@ -124,6 +125,12 @@ inline engine::FreeResult releaseStep(engine::Cache &cache, engine::ReclaimClass
 }
 inline engine::FreeResult stateStep(engine::Cache &cache, engine::ReclaimClass reach = engine::ReclaimClass::Ordinary) {
   return takeStep(cache, {.cls = engine::ClaimClass::InService, .reach = reach}, {.stateBuffers = 1});
+}
+// The host's step under macOS's critical pressure for an extent's bytes: of
+// what is in use too, and last the states the lanes in service own
+// (TakeRights::laneStates).
+inline engine::FreeResult criticalStep(engine::Cache &cache) {
+  return takeStep(cache, {.cls = engine::ClaimClass::Host}, {.bytes = 1}, true);
 }
 // Every state's buffers a claim of `spec` takes of the cache, a state at a
 // time as the ledger frees one for it (freeFromCache), until one gives

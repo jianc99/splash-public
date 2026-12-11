@@ -869,9 +869,11 @@ public:
     Cache &cache_;
     uint64_t block_ = 0;
   };
+  // With `owned`, the state is the lane's, which goes on from it, until it
+  // retires or the lane lets it go (StateCache::publishCompositeState).
   void publishCompositeState(uint64_t kvBlock,
                              std::shared_ptr<const CompositeState> state,
-                             bool checkpoint, std::optional<uint64_t> lane = std::nullopt);
+                             bool checkpoint, std::optional<uint64_t> lane = std::nullopt, bool owned = false);
   // Publishes the state of the lane at this block straight to disk, for a
   // state no cache slot can hold: `write` starts the write from the lane.
   // False when the tier cannot take the state now; nothing is published then.
@@ -894,8 +896,19 @@ public:
   [[nodiscard]] StateCheckpoint checkpointState(uint64_t kvBlock) const noexcept;
   // The state at this block has a RAM copy.
   [[nodiscard]] bool stateResident(uint64_t kvBlock) const noexcept;
-  // False only while this exact disposable publication is pinned.
-  bool retireCheckpointState(StateCheckpoint checkpoint) noexcept;
+  // The request whose lane goes on from the state at this block; 0 for none.
+  [[nodiscard]] uint64_t stateOwner(uint64_t kvBlock) const noexcept { return states_.owner(kvBlock); }
+  // Its lane lets the state go: the cache's, the newest of its class.
+  void disownState(uint64_t kvBlock) noexcept { states_.disown(kvBlock); }
+  // A state is this request's lane's (StateCache::owns).
+  [[nodiscard]] bool ownsStates(uint64_t requestId) const noexcept { return states_.owns(requestId); }
+  // Its lane retires the checkpoint at this block, which leaves; false where
+  // it cannot: a reader pins it, or it is no checkpoint, as a state in use.
+  bool retireState(uint64_t kvBlock) noexcept;
+  // The RAM copy of the state at this block; null without one.
+  [[nodiscard]] const CompositeState *ramState(uint64_t kvBlock) const noexcept;
+  // A reader pins the state at this block (pinState, a restore's lease).
+  [[nodiscard]] bool statePinned(uint64_t kvBlock) const noexcept { return states_.pinned(kvBlock); }
   // Notes the request's published blocks from its `first` on as its reply's (KvCache::noteReply).
   void noteReply(uint64_t requestId, uint32_t first) {
     for (const std::vector<uint64_t> &chain = request(requestId).cachedBlocks; first < chain.size(); ++first)
@@ -908,14 +921,8 @@ public:
     if (const uint32_t at = promptTokens / KvCache::pageTokens; promptTokens % KvCache::pageTokens && at < chain.size())
       kv_.noteReplyStart(chain[at], promptTokens % KvCache::pageTokens);
   }
-  // A reply's state, opportunistic or kept (StateCache::markReply).
-  void markReply(StateCheckpoint checkpoint) noexcept { states_.markReply(checkpoint); }
-  void keepReply(StateCheckpoint checkpoint) noexcept { states_.keepReply(checkpoint); }
-  // This exact disposable publication is pinned: retireCheckpointState
-  // refuses it.
-  [[nodiscard]] bool checkpointPinned(StateCheckpoint checkpoint) const noexcept {
-    return states_.checkpointPinned(checkpoint);
-  }
+  // A reply's checkpoint, opportunistic (StateCache::markReply).
+  void markReply(uint64_t kvBlock) noexcept { states_.markReply(kvBlock); }
 
   // Sparse history's spacing (historyWritten), by default: a go-back
   // recomputes at most this many tokens; about one point in every 8 turns of
@@ -939,8 +946,8 @@ public:
   // state restores through,
   // ordinary states and resident leaves by one recency order, then, for a
   // claim that reaches InUse, states in use and the KV they restore through.
-  // The units of certain reuse, the resume point and the wanted chains, and
-  // what is in use come in their place only to a claim whose rights take
+  // The units of certain reuse, the wanted chains, what is in use and the
+  // lanes' states come in their place only to a claim whose rights take
   // them (walkFor, TakeRights).
   //
   // A device need (the engine's limit refused it, whatever pages it was for)
@@ -1282,10 +1289,8 @@ private:
     // A phase by use goes over its items by what their leaving costs, each
     // pass by recency: what leaves at no loss (lostOnLeaving: a state the SSD
     // keeps a copy of or its release writes, a leaf with a copy or that a
-    // demotion writes); the running lanes' recovery points, rolling
-    // checkpoints each lane's next one supersedes (recoveryPoint); what is
-    // lost.
-    enum class Pass : uint8_t { NoLoss, Recovery, Lost };
+    // demotion writes); what is lost.
+    enum class Pass : uint8_t { NoLoss, Lost };
     Pass pass = Pass::NoLoss;
     TailRelease tails = TailRelease::History;
     bool started = false;
@@ -1317,8 +1322,8 @@ private:
   // starts writes at all, which the reclaims of what frees with no write
   // (ReclaimPhase::Now) do not (writes); what it passes over then
   // (stateReclaim);
-  // what it keeps beside what is in use, the resume point and the restored
-  // chains; the shortfall a transfer in flight must cover for a step that
+  // what it keeps beside what is in use, the restored chains, and whether
+  // it reaches the lanes' states; the shortfall a transfer in flight must cover for a step that
   // finds nothing to report pending (returnsInFlight), any transfer without
   // one; whether the runway stays; and a query's need: a device need's bytes
   // (its unit the memory reclaims up to an extent released or a state given
@@ -1334,7 +1339,10 @@ private:
     WalkScope scope;
     ReclaimTiming timing = ReclaimTiming::CanWait;
     bool writes = true;
-    bool keepResumePoint = false;
+    // Past what is in use, the states the lanes in service own, oldest
+    // first (StateCache::inUseCandidate): the host's under macOS's critical
+    // pressure (TakeRights::laneStates).
+    bool lanes = false;
     // The chains it keeps: those queued requests restore (wanted_), or none,
     // and the chain a start's placement reuses (VictimQuery::kept).
     const RestoredChains *restored = nullptr;
@@ -1409,11 +1417,10 @@ private:
   // the write in flight ends the checkpoints, and an older state of the
   // phase that does holds back the newer ones.
   void holdAfter(const Walk &walk, WalkCursor &cursor, uint64_t staged) const;
-  // A step that keeps the resume point, or the restored chains, passes over
-  // the unit.
+  // A step that keeps the restored chains passes over the unit.
   [[nodiscard]] bool kept(const WalkUnit &unit, const Walk &walk) const;
-  // The state is of certain reuse beside what is in use: the resume point,
-  // a wanted chain's state.
+  // The state is of certain reuse beside what is in use: a wanted chain's
+  // state.
   [[nodiscard]] bool certainReuse(uint64_t block) const;
   // The ordinary state in RAM is history whose leaving writes nothing
   // (releaseMode): a deeper state superseded it, and it has a complete copy,
@@ -1467,16 +1474,6 @@ private:
                                    const std::unordered_set<uint64_t> &released = {},
                                    const KvCache::Gone &gone = {},
                                    const std::unordered_set<uint64_t> &evicted = {}) const;
-  // The checkpoint is a running lane's recovery point: on a page a request
-  // holds, no deeper state superseded it, and a reclaim would drop it, not
-  // write it. It is no disposable checkpoint (Checkpoints) but goes by use,
-  // after what leaves at no loss and before what else is lost
-  // (WalkCursor::Pass): where the tier writes the ordinary class, a lane at
-  // the wall no longer evicts each reply checkpoint it just captured (62
-  // published and 61 evicted over a 2,000-token reply, #818); where nothing
-  // is written, a lane's rolling checkpoint, which its next supersedes, goes
-  // before an idle conversation's newest state, as 1.7.3 took checkpoints.
-  [[nodiscard]] bool recoveryPoint(uint64_t block) const;
   // The walk's phase after `phase`.
   [[nodiscard]] WalkCursor::Phase phaseAfter(const Walk &walk, WalkCursor::Phase phase) const;
   // The one worth of a point's write the release mode, a state's write and
@@ -1580,14 +1577,12 @@ private:
   [[nodiscard]] StateReclaim stateReclaim(const Walk &walk, uint64_t block, uint64_t staged = 0,
                                           const std::unordered_set<uint64_t> &gone = {}) const;
   // The states a walk keeps beside those in use, which it passes over: the
-  // resume point while it keeps it and the states the chains it keeps
-  // restore from.
+  // states the chains it keeps restore from.
   [[nodiscard]] std::vector<uint64_t> keptStates(const Walk &walk) const;
   // The reasons whose chains a walk's reclaims of a class keep, as the KV
   // cache counts them (KvCache::kChainKeeps): below InUse those of the
   // states in use (Used), the waiting requests' unless the walk takes them
-  // (Wanted), the resume point's while it keeps it (ResumePoint). The chain
-  // a start reuses it walks instead (Walk::reused).
+  // (Wanted). The chain a start reuses it walks instead (Walk::reused).
   [[nodiscard]] static KvCache::Keeps keptChains(const Walk &walk, ReclaimClass upTo) noexcept;
   // The first state the walk writes through the idle staging buffer, in its
   // order; 0 for none, or while a write holds the buffer.
@@ -1834,8 +1829,8 @@ private:
   //   the limit as it shrinks (anyPoint)
   //   a copy in use (`inUse`)              rank 3 too
   // With nothing worth less left the write is refused, and its item leaves
-  // without a copy (quotaRefused_). Never given up for a copy: the state the
-  // resume point or a queued request restores (certainReuse), and so the K/V
+  // without a copy (quotaRefused_). Never given up for a copy: the state a
+  // queued request restores (certainReuse), and so the K/V
   // copies it restores through, nor what a running request uses; only a
   // running lane's active KV takes them. A state on the SSD is history
   // (diskHistory) when a deeper state of its chain supersedes it and holds an

@@ -210,7 +210,7 @@ public:
   void endRequests() {
     while (!requests_.empty()) {
       sources_.erase(requests_.begin()->first);
-      cache_.endRequest(requests_.begin()->first);
+      endRequest(requests_.begin()->first);
       requests_.erase(requests_.begin());
     }
   }
@@ -551,6 +551,7 @@ private:
     KvMode mode = KvMode::Resident;
     uint64_t state = 0;  // the block of the state it uses
     StateUse use;
+    uint64_t laneState = 0;  // the block of the state its lane goes on from, its own
   };
 
   uint32_t pick(uint32_t first, uint32_t last) {
@@ -638,6 +639,15 @@ private:
     requests_.emplace(id, std::move(request));
   }
 
+  // A request ends: its lane's state goes to the cache (Engine::leaveLane).
+  void endRequest(uint64_t id) {
+    if (const auto found = requests_.find(id); found != requests_.end())
+      if (const uint64_t block = std::exchange(found->second.laneState, 0); block && cache_.stateOwner(block) == id)
+        cache_.disownState(block);
+    require(!cache_.ownsStates(id), "a request's lane left service owning a state");
+    cache_.endRequest(id);
+  }
+
   // A request's command commits more pages, which it publishes; now and then
   // a state lands at its newest block.
   void grow() {
@@ -656,14 +666,20 @@ private:
     if (const uint64_t block = cache_.blockAt(id, pages * KvCache::pageTokens);
         chance(tight_ ? 60 : 30) && cache_.stateTailPresent(block, id) && !cache_.reuseStoredState(block)) {
       const bool checkpoint = peeks_ && chance(30);
-      cache_.publishCompositeState(block, std::make_shared<ShelvedState>(shelf_, false), checkpoint, id);
-      // Half the checkpoints are replies' states, which a reply's decode
-      // captures, half of those kept, as its request's end keeps one.
-      if (checkpoint && chance(50)) {
-        cache_.markReply(cache_.checkpointState(block));
-        if (chance(50))
-          cache_.keepReply(cache_.checkpointState(block));
+      // Now and then the state its lane goes on from, its own until the next
+      // retires it or goes to the cache (Engine::retireLaneState); a reader
+      // or a request's use keeps it cached.
+      const bool owned = chance(40);
+      cache_.publishCompositeState(block, std::make_shared<ShelvedState>(shelf_, false), checkpoint, id, owned);
+      if (owned) {
+        if (const uint64_t before = std::exchange(request->laneState, block);
+            before && cache_.stateOwner(before) == id && (cache_.stateInUse(before) || !cache_.retireState(before)))
+          cache_.disownState(before);
       }
+      // Half the checkpoints are replies' states, which a reply's decode
+      // captures and its request's end leaves opportunistic.
+      else if (checkpoint && chance(50))
+        cache_.markReply(block);
     }
   }
 
@@ -677,7 +693,7 @@ private:
         continue;
       }
       sources_.erase(entry->first);
-      cache_.endRequest(entry->first);
+      endRequest(entry->first);
       entry = requests_.erase(entry);
     }
   }
@@ -697,6 +713,12 @@ private:
   }
 
   void reclaim() {
+    // Now and then a step of the host's pass under macOS's critical
+    // pressure, which takes the lanes' states too.
+    if (chance(10)) {
+      static_cast<void>(test::criticalStep(cache_));
+      return;
+    }
     // A step of in-service work's take: an eviction, a memory reclaim or a
     // page scan's eviction.
     const Need need = std::array{Need{.pages = 1}, Need{.bytes = 1}, Need{.hostRefused = true, .pages = 1}}[pick(0, 2)];
@@ -874,7 +896,7 @@ private:
       if ((*command)[page].indexed()) blocks.push_back((*command)[page].block);
     if (blocks.empty()) return;
     sources_.erase(id);
-    cache_.endRequest(id);
+    endRequest(id);
     requests_.erase(id);
     cache_.poisonCopy(blocks[pick(0, static_cast<uint32_t>(blocks.size()) - 1)]);
     whileApplying();
@@ -887,7 +909,7 @@ private:
     if (!request) return;
     const uint64_t id = idOf(*request);
     const auto command = sources_.extract(id);
-    cache_.endRequest(id);
+    endRequest(id);
     requests_.erase(id);
     whileApplying();
   }

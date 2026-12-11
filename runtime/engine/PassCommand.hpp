@@ -32,8 +32,9 @@ public:
   [[nodiscard]] const PassProgress *progress() const noexcept;
   [[nodiscard]] bool holds(uint64_t requestId) const noexcept;
   [[nodiscard]] bool anyEnded() const;
-  // The buffers of the states it would capture, which giving it up returns
-  // to the model's pool.
+  // The buffers of the states it would capture that giving it up returns to
+  // the model's pool: other conversations' states, not those in their
+  // lanes' slots (LaneCapture::lane).
   [[nodiscard]] uint32_t captureBuffers() const noexcept;
 
   // Its first pass, `plan`, was submitted with these items and captures;

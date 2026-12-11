@@ -114,7 +114,7 @@ StatusInputs representativeStatus() {
   engine.deduplicatedStatePublications = 2;
   engine.recycledStatePublications = 1;
   engine.scheduler.waitingPrefix = 3;
-  engine.diskStatePublications = 4;
+  engine.replyPagesUncaptured = 4;
   engine.stateCaptures = 6;
   engine.captureCuts = 1;
   engine.scheduler.prefillBatches = 4;

@@ -713,63 +713,40 @@ uint32_t Engine::reserveCaptures(Request &active, const BatchItem &item,
   // state has ended.
   const uint32_t end = awaitedBoundary(active, start + item.tokenCount);
   const std::vector<Request::StateBoundary> &boundaries = active.stateBoundaries;
+  const uint32_t replay = promptReplayBoundary(active);
   const auto stateClass = [&](size_t index) {
-    return boundaries[index].disposable                               ? StateClass::Checkpoint
-           : boundaries[index].tokens == promptReplayBoundary(active) ? StateClass::InUse
-                                                                      : StateClass::Ordinary;
+    return boundaries[index].disposable    ? StateClass::Checkpoint
+           : boundaries[index].tokens == replay ? StateClass::InUse
+                                                : StateClass::Ordinary;
   };
-  // Takes the buffers of the state at boundaries[index]; false when refused.
-  // Only the command's first state follows the lane's checkpoint, its
-  // recovery point; each later one follows the state before it, since a
-  // checkpoint the command passes is no recovery point.
-  const auto reserve = [&](size_t index) {
+  // The lane goes on from its checkpoints and the prompt's replay point; the
+  // head's state and the junctions are other conversations'.
+  const auto laneGoesOn = [&](size_t index) { return stateClass(index) != StateClass::Ordinary; };
+  // Takes the buffers of the state at boundaries[index]: one its lane goes
+  // on from in a slot of the lane's (reserveState); another best effort,
+  // passed without where refused.
+  const auto reserve = [&](size_t index, bool lane) {
     const uint32_t tokens = boundaries[index].tokens;
-    const StateClass kind = stateClass(index);
-    if (keepsCheckpoint(active, boundaries[index]) && !states.empty() && boundaries[index - 1].disposable) {
-      // The prompt's replay point and the head's state keep the checkpoint
-      // captured before them beside buffers of their own, in their claim.
-      // Refused the pool and the admission, each takes that checkpoint's
-      // buffers, as it takes its lane's after a command: nothing is freed
-      // for it.
-      std::shared_ptr<StateReservation> buffers;
-      static_cast<void>(allocate(
-          [&] {
-            metal::AllocationFailure refusal = metal::AllocationFailure::None;
-            buffers = model_.reserveState(active.request.id, tokens, refusal);
-            return StateBuffers{.ok = buffers != nullptr, .allocationFailure = refusal};
-          },
-          stateClaim(active, kind, supersedes), Refusal::SettledOnce));
-      if (buffers) {
-        states.push_back({tokens, std::move(buffers)});
-        captures.push_back({tokens});
-      } else {
-        states.back().tokens = tokens;
-        captures.back().tokens = tokens;
-      }
-      return true;
-    }
-    Reservation reservation = reserveCapture(active, kind, tokens, states.empty(), supersedes);
-    if (!reservation.buffers) {
-      if (reservation.fromLane)
-        captures.push_back({tokens, false, true});
-      return false;
-    }
+    Reservation reservation = reserveState(active, stateClass(index), tokens, lane, supersedes);
+    if (!reservation.buffers)
+      return;
     states.push_back({tokens, std::move(reservation.buffers)});
-    captures.push_back({tokens, reservation.recycled});
-    return true;
+    captures.push_back({tokens, reservation.recycled, lane});
   };
   for (size_t index = active.stateBoundaryCursor;
        index < boundaries.size() && boundaries[index].tokens <= end; ++index) {
     const uint32_t tokens = boundaries[index].tokens;
-    // Published, every state but the prompt's replay point and the head's
-    // retires the checkpoint before it (apply, keepsCheckpoint): a
-    // checkpoint the command passes on its way to such a state is not
-    // captured, and that state takes buffers of its own class.
-    const bool passed = boundaries[index].disposable && index + 1 < boundaries.size() &&
-                        boundaries[index + 1].tokens <= end &&
-                        !keepsCheckpoint(active, boundaries[index + 1]);
-    if (!passed && !reserve(index))
-      return tokens - start;
+    // Of the states the lane goes on from, the command keeps only its last:
+    // a checkpoint it passes on its way to another is not captured, as that
+    // one retires it once published, but the last below the head's state or
+    // the replay point, kept beside them (keptBeside), best effort.
+    size_t next = index + 1;
+    while (next < boundaries.size() && boundaries[next].tokens <= end && !laneGoesOn(next))
+      ++next;
+    const bool followed = boundaries[index].disposable && next < boundaries.size() && boundaries[next].tokens <= end;
+    const bool kept = followed && keptBeside(active, tokens, boundaries[next].tokens);
+    if (!followed || kept)
+      reserve(index, !kept && laneGoesOn(index));
     if (tokens == end)
       break;
     // The KV up to the next boundary, as prepare() takes the first. Its
@@ -781,12 +758,12 @@ uint32_t Engine::reserveCaptures(Request &active, const BatchItem &item,
     // releases the lane's own landed pages, which that next command would
     // release: a cut costs a pass more of the routed experts where they
     // stream.
-    const uint32_t next = index + 1 < boundaries.size() && boundaries[index + 1].tokens < end
+    const uint32_t upTo = index + 1 < boundaries.size() && boundaries[index + 1].tokens < end
                               ? boundaries[index + 1].tokens
                               : end;
     const auto kv = allocate(
         [&] {
-          return cache_.ensureTokens(active.request.id, next, std::numeric_limits<uint64_t>::max(),
+          return cache_.ensureTokens(active.request.id, upTo, std::numeric_limits<uint64_t>::max(),
                                      heldPages(active));
         },
         {.cls = ClaimClass::Optional,
@@ -798,8 +775,15 @@ uint32_t Engine::reserveCaptures(Request &active, const BatchItem &item,
          .laneNeeds = true},
         Refusal::Settled);
     if (!kv.admission.granted()) {
-      if (passed)
-        static_cast<void>(reserve(index));
+      // Ending here, the command's last state the lane goes on from is this
+      // one, which it captures as its lane's: passed, or kept beside a
+      // replay point the command no longer reaches.
+      if (followed && !kept)
+        reserve(index, true);
+      else if (kept && !captures.empty() && captures.back().tokens == tokens)
+        captures.back().lane = true;
+      else if (kept)
+        reserve(index, true);
       return tokens - start;
     }
   }
@@ -812,39 +796,21 @@ void Engine::reserveReplyCapture(Request &active, std::vector<StateCapture> &sta
     return;
   // A cycle retains rows from the tokens the lane holds on, a verify block's
   // most at most and none past its output limit: one reserved for a page they
-  // cannot reach would hold a state's buffers, 153 MiB for 27B, for nothing.
+  // cannot reach would hold a slot for nothing.
   const auto held = static_cast<uint32_t>(active.exactTokens.size());
   const uint32_t page = (held / KvCache::pageTokens + 1) * KvCache::pageTokens;
   const uint32_t output = active.outputLimit - (held - active.promptTokens);
   if (page - held > std::min(model::ExecutionLimits::targetVerifyRows, output))
     return;
-  // In one attempt a reply at the wall keeps no state. The claim spares the
-  // running lanes' recovery points (pinned), which the cache's order gives
-  // up before an idle conversation's lost state, so that an optional capture
-  // takes no lane's way back; and it walks once a page.
-  const bool claims = active.captureRefusedAt != page;
-  std::vector<CompositeStateLease> recoveryPoints;
-  for (const auto &[_, lane] : requests_)
-    if (claims && lane.lane && !lane.finalized && lane.latestCheckpoint)
-      if (std::optional<CompositeStateLease> pin = cache_.pinState(lane.latestCheckpoint.kvBlock))
-        recoveryPoints.push_back(std::move(*pin));
-  std::shared_ptr<StateReservation> buffers;
-  static_cast<void>(allocate(
-      [&] {
-        metal::AllocationFailure refusal = metal::AllocationFailure::None;
-        buffers = model_.reserveState(active.request.id, page, refusal);
-        return StateBuffers{.ok = buffers != nullptr, .allocationFailure = refusal};
-      },
-      stateClaim(active, StateClass::Checkpoint, supersedes), claims ? Refusal::Settled : Refusal::SettledOnce));
-  active.captureRefusedAt = claims && !buffers ? page : active.captureRefusedAt;
-  if (buffers) {
-    states.push_back({page, std::move(buffers)});
-    captures.push_back({page});
+  Reservation reservation = reserveState(active, StateClass::Checkpoint, page, true, supersedes);
+  if (reservation.buffers) {
+    states.push_back({page, std::move(reservation.buffers)});
+    captures.push_back({page, reservation.recycled, true});
   }
 }
 
-ClaimSpec Engine::stateClaim(const Request &active, StateClass kind, bool supersedes) const {
-  ClaimSpec spec = claimFor(active, kind == StateClass::InUse ? ClaimClass::InService : ClaimClass::Optional);
+ClaimSpec Engine::stateClaim(const Request &active, StateClass kind, bool lane, bool supersedes) const {
+  ClaimSpec spec = claimFor(active, lane ? ClaimClass::InService : ClaimClass::Optional);
   spec.supersedes = supersedes;
   switch (kind) {
   case StateClass::InUse:
@@ -861,33 +827,16 @@ ClaimSpec Engine::stateClaim(const Request &active, StateClass kind, bool supers
   return spec;
 }
 
-Engine::Reservation Engine::reserveCapture(Request &active, StateClass kind, uint32_t tokens,
-                                           bool followsCheckpoint, bool supersedes) {
-  const uint64_t id = active.request.id;
-  // The lane's checkpoint is its recovery point until a state that retires
-  // it is published after a completed command (a cancelled, expired or
-  // failed one leaves it to a retry). So no state takes its buffers before
-  // the command, nor room a reclaim could make of it (checkpoints go first).
-  // Refused the pool and the admission while the lane holds one, the state
-  // ends its command, and apply then takes it from the lane: a junction or
-  // checkpoint in the buffers of the checkpoint it retires
-  // (publishReachedStateBoundaries). A checkpoint whose predecessor a reader
-  // pins takes no room either: apply publishes it from the lane only once
-  // the pin has gone, keeping the predecessor the recovery point until then.
-  // Otherwise room comes from what the ledger frees for the state's claim
-  // (stateClaim).
-  const bool predecessorPinned =
-      kind == StateClass::Checkpoint && followsCheckpoint && checkpointPinned(active);
-  const bool fromLane = predecessorPinned || checkpointReclaimable(active);
+Engine::Reservation Engine::reserveState(Request &active, StateClass kind, uint32_t tokens, bool lane,
+                                         bool supersedes) {
   Reservation result;
   const auto attempt = [&] {
     metal::AllocationFailure refusal = metal::AllocationFailure::None;
-    result.buffers = model_.reserveState(id, tokens, refusal);
+    result.buffers = lane ? model_.reserveLaneState(active.request.id, tokens, refusal)
+                          : model_.reserveState(active.request.id, tokens, refusal);
     return StateBuffers{.ok = result.buffers != nullptr, .allocationFailure = refusal};
   };
-  const ClaimSpec spec = stateClaim(active, kind, supersedes);
-  const auto taken = allocate(attempt, spec, fromLane ? Refusal::SettledOnce : Refusal::Settled);
-  result.fromLane = !result.buffers && fromLane;
+  const auto taken = allocate(attempt, stateClaim(active, kind, lane, supersedes), Refusal::Settled);
   result.recycled = result.buffers && taken.freed;
   return result;
 }
@@ -1156,10 +1105,12 @@ std::vector<Victim> Engine::EngineVictims::conversions(const VictimQuery &query)
 
 std::optional<Victim> Engine::EngineVictims::peek(const VictimQuery &query, const Victim *after) const {
   // The idle state buffers, taken as they go, of at least the bytes the
-  // pool releases short of critical pressure.
+  // pool releases short of critical pressure, the lanes' free slots among
+  // them for the host's pass under it.
   const Engine &engine = engine_;
   if (!after)
-    return Victim{.bytes = engine.model_.idleBufferBytes(0, query.need.afterStart, true), .sized = false};
+    return Victim{.bytes = engine.model_.idleBufferBytes(0, query.need.afterStart, true, query.rights.laneStates),
+                  .sized = false};
   if (after->kind == VictimKind::LaneStart)
     return std::nullopt;
   // Then, for work that supersedes it, the command between its passes with
@@ -1202,14 +1153,14 @@ FreeResult Engine::EngineVictims::take(const VictimQuery &query, const Victim &v
   // or takes them as the unit of their own.
   const auto releaseIdle = [&](bool keepLane) {
     uint64_t bytes = 0;
-    while (const uint64_t buffer = engine.model_.releaseIdleBuffer(keepLane))
+    while (const uint64_t buffer = engine.model_.releaseIdleBuffer(keepLane, query.rights.laneStates))
       bytes += buffer;
     return bytes;
   };
   const bool keepLaneStart = query.rights.laneStart != TakeRights::LaneStart::First;
   switch (victim.kind) {
   case VictimKind::Memory:
-    if (const uint64_t bytes = engine.model_.releaseIdleBuffer(keepLaneStart))
+    if (const uint64_t bytes = engine.model_.releaseIdleBuffer(keepLaneStart, query.rights.laneStates))
       return {FreeOutcome::Met, bytes};
     return {};
   case VictimKind::Conversion: {

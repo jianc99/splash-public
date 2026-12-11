@@ -290,13 +290,36 @@ struct Spilling {
     result.maxNewTokens = output;
     return result;
   }
+  // One tick at `at`.
+  void tick(double at) {
+    static_cast<void>(engine.tick(at));
+    if (statesToTheSsd_)
+      demoteStates();
+  }
   // Ticks on, landing the tier's transfers after each tick, until done().
   void runUntil(const std::function<bool()> &done, const char *message) {
     for (uint32_t step = 0; step < 2000 && !done(); ++step) {
-      static_cast<void>(engine.tick(now++));
+      tick(now++);
       tier.complete();
     }
     require(done(), message);
+  }
+  // Every state the cache may let go of, a lane's own but, leaves RAM through
+  // its write to the SSD (Executor::offloadTier) after each tick of the
+  // fixture's (tick()), until told otherwise: what a capture's refused
+  // buffers left of a state before lanes had slots.
+  void statesToTheSsd(bool toTheSsd = true) {
+    if (toTheSsd && !model.offloadTier) {
+      model.offloadTier = std::make_shared<OffloadControl>();
+      model.offloadTier->ready = true;
+    }
+    statesToTheSsd_ = toTheSsd;
+    if (toTheSsd)
+      demoteStates();
+  }
+  void demoteStates() {
+    while (stateStep(cache, engine::ReclaimClass::InUse).gave())
+      static_cast<void>(cache.pollTransfers());
   }
   void runUntilIdle() {
     runUntil([&] { return idle(engine); }, "the requests did not end");
@@ -342,6 +365,9 @@ struct Spilling {
   GovernedHost host;
   engine::Engine engine;
   double now = 1;
+
+private:
+  bool statesToTheSsd_ = false;
 };
 
 // Caches `count` one-page blocks, each under a state written to disk: their

@@ -672,20 +672,6 @@ void KvCache::countWanted(uint64_t blockId, bool added) noexcept {
     rekeep(entry);
 }
 
-void KvCache::moveResumePoint(uint64_t from, uint64_t to) noexcept {
-  if (const auto found = blocks_.find(from); from && found != blocks_.end()) {
-    found->second.resumePoint = false;
-    rekeep(found->second);
-  }
-  if (!to)
-    return;
-  const auto found = blocks_.find(to);
-  if (found == blocks_.end())
-    std::terminate();
-  found->second.resumePoint = true;
-  rekeep(found->second);
-}
-
 KvCache::Reasons KvCache::reasons(const Block &entry, const std::array<uint32_t, kKeeps> &children,
                                   uint32_t neededChildren, const SlotView &view) const noexcept {
   const bool resident = entry.page != noPage;
@@ -700,8 +686,6 @@ KvCache::Reasons KvCache::reasons(const Block &entry, const std::array<uint32_t,
     result.here |= keepBit(Keep::Uncopied);
   if (entry.wanted)
     result.here |= keepBit(Keep::Wanted);
-  if (entry.resumePoint)
-    result.here |= keepBit(Keep::ResumePoint);
   result.keeps = result.here;
   for (size_t each = 0; each < kKeeps; ++each)
     if (children[each])
@@ -1739,9 +1723,8 @@ void KvCache::checkInvariants(const std::function<bool(uint64_t blockId)> &state
   for (const Block *entry : deepestFirst) {
     check(!marks || marks(entry->id) == Marks{.state = entry->state,
                                               .stateInRam = entry->stateInRam,
-                                              .wanted = entry->wanted,
-                                              .resumePoint = entry->resumePoint},
-          "a block's marks: what its state asks of its KV, the waiting chains that end at it, the resume point");
+                                              .wanted = entry->wanted},
+          "a block's marks: what its state asks of its KV, the waiting chains that end at it");
     const Children below = withReason[entry->id];
     check(entry->keepChildren == below.keeps && entry->neededChildren == below.needed,
           "a block counts its children with each reason");

@@ -293,9 +293,13 @@ struct PassingEngine {
     model.time(test::passingTarget());
   }
   // A request of `tokens` prompt tokens of its id, of `priority`.
-  void submit(uint64_t id, uint32_t tokens, RequestPriority priority = RequestPriority::Normal) {
+  // With `headTokens`, its commands capture the head's state too, in buffers
+  // of their own, which a lane's slots do not hold.
+  void submit(uint64_t id, uint32_t tokens, RequestPriority priority = RequestPriority::Normal,
+              uint32_t headTokens = 0) {
     EngineRequest value = request(id, std::vector<uint32_t>(tokens, static_cast<uint32_t>(id)));
     value.priority = priority;
+    value.headTokens = headTokens;
     engine.submit(std::move(value));
   }
   // The prefill commands run so far, a pass each.
@@ -541,8 +545,9 @@ void testAStartThatTakesALaneRunsTheNextCommand() {
 }
 
 // A higher-priority prompt refused its KV takes the memory of the Background
-// command between its passes, which a suspension would abandon anyway, before
-// any lane yields: no lane is suspended, and the command reruns from a first pass.
+// command between its passes, its heads' states' buffers, which a suspension
+// would abandon anyway, before any lane yields: no lane is suspended, and the
+// command reruns from a first pass.
 void testAHigherPriorityTakesWhatACommandBetweenPassesHolds() {
   PassingEngine passing(true);
   passing.host.bookStates(passing.model);
@@ -555,11 +560,12 @@ void testAHigherPriorityTakesWhatACommandBetweenPassesHolds() {
     return !blocked || static_cast<bool>(passing.host.reserve(64));
   };
   for (uint64_t id = 1; id <= 2; ++id)
-    passing.submit(id, 300, RequestPriority::Background);
+    passing.submit(id, 300, RequestPriority::Background, 64);
   passing.tickUntil([&] { return passing.prefills() == 1 && !passing.engine.commandInFlight(); },
                     "the Background prompts did not run a pass");
+  // Room for the Foreground prompt's slots alone.
   blocked = true;
-  passing.host.leaveRoom(0);
+  passing.host.leaveRoom(Executor::kLaneSlotBytes);
   passing.submit(3, 100, RequestPriority::Foreground);
   const size_t arrived = passing.commands.size();
   passing.tickUntil([&] { return idle(passing.engine); }, "the requests did not end");
@@ -638,11 +644,10 @@ void testAHigherPriorityStartBesideACommandBetweenPassesIsAStart() {
     passing.submit(id, 300, RequestPriority::Background);
   passing.tickUntil([&] { return passing.prefills() == 1 && !passing.engine.commandInFlight(); },
                     "the Background prompts did not run a pass");
-  // Until state buffers come back, its state asks the engine's limit for
-  // one state's, which it leaves no room for.
+  // Until a lane gives its state buffers back, its state asks the engine's
+  // limit for one state's, which it leaves no room for.
   passing.model.beginGrowthBlocked = [&] {
-    return passing.model.lastBeginId == 3 && *passing.model.evictedStateBytes == 0 &&
-           !passing.host.reserve(64);
+    return passing.model.lastBeginId == 3 && passing.model.suspensions == 0 && !passing.host.reserve(64);
   };
   passing.host.leaveRoom(0);
   passing.submit(3, 100, RequestPriority::Foreground);
@@ -1093,64 +1098,6 @@ void recordPrefills(Executor &model, RanRows &commands) {
   };
 }
 
-// A capture refused at a boundary inside a lane's command cuts the command there
-// (LaneShape::rowCap), and the next command goes on from the boundary: a group of
-// 7000 rows crosses its checkpoint at 4096, which the model refuses.
-void testACaptureCutReplansWithARowCap() {
-  test::TestKvStorage storage(512, 4096, 4);
-  KvPool pool(storage, 0);
-  engine::Cache cache(pool, nullptr, nullptr);
-  Executor model;
-  test::commandShape(4 * model::ExecutionLimits::prefillTokenBudget, 1, true)(model);
-  RanRows commands;
-  recordPrefills(model, commands);
-  model.denyReservationAt = engine::kPrefillCheckpointTokens;
-  Events events;
-  engine::Engine engine(test::engineConfig({.maxContext = 102400}), cache, model, events);
-  guardReleases(storage, engine);
-  model.time(test::passingTarget());
-  engine.submit(request(1, std::vector<uint32_t>(7000, 7)));
-  runUntilIdle(engine);
-  const EngineSnapshot counts = engine.snapshot();
-  require(events.completedCount == 1 && !commands.empty() &&
-              commands.front() == std::vector<std::pair<uint64_t, uint32_t>>{{1, engine::kPrefillCheckpointTokens}},
-          "the command did not end at the boundary whose capture was refused");
-  require(counts.captureCuts == 1 && counts.replans >= 1,
-          "the capture cut was not planned again with the lane's rows capped");
-  require(commands.size() >= 2 && commands[1].front() == std::pair<uint64_t, uint32_t>{1, 7000 - 4096},
-          "the next command did not go on from the boundary");
-}
-
-// A capture cut's row cap holds for its tick only: the next tick plans the lane's
-// command uncut and admits no prompt that command cannot hold (a long prompt's
-// 24 sparing rows fit beside the cut's 4096 rows, not the next command's 8192).
-void testARowCapEndsWithItsTick() {
-  test::TestKvStorage storage(2048, 4096, 4);
-  KvPool pool(storage, 0);
-  engine::Cache cache(pool, nullptr, nullptr);
-  Executor model;
-  test::commandShape(4 * model::ExecutionLimits::prefillTokenBudget, 1, true)(model);
-  RanRows commands;
-  recordPrefills(model, commands);
-  model.denyReservationAt = engine::kPrefillCheckpointTokens;
-  Events events;
-  engine::Engine engine(test::engineConfig({.maxContext = 102400}), cache, model, events);
-  guardReleases(storage, engine);
-  model.time(test::kM6FlashNextQ2);
-  engine.submit(request(1, std::vector<uint32_t>(18'096, 7)));
-  double now = 1;
-  static_cast<void>(engine.tick(now++));
-  require(commands == RanRows{{{1, engine::kPrefillCheckpointTokens}}} && engine.snapshot().captureCuts == 1,
-          "the prompt's first group did not end at the boundary whose capture was refused");
-  engine.submit(request(2, std::vector<uint32_t>(24'600, 8)));
-  tickUntil(engine, now, [&] { return commands.size() == 2; }, "the prompt's next command did not run");
-  require(commands[1] == std::vector<std::pair<uint64_t, uint32_t>>{{1, 8192}} &&
-              events.startIds == std::vector<uint64_t>{1},
-          "admission started a prompt the next command did not serve, planned beside the cut command's rows");
-  tickUntil(engine, now, [&] { return idle(engine); }, "the prompts did not end");
-  require(events.completedCount == 2 && events.failedCount == 0, "the prompts did not complete");
-}
-
 // A lane refused its KV leaves the plan, the others keeping what they were
 // granted, and runs once memory frees (the pool holds the short prompt's pages
 // but not the long one's beside them).
@@ -1180,7 +1127,8 @@ void testAPartialAdmissionReplansWithoutTheDeniedLane() {
 // However prepare's refusals fall, a tick's planning ends: each replan leaves a
 // lane out, caps its rows at an earlier boundary or follows a shape change, so a
 // tick plans again at most once a lane for refusals, once a lane per boundary its
-// command may cross and once for a command between its passes it takes.
+// command may cross and once for a command between its passes it takes. The
+// host refuses a third of the KV's extents at random.
 void testReplansPerTickAreBounded() {
   constexpr uint32_t groupRows = 4 * model::ExecutionLimits::prefillTokenBudget;
   constexpr std::array<uint32_t, 4> prompts{300, 7000, 9500, 13'000};
@@ -1193,7 +1141,8 @@ void testReplansPerTickAreBounded() {
     engine::Cache cache(pool, nullptr, nullptr);
     Executor model;
     test::commandShape(groupRows, 1, true)(model);
-    model.reservationRoom = [&] { return random() % 3 != 0; };
+    storage.allocationFailure = metal::AllocationFailure::HostPressure;
+    storage.growthAllowed = [&](uint32_t) { return random() % 3 != 0; };
     Events events;
     engine::Engine engine(test::engineConfig({.maxContext = 102400}), cache, model, events);
     guardReleases(storage, engine);
@@ -1201,7 +1150,7 @@ void testReplansPerTickAreBounded() {
     for (uint64_t id = 1; id <= prompts.size(); ++id)
       engine.submit(request(id, std::vector<uint32_t>(prompts[id - 1], static_cast<uint32_t>(id))));
     double now = 1;
-    for (uint32_t step = 0; step < 2000 && !idle(engine); ++step) {
+    for (uint32_t step = 0; step < 20'000 && !idle(engine); ++step) {
       const uint64_t before = engine.snapshot().replans;
       static_cast<void>(engine.tick(now++));
       const uint64_t replans = engine.snapshot().replans - before;
@@ -1594,8 +1543,6 @@ std::span<const test::TestCase> commandsTests() {
        testASupersedingPromptTakesACommandsMemoryBeforeSpilling},
       {"testAnEndedLaneLeavesAStartResident", testAnEndedLaneLeavesAStartResident},
       {"testALaneJoinsWithTheRowsThatSpareItACommand", testALaneJoinsWithTheRowsThatSpareItACommand},
-      {"testACaptureCutReplansWithARowCap", testACaptureCutReplansWithARowCap},
-      {"testARowCapEndsWithItsTick", testARowCapEndsWithItsTick},
       {"testAPartialAdmissionReplansWithoutTheDeniedLane", testAPartialAdmissionReplansWithoutTheDeniedLane},
       {"testReplansPerTickAreBounded", testReplansPerTickAreBounded},
       {"testAPreemptingStartWaitsUntilItLeads", testAPreemptingStartWaitsUntilItLeads},

@@ -165,8 +165,12 @@ public:
 
   // Publishes a RAM copy; a disk copy of the block stays beside it.
   // A windowed state's tail takes `units`, its lane's (KvCache::countState).
+  // A state of `owner`, a request whose lane in service goes on from it, is
+  // that lane's until disown(): no order of the classes below holds it and
+  // nothing writes it, and only the host's reclaim under macOS's critical
+  // pressure takes it, last of all (inUseCandidate).
   void publishCompositeState(uint64_t kvBlock, std::shared_ptr<const CompositeState> state,
-                             bool checkpoint, const KvCache::TailUnits &units = {});
+                             bool checkpoint, const KvCache::TailUnits &units = {}, uint64_t owner = 0);
   // Publishes a state that has no RAM copy by writing it from its lane: the
   // entry is the disk copy the ticket carries, with the write in flight.
   // False when the one write in flight holds the staging buffer, or when the
@@ -181,17 +185,19 @@ public:
   // false only when the matching checkpoint is pinned; absent, replaced and
   // upgraded publications already satisfy the postcondition.
   bool retireCheckpointState(StateCheckpoint checkpoint) noexcept;
-  // The matching checkpoint is a reply's state, which its decode captured:
-  // opportunistic, a reclaim frees its RAM copy with no write and never
-  // writes it, as a next prompt resumes there only if it renders the reply
-  // back token for token. keepReply makes it a checkpoint a reclaim writes
-  // as any: a suspended lane's newest, which it resumes from
-  // (Engine::vacateLane). A reuse by another publication, or a use, ends
-  // either.
-  void markReply(StateCheckpoint checkpoint) noexcept;
-  void keepReply(StateCheckpoint checkpoint) noexcept;
-  // The matching checkpoint is pinned: retireCheckpointState refuses it.
-  [[nodiscard]] bool checkpointPinned(StateCheckpoint checkpoint) const noexcept;
+  // The checkpoint at this block is a reply's state, which its decode
+  // captured: opportunistic, a reclaim frees its RAM copy with no write and
+  // never writes it, as a next prompt resumes there only if it renders the
+  // reply back token for token. A reuse by another publication, or a use,
+  // ends it.
+  void markReply(uint64_t kvBlock) noexcept;
+  // The request whose lane owns the state at this block (publishCompositeState);
+  // 0 for none. disown() gives the state to the cache: the newest of its
+  // class.
+  [[nodiscard]] uint64_t owner(uint64_t kvBlock) const noexcept;
+  void disown(uint64_t kvBlock) noexcept;
+  // A state is this request's lane's: a scan of the lanes' states.
+  [[nodiscard]] bool owns(uint64_t requestId) const noexcept;
   // An unfinished request's conversation resumes from the state at this
   // block, published or yet to be. Until the handle is released that state
   // is in use, and so is the KV it restores through: the candidates below
@@ -213,6 +219,8 @@ public:
   [[nodiscard]] uint64_t bytes(uint64_t kvBlock) const noexcept;
   // A RAM copy exists.
   [[nodiscard]] bool stateResident(uint64_t kvBlock) const noexcept;
+  // The RAM copy; null without one.
+  [[nodiscard]] const CompositeState *ram(uint64_t kvBlock) const noexcept;
   // A disk copy exists, written or being written.
   [[nodiscard]] bool onDisk(uint64_t kvBlock) const noexcept;
   // Writes a disk copy of a RAM copy from the RAM copy's own buffers, which
@@ -227,10 +235,6 @@ public:
   // In a persistent tier, labels every disk copy again, with its state's
   // block, class and current recency.
   void relabel() const;
-  // The resume point a reclaim may keep (Cache::Walk::keepResumePoint):
-  // the newest unpinned ordinary state in RAM, else the newest such
-  // checkpoint; 0 without either.
-  [[nodiscard]] uint64_t resumePoint() const noexcept;
   // Oldest unpinned checkpoint in RAM, the first class a reclaim frees, or
   // the next after `after`, a candidate that stayed.
   [[nodiscard]] std::optional<CacheEvictionCandidate>
@@ -239,10 +243,10 @@ public:
   [[nodiscard]] std::optional<CacheEvictionCandidate>
   ordinaryCandidate(const std::optional<CacheEvictionCandidate> &after = {}) const noexcept;
   // Oldest RAM copy of a state in use, which only work of class InUse takes
-  // (ReclaimClass), or the next after `after`. The resume point is never in
-  // use.
+  // (ReclaimClass), or the next after `after`; with `lanes`, then the
+  // states the lanes in service own, oldest first.
   [[nodiscard]] std::optional<CacheEvictionCandidate>
-  inUseCandidate(const std::optional<CacheEvictionCandidate> &after = {}) const noexcept;
+  inUseCandidate(const std::optional<CacheEvictionCandidate> &after = {}, bool lanes = false) const noexcept;
   // Newest unpinned ordinary state in RAM, or checkpoint, or the next older
   // than `before`.
   [[nodiscard]] std::optional<CacheEvictionCandidate>
@@ -270,7 +274,8 @@ public:
   // When the state at this block was last used; 0 without one.
   [[nodiscard]] uint64_t lastUsed(uint64_t kvBlock) const noexcept;
   // A reclaim of the state at this block writes it: it has no disk copy, is
-  // no opportunistic reply's (markReply), and the tier takes its write.
+  // no opportunistic reply's (markReply) nor a lane's, and the tier takes
+  // its write.
   [[nodiscard]] bool reclaimWrites(uint64_t kvBlock) const noexcept;
   // Whether the tier takes the write of a writable RAM copy not in use, or
   // in use, now: CompositeState::canOffload, which answers alike for every
@@ -279,7 +284,8 @@ public:
   [[nodiscard]] bool takesWrite(bool inUse) const noexcept;
   // What a reclaim's walk over the RAM copies takes (Cache::reach): of the
   // checkpoints and the ordinary states but those `kept` names (the walk
-  // keeps none in use), and with inUse the states in use, those that leave
+  // keeps none in use), and with inUse the states in use, with lanes the
+  // lanes' states too (inUseCandidate), those that leave
   // with no write (now); the first that leaves through a write, in the
   // walk's order, while no write holds the staging buffer, which frees at
   // once (staged, its block; 0 for none); and the others that leave through
@@ -294,7 +300,7 @@ public:
     bool writes = false;
     bool usedWrites = false;
   };
-  [[nodiscard]] Reclaims reclaims(bool inUse, std::span<const uint64_t> kept) const;
+  [[nodiscard]] Reclaims reclaims(bool inUse, bool lanes, std::span<const uint64_t> kept) const;
   // The states reclaims() looked at: those `kept` names and those of the
   // walk's order up to the staged one, never every state.
   [[nodiscard]] uint64_t reclaimVisits() const noexcept { return reclaimVisits_; }
@@ -352,8 +358,6 @@ private:
   friend class CompositeStateLease;
   friend class StateUse;
 
-  // A reply's state (markReply), opportunistic until its request keeps it.
-  enum class Reply : uint8_t { None, Opportunistic, Kept };
   struct Entry {
     std::shared_ptr<const CompositeState> ram;
     std::shared_ptr<const CompositeState> disk;
@@ -363,7 +367,10 @@ private:
     // orders of disk copies read the later of the two.
     uint64_t copyUsed = 0;
     bool checkpoint = false;
-    Reply reply = Reply::None;
+    // An opportunistic reply's state (markReply).
+    bool reply = false;
+    // The request whose lane goes on from it (publishCompositeState).
+    uint64_t owner = 0;
     bool invalid = false;
     uint64_t publication = 0;
     RecencyOrder::Node ramNode;
@@ -384,9 +391,10 @@ private:
   [[nodiscard]] static std::optional<CacheEvictionCandidate>
   oldestOf(const RecencyOrder &order, const std::optional<CacheEvictionCandidate> &after) noexcept;
   // A RAM copy that leaves through a write while the tier takes one: a
-  // writable one without a disk copy, but an opportunistic reply's.
+  // writable one without a disk copy, but an opportunistic reply's or a
+  // lane's.
   [[nodiscard]] static bool writer(const Entry &entry) noexcept {
-    return entry.ram && !entry.disk && entry.ram->writable() && entry.reply != Reply::Opportunistic;
+    return entry.ram && !entry.disk && entry.ram->writable() && !entry.reply && !entry.owner;
   }
   [[nodiscard]] static const std::shared_ptr<const CompositeState> &
   copy(const Entry &entry) noexcept {
@@ -423,14 +431,12 @@ private:
   [[nodiscard]] std::optional<CompositeStateLease>
   acquireBlock(uint64_t kvBlock);
   // Places the entry in the orders its copies call for, and names what it
-  // asks of its KV (marks), whether it has a RAM copy and the resume point to
-  // the KV cache.
+  // asks of its KV (marks) and whether it has a RAM copy to the KV cache.
   void reindex(uint64_t kvBlock, Entry &entry) noexcept;
-  // A RAM copy a reclaim may take: in the order of its class.
+  // A RAM copy a reclaim may take: in the order of its class, a lane's
+  // among the lanes'.
   [[nodiscard]] bool candidate(uint64_t kvBlock, const Entry &entry) const noexcept;
   [[nodiscard]] KvCache::StateMarks marks(uint64_t kvBlock, const Entry &entry) const noexcept;
-  // Names the resume point to the KV cache once it moved.
-  void markResumePoint() noexcept;
   void discardRam(uint64_t kvBlock, Entry &entry) noexcept;
   void discardDisk(uint64_t kvBlock, Entry &entry) noexcept;
   // An ordinary publication or reuse: the block has held a reusable state,
@@ -451,14 +457,13 @@ private:
   RecencyOrder ordinary_;
   RecencyOrder checkpoints_;
   RecencyOrder inUse_;
+  RecencyOrder owned_;
   // Of each, the writable RAM copies without a disk copy
   // (CompositeState::writable), which leave through a write while the tier
   // takes one (writer).
   RecencyOrder ordinaryWrites_;
   RecencyOrder checkpointWrites_;
   RecencyOrder inUseWrites_;
-  // The resume point the KV cache was last told of.
-  uint64_t resumeMarked_ = 0;
   RecencyOrder duplicates_;
   RecencyOrder diskOnly_;
   RecencyOrder inUseOnDisk_;

@@ -245,9 +245,9 @@ void testSharedPrefillEvictedPublicationFallsBack() {
   engine.submit(request(2, std::vector<uint32_t>(193, 7)));
   static_cast<void>(tickAt(h, 0));
   static_cast<void>(tickAt(h, 1));
-  // The producer's replay point is in use, so pressure takes it, not an
-  // ordinary publication.
-  while (test::releaseStep(cache).gave()) {
+  // The producer's replay point is its lane's: only the host's pass under
+  // macOS's critical pressure takes it.
+  while (test::criticalStep(cache).gave()) {
   }
   require(cache.snapshot().stateCache.entries == 0,
           "published shared prefix was pinned against pressure reclamation");
@@ -308,6 +308,8 @@ void testSharedPrefillWaiterCancellationAndDeadline() {
   }
 }
 
+// The junction of prompts sharing a prefix is their state, best effort: refused its buffers, the producer passes
+// it, and the requests waiting for it start from what is cached, none stranded.
 void testSharedPrefillFailedPublicationFallsBack() {
   test::EngineHarness h({.pages = 64});
   engine::Cache &cache = h.cache;
@@ -315,10 +317,13 @@ void testSharedPrefillFailedPublicationFallsBack() {
   Events &events = h.events;
   engine::Engine &engine = h.engine;
   model.deniedReservations = 100;
-  for (uint32_t id = 1; id <= 4; ++id)
-    engine.submit(request(id, std::vector<uint32_t>(193, 7)));
+  for (uint32_t id = 1; id <= 4; ++id) {
+    std::vector<uint32_t> prompt(193, 7);
+    std::fill(prompt.begin() + 160, prompt.end(), 100 + id);
+    engine.submit(request(id, std::move(prompt)));
+  }
   h.runUntilIdle();
-  require(events.completedCount == 4 && events.failedCount == 0 &&
+  require(events.completedCount == 4 && events.failedCount == 0 && engine.snapshot().junctionMaterializations == 0 &&
               model.prefillRows == 4 * 193 && cache.snapshot().activeRequests == 0,
           "a missing prefix state stranded dependent requests");
 }
@@ -375,29 +380,25 @@ void testSharedPrefillHonorsPriorityAndLateArrival() {
 }
 
 // Late siblings sharing the producer's prompt up to 5984 extend its plan once
-// its command ends at its checkpoint at 4096, refused or not, where its draft
-// state is complete.
+// its command ends at its checkpoint at 4096, where its draft state is
+// complete.
 void testLateSharedPrefillExtendsTheProducerPlan() {
-  for (bool denyCheckpoint : {false, true}) {
-    test::EngineHarness h({.pages = 512});
-    Executor &model = h.model;
-    Events &events = h.events;
-    engine::Engine &engine = h.engine;
-    if (denyCheckpoint)
-      model.denyReservationAt = 4096;
-    engine.submit(request(1, std::vector<uint32_t>(6601, 7)));
-    static_cast<void>(tickAt(h, 0));
-    for (uint32_t id = 2; id <= 4; ++id) {
-      std::vector<uint32_t> branch(6601, 7);
-      std::fill(branch.begin() + 6000, branch.end(), id + 10);
-      engine.submit(request(id, branch));
-    }
-    h.runUntilIdle();
-    require(events.completedCount == 4 && events.failedCount == 0 &&
-                model.prefillRows == 6601 + 3 * (6601 - 5984) &&
-                model.restored == 3 * 5984,
-            "late siblings recomputed the prefix after the producer's checkpoint");
+  test::EngineHarness h({.pages = 512});
+  Executor &model = h.model;
+  Events &events = h.events;
+  engine::Engine &engine = h.engine;
+  engine.submit(request(1, std::vector<uint32_t>(6601, 7)));
+  static_cast<void>(tickAt(h, 0));
+  for (uint32_t id = 2; id <= 4; ++id) {
+    std::vector<uint32_t> branch(6601, 7);
+    std::fill(branch.begin() + 6000, branch.end(), id + 10);
+    engine.submit(request(id, branch));
   }
+  h.runUntilIdle();
+  require(events.completedCount == 4 && events.failedCount == 0 &&
+              model.prefillRows == 6601 + 3 * (6601 - 5984) &&
+              model.restored == 3 * 5984,
+          "late siblings recomputed the prefix after the producer's checkpoint");
 }
 
 // A late sibling gets a new boundary only where a whole draft window can still be
@@ -474,8 +475,9 @@ void testLateSiblingBoundaryNeedsAWholeDraftWindow() {
 
 // A late sibling sharing the producer's prompt up to its planned checkpoint
 // (6144) or past it (6784) gets that checkpoint, or a junction after it, as its
-// junction; the producer's next command ends there, and a junction past the
-// checkpoint takes its place, so the command does not capture the checkpoint.
+// junction; the producer's next command ends there. A junction is the
+// sibling's state, not the producer's: the producer captures its checkpoint
+// as well, in its lane's slot.
 void testLateSiblingJunctionAtOrPastAPlannedCheckpoint() {
   for (const uint32_t shared : {6144u, 6784u}) {
     test::EngineHarness h({.pages = 2048, .engine = {.prefillCheckpointTokens = 2048}});
@@ -514,12 +516,13 @@ void testLateSiblingJunctionAtOrPastAPlannedCheckpoint() {
                              return capture.requestId == 2 && capture.tokens == tokens;
                            });
     };
-    require(captured(6144) == (shared == 6144 ? 1 : 0) && captured(shared) == 1,
-            "the producer captured a checkpoint its junction retires at once");
     const auto counters = engine.snapshot();
+    require(captured(6144) == 1 && captured(shared) == 1,
+            "the producer did not capture its checkpoint and the sibling's junction");
     require(events.completedCount == 3 && events.failedCount == 0 &&
                 events.starts.back() == shared && counters.captureCuts == 1 &&
-                counters.junctionMaterializations == 1 && counters.checkpointPublications == 2 &&
+                counters.junctionMaterializations == 1 &&
+                counters.checkpointPublications == (shared == 6144 ? 2U : 3U) &&
                 counters.checkpointPublicationFailures == 0 &&
                 resources.lookup(branch(2'000'000), {}).resumeBoundary() == shared,
             "the sibling did not resume from the producer's junction after one command");
@@ -777,7 +780,7 @@ std::vector<std::pair<uint32_t, uint64_t>> decodeCaptures(const Executor &execut
 }
 
 // The states a claim takes up to what is in use, writing what needs a write:
-// a Start's, which takes the resume point too.
+// a Start's.
 void reclaimUpToInUse(engine::Cache &cache) {
   static_cast<void>(test::takeStates(cache, {.cls = ClaimClass::Start}));
 }
@@ -901,10 +904,10 @@ void testPreemptedReplyKeepsItsDeepestState() {
   require(events.starts.back() == 128, "the next turn did not resume at the reply's deepest state");
 }
 
-// A preempted reply's checkpoint, which its lane's resume restores from if
-// memory holds it, is as opportunistic as a running one's: reclaim drops it
-// rather than writing it to the SSD tier.
-void testPreemptedReplyCheckpointIsDropped() {
+// A preempted reply's newest state, however short the reply, is the state its lane resumes from: ordinary as the
+// lane leaves service, so a reclaim meanwhile writes it to the SSD tier rather than drop it, as a long reply's
+// (testALongPreemptedReplyKeepsItsNewestState).
+void testAShortPreemptedReplyKeepsItsNewestState() {
   test::EngineHarness h({.pages = 512});
   Executor &executor = h.model;
   engine::Engine &engine = h.engine;
@@ -917,21 +920,19 @@ void testPreemptedReplyCheckpointIsDropped() {
   preemptReplyAtItsPage(h, now, prompt);
   tickUntil(h, now, [&] { return executor.suspensions == 1 && !engine.commandInFlight(); },
             "the arrival did not take the reply's lane");
-  require(h.cache.snapshot().stateCache.checkpointEntries > 0, "the preempted reply kept no checkpoint");
   reclaimUpToInUse(h.cache);
-  const StateCacheSnapshot cached = h.cache.snapshot().stateCache;
-  require(cached.offloads == 0 && cached.checkpointEntries == 0,
-          "reclaim wrote a preempted reply's checkpoint rather than dropping it");
+  require(h.cache.snapshot().stateCache.offloads == 1,
+          "reclaim dropped a preempted reply's newest state rather than write it");
   for (const uint64_t id : {1, 5, 11, 12, 13})
     engine.cancel(id, 0.0);
   tickUntil(h, now, [&] { return idle(engine); }, "the requests did not end");
 }
 
-// A lane suspended with a reply WriteBehind::kMinimumTokens past its prompt's replay point keeps its newest reply
-// state (Cache::keepReply), whatever its client: a reclaim meanwhile writes it, once, rather than drop it, and the
-// lane resumes from it, not from its prompt's replay point (32), which would replay its whole reply. A shorter
-// reply's state is dropped (testPreemptedReplyCheckpointIsDropped). The suspension comes mid-page, as a resume
-// replays a token at least: a state at the page the lane's KV ends at serves its next turn, not its resume.
+// A suspended lane's newest reply state is ordinary as it leaves service (Engine::leaveLane), whatever its client:
+// a reclaim meanwhile writes it, once, rather than drop it, and the lane resumes from it, not from its prompt's
+// replay point (32), which would replay its whole reply, as a short reply's
+// (testAShortPreemptedReplyKeepsItsNewestState). The suspension comes mid-page, as a resume replays a token at
+// least: a state at the page the lane's KV ends at serves its next turn, not its resume.
 void testALongPreemptedReplyKeepsItsNewestState() {
   test::EngineHarness h({.pages = 512});
   Executor &executor = h.model;
@@ -964,9 +965,9 @@ void testALongPreemptedReplyKeepsItsNewestState() {
   h.runUntil([&] { return idle(engine); }, "the requests did not end", 100'000);
 }
 
-// A running reply's checkpoint that reclaim takes is dropped rather than
-// written to the SSD tier, as the lane's next one replaces it a page on.
-void testRunningReplyCheckpointIsDropped() {
+// A running reply's state is its lane's: no reclaim takes it but the host's pass under macOS's critical pressure,
+// which drops it rather than write it to the SSD tier, as its lane's next replaces it a page on.
+void testARunningReplysStateGoesOnlyUnderCriticalPressure() {
   test::EngineHarness h({.pages = 512});
   Executor &executor = h.model;
   engine::Engine &engine = h.engine;
@@ -980,9 +981,15 @@ void testRunningReplyCheckpointIsDropped() {
   tickUntil(h, now, [&] { return capturedAt(executor, 1, 128) && !engine.commandInFlight(); },
             "decode did not capture the reply's page");
   reclaimUpToInUse(h.cache);
-  const StateCacheSnapshot cached = h.cache.snapshot().stateCache;
-  require(cached.offloads == 0 && cached.checkpointEvictions == 1,
-          "reclaim wrote a running reply's checkpoint rather than dropping it");
+  const StateCacheSnapshot reclaimed = h.cache.snapshot().stateCache;
+  while (test::criticalStep(h.cache).gave()) {
+  }
+  const StateCacheSnapshot critical = h.cache.snapshot().stateCache;
+  require(reclaimed.checkpointEvictions == 0 && reclaimed.checkpointEntries == 1,
+          "a reclaim took a running reply's state");
+  // A checkpoint written leaves its entry on the SSD; dropped, it leaves no entry.
+  require(critical.checkpointEvictions == 1 && critical.checkpointEntries == 0,
+          "the host's pass under critical pressure kept a running reply's state, or wrote it");
   engine.cancel(1, 0.0);
   tickUntil(h, now, [&] { return idle(engine); }, "the reply did not end");
 }
@@ -1411,8 +1418,9 @@ struct AtTheWall final {
     return prompt;
   }
 
+  // Room for two lanes' slots beside what the replies and the cache take.
   test::EngineHarness h{{.pages = 1024, .pageBytes = 16, .extentPages = 4, .memory = test::FakeMemory::Config{},
-                         .limits = {.limitBytes = 1280}}};
+                         .limits = {.limitBytes = 1280 + 2 * Executor::kLaneSlotBytes}}};
 };
 
 // `count` tokens from `first` on.
@@ -1481,21 +1489,109 @@ void testARefusedCaptureClaimsAgainAtTheNextPage() {
                                              std::to_string(h.events.starts.back()) + ", not at the reply's last page");
 }
 
-// Two replies at the memory wall, decoding side by side, take what frees at once for their captures but not each
-// other's recovery point: each next turn, rendering its reply back, resumes at that reply's last page (352).
+// Two replies at the memory wall, decoding side by side, capture every page in their lanes' slots and take neither
+// each other's state nor their own: no page goes uncaptured, no state of theirs leaves while they decode, and each
+// ends with its reply's last page cached.
 void testTwoRepliesAtTheWallKeepEachOthersStates() {
   AtTheWall wall;
   test::EngineHarness &h = wall.h;
+  const uint64_t evicted = h.cache.snapshot().stateCache.checkpointEvictions;
   for (const uint32_t first : {1U, 701U}) {
     EngineRequest turn = conversationTurn(first, tokensFrom(first), 300);
     turn.deadlineMilliseconds = 1e9;
     h.engine.submit(std::move(turn));
   }
   h.runUntil([&] { return h.events.usage.contains(1) && h.events.usage.contains(701); }, "the replies did not complete");
-  for (const uint32_t first : {1U, 701U}) {
-    static_cast<void>(wall.converse(first + 1, nextTurn(tokensFrom(first), 300), 1));
-    require(h.events.starts.back() == 352, "a reply's next turn resumed at " + std::to_string(h.events.starts.back()));
+  require(h.engine.snapshot().replyPagesUncaptured == 0 && h.cache.snapshot().stateCache.checkpointEvictions == evicted,
+          "a reply at the wall left a page uncaptured, or a reply's state left while it decoded");
+  for (const uint32_t first : {1U, 701U})
+    require(h.cache.probe(nextTurn(tokensFrom(first), 300), {}).cachedTokens() == 352,
+            "a reply's last page was not cached as it ended");
+}
+
+// #1155 at the memory wall with no SSD tier: a start beside a decoding lane, refused its lane at first, takes the idle
+// conversations' states for its lane and slots and leaves the decoding lane its states, which no start takes short of
+// critical pressure; it starts Resident as before, and the lane's next turn resumes at its reply's last page (352). A
+// start with an image, whose memory its start claims too. Under 1.8.0 a start took the lane's state.
+void testAStartAtTheWallLeavesADecodingLanesState() {
+  for (const bool image : {false, true}) {
+    AtTheWall wall(false);
+    test::EngineHarness &h = wall.h;
+    const std::string label = image ? "a start with an image: " : "a start: ";
+    EngineRequest turn = conversationTurn(1, tokensFrom(1), 300);
+    turn.deadlineMilliseconds = 1e9;
+    h.engine.submit(std::move(turn));
+    h.runUntil([&] { return capturedAt(h.model, 1, 160) && !h.engine.commandInFlight(); },
+               label + "the reply did not capture its page at 160");
+    const uint64_t head = h.cache.blockAt(1, 160);
+    // The state its start's last try found after what its claim took.
+    bool kept = false, resident = false;
+    uint32_t tries = 0;
+    h.model.beginObserver = [&] {
+      if (h.model.lastBeginId == 2) {
+        kept = h.cache.stateResident(head);
+        ++tries;
+      }
+    };
+    // A lane's state buffers past what frees at no loss beside it: the idle buffers and the KV no state restores
+    // through.
+    h.model.laneFootprintBytes = 512;
+    h.model.deniedBegins = 1;
+    EngineRequest start = conversationTurn(2, tokensFrom(5001, 300), 1);
+    start.deadlineMilliseconds = 1e9;
+    if (image) {
+      h.model.laneFootprintBytes = 256;
+      h.model.imageBytes = 256;
+      start.images = {{0, 16, 8, 8, 2, 2}};
+      start.imagePixels.assign(start.images.front().pixelBytes(splash::ops::kImagePatchPixels), 1);
+    }
+    h.engine.submit(std::move(start));
+    h.runUntil(
+        [&] {
+          for (const ActiveRequestSnapshot &active : h.engine.snapshot().activeRequests)
+            if (active.id == 2 && active.phase != Phase::Queued)
+              resident = resident || active.kvMode == KvMode::Resident;
+          return h.events.usage.contains(1) && h.events.usage.contains(2);
+        },
+        label + "the turns did not complete");
+    h.model.beginObserver = nullptr;
+    require(tries >= 2, label + "fixture: the start was not refused its lane at first");
+    require(kept, label + "the start took the decoding lane's latest reply state");
+    require(resident, label + "the start did not start Resident");
+    static_cast<void>(wall.converse(3, nextTurn(tokensFrom(1), 300), 1));
+    require(h.events.starts.back() == 352,
+            label + "the reply's next turn resumed at " + std::to_string(h.events.starts.back()));
   }
+}
+
+// #1155 at the wall with no SSD tier: chats whose client renders no reply back (one that drops reasoning), seven
+// taking turns over four lanes, each turn a 100-token reply, find their replay points at least as 1.8.0 left them: 4
+// of 21 follow-ups resume at their own. A reply's last state that no prompt rendered back is opportunistic as its lane
+// leaves service (Engine::leaveLane), the first state any claim takes.
+void testChatsTakingTurnsAtTheWallKeepTheirReplayPoints() {
+  AtTheWall wall(false);
+  test::EngineHarness &h = wall.h;
+  constexpr uint32_t chats = 7;
+  constexpr uint32_t output = 100;
+  std::vector<std::vector<uint32_t>> prompts;
+  for (uint32_t each = 0; each < chats; ++each)
+    prompts.push_back(tokensFrom(10'000 * (each + 1), 72));
+  std::vector<uint32_t> replayPoints(chats);
+  uint32_t followUps = 0, resumed = 0;
+  for (uint32_t turn = 1; turn <= 4; ++turn)
+    for (uint32_t each = 0; each < chats; ++each) {
+      static_cast<void>(wall.converse(1000 * turn + each, prompts[each], output));
+      if (turn > 1) {
+        ++followUps;
+        resumed += h.events.starts.back() >= replayPoints[each];
+      }
+      replayPoints[each] = (static_cast<uint32_t>(prompts[each].size()) - 7) / 32 * 32;
+      // The reply as the client renders it, its reasoning dropped, and a question.
+      prompts[each].resize(prompts[each].size() + output, 43);
+      prompts[each].resize(prompts[each].size() + 40, 500 + turn);
+    }
+  require(resumed >= 4, std::to_string(resumed) + " of " + std::to_string(followUps) +
+                            " follow-ups resumed at their conversation's replay point, 1.8.0's 4");
 }
 
 // A reply that captured no state still shows that its conversation renders replies back: turn 1's decode captures
@@ -1741,12 +1837,13 @@ void testALongReplyKeepsItsEndStateAtTheWall() {
                                               ", not at the long reply's last page");
 }
 
-// A lone lane at the memory wall whose only room is its own recovery point keeps decoding: a 1,911-token reply under
-// a limit that holds its KV only once its rolling checkpoint goes completes its whole output, with no failure and no
-// suspension, its growth taking the checkpoint rather than waiting.
-void testALoneLaneWhoseCheckpointIsTheOnlyRoomDecodesOn() {
+// A lone lane at the memory wall decodes its whole reply beside its slots, which its start took with it: a 1,911-token
+// reply under the limit that held its KV only once its rolling checkpoint went before lanes had slots (1,100 B), and
+// its two slots (128 B) beside, completes its whole output with no failure and no suspension, its reply's state
+// captured at every page, none of them taken for its growth.
+void testALoneLaneDecodesItsWholeReplyBesideItsSlots() {
   test::EngineHarness h({.pages = 1024, .pageBytes = 16, .extentPages = 4, .memory = test::FakeMemory::Config{},
-                         .limits = {.limitBytes = 1100}});
+                         .limits = {.limitBytes = 1100 + Executor::kLaneSlotBytes}});
   h.model.offloadTier = std::make_shared<OffloadControl>();
   h.model.offloadTier->ready = true;
   h.model.decodeFinishes = false;
@@ -1757,10 +1854,11 @@ void testALoneLaneWhoseCheckpointIsTheOnlyRoomDecodesOn() {
   turn.deadlineMilliseconds = 1e9;
   h.engine.submit(std::move(turn));
   h.runUntil([&] { return idle(h.engine); }, "the reply did not end");
-  require(h.cache.snapshot().stateCache.checkpointEvictions > 0, "fixture: the lane's checkpoint was not its room");
   require(h.events.failures.empty() && h.engine.snapshot().resourceSuspensions == 0 &&
               h.events.usage.count(2) && h.events.usage.at(2).second == 1911,
-          "a lone lane whose only room was its checkpoint did not decode its whole reply");
+          "a lone lane beside its slots did not decode its whole reply");
+  require(h.cache.snapshot().stateCache.checkpointEvictions == 0 && h.engine.snapshot().replyPagesUncaptured == 0,
+          "a lone lane's growth took its reply's state, or a page went uncaptured");
 }
 
 // A capture at a page that holds a checkpoint already reuses it as it is: a
@@ -1833,8 +1931,10 @@ void testRetryLeavesAnOpportunisticReplyOpportunistic() {
     return h.cache.snapshot().stateCache;
   };
   const StateCacheSnapshot alone = reclaimed(1), retried = reclaimed(2);
-  require(alone.checkpointEvictions == 1 && retried.checkpointEvictions == alone.checkpointEvictions &&
-              retried.checkpointEntries == alone.checkpointEntries && retried.offloads == alone.offloads,
+  // The retry's lane goes on from its own state a page before, which it leaves to the cache as opportunistic as
+  // the turn's: a reclaim drops both.
+  require(alone.checkpointEvictions == 1 && retried.checkpointEntries == alone.checkpointEntries &&
+              retried.offloads == alone.offloads,
           "a retry's capture made an opportunistic reply's state one a reclaim keeps and writes");
 }
 
@@ -2033,13 +2133,12 @@ void testOmittedImagePixelsNeedTheirCachedPrefix() {
           "the refusals for an image's pixels did not count as pixels_needed alone");
 }
 
-// A prompt's state its capture never got, refused for memory, leaves a request without the pixels of an image in
-// that prompt no prefix to restore: it is refused before it claims anything, the memory ledger holds no claim of it
-// and the memory, the pages and the lane it never took stay as they were.
+// A prompt's state the cache let go of leaves a request without the pixels of an image in that prompt no prefix to
+// restore: it is refused before it claims anything, the memory ledger holds no claim of it and the memory, the pages
+// and the lane it never took stay as they were.
 void testACutCaptureLeavesAnOmittedImageItsPixelsToSend() {
   test::EngineHarness h({.pages = 64, .pageBytes = 16, .memory = test::FakeMemory::Config{},
                          .limits = {.limitBytes = 1 << 20}});
-  h.model.reservationRoom = [] { return false; };
   EngineRequest first = request(1, std::vector<uint32_t>(65, 248056));
   first.images = {{8, 16, 8, 8, 0x1111, 0x2222}};
   first.imagePixels.assign(first.images[0].pixelBytes(splash::ops::kImagePatchPixels), 1);
@@ -2049,8 +2148,10 @@ void testACutCaptureLeavesAnOmittedImageItsPixelsToSend() {
   second.imagePixels.clear();
   h.engine.submit(std::move(first));
   h.runUntilIdle();
+  while (test::stateStep(h.cache, ReclaimClass::InUse).gave()) {
+  }
   require(h.events.completedCount == 1 && h.engine.snapshot().resources.stateCache.entries == 0,
-          "the prompt's state was captured");
+          "the prompt's state stayed");
   const uint64_t held = h.memory->total();
   const uint32_t pages = h.engine.snapshot().resources.pool.pagesAllocated;
   h.engine.submit(std::move(second));
@@ -2213,72 +2314,6 @@ void testLazyJunctionNeedsADraftWindowOfGain() {
                            }) &&
               engine.snapshot().junctionMaterializations == 1,
           "a branch point 96 tokens past the resumed state planned a junction");
-}
-
-// Buffers refused for the latest replay state come from recycling the least
-// recently used cached state, which is an older unrelated state, not the
-// junction state this same request published one command earlier.
-void testLatestReplayDenialRecyclesOlderStateNotTheJunction() {
-  GovernedHost host;
-  test::EngineHarness h({.pages = 256,
-                         .engine = host.connect({}),
-                         .shape = [](Executor &shape) { shape.maximumLanes = 1; }});
-  engine::Cache &resources = h.cache;
-  Executor &executor = h.model;
-  Events &events = h.events;
-  engine::Engine &engine = h.engine;
-
-  engine.submit(request(70, std::vector<uint32_t>(65, 7000)));
-  h.runUntilIdle();
-  engine.submit(request(7, branchPrompt(777)));
-  h.runUntilIdle();
-  const auto older = resources.snapshot();
-  require(older.stateCache.entries == 2 && older.stateCache.evictions == 0,
-          "older unrelated state was not left in the cache");
-
-  engine.submit(request(8, branchPrompt(888)));
-  require(tickAt(h, 1) && tickAt(h, 2),
-          "request did not publish its junction state");
-  require(engine.snapshot().junctionMaterializations == 1 &&
-              resources.snapshot().stateCache.entries == 3,
-          "lazy junction was not materialized in the first command");
-  // The pages this request held for the cached prefix are free; while the
-  // engine may not grow, the replay state's buffers take none of them and
-  // recycle a state.
-  host.pause(true);
-  executor.deniedReservations = 1;
-  h.runUntilIdle();
-  host.pause(false);
-
-  const DraftContextPlan &plan = executor.plans.at(8);
-  const auto snapshot = engine.snapshot();
-  require(plan.boundaries.size() == 3 && plan.boundaries[0].boundary == 2048 &&
-              plan.boundaries[1].boundary == 2112 &&
-              plan.boundaries[2].boundary == 2113,
-          "the plan did not keep its boundaries");
-  require(executor.deniedReservations == 0 &&
-              snapshot.recycledStatePublications == 1 &&
-              snapshot.replayStatePublications == 3 &&
-              snapshot.replayStatePublicationFailures == 0 &&
-              snapshot.resources.stateCache.evictions == 1 &&
-              snapshot.resources.stateCache.entries == 3,
-          "latest-state denial did not recycle exactly one older state");
-
-  // The junction state survived the recycle: another branch resumes from
-  // it, while the recycled prompt is back to KV without a state and
-  // publishes its replay state again.
-  const uint32_t restored = executor.restored;
-  engine.submit(request(9, branchPrompt(999)));
-  h.runUntilIdle();
-  require(executor.restored == restored + 2048 &&
-              events.starts.back() == 2048,
-          "latest-state denial discarded the independent junction state");
-  engine.submit(request(71, std::vector<uint32_t>(65, 7000)));
-  h.runUntilIdle();
-  require(events.starts.back() == 0 &&
-              engine.snapshot().replayStatePublications == 5 &&
-              engine.snapshot().junctionMaterializations == 1,
-          "recycled state was not the older unrelated one");
 }
 
 void testCancellationAfterJunctionDiscardsLaterState() {
@@ -3585,9 +3620,9 @@ std::span<const test::TestCase> requestsTests() {
       {"testReplyStateResumesTheNextTurn", testReplyStateResumesTheNextTurn},
       {"testReplyStatesFollowSpeculativeCycles", testReplyStatesFollowSpeculativeCycles},
       {"testPreemptedReplyKeepsItsDeepestState", testPreemptedReplyKeepsItsDeepestState},
-      {"testPreemptedReplyCheckpointIsDropped", testPreemptedReplyCheckpointIsDropped},
+      {"testAShortPreemptedReplyKeepsItsNewestState", testAShortPreemptedReplyKeepsItsNewestState},
       {"testALongPreemptedReplyKeepsItsNewestState", testALongPreemptedReplyKeepsItsNewestState},
-      {"testRunningReplyCheckpointIsDropped", testRunningReplyCheckpointIsDropped},
+      {"testARunningReplysStateGoesOnlyUnderCriticalPressure", testARunningReplysStateGoesOnlyUnderCriticalPressure},
       {"testEndedReplyKeepsItsLastCheckpoint", testEndedReplyKeepsItsLastCheckpoint},
       {"testASecondConversationResumesAtASharedHead", testASecondConversationResumesAtASharedHead},
       {"testASecondConversationResumesAtAShortHeadWhateverTheFirstMessage",
@@ -3601,11 +3636,13 @@ std::span<const test::TestCase> requestsTests() {
       {"testCompletedReplyStateIsDroppedAtTheWall", testCompletedReplyStateIsDroppedAtTheWall},
       {"testRepliesAreKeptOnceAConversationRendersThemBack", testRepliesAreKeptOnceAConversationRendersThemBack},
       {"testALongReplyKeepsItsEndStateAtTheWall", testALongReplyKeepsItsEndStateAtTheWall},
-      {"testALoneLaneWhoseCheckpointIsTheOnlyRoomDecodesOn", testALoneLaneWhoseCheckpointIsTheOnlyRoomDecodesOn},
+      {"testALoneLaneDecodesItsWholeReplyBesideItsSlots", testALoneLaneDecodesItsWholeReplyBesideItsSlots},
       {"testAFirstReplyCapturesAtTheWall", testAFirstReplyCapturesAtTheWall},
       {"testARefusedCaptureClaimsAgainAtTheNextPage", testARefusedCaptureClaimsAgainAtTheNextPage},
       {"testACapturesCountAtTheWallIsWhatItsTakesFree", testACapturesCountAtTheWallIsWhatItsTakesFree},
       {"testTwoRepliesAtTheWallKeepEachOthersStates", testTwoRepliesAtTheWallKeepEachOthersStates},
+      {"testAStartAtTheWallLeavesADecodingLanesState", testAStartAtTheWallLeavesADecodingLanesState},
+      {"testChatsTakingTurnsAtTheWallKeepTheirReplayPoints", testChatsTakingTurnsAtTheWallKeepTheirReplayPoints},
       {"testABlockSharedWithThePromptShowsNoReplyRenderedBack", testABlockSharedWithThePromptShowsNoReplyRenderedBack},
       {"testAReplyWithNoStateShowsItsConversationRendersRepliesBack",
        testAReplyWithNoStateShowsItsConversationRendersRepliesBack},
@@ -3634,8 +3671,6 @@ std::span<const test::TestCase> requestsTests() {
        testSharedPrefillBoundaryStopsAtTheFirstDifferentImage},
       {"testOneRequestPublishesJunctionAndLatestReplayState", testOneRequestPublishesJunctionAndLatestReplayState},
       {"testLazyJunctionNeedsADraftWindowOfGain", testLazyJunctionNeedsADraftWindowOfGain},
-      {"testLatestReplayDenialRecyclesOlderStateNotTheJunction",
-       testLatestReplayDenialRecyclesOlderStateNotTheJunction},
       {"testCancellationAfterJunctionDiscardsLaterState", testCancellationAfterJunctionDiscardsLaterState},
       {"testSharedJunctionPublishesFromCachedKv", testSharedJunctionPublishesFromCachedKv},
       {"testConstrainedLaneSharesDecodeCommand", testConstrainedLaneSharesDecodeCommand},

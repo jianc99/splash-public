@@ -90,7 +90,7 @@ model::QwenLogicalLengths published(uint64_t tokens) {
 // time, as the engine releases them.
 uint64_t releaseAllIdle(model::QwenStateStorage &storage, bool keepLane) {
   uint64_t released = 0;
-  while (const uint64_t buffer = storage.releaseOneIdle(keepLane))
+  while (const uint64_t buffer = storage.releaseOneIdle(keepLane, false))
     released += buffer;
   return released;
 }
@@ -580,7 +580,7 @@ void testTheStagingIsHeldWhileTheTierTakesWrites(metal::MetalBackend &backend) {
   // comes back.
   second.reset();
   now += 86'400'000.0;
-  while (storage.releaseOneIdle(false)) {
+  while (storage.releaseOneIdle(false, false)) {
   }
   require(staging.grow(admit) && storage.stagingBytes() == bytes && staging.state().floorBytes == bytes &&
               storage.canSnapshotToDisk() && first->canOffload(),
@@ -952,14 +952,16 @@ void testAttentionOnlyTarget(metal::MetalBackend &backend) {
     write.reset();
     state.reset();
 
-    // Released lanes leave rings and windows, and no cell, to reclaim.
+    // Released lanes leave rings and windows, and no cell, to reclaim: each
+    // lane's window and its two slots' windows, and the state's; a next
+    // lane starts from a ring and three windows.
     storage.releaseLane(0, 1);
     storage.releaseLane(1, 2);
-    require(storage.idleCells() == 0 && storage.idleRings() == 2 && storage.idleWindows() == 3 &&
+    require(storage.idleCells() == 0 && storage.idleRings() == 2 && storage.idleWindows() == 7 &&
                 storage.statesToActivate() == 0 &&
-                storage.idleBytes(1, false, true) == kDraftState.ringBytes() + 3 * kDraftState.windowBytes(),
+                storage.idleBytes(1, false, true, false) == kDraftState.ringBytes() + 5 * kDraftState.windowBytes(),
             "released attention-only lanes pooled a cell, lost a buffer or counted a cell's bytes");
-    const uint64_t idle = storage.idleBytes(0, false, false);
+    const uint64_t idle = storage.idleBytes(0, false, false, false);
     require(idle > 0 && releaseAllIdle(storage, false) == idle && storage.actualAllocatedBytes() == 0 &&
                 storage.idleRings() == 0 && storage.idleWindows() == 0,
             "an attention-only pool kept buffers past reclaim, or released other than its idle bytes");
@@ -968,7 +970,7 @@ void testAttentionOnlyTarget(metal::MetalBackend &backend) {
           "an attention-only storage's buffers outlived it");
 }
 
-// A lane's start allocates startBytes, the lane's buffers the pool lacks,
+// A lane's start allocates startBytes, the lane's buffers and its slots' the pool lacks,
 // and the states its claims then evict leave idleBytes after the start to
 // release: they refill the lane's buffers the start took from the pool
 // first. From an empty pool and from pools holding none to two lanes'
@@ -997,10 +999,12 @@ void testStartBytes(metal::MetalBackend &backend) {
         pooled.clear();
         const std::string name = std::to_string(evicted) + " evicted states beside " + std::to_string(pooledLanes) +
                                  " pooled lanes and " + std::to_string(pooledStates) + " pooled states";
-        require(reserved && storage.idleRings() == pooledLanes && storage.idleWindows() == pooledLanes + pooledStates,
+        // Each pooled lane's window and its slots' windows.
+        require(reserved && storage.idleRings() == pooledLanes &&
+                    storage.idleWindows() == pooledLanes * (1 + model::ExecutionLimits::laneSlots) + pooledStates,
                 "the fixture of " + name + " did not hold its states and pool");
         const uint64_t charged = storage.startBytes();
-        const uint64_t credited = storage.idleBytes(evicted, true, true);
+        const uint64_t credited = storage.idleBytes(evicted, true, true, false);
         const uint64_t before = storage.actualAllocatedBytes();
         require(static_cast<bool>(storage.tryActivateLane(0, 9)), "the start of " + name + " failed");
         require(storage.actualAllocatedBytes() == before + charged,
@@ -1029,16 +1033,18 @@ void testKeptLaneBesideALaneInService(metal::MetalBackend &backend) {
   const uint64_t lane = storage.actualAllocatedBytes();
   require(static_cast<bool>(storage.tryActivateLane(1, 2)), "the second lane did not start");
   storage.releaseLane(1, 2);
-  require(storage.idleBytes(0, false, true) == kStateLayout.laneBytes() &&
-              storage.idleBytes(0, false, false) == kStateLayout.laneBytes(),
+  // A lane takes its buffers and its slots' (CompositeStateLayout::reservedBytes).
+  require(lane == kStateLayout.reservedBytes(model::ExecutionLimits::laneSlots) &&
+              storage.idleBytes(0, false, true, false) == lane && storage.idleBytes(0, false, false, false) == lane,
           "beside a lane in service, the pool kept a released lane's buffers for the next start");
   require(releaseAllIdle(storage, true) == lane && storage.idleCells() == 0 && storage.idleRings() == 0 &&
               storage.idleWindows() == 0 && storage.actualAllocatedBytes() == lane,
           "beside a lane in service, keepLane did not release a released lane's buffers");
   storage.releaseLane(0, 1);
-  require(storage.idleBytes(0, false, true) == 0 && releaseAllIdle(storage, true) == 0 && storage.idleCells() == 2 &&
-              storage.idleRings() == 1 && storage.idleWindows() == 1,
-          "with no lane in service, keepLane did not keep the buffers the next lane starts from");
+  require(storage.idleBytes(0, false, true, false) == 0 && releaseAllIdle(storage, true) == 0 &&
+              storage.idleCells() == 2 && storage.idleCachedCells() == model::ExecutionLimits::laneSlots &&
+              storage.idleRings() == 1 && storage.idleWindows() == 1 + model::ExecutionLimits::laneSlots,
+          "with no lane in service, keepLane did not keep the buffers the next lane starts from, its slots'");
   require(releaseAllIdle(storage, false) == lane && storage.actualAllocatedBytes() == 0,
           "the kept lane's buffers were not reclaimed");
 }
@@ -1068,7 +1074,8 @@ void testAccountingAcrossCapturesAndRestores(metal::MetalBackend &backend) {
       for (uint32_t lane = 0; lane < 4; ++lane)
         require(static_cast<bool>(storage.tryActivateLane(lane, 100 + lane)), "a lane's activation failed");
       const uint64_t lanes = storage.actualAllocatedBytes();
-      require(lanes == 4 * layout.laneBytes(), "four lanes did not take four lanes' bytes");
+      require(lanes == 4 * layout.reservedBytes(model::ExecutionLimits::laneSlots),
+              "four lanes did not take four lanes' bytes, their slots' among them");
       struct Kept {
         std::shared_ptr<const CompositeState> state;
         std::vector<std::vector<uint8_t>> image; // what restoring it reproduces
@@ -1127,15 +1134,15 @@ void testAccountingAcrossCapturesAndRestores(metal::MetalBackend &backend) {
         uint64_t resident = 0;
         for (const Kept &kept : ram)
           resident += kept.state->residentBytes();
-        require(storage.actualAllocatedBytes() == lanes + resident + storage.idleBytes(0, false, false),
+        require(storage.actualAllocatedBytes() == lanes + resident + storage.idleBytes(0, false, false, false),
                 "step " + std::to_string(step) + ": the storage tracked bytes beside the lanes, states and pool");
       }
       require(direct && demotions && ramRestores && diskRestores && promotions,
               "the sequence left a capture or restore path untried");
-      const uint64_t predicted = storage.idleBytes(static_cast<uint32_t>(ram.size()), false, false);
+      const uint64_t predicted = storage.idleBytes(static_cast<uint32_t>(ram.size()), false, false, false);
       ram.clear();
       disk.clear();
-      require(storage.idleBytes(0, false, false) == predicted,
+      require(storage.idleBytes(0, false, false, false) == predicted,
               "idleBytes() did not predict what dropping the states left idle");
       require(releaseAllIdle(storage, false) == predicted && storage.actualAllocatedBytes() == lanes,
               "releasing the pool did not free what idleBytes() predicted");
@@ -1354,9 +1361,10 @@ void run(const std::string &metallib) {
     word(storage.next(0).stateBase, tailWord) = 0xc3c3c3c3;
     storage.releaseLane(0, 101);
     require(!storage.metadata(0).assigned(), "cancellation did not release metadata");
-    require(storage.idleCells() == 2 && storage.idleRings() == 1 &&
-                storage.idleWindows() == 1 && storage.statesToActivate() == 0,
-            "released lane buffers did not return to the pool");
+    require(storage.idleCells() == 2 && storage.idleCachedCells() == model::ExecutionLimits::laneSlots &&
+                storage.idleRings() == 1 && storage.idleWindows() == 1 + model::ExecutionLimits::laneSlots &&
+                storage.statesToActivate() == 0,
+            "released lane buffers and its slots' did not return to the pool");
     rejects([&] { storage.swapParity(0); }, "Qwen lane is not assigned",
             "unassigned lane accepted a parity update");
     require(static_cast<bool>(storage.tryActivateLane(0, 303)), "lane reuse failed");
@@ -1516,29 +1524,30 @@ void run(const std::string &metallib) {
             "retained snapshot accounting is wrong");
     storage.releaseLane(0, 303);
     storage.releaseLane(1, 202);
-    require(storage.idleCells() == 4 && storage.idleRings() == 2 &&
-                storage.idleWindows() == 2,
-            "released lane buffers are missing from the pool");
+    constexpr uint32_t slots = model::ExecutionLimits::laneSlots;
+    require(storage.idleCells() == 4 && storage.idleCachedCells() == 2 * slots && storage.idleRings() == 2 &&
+                storage.idleWindows() == 2 * (1 + slots),
+            "released lane buffers, their slots' among them, are missing from the pool");
     // What releasing down to one lane's worth frees once the cached state is
-    // dropped, counted before at the layout's sizes: a lane's buffers and the
-    // state's cell and window.
-    const uint64_t idle = storage.idleBytes(1, false, true);
-    require(idle == kStateLayout.laneBytes() + kStateLayout.cachedBytes(),
+    // dropped, counted before at the layout's sizes: a lane's buffers and its
+    // slots', and the state's cell and window.
+    const uint64_t idle = storage.idleBytes(1, false, true, false);
+    require(idle == kStateLayout.reservedBytes(slots) + kStateLayout.cachedBytes(),
             "the idle bytes a dropped state would leave are not the layout's");
     retained.reset();
-    require(storage.idleCells() == 4 && storage.idleCachedCells() == 1 && storage.idleRings() == 2 &&
-                storage.idleWindows() == 3 && storage.idleBytes(0, false, true) == idle,
+    require(storage.idleCells() == 4 && storage.idleCachedCells() == 2 * slots + 1 && storage.idleRings() == 2 &&
+                storage.idleWindows() == 2 * (1 + slots) + 1 && storage.idleBytes(0, false, true, false) == idle,
             "dropped cached state did not return its cell and window to the pool");
-    // Releasing down to one lane's worth keeps two cells, the rings and a
-    // window warm, and frees no less than was counted.
+    // Releasing down to one lane's worth keeps two cells, the rings, a window
+    // and its slots warm, and frees no less than was counted.
     const uint64_t released = releaseAllIdle(storage, true);
     require(released == observedLaneActual + observedPrefixActual && released >= idle &&
-                storage.idleCells() == 2 && storage.idleCachedCells() == 0 && storage.idleRings() == 1 &&
-                storage.idleWindows() == 1 && storage.idleBytes(0, false, true) == 0,
+                storage.idleCells() == 2 && storage.idleCachedCells() == slots && storage.idleRings() == 1 &&
+                storage.idleWindows() == 1 + slots && storage.idleBytes(0, false, true, false) == 0,
             "partial idle release did not keep the requested buffers");
     require(releaseAllIdle(storage, false) == observedLaneActual,
             "idle lane buffers were not reclaimed");
-    require(storage.idleCells() == 0 && storage.idleRings() == 0 &&
+    require(storage.idleCells() == 0 && storage.idleCachedCells() == 0 && storage.idleRings() == 0 &&
                 storage.idleWindows() == 0,
             "reclaimed buffers remain pooled");
     // No cached state holds rings: without idle rings no number of states
@@ -1560,24 +1569,24 @@ void run(const std::string &metallib) {
                 admissions == admitted + 1 &&
                 storage.actualAllocatedBytes() == observedLaneActual,
             "an activation asked the governor for its buffers one by one");
-    // With one cell, the rings and a window in the pool the lane lacks a
-    // cell, which no cached state holds: a refusal leaves them pooled, and
-    // the retry is admitted that cell alone.
+    // With one cell, the rings, a window and the slots in the pool the lane
+    // lacks a cell, which no cached state holds: a refusal leaves them
+    // pooled, and the retry is admitted that cell alone.
     storage.releaseLane(0, 505);
-    require(storage.releaseOneIdle(false) != 0 && storage.idleCells() == 1 &&
-                storage.idleRings() == 1 && storage.idleWindows() == 1 &&
-                !storage.statesToActivate(),
-            "fixture pool does not hold one cell, the rings and a window");
+    require(storage.releaseOneIdle(false, false) != 0 && storage.idleCells() == 1 &&
+                storage.idleCachedCells() == slots && storage.idleRings() == 1 &&
+                storage.idleWindows() == 1 + slots && !storage.statesToActivate(),
+            "fixture pool does not hold one cell, the rings, a window and the slots");
     const uint64_t pooledBytes = storage.actualAllocatedBytes();
     admitNewAllocations = false;
-    require(!storage.tryActivateLane(0, 506) && storage.idleCells() == 1 &&
-                storage.idleRings() == 1 && storage.idleWindows() == 1 &&
+    require(!storage.tryActivateLane(0, 506) && storage.idleCells() == 1 && storage.idleCachedCells() == slots &&
+                storage.idleRings() == 1 && storage.idleWindows() == 1 + slots &&
                 storage.actualAllocatedBytes() == pooledBytes,
             "a denied activation took or dropped the pooled buffers");
     admitNewAllocations = true;
     admitted = admissions;
     require(static_cast<bool>(storage.tryActivateLane(0, 506)) &&
-                admissions == admitted + 1 && storage.idleCells() == 0 &&
+                admissions == admitted + 1 && storage.idleCells() == 0 && storage.idleCachedCells() == 0 &&
                 storage.idleRings() == 0 && storage.idleWindows() == 0 &&
                 storage.actualAllocatedBytes() == observedLaneActual,
             "the retry did not take the pooled buffers and one admission for the rest");

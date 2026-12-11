@@ -868,7 +868,7 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
                        stagingBytes + aneFfnBytes,
          .arenaBytes = arenaBytes,
          .spillArenaBytes = spillArenaBytes,
-         .laneStateBytes = stateLayout.laneBytes(),
+         .laneStateBytes = stateLayout.reservedBytes(model::ExecutionLimits::laneSlots),
          .kvLayout = kvLayout,
          .windowTokens = config.model.capabilities.maximumContextTokens,
          .requestedContextTokens = requestedContextTokens,
@@ -925,7 +925,8 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
     try {
       const auto arenas = [&](model::StreamedParts parts) {
         const model::ModelMemoryPlan streamed = model::plannedRuntimeMemory(
-            config.model, target, operators, config.kvFormat, config.stateFormat, parts, lanes, sharded);
+            config.model, target, operators, config.kvFormat, config.stateFormat, parts, lanes, sharded,
+            !config.exactCachedStates);
         return streamed.sharedPrefillPlannedAllocatedBytes + streamed.sharedDecodePlannedAllocatedBytes;
       };
       for (const bool table : {false, true}) {
@@ -1012,10 +1013,13 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
   model::ModelMemoryPlan modelMemoryPlan, spillModelMemoryPlan;
   const auto planRuntime = [&] {
     modelMemoryPlan = model::plannedRuntimeMemory(loaded, operators, config.kvFormat, config.stateFormat,
-                                                  model::StreamedParts::loaded(loaded), lanes, sharded);
+                                                  model::StreamedParts::loaded(loaded), lanes, sharded,
+                                                  !config.exactCachedStates);
     if (kvMaySpill)
-      spillModelMemoryPlan = model::plannedRuntimeMemory(loaded, operators, config.kvFormat, config.stateFormat,
-                                                         model::StreamedParts::loaded(loaded, true), lanes, sharded);
+      spillModelMemoryPlan =
+          model::plannedRuntimeMemory(loaded, operators, config.kvFormat, config.stateFormat,
+                                      model::StreamedParts::loaded(loaded, true), lanes, sharded,
+                                      !config.exactCachedStates);
   };
   // Loads the model as loadOptions says, `again` where a store the plan sized
   // is laid out again (below), and plans its runtime memory as it loaded.

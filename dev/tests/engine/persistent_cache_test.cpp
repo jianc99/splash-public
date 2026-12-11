@@ -2496,8 +2496,12 @@ void testCopiesFollowDemandNotAWindow() {
               !writes.nextWakeup(),
           "a point was copied ahead though the copies in flight held the demand");
   process.tier.complete();
-  require(process.cache.pollTransfers() && !writes.run(kDelay, atOnce + 1, false) && process.tier.demotions == 3 &&
-              process.shelf->disk.size() == 2,
+  // Copied, the other point goes at once too, by use as any state: demand beyond it copies the point.
+  require(process.cache.pollTransfers() && !writes.run(kDelay, atOnce + 1, false) && process.tier.demotions == 1 &&
+              writes.snapshot().waiting == 1,
+          "a point was copied ahead though the other point's copy held the demand");
+  const uint64_t beyond = atOnce + uint64_t{process.pool.freePageCount() + 64} * process.pool.bytesPerPage();
+  require(!writes.run(kDelay, beyond, false) && process.tier.demotions == 3 && process.shelf->disk.size() == 2,
           "a point was not copied ahead on the memory's demand");
 }
 

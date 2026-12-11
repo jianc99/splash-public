@@ -106,9 +106,11 @@ TakeRights takeRights(const ClaimSpec &spec, const Need &need, MemoryPressure pr
           .waitsForWrites = waits,
           .waitsForLandings = waits && !host,
           .inUse = (inService && waits && spec.reach == ReclaimClass::InUse) || hostCritical,
-          .certainReuse = spec.cls == ClaimClass::Growth || (host && !critical && !spec.takesReuse) ? Reuse::None
-                          : spec.cls == ClaimClass::Optional ? Reuse::ResumePoint
-                                                             : Reuse::All,
+          .laneStates = hostCritical,
+          .certainReuse = spec.cls == ClaimClass::Growth || spec.cls == ClaimClass::Optional ||
+                                  (host && !critical && !spec.takesReuse)
+                              ? Reuse::None
+                              : Reuse::All,
           .reserves = critical || inService || spec.cls == ClaimClass::Start ? Reserves::NextExtent : Reserves::None,
           .rebuiltPools = !belowALane && spec.cls != ClaimClass::Growth,
           .storeAboveFloor = !belowALane && ((inService && waits) || hostCritical),
@@ -199,7 +201,7 @@ void MemoryLedger::setReturning(std::function<Returning()> all,
   returningFor_ = std::move(ofRequests);
 }
 
-void MemoryLedger::setBufferBytes(std::function<uint64_t(uint32_t, bool, bool)> bytes) {
+void MemoryLedger::setBufferBytes(std::function<uint64_t(uint32_t, bool, bool, bool)> bytes) {
   bufferBytes_ = std::move(bytes);
 }
 
@@ -490,13 +492,13 @@ uint64_t MemoryLedger::pooledBytes(const VictimQuery &query, const Lacking &lack
                                    bool keepLane) const {
   if (!lack.bytes || !bufferBytes_)
     return 0;
-  return bufferBytes_(states, query.need.afterStart, keepLane);
+  return bufferBytes_(states, query.need.afterStart, keepLane, query.rights.laneStates);
 }
 
 uint64_t MemoryLedger::startPooledBytes(const VictimQuery &query) const {
   if (!query.need.afterStart || !bufferBytes_)
     return 0;
-  return saturatingSubtract(bufferBytes_(0, false, false), bufferBytes_(0, true, false));
+  return saturatingSubtract(bufferBytes_(0, false, false, false), bufferBytes_(0, true, false, false));
 }
 
 // The most the order gives a claim, counted without taking: the units

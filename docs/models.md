@@ -1049,8 +1049,8 @@ the round, which keeps the line's rows spread. `--verify-rows all` has every
 cycle verify every row of each lane's draft block, whatever output the lane
 has left. A greedy or seeded request then repeats its output where it
 computes the same chunks over the same cached prefix: alone on the server,
-and with memory to spare, as a state whose capture memory cuts short changes
-the chunks, which `/status` counts in `cache.capture_cuts` and
+and with memory to spare, as a command whose KV memory cuts short at a state's
+boundary changes the chunks, which `/status` counts in `cache.capture_cuts` and
 `scheduler.replans` ([Sampling](api.md#sampling)). A repeat the prefix cache
 serves computes its rows past the state it restores in chunks of their own,
 and its draft's context comes back from the state's 4-bit window ([Replay

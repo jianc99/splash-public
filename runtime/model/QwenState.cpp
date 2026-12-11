@@ -336,11 +336,19 @@ QwenStateStorage::QwenStateStorage(metal::MetalBackend &backend,
 }
 
 QwenStateStorage::~QwenStateStorage() {
-  pool_->open = false;
-  pool_->cells.clear();
-  pool_->cachedCells.clear();
-  pool_->rings.clear();
-  pool_->windows.clear();
+  for (const std::shared_ptr<QwenBufferPool> &pool : {pool_}) {
+    pool->open = false;
+    pool->cells.clear();
+    pool->cachedCells.clear();
+    pool->rings.clear();
+    pool->windows.clear();
+  }
+  for (Lane &each : lanes_)
+    if (each.slots) {
+      each.slots->open = false;
+      each.slots->cachedCells.clear();
+      each.slots->windows.clear();
+    }
 }
 
 PoolState QwenStateStorage::stagingState() const noexcept {
@@ -400,7 +408,7 @@ QwenStateStorage::draft(uint32_t index) const {
 const MetalBuffer &QwenStateStorage::window(uint32_t index) const {
   const Lane &assigned = lane(index);
   requireAssigned(assigned);
-  return assigned.cells.window->buffer();
+  return assigned.cells.windows.front()->buffer();
 }
 
 metal::AllocationResult
@@ -417,6 +425,13 @@ QwenStateStorage::tryActivateLane(uint32_t index, uint64_t requestId, uint64_t e
           acquire(kLaneBuffers, "qwen-state-lane-" + std::to_string(index), buffers, extraBytes, allocateExtra);
       !admission)
     return admission;
+  // The lane's own window first, then its slots' buffers.
+  current.slots = std::make_shared<QwenBufferPool>();
+  current.slots->into = pool_;
+  for (uint32_t slot = 0; slot < ExecutionLimits::laneSlots; ++slot)
+    current.slots->give({std::move(buffers.cached[slot]), std::move(buffers.windows[slot + 1])});
+  buffers.cached.clear();
+  buffers.windows.resize(1);
   current.cells = std::move(buffers);
   current.metadata = {requestId, 0, {}, 0};
   return {};
@@ -435,7 +450,18 @@ void QwenStateStorage::releaseLane(uint32_t index, uint64_t requestId) {
     QwenBufferPool::giveCell(pool_->cells, std::move(current.cells.gdn[parity]));
   }
   pool_->rings.push_back(std::move(current.cells.draft));
-  pool_->windows.push_back(std::move(current.cells.window));
+  pool_->windows.push_back(std::move(current.cells.windows.front()));
+  current.cells.windows.clear();
+  // Its free slots join the pool, and so do the buffers of the states sealed
+  // in its slots once they go.
+  for (std::shared_ptr<QwenGdnCell> &cell : current.slots->cachedCells)
+    QwenBufferPool::giveCell(pool_->cachedCells, std::move(cell));
+  for (std::shared_ptr<DFlashContextWindow> &window : current.slots->windows)
+    pool_->windows.push_back(std::move(window));
+  current.slots->cachedCells.clear();
+  current.slots->windows.clear();
+  current.slots->released = true;
+  current.slots.reset();
   current.metadata = {};
 }
 
@@ -456,14 +482,14 @@ void QwenStateStorage::clearDraftRings(uint32_t index) {
   }
 }
 
-uint64_t QwenStateStorage::releaseOneIdle(bool keepLane) noexcept {
+uint64_t QwenStateStorage::releaseOneIdle(bool keepLane, bool laneSlots) noexcept {
   const BufferCounts kept = keptForStart(keepLane, false);
   // A pooled draft ring may be one that a decode cycle's tail still binds
   // (Runtime::decodeAsync), which holds its memory until the tail ends: wait
   // for the tail, as a release of memory does (MetalBackend::releaseMemory),
   // so that the ring's bytes return now. A tail that failed left the backend
   // unhealthy, which says why.
-  if (idleCells() <= kept.cells && !idleCachedCells() && idleRings() > kept.rings) {
+  if (idleCells() <= kept.cells && idleCachedCells() <= kept.cachedCells && idleRings() > kept.rings) {
     try {
       backend_.settleTail();
     } catch (...) {
@@ -473,14 +499,23 @@ uint64_t QwenStateStorage::releaseOneIdle(bool keepLane) noexcept {
   const uint64_t before = backend_.memoryStats().allocatedBytes;
   if (idleCells() > kept.cells)
     pool_->cells.pop_back();
-  else if (idleCachedCells())
+  else if (idleCachedCells() > kept.cachedCells)
     pool_->cachedCells.pop_back();
   else if (idleRings() > kept.rings)
     pool_->rings.pop_back();
   else if (idleWindows() > kept.windows)
     pool_->windows.pop_back();
-  else
+  else if (const auto free = std::ranges::find_if(
+               lanes_, [&](const Lane &each) { return laneSlots && each.slots && !each.slots->windows.empty(); });
+           free != lanes_.end()) {
+    // A slot goes whole: its cached cell, unless cells have no bytes, and
+    // its window.
+    if (!emptyCell_)
+      free->slots->cachedCells.pop_back();
+    free->slots->windows.pop_back();
+  } else {
     return 0;
+  }
   const uint64_t after = backend_.memoryStats().allocatedBytes;
   return before >= after ? before - after : 0;
 }
@@ -503,6 +538,22 @@ uint32_t QwenStateStorage::idleWindows() const noexcept {
 
 QwenStateStorage::BufferCounts QwenStateStorage::idle() const noexcept {
   return {idleCells(), idleCachedCells(), idleRings(), idleWindows()};
+}
+
+QwenStateStorage::BufferCounts QwenStateStorage::slotsIdle() const noexcept {
+  BufferCounts free;
+  for (const Lane &each : lanes_)
+    if (each.slots) {
+      free.cachedCells += static_cast<uint32_t>(each.slots->cachedCells.size());
+      free.windows += static_cast<uint32_t>(each.slots->windows.size());
+    }
+  return free;
+}
+
+uint32_t QwenStateStorage::freeSlots(uint32_t index) const {
+  const Lane &assigned = lane(index);
+  requireAssigned(assigned);
+  return static_cast<uint32_t>(assigned.slots->windows.size());
 }
 
 QwenStateStorage::BufferCounts QwenStateStorage::keptForStart(bool keepLane, bool afterStart) const noexcept {
@@ -529,14 +580,16 @@ std::optional<uint32_t> QwenStateStorage::statesToActivate() const noexcept {
   // A lane takes no cell of the pool's when its cells have no bytes.
   if (lacked.rings || (lacked.cells && !emptyCell_))
     return std::nullopt;
-  return lacked.windows;
+  return std::max(lacked.windows, emptyCell_ ? 0 : lacked.cachedCells);
 }
 
-uint64_t QwenStateStorage::idleBytes(uint32_t evictedStates, bool afterStart, bool keepLane) const noexcept {
+uint64_t QwenStateStorage::idleBytes(uint32_t evictedStates, bool afterStart, bool keepLane,
+                                     bool laneSlots) const noexcept {
   BufferCounts pooled = afterStart ? beyond(idle(), kLaneBuffers) : idle();
   pooled.cachedCells += evictedStates * kStateBuffers.cachedCells;
   pooled.windows += evictedStates * kStateBuffers.windows;
-  return bytes(beyond(pooled, keptForStart(keepLane, afterStart)));
+  const BufferCounts slots = laneSlots ? slotsIdle() : BufferCounts{};
+  return bytes(beyond(pooled, keptForStart(keepLane, afterStart))) + bytes(slots);
 }
 
 uint64_t QwenStateStorage::startBytes() const noexcept { return bytes(beyond(kLaneBuffers, idle())); }
@@ -595,7 +648,40 @@ QwenStateStorage::reserve(metal::AllocationFailure &refusal) {
   if (refusal != metal::AllocationFailure::None)
     return nullptr;
   return std::shared_ptr<QwenStateReservation>(new QwenStateReservation(
-      pool_, {std::move(buffers.cached), std::move(buffers.window)}));
+      pool_, {std::move(buffers.cached.front()), std::move(buffers.windows.front())}));
+}
+
+std::shared_ptr<QwenStateReservation>
+QwenStateStorage::reserveLane(uint32_t index, metal::AllocationFailure &refusal) {
+  Lane &assigned = lane(index);
+  requireAssigned(assigned);
+  refusal = metal::AllocationFailure::None;
+  QwenBufferPool &slots = *assigned.slots;
+  if (!slots.windows.empty()) {
+    QwenCachedBuffers buffers{emptyCell_, std::move(slots.windows.back())};
+    slots.windows.pop_back();
+    if (!emptyCell_) {
+      buffers.gdn = std::move(slots.cachedCells.back());
+      slots.cachedCells.pop_back();
+    }
+    return std::shared_ptr<QwenStateReservation>(new QwenStateReservation(assigned.slots, std::move(buffers)));
+  }
+  // A slot its lane let go of (releaseLaneState) or a reclaim took
+  // (releaseOneIdle) is refilled as a cache slot is reserved.
+  Buffers buffers;
+  refusal = acquire(kStateBuffers, "qwen-state-cache", buffers).failure;
+  if (refusal != metal::AllocationFailure::None)
+    return nullptr;
+  return std::shared_ptr<QwenStateReservation>(new QwenStateReservation(
+      assigned.slots, {std::move(buffers.cached.front()), std::move(buffers.windows.front())}));
+}
+
+void QwenStateStorage::releaseLaneState(const CompositeState &state) const {
+  const auto *typed = dynamic_cast<const QwenCompositeState *>(&state);
+  if (!typed)
+    throw std::invalid_argument("incompatible Qwen composite state");
+  if (typed->pool_ && typed->pool_->into == pool_)
+    typed->pool_ = pool_;
 }
 
 void QwenStateStorage::addCode(metal::CommandGraph &graph, bool quantize, const GdnParityBuffers &cell,
@@ -653,12 +739,12 @@ void QwenStateStorage::copyWindow(uint32_t index, QwenStateReservation &reservat
 
 std::shared_ptr<const QwenCompositeState>
 QwenStateStorage::seal(QwenStateReservation &reservation, QwenLogicalLengths lengths) const {
-  if (reservation.pool_ != pool_)
+  if (reservation.pool_ != pool_ && reservation.pool_->into != pool_)
     throw std::invalid_argument("a state reservation of another storage");
   validateLengths(lengths, true);
   // A reservation sealed before holds no buffers, which the state refuses.
   return std::shared_ptr<const QwenCompositeState>(new QwenCompositeState(
-      pool_, std::exchange(reservation.buffers_, {}), layout_, lengths, file_, staging_));
+      reservation.pool_, std::exchange(reservation.buffers_, {}), layout_, lengths, file_, staging_));
 }
 
 std::unique_ptr<StateOffload>
@@ -684,70 +770,68 @@ QwenStateStorage::snapshotToDisk(uint32_t index, std::function<void()> completio
 metal::AllocationResult
 QwenStateStorage::acquire(BufferCounts counts, std::string_view label, Buffers &buffers, uint64_t extraBytes,
                           const std::function<void()> &allocateExtra) {
-  uint32_t cells = counts.cells;
-  bool cached = counts.cachedCells != 0;
-  const bool rings = counts.rings != 0;
   // Cells of no bytes are all the empty cell, which neither an admission nor
   // the pool sees.
   if (emptyCell_) {
-    std::fill_n(buffers.gdn.begin(), cells, emptyCell_);
-    if (cached)
-      buffers.cached = emptyCell_;
-    cells = 0;
-    cached = false;
+    std::fill_n(buffers.gdn.begin(), counts.cells, emptyCell_);
+    buffers.cached.assign(counts.cachedCells, emptyCell_);
     counts.cells = counts.cachedCells = 0;
   }
-  const uint32_t pooledCells =
-      std::min(cells, static_cast<uint32_t>(pool_->cells.size()));
-  const bool pooledCached = !pool_->cachedCells.empty();
-  const bool pooledRings = !pool_->rings.empty();
-  const bool pooledWindow = !pool_->windows.empty();
+  const BufferCounts pooled{std::min(counts.cells, idleCells()), std::min(counts.cachedCells, idleCachedCells()),
+                            std::min(counts.rings, idleRings()), std::min(counts.windows, idleWindows())};
   Buffers fresh;
   if (const uint64_t missing = bytes(beyond(counts, idle())) + extraBytes) {
     const auto admission = admitAllocation_(missing, [&] {
       if (allocateExtra)
         allocateExtra();
-      for (uint32_t cell = pooledCells; cell < cells; ++cell) {
+      for (uint32_t cell = pooled.cells; cell < counts.cells; ++cell) {
         fresh.gdn[cell] = std::shared_ptr<QwenGdnCell>(new QwenGdnCell(
             backend_, allocations_, layout_.target, GdnCellKind::Running,
             std::string(label) + "-gdn-" + std::to_string(cell)));
       }
-      if (cached && !pooledCached) {
-        fresh.cached = std::shared_ptr<QwenGdnCell>(
-            new QwenGdnCell(backend_, allocations_, layout_.target, GdnCellKind::Cached, std::string(label) + "-gdn"));
-      }
-      if (rings && !pooledRings) {
+      for (uint32_t cell = pooled.cachedCells; cell < counts.cachedCells; ++cell)
+        fresh.cached.push_back(std::shared_ptr<QwenGdnCell>(
+            new QwenGdnCell(backend_, allocations_, layout_.target, GdnCellKind::Cached, std::string(label) + "-gdn")));
+      if (counts.rings && !pooled.rings) {
         fresh.draft = std::shared_ptr<DFlashDraftRing>(new DFlashDraftRing(
             backend_, allocations_, layout_.draft,
             std::string(label) + "-draft"));
       }
-      if (!pooledWindow) {
-        fresh.window = std::shared_ptr<DFlashContextWindow>(new DFlashContextWindow(
-            backend_, allocations_, layout_.draft, std::string(label) + "-window"));
-      }
+      for (uint32_t window = pooled.windows; window < counts.windows; ++window)
+        fresh.windows.push_back(std::shared_ptr<DFlashContextWindow>(
+            new DFlashContextWindow(backend_, allocations_, layout_.draft, std::string(label) + "-window")));
     });
     // What a driver's refusal left of the attempt goes with `fresh`.
     if (!admission)
       return admission;
   }
-  for (uint32_t cell = 0; cell < pooledCells; ++cell) {
-    buffers.gdn[cell] = std::move(pool_->cells.back());
-    pool_->cells.pop_back();
-  }
-  for (uint32_t cell = pooledCells; cell < cells; ++cell)
-    buffers.gdn[cell] = std::move(fresh.gdn[cell]);
-  const auto take = [](auto &pool, auto &allocated, bool pooled) {
-    if (!pooled)
-      return std::move(allocated);
-    auto taken = std::move(pool.back());
-    pool.pop_back();
-    return taken;
+  // The pool's first, then what the admission allocated.
+  const auto take = [](auto &pool, uint32_t count, auto &into) {
+    for (uint32_t taken = 0; taken < count; ++taken) {
+      into.push_back(std::move(pool.back()));
+      pool.pop_back();
+    }
   };
-  if (cached)
-    buffers.cached = take(pool_->cachedCells, fresh.cached, pooledCached);
-  if (rings)
-    buffers.draft = take(pool_->rings, fresh.draft, pooledRings);
-  buffers.window = take(pool_->windows, fresh.window, pooledWindow);
+  for (uint32_t cell = 0; cell < counts.cells; ++cell) {
+    if (cell < pooled.cells) {
+      buffers.gdn[cell] = std::move(pool_->cells.back());
+      pool_->cells.pop_back();
+    } else {
+      buffers.gdn[cell] = std::move(fresh.gdn[cell]);
+    }
+  }
+  take(pool_->cachedCells, pooled.cachedCells, buffers.cached);
+  std::ranges::move(fresh.cached, std::back_inserter(buffers.cached));
+  if (counts.rings) {
+    if (pooled.rings) {
+      buffers.draft = std::move(pool_->rings.back());
+      pool_->rings.pop_back();
+    } else {
+      buffers.draft = std::move(fresh.draft);
+    }
+  }
+  take(pool_->windows, pooled.windows, buffers.windows);
+  std::ranges::move(fresh.windows, std::back_inserter(buffers.windows));
   return {};
 }
 

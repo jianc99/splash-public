@@ -86,166 +86,6 @@ void testPublicationInvariantFailureIsFatal() {
           "a broken publication invariant was counted as a failed publication");
 }
 
-// A boundary whose buffers the model refuses costs one attempt: the command ends there, the failure is counted and
-// the request is served.
-void testRefusedBuffersCostOnlyThatAttempt() {
-  test::TestKvStorage storage(16, 4096, 4);
-  KvPool pool(storage, 0);
-  engine::Cache resources(pool, nullptr, nullptr);
-  Executor executor(1);
-  executor.deniedReservations = 100;
-  Events events;
-  engine::Engine engine(test::engineConfig(), resources, executor, events);
-  guardReleases(storage, engine);
-  std::vector<uint32_t> prompt(65, 7);
-
-  engine.submit(request(3, prompt));
-  runUntilIdle(engine);
-  const DraftContextPlan &plan = executor.plans.at(3);
-  require(plan.boundaries.size() == 2 && plan.boundaries[0].boundary == 64 &&
-              plan.boundaries[1].boundary == 65 &&
-              draftContextRows(plan) == prompt.size(),
-          "the replay boundary left the plan");
-  require(executor.reservationAttempts == 1 && executor.reservations == 0 &&
-              engine.snapshot().captureCuts == 1 &&
-              engine.snapshot().replayStatePublicationFailures == 1 &&
-              engine.snapshot().junctionMaterializationFailures == 0 &&
-              engine.snapshot().recycledStatePublications == 0 &&
-              resources.snapshot().stateCache.evictions == 0 &&
-              events.completedCount == 1,
-          "latest replay-state denial was counted incorrectly");
-
-  // The first pass left a usable KV chain but no state. The second request
-  // plans its replay state there again; its refused buffers are counted as
-  // a replay-state failure while the request replays through the KV prefix
-  // normally.
-  engine.submit(request(4, prompt));
-  runUntilIdle(engine);
-  require(executor.reservationAttempts == 2 && executor.reservations == 0 &&
-              engine.snapshot().junctionMaterializationFailures == 0 &&
-              engine.snapshot().replayStatePublicationFailures == 2 &&
-              events.starts.back() == 0 &&
-              executor.prefillRows == 130 && events.completedCount == 2 &&
-              events.failedCount == 0,
-          "denied replay state failed the request or was not counted");
-
-  // The denial is transient: the next lane over the same prefix lands it.
-  executor.deniedReservations = 0;
-  engine.submit(request(5, prompt));
-  runUntilIdle(engine);
-  require(executor.reservations == 1 &&
-              engine.snapshot().replayStatePublications == 1 &&
-              resources.snapshot().stateCache.entries == 1,
-          "replay state was not published once its buffers were granted");
-}
-
-// Buffers refused once for a replay state come from recycling the least recently used cached state, whose slot then
-// holds the new lane's state.
-void testRefusedBuffersRecycleLruStateAndRetry() {
-  test::TestKvStorage storage(32, 4096, 4);
-  KvPool pool(storage, 0);
-  engine::Cache resources(pool, nullptr, nullptr);
-  Executor executor(1);
-  Events events;
-  engine::Engine engine(test::engineConfig(), resources, executor, events);
-  guardReleases(storage, engine);
-  const std::vector<uint32_t> older(65, 1);
-  const std::vector<uint32_t> newer(65, 2);
-  engine.submit(request(1, older));
-  runUntilIdle(engine);
-  const auto cached = resources.snapshot();
-  require(cached.stateCache.entries == 1 && cached.stateCache.evictions == 0,
-          "recycle fixture did not cache the older state");
-
-  executor.deniedReservations = 1;
-  engine.submit(request(2, newer));
-  runUntilIdle(engine);
-  const auto recycled = engine.snapshot();
-  require(executor.reservationAttempts == 3 && executor.reservations == 2 &&
-              recycled.recycledStatePublications == 1 &&
-              recycled.replayStatePublications == 2 &&
-              recycled.replayStatePublicationFailures == 0 &&
-              events.completedCount == 2,
-          "refused buffers were not retried after recycling a state");
-  require(recycled.resources.stateCache.evictions == 1 &&
-              recycled.resources.stateCache.entries == 1 &&
-              recycled.resources.stateCache.publications == 2 &&
-              recycled.resources.stateCache.bytes == cached.stateCache.bytes,
-          "recycling changed the cached state footprint");
-
-  // The surviving state belongs to the new lane: re-sending its prompt is a
-  // state hit, while the older prompt is back to KV without a state.
-  engine.submit(request(3, newer));
-  runUntilIdle(engine);
-  require(executor.restored == 64 && events.starts.back() == 64,
-          "recycled slot does not hold the new lane's state");
-  engine.submit(request(4, older));
-  runUntilIdle(engine);
-  require(executor.restored == 64 &&
-              events.starts.back() == 0 &&
-              engine.snapshot().replayStatePublications == 3,
-          "recycled state was not the least recently used one");
-}
-
-// A state recycled for a capture's buffers counts as a recycled publication only once the capture is published, not
-// for a cancelled command.
-void testRecycledStateCountsOnlyForAPublishedCapture() {
-  test::TestKvStorage storage(32, 4096, 4);
-  KvPool pool(storage, 0);
-  engine::Cache resources(pool, nullptr, nullptr);
-  Executor executor(1);
-  Events events;
-  engine::Engine engine(test::engineConfig(), resources, executor, events);
-  guardReleases(storage, engine);
-  engine.submit(request(1, std::vector<uint32_t>(65, 1)));
-  runUntilIdle(engine);
-  executor.deniedReservations = 1;
-  executor.holdPrefillUntil = std::make_shared<std::atomic<bool>>(false);
-  engine.submit(request(2, std::vector<uint32_t>(65, 2)));
-  require(engine.tick(1) && engine.commandInFlight() && executor.reservationAttempts == 3 &&
-              resources.snapshot().stateCache.evictions == 1,
-          "the capture's buffers did not recycle the cached state");
-  engine.cancel(2, 0.0);
-  *executor.holdPrefillUntil = true;
-  runUntilIdle(engine);
-  const auto counters = engine.snapshot();
-  require(counters.recycledStatePublications == 0 && counters.replayStatePublications == 1 &&
-              counters.resources.stateCache.entries == 0 && counters.cancelled == 1,
-          "a cancelled capture counted as a recycled publication");
-}
-
-// A boundary refused again after recycling fails having paid one cached state; persistent refusal never drains the
-// cache.
-void testPersistentRefusalRecyclesAtMostOneState() {
-  test::TestKvStorage storage(64, 4096, 4);
-  KvPool pool(storage, 0);
-  engine::Cache resources(pool, nullptr, nullptr);
-  Executor executor(1);
-  Events events;
-  engine::Engine engine(test::engineConfig(), resources, executor, events);
-  guardReleases(storage, engine);
-  for (uint64_t id : {1, 2, 3}) {
-    engine.submit(request(id, std::vector<uint32_t>(65, id)));
-    runUntilIdle(engine);
-  }
-  require(resources.snapshot().stateCache.entries == 3,
-          "persistent-denial fixture did not cache three states");
-
-  executor.deniedReservations = 100;
-  engine.submit(request(4, std::vector<uint32_t>(65, 4)));
-  runUntilIdle(engine);
-  const auto after = engine.snapshot();
-  require(executor.reservationAttempts == 5 && executor.reservations == 3 &&
-              executor.deniedReservations == 98 &&
-              after.replayStatePublicationFailures == 1 &&
-              after.recycledStatePublications == 0 &&
-              events.completedCount == 4 && events.failedCount == 0,
-          "persistently refused buffers were retried more than once");
-  require(after.resources.stateCache.evictions == 1 &&
-              after.resources.stateCache.entries == 2,
-          "persistent refusal recycled more than one cached state");
-}
-
 void testLongSuffixSkipsDraftRestore() {
   test::TestKvStorage storage(256, 4096, 4);
   KvPool pool(storage, 0);
@@ -294,9 +134,9 @@ void testCancellationInFlightAtBoundaryPublishesNoState() {
   require(engine.commandInFlight() && executor.requests.size() == 1,
           "in-flight cancellation released resources owned by the command");
   runUntilIdle(engine);
-  // The command captured the replay state; it goes back to the pool.
+  // The command captured the replay state, which goes back to the lane's slot.
   const auto snapshot = engine.snapshot();
-  require(executor.captures.size() == 1 && *executor.evictedStateBytes == 64 &&
+  require(executor.captures.size() == 1 &&
               snapshot.resources.stateCache.entries == 0 &&
               snapshot.resources.stateCache.publications == 0 &&
               snapshot.replayStatePublications == 0 &&
@@ -553,42 +393,6 @@ void testBoundaryStatesAreCapturedInsideCommands() {
   require(events.starts.back() == 2112, "a third branch did not resume from the junction");
 }
 
-// Refused buffers for a boundary inside a command end the command there, after the earlier states are captured.
-void testRefusedBuffersEndTheCommandAtTheirBoundary() {
-  test::TestKvStorage storage(1024, 4096, 4);
-  KvPool pool(storage, 0);
-  engine::Cache resources(pool, nullptr, nullptr);
-  Executor executor(1);
-  executor.stateTier = std::make_shared<OffloadControl>();
-  executor.stateTier->ready = true;
-  Events events;
-  engine::Engine engine(test::engineConfig(), resources, executor, events);
-  guardReleases(storage, engine);
-  engine.submit(request(1, branchingConversation(10'000)));
-  runUntilIdle(engine);
-  executor.denyReservationAt = 2272;
-  const std::vector<uint32_t> branch = branchingConversation(20'000);
-  engine.submit(request(2, branch));
-  runUntilIdle(engine);
-  const auto counters = engine.snapshot();
-  require(executor.prefillChunks.at(2) == 3 &&
-              capturedStates(executor, 2) ==
-                  std::vector<std::pair<uint32_t, uint64_t>>{{2112, 2272}} &&
-              counters.captureCuts == 1 && counters.junctionMaterializations == 1,
-          "refused buffers did not end the command at their boundary");
-  require(executor.diskSnapshots == 1 && counters.diskStatePublications == 1 &&
-              counters.replayStatePublications == 2 &&
-              counters.replayStatePublicationFailures == 0,
-          "the refused boundary's state did not go to disk");
-  std::vector<uint32_t> next = branch;
-  next.resize(next.size() + 40, 7);
-  executor.restoreControl->ready = true;
-  engine.submit(request(3, next));
-  runUntilIdle(engine);
-  require(events.starts.back() == 2272 && executor.diskReads == 1,
-          "the next turn did not resume from the state on disk");
-}
-
 // KV past a boundary is optional to a command: refused, the command ends at the boundary and captures it, and the
 // lane neither waits nor yields.
 void testRefusedKvPastABoundaryEndsTheCommandThere() {
@@ -617,9 +421,10 @@ void testRefusedKvPastABoundaryEndsTheCommandThere() {
           "refused KV past a boundary made the lane wait, yield or fail");
 }
 
-// A checkpoint a command passes on its way to a state that retires it is not captured, and that state takes buffers
-// of its own class.
-void testPassedCheckpointLeavesTheJunctionItsOwnClass() {
+// A command that passes its lane's checkpoint on its way to a junction, another conversation's state, captures both:
+// the checkpoint in its lane's slot, as the junction does not take its place, and the junction best effort, with
+// memory full in the buffers of a state the cache lets go.
+void testAJunctionPastTheLanesCheckpointTakesBuffersOfItsOwn() {
   test::TestKvStorage storage(1024, 4096, 4);
   KvPool pool(storage, 0);
   engine::Cache resources(pool, nullptr, nullptr);
@@ -662,11 +467,10 @@ void testPassedCheckpointLeavesTheJunctionItsOwnClass() {
             },
             "the request did not run its second command");
   const auto counters = engine.snapshot();
-  require(capturedStates(executor, 2) == std::vector<std::pair<uint32_t, uint64_t>>{{3584, 4096}} &&
+  require(capturedStates(executor, 2) == std::vector<std::pair<uint32_t, uint64_t>>{{3072, 4096}, {3584, 4096}} &&
               counters.captureCuts == 0 && counters.junctionMaterializations == 1 &&
-              counters.recycledStatePublications == 1 && counters.checkpointPublications == 0 &&
-              executor.diskSnapshots == 0,
-          "a passed checkpoint's refusal ended the command, or it was written to the SSD");
+              counters.recycledStatePublications == 1 && counters.checkpointPublications == 1,
+          "the command did not capture its checkpoint and, in recycled buffers, the junction");
   host.pause(false);
   memoryFull = false;
   tickUntil(engine, now, [&] { return idle(engine); }, "the request did not finish");
@@ -720,7 +524,7 @@ void testRefusedKvPastAPassedCheckpointCapturesIt() {
           "the sibling did not resume from the junction");
 }
 
-// A command with a non-finite row commits nothing: its captured states go back to the pool unpublished.
+// A command with a non-finite row commits nothing: its captured states go back to their slots unpublished.
 void testNonFiniteCommandDropsItsCaptures() {
   test::TestKvStorage storage(16, 4096, 4);
   KvPool pool(storage, 0);
@@ -733,8 +537,7 @@ void testNonFiniteCommandDropsItsCaptures() {
   engine.submit(request(1, std::vector<uint32_t>(65, 1)));
   runUntilIdle(engine);
   const auto counters = engine.snapshot();
-  require(executor.reservations == 1 && executor.captures.empty() &&
-              *executor.evictedStateBytes == 64 &&
+  require(executor.reservations == 1 && executor.captures.empty() && executor.droppedReservations() == 1 &&
               counters.resources.stateCache.entries == 0 &&
               counters.replayStatePublications == 0 &&
               counters.replayStatePublicationFailures == 0 &&
@@ -766,8 +569,7 @@ void testDuplicateCaptureIsDropped() {
   require(executor.prefillRows == 2 * prompt.size() && executor.captures.size() == 2 &&
               counters.stateCaptures == 2 && counters.replayStatePublications == 1 &&
               counters.deduplicatedStatePublications == 1 &&
-              counters.resources.stateCache.entries == 1 &&
-              *executor.evictedStateBytes == 64,
+              counters.resources.stateCache.entries == 1,
           "a duplicate capture was published or kept its buffers");
 }
 
@@ -921,41 +723,6 @@ void testConcurrencyLimitDoesNotEvictCache() {
   engine.cancel(23, 0.0);
   engine.cancel(24, 0.0);
   runUntilIdle(engine);
-}
-
-// Under host pressure, refused buffers still recycle one cached state (memory-neutral); the state footprint does
-// not grow and KV is untouched.
-void testHostPressureStillRecyclesLruStateForRefusedBuffers() {
-  test::TestKvStorage storage(32, 4096, 4);
-  KvPool pool(storage, 0);
-  engine::Cache resources(pool, nullptr, nullptr);
-  Executor executor(1);
-  Events events;
-  GovernedHost host;
-  engine::Engine engine(host.connect({}), resources, executor, events);
-  guardReleases(storage, engine);
-  engine.submit(request(210, std::vector<uint32_t>(65, 210)));
-  runUntilIdle(engine);
-  const auto cached = resources.snapshot();
-  const uint32_t attempts = executor.reservationAttempts;
-
-  host.setPressure(MemoryPressure::Warning);
-  executor.deniedReservations = 1;
-  engine.submit(request(211, std::vector<uint32_t>(65, 211)));
-  runUntilIdle(engine);
-  const auto after = engine.snapshot();
-  require(idle(engine) && events.completedCount == 2 &&
-              executor.reservationAttempts == attempts + 2 &&
-              after.recycledStatePublications == 1 &&
-              after.replayStatePublications == 2 &&
-              after.replayStatePublicationFailures == 0,
-          "refused buffers under host pressure did not come from recycling");
-  require(after.resources.stateCache.evictions ==
-                  cached.stateCache.evictions + 1 &&
-              after.resources.stateCache.entries == cached.stateCache.entries &&
-              after.resources.stateCache.bytes == cached.stateCache.bytes &&
-              after.resources.pool.pagesPrefix == cached.pool.pagesPrefix + 2,
-          "recycling under host pressure grew state or drained KV cache");
 }
 
 // The governor's host pause as the engine meets it: other applications leave
@@ -3339,7 +3106,6 @@ void testLongDecodePreemptionPlansTheCurrentReplayBoundary() {
   engine::Cache resources(pool, nullptr, nullptr);
   Executor executor(1);
   executor.decodeFinishes = false;
-  executor.deniedReservations = std::numeric_limits<uint32_t>::max();
   Events events;
   GovernedHost host;
   EngineConfig config = test::engineConfig();
@@ -3373,8 +3139,10 @@ void testLongDecodePreemptionPlansTheCurrentReplayBoundary() {
   const std::vector<uint32_t> emitted = events.outputs.at(id);
   std::vector<uint32_t> history = prompt;
   history.insert(history.end(), emitted.begin(), emitted.end());
-  require(resources.snapshot().stateCache.entries == 0,
-          "refused buffers left a composite state to restore");
+  // Every state the lane left goes.
+  while (test::stateStep(resources, ReclaimClass::InUse).gave()) {
+  }
+  require(resources.snapshot().stateCache.entries == 0, "a composite state to restore stayed");
 
   // Retain the lane's KV one draft window past the prompt's replay boundary,
   // whose state is gone. That KV ends there, so it is no junction: the
@@ -3488,108 +3256,6 @@ void testResumedProducerPlansJunctionsForSiblings() {
           "the sibling did not resume from the resumed producer's junction");
 }
 
-// The field case of a lane suspended mid-decode: it resumes with its
-// prompt's replay point lost, and the only memory left is another
-// conversation's cached KV, two whole extents with no state to recycle.
-struct LostReplayPoint {
-  LostReplayPoint() {
-    executor.decodeFinishes = false;
-    executor.deniedReservations = std::numeric_limits<uint32_t>::max();
-    guardReleases(storage, engine);
-    auto value = request(id, prompt);
-    value.maxNewTokens = 10'000;
-    value.deadlineMilliseconds = 100'000;
-    engine.submit(std::move(value));
-    for (; now < 20'000 && executor.suspensions == 0; ++now) {
-      if (events.emitted >= 200) {
-        storage.growthBlocked = true;
-        storage.allocationFailure = metal::AllocationFailure::HostPressure;
-        host.setPressure(MemoryPressure::Warning);
-      }
-      static_cast<void>(engine.tick(now));
-    }
-    require(executor.suspensions == 1 && !engine.commandInFlight() &&
-                resources.snapshot().stateCache.entries == 0,
-            "the decode was not suspended without its point");
-    // Its KV goes too, and so do the extents it held.
-    while (test::releaseStep(resources).gave()) {
-    }
-    require(resources.snapshot().pool.pagesPrefix == 0 && pool.snapshot().pagesAllocated == 0,
-            "the suspended lane's KV stayed");
-    storage.growthBlocked = false;
-    host.setPressure(MemoryPressure::Normal);
-    // Another conversation's KV, with no state, fills two whole extents.
-    resources.beginRequest(900);
-    require(resources.ensureTokens(900, 256).granted(), "the other conversation got no pages");
-    resources.publishCommittedBlocks(900, other, 256, {});
-    resources.endRequest(900);
-    releases = storage.releasedExtents;
-  }
-
-
-  // Resumes the lane, whose replay point is planned again, and runs it to
-  // its end. A state's buffers need memory that only released extents give,
-  // and an extent goes only while no command is in flight (guardReleases).
-  void finish() {
-    executor.deniedReservations = 0;
-    executor.decodeFinishes = true;
-    now += 101;
-    for (const double end = now + 1000; now < end && !idle(engine); ++now)
-      static_cast<void>(engine.tick(now));
-  }
-
-  static constexpr uint64_t id = 256;
-  const std::vector<uint32_t> prompt = std::vector<uint32_t>(4097, 5);
-  const std::vector<uint32_t> other = std::vector<uint32_t>(257, 6);
-  test::TestKvStorage storage{1024, 4096, 4};
-  KvPool pool{storage, 0};
-  engine::Cache resources{pool, nullptr, nullptr};
-  Executor executor{1};
-  Events events;
-  GovernedHost host;
-  engine::Engine engine{host.connect({.prefillCheckpointTokens = 8192}), resources, executor, events};
-  double now = 1;
-  // The extents released before the lane resumes.
-  uint32_t releases = 0;
-};
-
-// A resumed lane's rebuilt point takes another conversation's KV oldest first until an extent empties, a second one
-// if a state needs it.
-void testResumedLaneRebuildsItsPointFromCachedKv(uint32_t extentsPerState) {
-  LostReplayPoint fixture;
-  test::TestKvStorage &storage = fixture.storage;
-  engine::Engine &engine = fixture.engine;
-  engine::Cache &resources = fixture.resources;
-  const uint32_t releases = fixture.releases;
-  const uint64_t stateBytes = extentsPerState * 4 * 4096;
-  reachTheLimit(fixture.host);
-  fixture.executor.reservationRoom = [&] {
-    if (storage.releasedExtents >= releases + extentsPerState)
-      return true;
-    fixture.executor.reservationFailure = refusedAtTheLimit(fixture.host, stateBytes);
-    return false;
-  };
-  fixture.finish();
-  const Events &events = fixture.events;
-  const Executor &executor = fixture.executor;
-  const auto after = engine.snapshot();
-  require(idle(engine) && executor.resumptions == 1 && events.completedCount == 1 &&
-              events.failedCount == 0 && after.recycledStatePublications == 1 &&
-              after.resources.stateCache.inUseEvictions == 0 &&
-              after.resources.stateCache.inUse == 0,
-          "the resumed lane did not publish its rebuilt point");
-  // For one extent the older KV paid one page: the lane's last page, alone
-  // in its extent, moved there and its extent went. A second extent costs
-  // the older KV four pages more. The next turn resumes from the point.
-  std::vector<uint32_t> next = fixture.prompt;
-  next.resize(next.size() + 40, 9);
-  require(resources.lookup(fixture.other, {}).kvBoundary == (extentsPerState == 1 ? 224u : 96u) &&
-              storage.copies.size() == extentsPerState &&
-              storage.releasedExtents == releases + extentsPerState &&
-              resources.lookup(next, {}).resumeBoundary() == 4096,
-          "the rebuilt point did not come from the older KV");
-}
-
 // A request without the pixels of an image its cached prefix held, suspended once its output began, resumes where
 // nothing holds that prefix any more: it is refused for them (image_pixels_needed) at its resume, before it takes a
 // lane or a page, and never replays the image from pixels it does not carry.
@@ -3682,8 +3348,9 @@ void testAResumeLettingItsPrefixGoSaysSo() {
       static_cast<void>(engine.tick(now));
     require(events.completedCount == 1 && resources.snapshot().stateCache.entries == 1,
             "the first turn did not cache its prompt's state");
+    // The second turn decodes capturing no state.
     executor.decodeFinishes = false;
-    executor.deniedReservations = std::numeric_limits<uint32_t>::max();
+    executor.decodeStateCaptures = false;
     EngineRequest next = withImage(2, omitted);
     next.maxNewTokens = 10'000;
     next.deadlineMilliseconds = 100'000;
@@ -3700,7 +3367,6 @@ void testAResumeLettingItsPrefixGoSaysSo() {
             "the second turn did not start from its prefix and suspend");
     storage.growthBlocked = false;
     host.setPressure(MemoryPressure::Normal);
-    executor.deniedReservations = 0;
     executor.decodeFinishes = true;
     // The prefix stays cached, and while it is, the resume is refused memory by the engine's budget: its
     // activation lacks the buffers of the cached state.
@@ -3730,26 +3396,6 @@ void testAResumeLettingItsPrefixGoSaysSo() {
             "the resume's refusal said it found no prefix holding the image, not that it lets that prefix go: " +
                 events.failureDetails.back().first);
   }
-}
-
-// Buffers that extents cannot fit stop taking extents once one state's worth is released; neither point is
-// published.
-void testRefusedBuffersTakeAtMostOneStateOfExtents() {
-  LostReplayPoint fixture;
-  const uint64_t stateBytes = 4 * 4096;
-  reachTheLimit(fixture.host);
-  fixture.executor.reservationRoom = [&] {
-    fixture.executor.reservationFailure = refusedAtTheLimit(fixture.host, stateBytes);
-    return false;
-  };
-  fixture.finish();
-  std::vector<uint32_t> next = fixture.prompt;
-  next.resize(next.size() + 40, 9);
-  require(idle(fixture.engine) && fixture.events.completedCount == 1 &&
-              fixture.storage.releasedExtents == fixture.releases + 1 &&
-              fixture.resources.lookup(fixture.other, {}).kvBoundary == 256 - 32 &&
-              fixture.resources.probe(next, {}).cachedTokens() == 0,
-          "refused buffers took more than one state's worth of extents");
 }
 
 // A start refused its state's extent takes another conversation's leaves until an extent has left memory, and asks
@@ -3785,38 +3431,6 @@ void testRefusedStateAsksAgainOnceAnExtentLeft() {
               executor.beginAttempts == attempts + 2 && storage.releasedExtents == releases + 1 &&
               resources.lookup(other, {}).kvBoundary == 128,
           "a refused state was asked for again after each leaf, or took more than an extent");
-}
-
-// Under the host pause a released extent gives a state nothing, so an unpublishable replay point leaves other
-// cached KV in place.
-void testPausedPublicationInUseTakesNoKv() {
-  test::TestKvStorage storage(1024, 4096, 4);
-  KvPool pool(storage, 0);
-  engine::Cache resources(pool, nullptr, nullptr);
-  Executor executor(1);
-  Events events;
-  GovernedHost host;
-  EngineConfig config = host.connect({});
-  engine::Engine engine(config, resources, executor, events);
-  guardReleases(storage, engine);
-  const std::vector<uint32_t> other(257, 6);
-  resources.beginRequest(900);
-  require(resources.ensureTokens(900, 256).granted(), "the other conversation got no pages");
-  resources.publishCommittedBlocks(900, other, 256, {});
-  resources.endRequest(900);
-
-  executor.reservationRoom = [] { return false; };
-  const uint32_t releases = storage.releasedExtents;
-  engine.submit(request(1, std::vector<uint32_t>(4097, 5)));
-  double now = 1;
-  require(engine.tick(now++) && executor.requests.contains(1), "the request did not start");
-  host.pause(true);
-  tickUntil(engine, now, [&] { return idle(engine); }, "engine did not reach idle");
-  require(events.completedCount == 1 && events.failedCount == 0 &&
-              engine.snapshot().replayStatePublicationFailures == 1 &&
-              storage.releasedExtents == releases && storage.copies.empty() &&
-              resources.lookup(other, {}).kvBoundary == 256,
-          "a paused publication took cached KV for buffers it could not allocate");
 }
 
 void testPreemptedDecodeRestoresItsResidentCompositeState() {
@@ -4011,11 +3625,12 @@ void testAStartKeepsThePooledLaneBuffersItsKvTakesThemLast() {
     engine::Engine engine(host.connect({}), cache, executor, events);
     guardReleases(storage, engine);
     // The pool holds an extent's worth of the buffers the next lane starts
-    // from, beside a lane that takes none.
+    // from beside its slots, which a lane takes.
     host.bookStates(executor);
-    host.memory.hold("states", kExtent);
-    executor.heldStateBytes = kExtent;
-    executor.pooledLaneBytes = kExtent;
+    const uint64_t pooled = kExtent + Executor::kLaneSlotBytes;
+    host.memory.hold("states", pooled);
+    executor.heldStateBytes = pooled;
+    executor.pooledLaneBytes = pooled;
     if (refused == Refused::State) {
       executor.beginGrowthBlocked = [] { return true; };
       executor.beginAllocationFailure = metal::AllocationFailure::EngineBudget;
@@ -4040,7 +3655,7 @@ void testAStartKeepsThePooledLaneBuffersItsKvTakesThemLast() {
     require(idle(engine) && (events.completedCount == 1) == completes &&
                 events.failures == (completes ? std::vector<std::string>{}
                                               : std::vector<std::string>{"capacity_exhausted"}) &&
-                (executor.pooledLaneBytes == kExtent) == (refused == Refused::State),
+                (executor.pooledLaneBytes == pooled) == (refused == Refused::State),
             refused == Refused::State ? "a lane's start released the pooled buffers it starts from"
             : completes               ? "KV at the engine's limit kept the pooled buffers with nothing else to take"
                                       : "KV kept the pooled buffers under critical pressure");
@@ -4278,39 +3893,6 @@ void testStateStartGathersFreePagesBeforeEvicting() {
           "a request did not complete after its page moved");
 }
 
-// A command reads its page table after its states' buffers are reserved, so it names pages that compaction moved
-// for them.
-void testCommandReadsItsPageTableAfterRoomForItsStates() {
-  test::TestKvStorage storage{16, 4096, 4};
-  KvPool pool{storage, 0};
-  engine::Cache cache{pool, nullptr, nullptr};
-  Executor model;
-  model.kv = &storage;
-  Events events;
-  GovernedHost host;
-  engine::Engine engine{host.connect({}), cache, model, events};
-  guardReleases(storage, engine);
-  ScatteredPages::scatter(engine, cache);
-  // The governor admits the buffers of the continuation's replay point, an
-  // extent's bytes at its limit, only once an extent has gone.
-  const uint32_t releases = storage.releasedExtents;
-  reachTheLimit(host);
-  model.reservationRoom = [&] {
-    if (storage.releasedExtents > releases)
-      return true;
-    model.reservationFailure = refusedAtTheLimit(host, 4 * 4096);
-    return false;
-  };
-  engine.submit(request(4, ScatteredPages::prompt(3000, 129)));
-  runUntilIdle(engine);
-  require(storage.copies.size() == 1 && storage.copies[0].from == 8 &&
-              pool.snapshot().extentCompactions == 1 && storage.releasedExtents == releases + 1,
-          "the replay point's buffers did not empty the extent of the lane's page");
-  require(model.captures.size() == 4 && events.completedCount == 4 && events.failedCount == 0 &&
-              engine.snapshot().replayStatePublications == 4,
-          "the command did not run on the page its block moved to");
-}
-
 // Pages move only between commands; a lane refused beside a held decode waits for it, then the pool compacts for
 // it.
 void testCompactionWaitsForTheCommandInFlight() {
@@ -4486,68 +4068,6 @@ void testRecoveryAdmitsFailedKvTargetBeforeReplaying() {
                 events.failedCount == 0 && events.capacityExhaustedCount == 0,
             "KV recovery failed to continue cleanly after headroom recovered");
   }
-}
-
-// A resumption whose disk state fails to load waits again with the same KV target, still needing the pages of the
-// dispatch that suspended it.
-void testFailedResumeRestoreKeepsTheKvTarget() {
-  test::TestKvStorage storage(64, 4096, 4);
-  KvPool pool(storage, 0);
-  engine::Cache cache(pool, nullptr, nullptr);
-  Executor executor;
-  executor.deniedReservations = 1000;
-  executor.stateTier = std::make_shared<OffloadControl>();
-  executor.stateTier->ready = true;
-  Events events;
-  const EngineConfig config = test::engineConfig();
-  engine::Engine engine(config, cache, executor, events);
-  guardReleases(storage, engine);
-  storage.allocationFailure = metal::AllocationFailure::HostPressure;
-  const std::vector<uint32_t> prompt(129, 290);
-  engine.submit(request(290, prompt));
-  // Refused buffers for the replay state at 128, the first dispatch ends
-  // there and the state goes to disk.
-  require(engine.tick(1) && engine.tick(2) && executor.prefillRows == 128 &&
-              engine.snapshot().diskStatePublications == 1,
-          "fixture did not write the replay state to disk");
-  storage.growthBlocked = true;
-  require(engine.tick(3) && engine.snapshot().resourceSuspensions == 1,
-          "the last prompt token's page did not suspend the request");
-  storage.growthBlocked = false;
-  static_cast<void>(engine.tick(103));
-  require(executor.diskReads == 1 && executor.prefillRows == 128 &&
-              engine.snapshot().resourceResumptions == 0,
-          "resumption did not wait for its disk state");
-  // The read fails and the host refuses the retry its lane; the pressure
-  // controller's pass then empties the cache and releases the KV extents.
-  // Afterwards one extent (128 tokens) can come back: room for replay to
-  // start, not for the dispatch that suspended the request.
-  executor.resumeDenied = true;
-  executor.restoreControl->ready = true;
-  executor.restoreControl->success = false;
-  static_cast<void>(engine.tick(104));
-  static_cast<void>(test::criticalPass(*config.governor));
-  require(cache.snapshot().stateCache.entries == 0 && pool.snapshot().pagesAllocated == 0 &&
-              engine.snapshot().resourceResumptions == 0,
-          "fixture did not release the failed resumption's memory");
-  executor.resumeDenied = false;
-  storage.growthAllowed = [&](uint32_t) { return pool.snapshot().pagesAllocated == 0; };
-  for (double now : {204.0, 304.0, 404.0}) {
-    static_cast<void>(engine.tick(now));
-    require(!engine.commandInFlight() && executor.prefillRows == 128 &&
-                engine.snapshot().resourceResumptions == 0 &&
-                engine.snapshot().resourceSuspensions == 1 &&
-                cache.snapshot().activeRequests == 0,
-            "replay started without the KV of the dispatch that suspended it");
-  }
-  storage.growthAllowed = {};
-  for (double now = 504; now < 530 && !idle(engine); ++now)
-    static_cast<void>(engine.tick(now));
-  require(idle(engine) && executor.prefillRows == 128 + 129 &&
-              engine.snapshot().resourceResumptions == 1 &&
-              events.outputs.at(290) == std::vector<uint32_t>{42} &&
-              events.failedCount == 0 && cache.snapshot().activeRequests == 0,
-          "request did not replay cleanly once its KV target fit");
 }
 
 void testAdmissionReopensAfterLastSuspendedRequestResumes() {
@@ -4774,40 +4294,6 @@ void testRecoveryDrainEndsWhenAResidentReleasesMemory() {
       engine.cancel(id, 0.0);
     tickUntil(engine, now, [&] { return idle(engine); }, "engine did not reach idle");
   }
-}
-
-// A state whose buffers are refused leaves no work waiting: once the host pause lifts, the drain ends and the
-// suspended request resumes, though a resident's replay point was refused during the drain.
-void testRefusedStateDoesNotHoldTheDrain() {
-  SuspendedBesideAMaskWait fixture(true);
-  engine::Engine &engine = fixture.engine;
-  Executor &executor = fixture.executor;
-  // While the pause holds, a resident of a higher priority than the
-  // suspended one starts, is refused the buffers of its replay point, at 64,
-  // with nothing to free for them, and waits for its mask.
-  fixture.storage.growthBlocked = false;
-  executor.deniedReservations = 100;
-  const uint32_t granted = executor.reservations;
-  auto refused = request(3, std::vector<uint32_t>(65, 3));
-  refused.priority = RequestPriority::Foreground;
-  refused.constraint = ConstraintMode::TokenMask;
-  refused.maxNewTokens = 2;
-  refused.deadlineMilliseconds = 100'000;
-  engine.submit(std::move(refused));
-  double now = 8;
-  tickUntil(engine, now, [&] { return fixture.events.maskRequests.size() == 2; },
-            "the higher priority did not reach its mask wait");
-  require(executor.reservations == granted && engine.snapshot().replayStatePublicationFailures == 1 &&
-              executor.requests.at(3).resident && engine.resourceWaitSnapshot(now).draining &&
-              executor.resumeAttempts == 0,
-          "the replay point was not refused during the drain");
-  executor.deniedReservations = 0;
-  fixture.host.pause(false);
-  tickUntil(engine, now, [&] { return executor.resumptions == 1; }, "the suspended request did not resume");
-  require(now < 120, "a refused state held the drain after the host pause lifted");
-  for (uint64_t id : {1, 2, 3})
-    engine.cancel(id, 0.0);
-  tickUntil(engine, now, [&] { return idle(engine); }, "engine did not reach idle");
 }
 
 // A request of a higher priority than every suspended one starts at once, held by neither the drain nor the
@@ -5710,16 +5196,12 @@ void testResumedLaneKeepsThePromptReplayPoint() {
   require(resources.snapshot().stateCache.checkpointEntries == 0 &&
               resources.probe(history, {}).cachedTokens() == 32,
           "the history's point outlasted the prompt's");
-  // A shrink that keeps the resume point, a pool's growth's, keeps the
-  // prompt's point.
-  while (test::takeStep(resources, {.cls = ClaimClass::Growth}, {.bytes = 1}).gave()) {
-  }
   // The next turn keeps the text before the generation prompt.
   std::vector<uint32_t> next(35, static_cast<uint32_t>(id));
   next.resize(80, 7);
-  require(resources.snapshot().stateCache.entries == 1 &&
+  require(resources.snapshot().stateCache.entries == 2 &&
               resources.probe(next, {}).cachedTokens() == 32,
-          "the shrink did not keep the prompt's replay point");
+          "the reclaim did not keep the prompt's replay point");
   engine.submit(request(266, next));
   for (; now < 500 && !idle(engine); ++now)
     static_cast<void>(engine.tick(now));
@@ -5727,9 +5209,9 @@ void testResumedLaneKeepsThePromptReplayPoint() {
           "the next turn did not resume from the prompt's replay point");
 }
 
-// A lane resumed from the checkpoint at the end of its generated history keeps it a checkpoint, reclaimed before
-// the prompt's replay point.
-void testRestoredHistoryCheckpointStaysDisposable() {
+// A suspended lane's state at the end of its generated history is ordinary as the lane leaves service, the state it
+// resumes from; once the request ends, superseded, it goes before the prompt's replay point.
+void testASuspendedLanesHistoryStateGoesBeforeTheReplayPoint() {
   test::TestKvStorage storage(64, 4096, 1);
   KvPool pool(storage, 0);
   engine::Cache resources(pool, nullptr, nullptr);
@@ -5773,17 +5255,12 @@ void testRestoredHistoryCheckpointStaysDisposable() {
   tickUntil(engine, now, [&] { return idle(engine); }, "the requests did not finish");
   const std::vector<uint32_t> history = executor.resumedPrompts.back();
   require(executor.resumptions == 2 && executor.restored == 32 + 64 && history.size() == 81 &&
-              events.completedCount == 2 &&
-              resources.snapshot().stateCache.checkpointEntries == 1,
-          "the lane did not resume from its history's checkpoint, or made it ordinary");
-  const uint32_t entries = resources.snapshot().stateCache.entries;
-  while (resources.snapshot().stateCache.entries == entries) {
-    require(test::evictStep(resources).gave(),
-            "the cache could not be reclaimed");
-  }
-  require(resources.snapshot().stateCache.checkpointEntries == 0 &&
-              resources.probe(history, {}).cachedTokens() == 32,
-          "the history's checkpoint outlasted the prompt's replay point");
+              events.completedCount == 2 && resources.snapshot().stateCache.checkpointEntries == 0,
+          "the lane did not resume from its history's state, or left it a checkpoint");
+  while (resources.probe(history, {}).cachedTokens() > 32)
+    require(test::evictStep(resources).gave(), "the cache could not be reclaimed");
+  require(resources.probe(history, {}).cachedTokens() == 32,
+          "the history's state outlasted the prompt's replay point");
 }
 
 // Requests with the same prompt resume from the same replay point and each
@@ -5843,41 +5320,6 @@ void testRestoredEndpointIsInUse() {
     static_cast<void>(engine.tick(now));
   require(idle(engine) && resources.snapshot().stateCache.inUse == 0,
           "the restored replay point stayed in use");
-}
-
-// A request's replay point is in use once reached; with no slot free, its publication recycles another running
-// request's older point.
-void testReplayPointRecyclesAnOlderPointInUse() {
-  test::TestKvStorage storage(64, 4096, 4);
-  KvPool pool(storage, 0);
-  engine::Cache resources(pool, nullptr, nullptr);
-  Executor executor;
-  executor.decodeFinishes = false;
-  Events events;
-  engine::Engine engine(test::engineConfig(), resources, executor, events);
-  guardReleases(storage, engine);
-  double now = 1;
-  const auto decode = [&](uint64_t id) {
-    auto value = request(id, std::vector<uint32_t>(65, id));
-    value.maxNewTokens = 1000;
-    engine.submit(std::move(value));
-    tickUntil(engine, now, [&] { return events.outputs[id].size() >= 2; },
-              "a request did not decode");
-  };
-  decode(1);
-  require(resources.snapshot().stateCache.entries == 1 &&
-              resources.snapshot().stateCache.inUse == 1,
-          "the older request did not cache its replay point");
-  // No cache slot is free for the newer request's point.
-  executor.deniedReservations = 1;
-  decode(2);
-  const auto snapshot = engine.snapshot();
-  require(snapshot.recycledStatePublications == 1 &&
-              snapshot.replayStatePublicationFailures == 0 &&
-              snapshot.resources.stateCache.entries == 1 &&
-              snapshot.resources.stateCache.inUse == 2 &&
-              snapshot.resources.stateCache.inUseEvictions == 1,
-          "the newer replay point did not recycle the older point in use");
 }
 
 // A start held back by a resident lane takes nothing in use for its memory; it waits for the lane and runs once the
@@ -6048,61 +5490,6 @@ void testPacedPassKeepsInServiceReplayPoint() {
           "the third turn did not resume from the replay point the second published");
 }
 
-// A replay point the host alone refuses, with nothing left its class may take, passes the host as its request's KV
-// would.
-void testReplayPointAdmittedInMarginBand() {
-  test::metalStatistics() = {};
-  metal::MetalBackend backend("unused");
-  constexpr uint64_t stateBytes = 160ULL << 20;
-  constexpr uint64_t reserve = 2ULL << 30;
-  // The host's spare memory falls by the state buffers it gives.
-  uint64_t given = 0;
-  MemoryGovernor governor(backend, 40ULL << 30, reserve, reserve, [&] {
-    const uint64_t spare = reserve + kHostMarginBytes + stateBytes / 2 - given;
-    return std::optional<HostMemory>{{spare, spare}};
-  }, 0);
-  test::TestKvStorage storage(64, 4096, 4);
-  KvPool pool(storage, 0);
-  engine::Cache resources(pool, nullptr, nullptr);
-  Executor executor;
-  // A state's buffers come from the model's pool, which the states the
-  // cache lets go of refill, or else from one admission.
-  executor.reservationRoom = [&] {
-    if (*executor.evictedStateBytes) {
-      *executor.evictedStateBytes -= State().bytes();
-      return true;
-    }
-    const metal::AllocationResult admitted =
-        governor.allocationAdmission()(stateBytes, [&] { given += stateBytes; });
-    executor.reservationFailure = admitted.failure;
-    return static_cast<bool>(admitted);
-  };
-  Events events;
-  EngineConfig config;
-  connectToGovernor(config, governor);
-  engine::Engine engine(test::engineConfig(std::move(config)), resources, executor, events);
-  guardReleases(storage, engine);
-  double now = 1;
-  std::vector<uint32_t> prompt(65);
-  std::iota(prompt.begin(), prompt.end(), 1);
-  engine.submit(request(1, prompt));
-  tickUntil(engine, now, [&] { return idle(engine); }, "the first turn did not finish");
-  require(engine.snapshot().replayStatePublications == 1 &&
-              engine.snapshot().replayStatePublicationFailures == 0 && given == stateBytes &&
-              governor.snapshot().hostHeadroomBytes < kHostMarginBytes,
-          "the host's margin refused the replay point of the request in service");
-
-  // The next turn resumes there, and its own point recycles the first's.
-  prompt.insert(prompt.end(), events.outputs[1].begin(), events.outputs[1].end());
-  prompt.resize(140, 7);
-  engine.submit(request(2, prompt));
-  tickUntil(engine, now, [&] { return idle(engine); }, "the second turn did not finish");
-  require(events.starts.back() == 64 && engine.snapshot().replayStatePublications == 2 &&
-              engine.snapshot().recycledStatePublications == 1 && given == stateBytes &&
-              events.completedCount == 2 && events.failedCount == 0,
-          "the second turn did not resume from the first turn's replay point");
-}
-
 // Every end of a decoding request releases its replay point: cancellation, failure, deadline and capacity
 // exhaustion.
 void testEveryEndReleasesTheReplayPoint() {
@@ -6145,63 +5532,6 @@ void testEveryEndReleasesTheReplayPoint() {
                 state.entries == 1 &&
                 events.capacityExhaustedCount == (end == End::Capacity ? 1U : 0U),
             "a request's end did not release its replay point");
-  }
-}
-
-// A suspended lane keeps its replay point while it waits for and fails a disk read; cancellation or the deadline
-// then release it.
-void testWaitingEndsReleaseTheReplayPoint() {
-  enum class End { CancelDuringRead, DeadlineDuringRead, CancelAfterFailedRead };
-  for (const End end : {End::CancelDuringRead, End::DeadlineDuringRead,
-                        End::CancelAfterFailedRead}) {
-    test::TestKvStorage storage(64, 4096, 4);
-    KvPool pool(storage, 0);
-    engine::Cache cache(pool, nullptr, nullptr);
-    Executor executor;
-    executor.deniedReservations = 1000;
-    executor.stateTier = std::make_shared<OffloadControl>();
-    executor.stateTier->ready = true;
-    Events events;
-    engine::Engine engine(test::engineConfig(), cache, executor, events);
-    guardReleases(storage, engine);
-    storage.allocationFailure = metal::AllocationFailure::HostPressure;
-    auto value = request(290, std::vector<uint32_t>(129, 290));
-    value.deadlineMilliseconds = 1000;
-    engine.submit(std::move(value));
-    // Refused buffers for the replay state at 128, the first command ends
-    // there and the state goes to disk; the last prompt token's page
-    // suspends the request, and its resumption waits for the read.
-    require(engine.tick(1) && engine.tick(2) &&
-                engine.snapshot().diskStatePublications == 1,
-            "fixture did not write the replay state to disk");
-    storage.growthBlocked = true;
-    require(engine.tick(3) && engine.snapshot().resourceSuspensions == 1,
-            "the last prompt token's page did not suspend the request");
-    storage.growthBlocked = false;
-    static_cast<void>(engine.tick(103));
-    require(executor.diskReads == 1 && cache.snapshot().stateCache.inUse == 1,
-            "the resumption did not wait for its replay point");
-    executor.restoreControl->ready = true;
-    if (end == End::CancelDuringRead) {
-      engine.cancel(290, 0.0);
-      static_cast<void>(engine.tick(104));
-    } else if (end == End::DeadlineDuringRead) {
-      static_cast<void>(engine.tick(1000));
-    } else {
-      executor.resumeDenied = true;
-      executor.restoreControl->success = false;
-      static_cast<void>(engine.tick(104));
-      require(!idle(engine) && !engine.commandInFlight() &&
-                  cache.snapshot().stateCache.inUse == 1,
-              "a failed read ended the replay point's use");
-      engine.cancel(290, 0.0);
-      require(cache.snapshot().stateCache.inUse == 0,
-              "cancelling the waiting lane did not release its replay point");
-      static_cast<void>(engine.tick(105));
-    }
-    require(idle(engine) && cache.snapshot().stateCache.inUse == 0 &&
-                events.completedCount + events.failedCount == 1,
-            "a waiting request's end did not release its replay point");
   }
 }
 
@@ -6408,8 +5738,9 @@ void testLoneRestoreTakesTheBuffersALaneStartsFrom() {
   runUntilIdle(engine);
   require(cache.snapshot().stateCache.bytes != 0, "the other conversation's state is not in RAM");
   // The engine's limit leaves the restore's five pages two extents only once
-  // that state's buffers left memory.
-  host.leaveRoom(0);
+  // that state's buffers left memory, beside a slot's for the start: the
+  // other conversation's state holds one of its lane's slots.
+  host.leaveRoom(State().bytes());
   engine.submit(request(2, prefix));
   double now = 1;
   tickUntil(engine, now, [&] { tier.complete(); return idle(engine); }, "the request did not finish");
@@ -6456,8 +5787,8 @@ void testCaptureKvPastTheMarginCutsNoCommand() {
     uint64_t cuts;
   };
   std::string failures;
-  // 18,000 tokens end at a replay point whose own buffers the margin refuses while the lane holds a checkpoint.
-  for (const Case &expected : {Case{12'000, 0}, Case{18'000, 1}}) {
+  // 18,000 tokens end at a replay point, which its lane's slot holds.
+  for (const Case &expected : {Case{12'000, 0}, Case{18'000, 0}}) {
     test::EngineHarness harness({.pages = 4 * extentPages,
                                  .pageBytes = pageBytes,
                                  .extentPages = extentPages,
@@ -6483,124 +5814,6 @@ void testCaptureKvPastTheMarginCutsNoCommand() {
       failures += "; " + std::to_string(expected.length) + " tokens: " + std::to_string(cuts) + " capture cuts";
   }
   require(failures.empty(), "the KV past a checkpoint the host's margin refused cut a lone prompt's command" + failures);
-}
-
-// A replay point takes a store unit above its floor before a state in use, and the state in use only once the store
-// is at its floor.
-void testReplayPointTakesTheExpertStoreBeforeWhatIsInUse() {
-  for (const bool atFloor : {false, true}) {
-    StoreFixture fixture;
-    Executor &executor = fixture.executor;
-    while (test::evictStep(fixture.resources, ReclaimClass::Ordinary).gave()) {
-    }
-    static_cast<void>(fixture.resources.releaseEmptyExtents(false));
-    Store store(fixture.host, executor, atFloor ? 0 : 2);
-    reachTheLimit(fixture.host);
-    // Refused an extent's bytes at the limit until a unit went, or the state
-    // in use did.
-    executor.reservationRoom = [&] {
-      if (store.experts.shrinks || fixture.resources.snapshot().stateCache.inUseEvictions)
-        return true;
-      executor.reservationFailure = refusedAtTheLimit(fixture.host, 4 * 4096);
-      return false;
-    };
-    const uint64_t publications = fixture.engine.snapshot().replayStatePublications;
-    fixture.engine.submit(request(3, std::vector<uint32_t>(65, 3)));
-    tickUntil(fixture.engine, fixture.now,
-              [&] { return fixture.engine.snapshot().replayStatePublications > publications; },
-              "the replay point was not published");
-    require(store.experts.shrinks == (atFloor ? 0U : 1U) &&
-                fixture.resources.snapshot().stateCache.inUseEvictions == (atFloor ? 1U : 0U),
-            atFloor ? "the replay point did not take a state in use with the store at its floor"
-                    : "the replay point took a state in use before a unit of the expert store");
-    executor.reservationRoom = {};
-    fixture.finish();
-  }
-}
-
-// A replay point refused at the limit takes cache before the store, starting copies of unwritten cache; meanwhile
-// the store keeps its units.
-void testReplayPointCopiesCacheBeforeTheExpertStore() {
-  test::TestKvStorage storage(16, 4096, 4);
-  KvPool pool(storage, 0);
-  test::TestKvTier tier;
-  // The tier takes the copies of an extent's pages at once.
-  tier.transferLimit = 4;
-  engine::Cache cache(pool, &tier, test::ampleDiskBudget());
-  Executor executor;
-  Events events;
-  GovernedHost host;
-  engine::Engine engine(host.connect({}), cache, executor, events);
-  guardReleases(storage, engine);
-  // The request holds what it takes for the time its work takes.
-  executor.time(test::passingTarget());
-  std::vector<uint32_t> prompt(129);
-  std::iota(prompt.begin(), prompt.end(), 1000);
-  cache.beginRequest(1);
-  require(cache.ensureTokens(1, 128).granted(), "fixture KV failed");
-  const uint64_t leaf = test::publishBlocks(cache, 1, prompt, 128);
-  auto transfer = std::make_shared<OffloadControl>();
-  transfer->ready = true;
-  cache.publishCompositeState(
-      leaf, std::make_shared<OffloadState>(transfer, executor.evictedStateBytes), false);
-  cache.endRequest(1);
-  // The state goes first, written to the disk; its pages stay.
-  require(test::evictStep(cache, ReclaimClass::Ordinary).gave(),
-          "the fixture's state did not go");
-  static_cast<void>(cache.pollTransfers());
-  require(!cache.stateResident(leaf) && pool.snapshot().pagesPrefix != 0 && tier.demotions == 0,
-          "the fixture did not leave its pages in RAM without copies");
-  // A unit of the store above its floor.
-  Store store(host, executor, 1);
-  reachTheLimit(host);
-  // The replay point is refused an extent's bytes at the limit until the
-  // conversation's pages left RAM or a unit of the store went.
-  executor.reservationRoom = [&] {
-    if (pool.snapshot().pagesPrefix == 0 || store.experts.shrinks)
-      return true;
-    executor.reservationFailure = refusedAtTheLimit(host, 4 * 4096);
-    return false;
-  };
-  engine.submit(request(3, std::vector<uint32_t>(65, 3)));
-  double now = 1;
-  for (int step = 0; step < 200 && !idle(engine); ++step) {
-    static_cast<void>(engine.tick(now++));
-    tier.complete();
-  }
-  require(idle(engine) && events.failedCount == 0, "the request did not finish");
-  require(!store.experts.shrinks && tier.demotions != 0,
-          "the replay point took a unit of the expert store before the cache that needed a copy");
-  executor.reservationRoom = {};
-}
-
-// A lone lane's replay point that no take can meet takes nothing: refused, it goes on without buffers of its own
-// (Refusal::Settled), so its claim is not lone (ClaimSpec::lone) and takes only what meets its need. Refused twice the
-// bytes of the expert store's unit above its floor, until its command is cut there, the store keeps that unit.
-void testALoneReplayPointThatCannotBeMetTakesNothing() {
-  test::TestKvStorage storage(16, 4096, 4);
-  KvPool pool(storage, 0);
-  engine::Cache cache(pool, nullptr, nullptr);
-  Executor executor;
-  Events events;
-  GovernedHost host;
-  engine::Engine engine(host.connect({}), cache, executor, events);
-  guardReleases(storage, engine);
-  Store store(host, executor, 1);
-  reachTheLimit(host);
-  executor.reservationRoom = [&] {
-    if (engine.snapshot().captureCuts)
-      return true;
-    executor.reservationFailure = refusedAtTheLimit(host, 2 * 4 * 4096);
-    return false;
-  };
-  engine.submit(request(3, std::vector<uint32_t>(65, 3)));
-  double now = 1;
-  tickUntil(engine, now, [&] { return idle(engine); }, "the request did not finish");
-  require(events.completedCount == 1 && engine.snapshot().captureCuts == 1 && store.experts.shrinks == 0,
-          "a lone replay point no take could meet took a unit of the expert store: " +
-              std::to_string(store.experts.shrinks) + " shrinks, " +
-              std::to_string(engine.snapshot().captureCuts) + " capture cuts");
-  executor.reservationRoom = {};
 }
 
 // A replay point the host refuses while the only takeable state is still being copied waits for that copy and then
@@ -6761,25 +5974,20 @@ std::span<const test::TestCase> memoryTests() {
       {"testRunningRequestKeepsItsReplayPoint", testRunningRequestKeepsItsReplayPoint},
       {"testSuspendedRequestKeepsItsReplayPoint", testSuspendedRequestKeepsItsReplayPoint},
       {"testResumedLaneKeepsThePromptReplayPoint", testResumedLaneKeepsThePromptReplayPoint},
-      {"testRestoredHistoryCheckpointStaysDisposable", testRestoredHistoryCheckpointStaysDisposable},
+      {"testASuspendedLanesHistoryStateGoesBeforeTheReplayPoint",
+       testASuspendedLanesHistoryStateGoesBeforeTheReplayPoint},
       {"testSharedReplayPointCountsEachRequest", testSharedReplayPointCountsEachRequest},
       {"testRestoredEndpointIsInUse", testRestoredEndpointIsInUse},
-      {"testReplayPointRecyclesAnOlderPointInUse", testReplayPointRecyclesAnOlderPointInUse},
       {"testHeldBackStartTakesNothingInUse", testHeldBackStartTakesNothingInUse},
       {"testLaneThatWouldYieldTakesNothingInUse", testLaneThatWouldYieldTakesNothingInUse},
       {"testPacedPassKeepsInServiceReplayPoint", testPacedPassKeepsInServiceReplayPoint},
-      {"testReplayPointTakesTheExpertStoreBeforeWhatIsInUse", testReplayPointTakesTheExpertStoreBeforeWhatIsInUse},
-      {"testReplayPointCopiesCacheBeforeTheExpertStore", testReplayPointCopiesCacheBeforeTheExpertStore},
-      {"testALoneReplayPointThatCannotBeMetTakesNothing", testALoneReplayPointThatCannotBeMetTakesNothing},
       {"testAHostRefusedReplayPointCutsNoCommand", testAHostRefusedReplayPointCutsNoCommand},
       {"testCopyAheadOfALeafHoldsARefusalBack", testCopyAheadOfALeafHoldsARefusalBack},
       {"testLoneGrowthWaitsForCopiesAheadAboveTheLeaves", testLoneGrowthWaitsForCopiesAheadAboveTheLeaves},
       {"testLoneRestoreTakesTheBuffersALaneStartsFrom", testLoneRestoreTakesTheBuffersALaneStartsFrom},
       {"testCaptureKvPastABoundaryTakesNothingInUse", testCaptureKvPastABoundaryTakesNothingInUse},
       {"testCaptureKvPastTheMarginCutsNoCommand", testCaptureKvPastTheMarginCutsNoCommand},
-      {"testReplayPointAdmittedInMarginBand", testReplayPointAdmittedInMarginBand},
       {"testEveryEndReleasesTheReplayPoint", testEveryEndReleasesTheReplayPoint},
-      {"testWaitingEndsReleaseTheReplayPoint", testWaitingEndsReleaseTheReplayPoint},
       {"testRestoringLaneWaitsForResidentLanes", testRestoringLaneWaitsForResidentLanes},
       {"testRestoreCompletesWhileAConstrainedLaneDecodes", testRestoreCompletesWhileAConstrainedLaneDecodes},
       {"testWaitWithProgressOutlivesTheResourceLimit", testWaitWithProgressOutlivesTheResourceLimit},
@@ -6790,10 +5998,6 @@ std::span<const test::TestCase> memoryTests() {
       {"testRefusedRestoreClosesAdmission", testRefusedRestoreClosesAdmission},
       {"testAHigherPriorityThatWaitsLeavesACommandItsPasses", testAHigherPriorityThatWaitsLeavesACommandItsPasses},
       {"testPublicationInvariantFailureIsFatal", testPublicationInvariantFailureIsFatal},
-      {"testRefusedBuffersCostOnlyThatAttempt", testRefusedBuffersCostOnlyThatAttempt},
-      {"testRefusedBuffersRecycleLruStateAndRetry", testRefusedBuffersRecycleLruStateAndRetry},
-      {"testRecycledStateCountsOnlyForAPublishedCapture", testRecycledStateCountsOnlyForAPublishedCapture},
-      {"testPersistentRefusalRecyclesAtMostOneState", testPersistentRefusalRecyclesAtMostOneState},
       {"testLongSuffixSkipsDraftRestore", testLongSuffixSkipsDraftRestore},
       {"testCancellationInFlightAtBoundaryPublishesNoState", testCancellationInFlightAtBoundaryPublishesNoState},
       {"testLaneStateGrowthReclaimsCachedStateAndRetries", testLaneStateGrowthReclaimsCachedStateAndRetries},
@@ -6801,9 +6005,9 @@ std::span<const test::TestCase> memoryTests() {
       {"testKvGrowthKeepsTheRingAWaitingLaneStartsFrom", testKvGrowthKeepsTheRingAWaitingLaneStartsFrom},
       {"testKvGrowthDenialKeepsEveryLaneReplayState", testKvGrowthDenialKeepsEveryLaneReplayState},
       {"testBoundaryStatesAreCapturedInsideCommands", testBoundaryStatesAreCapturedInsideCommands},
-      {"testRefusedBuffersEndTheCommandAtTheirBoundary", testRefusedBuffersEndTheCommandAtTheirBoundary},
       {"testRefusedKvPastABoundaryEndsTheCommandThere", testRefusedKvPastABoundaryEndsTheCommandThere},
-      {"testPassedCheckpointLeavesTheJunctionItsOwnClass", testPassedCheckpointLeavesTheJunctionItsOwnClass},
+      {"testAJunctionPastTheLanesCheckpointTakesBuffersOfItsOwn",
+       testAJunctionPastTheLanesCheckpointTakesBuffersOfItsOwn},
       {"testRefusedKvPastAPassedCheckpointCapturesIt", testRefusedKvPastAPassedCheckpointCapturesIt},
       {"testNonFiniteCommandDropsItsCaptures", testNonFiniteCommandDropsItsCaptures},
       {"testDuplicateCaptureIsDropped", testDuplicateCaptureIsDropped},
@@ -6811,8 +6015,6 @@ std::span<const test::TestCase> memoryTests() {
       {"testTheMostLanesAdmitAsMany", testTheMostLanesAdmitAsMany},
       {"testFullLanesSkipAdmissionAttempts", testFullLanesSkipAdmissionAttempts},
       {"testConcurrencyLimitDoesNotEvictCache", testConcurrencyLimitDoesNotEvictCache},
-      {"testHostPressureStillRecyclesLruStateForRefusedBuffers",
-       testHostPressureStillRecyclesLruStateForRefusedBuffers},
       {"testRequestInServiceGrowsThroughTheHostPause", testRequestInServiceGrowsThroughTheHostPause},
       {"testAHostRefusedGrowthTakesOnlyWhatFreesNow", testAHostRefusedGrowthTakesOnlyWhatFreesNow},
       {"testFirstRequestStartsThroughTheHostPause", testFirstRequestStartsThroughTheHostPause},
@@ -6872,7 +6074,6 @@ std::span<const test::TestCase> memoryTests() {
       {"testRecoveryDrainDoesNotConsumeResourceWaitBudget", testRecoveryDrainDoesNotConsumeResourceWaitBudget},
       {"testRecoveryDrainEndsWithItsCause", testRecoveryDrainEndsWithItsCause},
       {"testRecoveryDrainEndsWhenAResidentReleasesMemory", testRecoveryDrainEndsWhenAResidentReleasesMemory},
-      {"testRefusedStateDoesNotHoldTheDrain", testRefusedStateDoesNotHoldTheDrain},
       {"testHigherPriorityArrivalIsNotHeldByRecovery", testHigherPriorityArrivalIsNotHeldByRecovery},
       {"testForegroundArrivalPreemptsWhenLanesAreFull", testForegroundArrivalPreemptsWhenLanesAreFull},
       {"testPrefixWaiterTakesNoLaneUntilThePrefixLands", testPrefixWaiterTakesNoLaneUntilThePrefixLands},
@@ -6883,27 +6084,21 @@ std::span<const test::TestCase> memoryTests() {
        testDecodePreemptionReplaysCommittedHistoryWithoutRepeatingOutput},
       {"testLongDecodePreemptionPlansTheCurrentReplayBoundary", testLongDecodePreemptionPlansTheCurrentReplayBoundary},
       {"testResumedProducerPlansJunctionsForSiblings", testResumedProducerPlansJunctionsForSiblings},
-      {"testResumedLaneRebuildsItsPointFromCachedKv(1)", [] { testResumedLaneRebuildsItsPointFromCachedKv(1); }},
-      {"testResumedLaneRebuildsItsPointFromCachedKv(2)", [] { testResumedLaneRebuildsItsPointFromCachedKv(2); }},
       {"testAResumeWithoutTheImagesPrefixNeedsItsPixels", testAResumeWithoutTheImagesPrefixNeedsItsPixels},
       {"testAResumeLettingItsPrefixGoSaysSo", testAResumeLettingItsPrefixGoSaysSo},
-      {"testRefusedBuffersTakeAtMostOneStateOfExtents", testRefusedBuffersTakeAtMostOneStateOfExtents},
       {"testRefusedStateAsksAgainOnceAnExtentLeft", testRefusedStateAsksAgainOnceAnExtentLeft},
-      {"testPausedPublicationInUseTakesNoKv", testPausedPublicationInUseTakesNoKv},
       {"testPreemptedDecodeRestoresItsResidentCompositeState", testPreemptedDecodeRestoresItsResidentCompositeState},
       {"testPreemptedDecodeReplayBoundaryIgnoresTheGenerationPrompt",
        testPreemptedDecodeReplayBoundaryIgnoresTheGenerationPrompt},
       {"testRepeatedPreemptionRespectsBackoffAndCancellation", testRepeatedPreemptionRespectsBackoffAndCancellation},
       {"testAdmissionReopensAfterLastSuspendedRequestResumes", testAdmissionReopensAfterLastSuspendedRequestResumes},
       {"testRecoveryAdmitsFailedKvTargetBeforeReplaying", testRecoveryAdmitsFailedKvTargetBeforeReplaying},
-      {"testFailedResumeRestoreKeepsTheKvTarget", testFailedResumeRestoreKeepsTheKvTarget},
       {"testBudgetDenialRetriesAfterRelease", testBudgetDenialRetriesAfterRelease},
       {"testAStartKeepsThePooledLaneBuffersItsKvTakesThemLast", testAStartKeepsThePooledLaneBuffersItsKvTakesThemLast},
       {"testPausedStateAdmissionReusesCachedStates", testPausedStateAdmissionReusesCachedStates},
       {"testDeniedGrowthAllocatesEachExtentOnce", testDeniedGrowthAllocatesEachExtentOnce},
       {"testControlPassRefusesACommandInFlight", testControlPassRefusesACommandInFlight},
       {"testStateStartGathersFreePagesBeforeEvicting", testStateStartGathersFreePagesBeforeEvicting},
-      {"testCommandReadsItsPageTableAfterRoomForItsStates", testCommandReadsItsPageTableAfterRoomForItsStates},
       {"testCompactionWaitsForTheCommandInFlight", testCompactionWaitsForTheCommandInFlight},
       {"testWindowedStepsReadTheirWindows", testWindowedStepsReadTheirWindows},
       {"testAllocationCausesRemainDistinct", testAllocationCausesRemainDistinct},
