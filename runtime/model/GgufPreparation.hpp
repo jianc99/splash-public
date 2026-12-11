@@ -87,7 +87,7 @@ void writeGgufImage(metal::MetalBackend &backend, const metal::MetalBuffer &imag
 // expert's rows are read with it (model/ExpertStore.hpp), from any thread,
 // and a streamed table's a row at a time, each piece of a row as the aligned
 // blocks it lies in (SourceRead::Blocks: an MLX table's codes, scales and
-// biases, an FP8 table's values and scale).
+// biases, an FP8 table's values, whose scale the plan holds).
 void readRepackRows(const gguf::Repack &repack, uint64_t first, uint64_t count, uint8_t *to,
                     SourceRead read = SourceRead::Plain);
 

@@ -2844,17 +2844,19 @@ void checkQwen4Transformers(const std::filesystem::path &directory, uint32_t tab
     check(differing == 0, "planner's Qwen4 FP8 table rows are each value g e4m3 rounded once to bf16 (" +
                               std::to_string(differing) + " differ)" + mode);
     if (!stream) continue;
-    // A streamed table's row, its E4M3 values and its scale, reads as the
-    // 4 KiB blocks each lies in (SourceRead::Blocks), as a step reads it.
+    // A streamed table's row reads its E4M3 values alone, as the 4 KiB blocks
+    // they lie in (SourceRead::Blocks), as a step reads it: the plan read
+    // the scale they share once (TensorScale::value).
     std::vector<uint8_t> row(columns * 2);
     gReads = 0;
     gUnalignedReads = 0;
     gCountReads = true;
     for (uint64_t r = 0; r < rows.rows; ++r) model::readRepackRows(rows, r, 1, row.data(), model::SourceRead::Blocks);
     gCountReads = false;
-    check(gReads >= rows.rows && gUnalignedReads == 0,
-          "planner's streamed Qwen4 FP8 table reads a row's values and scale as the blocks they lie in (" +
-              std::to_string(gUnalignedReads.load()) + " of " + std::to_string(gReads.load()) + " reads not)" + mode);
+    check(gReads == rows.rows && gUnalignedReads == 0,
+          "planner's streamed Qwen4 FP8 table reads a row's values alone as the blocks they lie in (" +
+              std::to_string(gReads.load()) + " reads of " + std::to_string(rows.rows) + " rows, " +
+              std::to_string(gUnalignedReads.load()) + " not of blocks)" + mode);
   }
   // Its shards' headers alone plan the images its files plan, loaded or
   // streamed, without reading a value; and so do those of the table as MLX's
