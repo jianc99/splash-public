@@ -520,14 +520,19 @@ LinearConfig config(LinearTile tile, uint32_t splits, bool spread = false) {
   return {.tile = tile, .splits = splits, .spread = spread};
 }
 // The formats whose weights `tile` takes, in id order: the register tile takes those of quant_register_format, the
-// int8 prefill tile those it decodes (quant_prefill_int8_format).
+// int8 prefill tile those it decodes (quant_prefill_int8_format). A run covers those testedFormat names, each with the
+// partners it takes in the whole list, so that a run of some formats runs the combinations a run of all does.
 std::vector<Fmt> tileFormats(LinearTile tile) {
   std::vector<Fmt> formats;
   for (int f = 0; f < FMT_COUNT; ++f)
-    if (testedFormat(f) && (tile != LinearTile::GgufRegister || quant_register_format(uint32_t(f))) &&
+    if ((tile != LinearTile::GgufRegister || quant_register_format(uint32_t(f))) &&
         (tile != LinearTile::GgufPrefillInt8 || quant_prefill_int8_format(uint32_t(f))))
       formats.push_back(Fmt(f));
   return formats;
+}
+// How many of `formats` a run covers (formatCount).
+std::string coveredCount(const std::vector<Fmt> &formats) {
+  return formatCount(size_t(std::ranges::count_if(formats, [](Fmt f) { return testedFormat(f); })), formats.size());
 }
 // Whether `tile` splits K inputs in `format` `splits` ways: the register tile into whole coefficient units
 // (quant_register_unit), the staged tile into whole 32-input groups.
@@ -566,6 +571,7 @@ void decodeTile(MetalBackend &backend, const Linear &linear, LinearTile tile, bo
                  mostRows = mostLanes * kLaneRows;
   uint32_t mostSplits = 1;
   for (size_t i = 0; i < formats.size(); ++i) {
+    if (!testedFormat(formats[i])) continue;
     const Tensor w = tensor(backend, formats[i], N, K), g = tensor(backend, formats[(i + 3) % formats.size()], N, K);
     const Projection up = projection({&w}, columns), gate = projection({&g}, columns);
     for (const Inputs inputs : {Inputs::Dense, Inputs::Sparse}) {
@@ -635,7 +641,7 @@ void decodeTile(MetalBackend &backend, const Linear &linear, LinearTile tile, bo
         }
     }
   }
-  section(walkName(tile, spread) + " decode: " + std::to_string(formats.size()) + " formats, K " + std::to_string(K) +
+  section(walkName(tile, spread) + " decode: " + coveredCount(formats) + " formats, K " + std::to_string(K) +
           ", 1-" + std::to_string(mostLanes) + " lanes, S 1-" + std::to_string(mostSplits) +
           (matrix ? ", plain/residual/gate-up/hyper-low" : ", plain/residual/gate-up") +
           ", dense and sparse inputs within fp64, lanes equal to one-lane projections" +
@@ -659,7 +665,7 @@ void columnTile(MetalBackend &backend, const Linear &linear, const std::vector<u
   for (const uint32_t K : inputs)
     for (size_t i = 0; i < formats.size(); ++i) {
       const Fmt f = formats[i];
-      if (K % quant_column_unit(kQuantFormats[f].block_elements)) continue;
+      if (!testedFormat(f) || K % quant_column_unit(kQuantFormats[f].block_elements)) continue;
       const Tensor w = tensor(backend, f, N, K), g = tensor(backend, f, N, K);
       const Projection up = projection({&w}, columns), gate = projection({&g}, columns);
       for (const Inputs inputs : {Inputs::Dense, Inputs::Sparse}) {
@@ -760,7 +766,7 @@ void columnTile(MetalBackend &backend, const Linear &linear, const std::vector<u
     }
   std::string widths;
   for (const uint32_t K : inputs) widths += (widths.empty() ? "" : ", ") + std::to_string(K);
-  section("column decode: " + std::to_string(formats.size()) + " formats and fused triples, K " + widths +
+  section("column decode: " + coveredCount(formats) + " formats and fused triples, K " + widths +
           ", one and two live rows at every K split, plain/residual/gate-up/hyper-low and fp32 plain within fp64, "
           "fused segments equal to each one's projection at its splits, rows past the live ones unread and "
           "unwritten");
@@ -780,6 +786,7 @@ void fusedDecode(MetalBackend &backend, const Linear &linear, LinearTile tile, b
   const std::vector<Fmt> formats = tileFormats(tile);
   uint32_t mostSplits = 1;
   for (size_t i = 0; i < formats.size(); ++i) {
+    if (!testedFormat(formats[i])) continue;
     const Tensor a = tensor(backend, formats[i], 512, K),
                  b = tensor(backend, formats[(i + 3) % formats.size()], 256, K),
                  c = tensor(backend, formats[(i + 5) % formats.size()], 256, K);
@@ -830,7 +837,7 @@ void fusedDecode(MetalBackend &backend, const Linear &linear, LinearTile tile, b
       }
     }
   }
-  section(walkName(tile, spread) + " fused: three segments in " + std::to_string(formats.size()) +
+  section(walkName(tile, spread) + " fused: three segments in " + coveredCount(formats) +
           " format triples, K " + std::to_string(K) + ", 1-4 lanes, S 1-" + std::to_string(mostSplits) +
           " within fp64 and equal to each segment's projection" +
           (tile == LinearTile::GgufStaged ? ", one lane on the 16-row tile equal to the 8-row tile" : ""));
@@ -914,11 +921,12 @@ void gateUpPairs(MetalBackend &backend, const Linear &linear, LinearTile tile) {
   };
   const std::vector<Fmt> formats = tileFormats(tile);
   for (size_t i = 0; i < formats.size(); ++i)
-    for (uint32_t lanes = 1; lanes <= kMaximumLanes; ++lanes)
-      pair(formats[i], formats[(i + 1) % formats.size()], 256, lanes);
+    if (testedFormat(formats[i]))
+      for (uint32_t lanes = 1; lanes <= kMaximumLanes; ++lanes)
+        pair(formats[i], formats[(i + 1) % formats.size()], 256, lanes);
   const std::array<std::array<Fmt, 2>, kMaximumLanes> wide{{{IQ4XS, Q4K}, {Q5K, Q5K}, {Q4K, IQ4XS}, {Q3K, Q6K}}};
   for (uint32_t lanes = 1; lanes <= kMaximumLanes; ++lanes) pair(wide[lanes - 1][0], wide[lanes - 1][1], 1024, lanes);
-  section(std::string(tileName(tile)) + " gate/up: " + std::to_string(formats.size()) +
+  section(std::string(tileName(tile)) + " gate/up: " + coveredCount(formats) +
           " gate and up format pairs at N 256 and 4 at N 1024, 1-4 lanes, within fp64");
 }
 
@@ -967,7 +975,7 @@ void oneGateUpPass(MetalBackend &backend, const Linear &linear, bool spread) {
   for (int fi = 0; fi < FMT_COUNT; ++fi)
     if (testedFormat(fi)) pairs(Fmt(fi), 768, K, 768 + kPadding, kAllLanes);
   for (const Fmt f : {Q4K, Fmt(GGUF_FMT_AF4G64)}) pairs(f, 17408, 5120, 17408, kEndLanes);
-  section(walkName(LinearTile::GgufStaged, spread) + " one-pass gate/up: " + std::to_string(FMT_COUNT) +
+  section(walkName(LinearTile::GgufStaged, spread) + " one-pass gate/up: " + formatCount() +
           " formats at 768x" + std::to_string(K) + ", 1-4 lanes, and Q4_K and MLX 4-bit at 17408x5120, 1 and 4 lanes, "
           "S 1-" + std::to_string(mostSplits) + ", one lane on the 16-row tile too, bitwise the two passes");
 }
@@ -1097,6 +1105,7 @@ void prefill(MetalBackend &backend, const Linear &linear, uint32_t K, const std:
       }
   };
   for (size_t i = 0; i < formats.size(); ++i) {
+    if (!testedFormat(formats[i])) continue;
     const Tensor w = tensor(backend, formats[i], 1024, K);
     const Projection p = projection({&w}, w.N);
     for (const LinearEpilogue e : {LinearEpilogue::None, LinearEpilogue::Residual, LinearEpilogue::UpWithGate})
@@ -1107,7 +1116,7 @@ void prefill(MetalBackend &backend, const Linear &linear, uint32_t K, const std:
     chunks(projection(parts, segmentColumns(parts) + kPadding), parts, LinearEpilogue::None,
            std::string(fmtName(w.format)) + "|" + fmtName(b.format) + "|" + fmtName(c.format));
   }
-  section("prefill: " + std::to_string(formats.size()) + " formats, K " + std::to_string(K) +
+  section("prefill: " + coveredCount(formats) + " formats, K " + std::to_string(K) +
           ", plain/residual/up-with-gate and fused segments, 128-row tiles over 168- and 136-row chunks and chunks of "
           "8-128 rows (S 1 and " + std::to_string(splitChunk) + (K / 32 % 8 ? "" : ", and 8 past 32 rows") +
           ") within fp64, equal to the 128-row tiles; a fused chunk in one dispatch up to 64 rows, bitwise its segments' own; a "
@@ -1538,6 +1547,7 @@ void prefillInt8(MetalBackend &backend, const Linear &linear) {
     }
   };
   for (const Fmt f : tileFormats(LinearTile::GgufPrefillInt8)) {
+    if (!testedFormat(f)) continue;
     for (const uint32_t K : {1024u, 5120u}) {
       const Tensor t = tensor(backend, f, 1024, K);
       const Projection p = projection({&t}, t.N);
@@ -1649,6 +1659,7 @@ void prefillInt8(MetalBackend &backend, const Linear &linear) {
   // A NaN in one row's inputs and an infinity in another's leave those rows' outputs not finite, on this tile as on
   // the bf16 tile, and every other row's as they were.
   for (const Fmt f : tileFormats(LinearTile::GgufPrefillInt8)) {
+    if (!testedFormat(f)) continue;
     constexpr uint32_t K = 1024, kRows = 136, kNaNRow = 3, kInfiniteRow = 70;
     const Tensor t = tensor(backend, f, 256, K);
     const Projection p = projection({&t}, t.N);
@@ -1914,7 +1925,7 @@ void leadingInputs(MetalBackend &backend, const Linear &linear) {
     const Outcome got = run(backend, linear, plan, view, nullptr, x, aux, kPoisonNaN, N, label);
     if (got.output != expected.output) fail(label + ": differs from the repacked leading inputs");
   }
-  section("leading inputs: " + std::to_string(FMT_COUNT) + " formats' residual prefill over a view of 512 of 1024 "
+  section("leading inputs: " + formatCount() + " formats' residual prefill over a view of 512 of 1024 "
           "inputs equal to them repacked");
 }
 
@@ -1972,6 +1983,7 @@ void rowViews(MetalBackend &backend, const Linear &linear) {
   for (const LinearTile tile : {LinearTile::GgufRegister, LinearTile::GgufStaged, LinearTile::GgufMatrix})
     for (const Fmt f : tileFormats(tile)) {
       if (tile == LinearTile::GgufMatrix && !matrixRuns(linear)) break;
+      if (!testedFormat(f)) continue;
       const Tensor t = tensor(backend, f, N, K);
       const uint32_t splits = takesSplits(tile, f, K, 2) ? 2 : 1;
       compare(projection({&t}, N), {.tile = tile, .splits = splits}, std::string(tileName(tile)) + " " + fmtName(f));
@@ -2183,7 +2195,7 @@ void tokenGather(MetalBackend &backend) {
       }
     if (differ) fail(name + " gather: " + std::to_string(differ) + " values differ from bf16 of the table's");
   }
-  section("token gather: " + std::to_string(FMT_COUNT) +
+  section("token gather: " + formatCount() +
           " formats, each value bf16 of GGML's fp32 value, and bf16 and f16 rows of random bits at 1024 and 160 "
           "values, each value bf16 of the stored one");
 }
@@ -2249,7 +2261,7 @@ void stagedGather(MetalBackend &backend) {
       fail(std::string(fmtName(f)) + " PLE rows have another width");
     check(f, 160);
   }
-  section("staged gather: " + std::to_string(FMT_COUNT) +
+  section("staged gather: " + formatCount() +
           " formats, and IQ4_NL, Q8_0, BF16 and F16 PLE rows of 160 values, byte-equal to the table's gather of "
           "the same rows");
 }
