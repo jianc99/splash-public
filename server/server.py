@@ -24,7 +24,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from urllib.parse import unquote
 
-from install import assembly
+from install import assembly, hub
 from install.models import ModelError
 
 from . import dialects, json_codec, serve_options, serve_record, unix_socket
@@ -1286,16 +1286,16 @@ def parse_args(argv=None):
     return args
 
 
-def _loop_adapter_folder(adapter):
-    """The local folder --loop-adapter names: a Hub repository's
-    (serve_options.HubLoopAdapter) once its files are in the Hub cache,
-    fetched unless HF_HUB_OFFLINE is set; a local one as it is."""
-    if not isinstance(adapter, serve_options.HubLoopAdapter):
-        return adapter
-    from install import hub
-
-    names = [f"{adapter.folder}/{name}" for name in serve_options.LOOP_ADAPTER_FILES]
-    return hub.Repository.resolve(adapter.repo).download(names)[names[0]].parent
+def _loop_passes(folder):
+    """How many times a token runs the middle layers, as the manifest in the
+    loop adapter's folder names it; None where it names no count, which the
+    engine refuses, saying why."""
+    try:
+        manifest = folder / serve_options.LOOP_ADAPTER_FILES[0]
+        passes = json.loads(manifest.read_bytes())["num_passes"]
+    except (OSError, ValueError, TypeError, KeyError):
+        return None
+    return passes if isinstance(passes, int) else None
 
 
 def _sampling_defaults(family, args):
@@ -1498,7 +1498,13 @@ def main():
             )
         # Its vocabulary, which the grammars' table covers (ConstraintFactory).
         vocabulary = assembly.vocabulary(model_root)
-        args.loop_adapter = _loop_adapter_folder(args.loop_adapter)
+        if args.loop_adapter is not None:
+            named = args.loop_adapter
+            args.loop_adapter = hub.loop_adapter_folder(named)
+            passes = _loop_passes(args.loop_adapter)
+            print_status(
+                f"Loop adapter · {named}" + (f", {passes} passes" if passes else "")
+            )
         if args.reasoning_effort is not None and not (
             family.chat_format.reasoning_switch
         ):

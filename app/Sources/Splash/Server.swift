@@ -42,7 +42,9 @@ final class Server {
     /// model's weights into memory, then runs the model once at full size so that its first answer
     /// comes quickly; a model's first start on this install, new or updated, also prepares the GPU's
     /// programs and measures the model's decode steps then, which can take a couple of minutes.
+    /// A start with Loop gets its adapter first, before the server, which starts offline.
     enum Step: String {
+        case adapter = "Getting the Loop adapter"
         case starting = "Starting"
         case loading = "Loading weights"
         case warming = "Warming up"
@@ -50,7 +52,11 @@ final class Server {
         /// Why the step can take long, which the window says while it runs; nil for a step that
         /// doesn't.
         var note: String? {
-            self == .warming ? "A model's first start after an install or an update prepares the GPU and can take a couple of minutes." : nil
+            switch self {
+            case .adapter: "The first start with Loop downloads its adapter from Hugging Face, 24 MB."
+            case .warming: "A model's first start after an install or an update prepares the GPU and can take a couple of minutes."
+            case .starting, .loading: nil
+            }
         }
 
         /// The step of a start at `phase`; nil once the start has ended.
@@ -83,8 +89,14 @@ final class Server {
     /// While warming: how far the engine's warm-up is, as the serve record last gave it; nil until
     /// it says.
     private(set) var warmup: ServeRecord.Warmup?
-    /// While starting: its step as the window words it, with how far the warm-up is once it says.
+    /// While getting the Loop adapter: its download, once one reports how far it is.
+    private(set) var adapterDownload: Installer.Progress?
+    /// While starting: its step as the window words it, with how far the adapter's download or the
+    /// warm-up is once it says.
     var stepPhrase: String {
+        if step == .adapter, let adapterDownload {
+            return "Downloading the Loop adapter · \(adapterDownload.fraction.formatted(.percent.precision(.fractionLength(0))))"
+        }
         guard step == .warming, let warmup else { return "\(step.rawValue)…" }
         return "\(step.rawValue) · \(warmup.steps_done) of \(warmup.steps)"
     }
@@ -283,7 +295,29 @@ final class Server {
         step = .starting
         stepSince = .now
         warmup = nil
+        adapterDownload = nil
+        adapterFailure = nil
         phase = .starting
+        guard let adapter = settings["--loop-adapter"] else { return serve(model, from: start) }
+        // The server starts offline, as every start of the app's does (`--offline`): the adapter
+        // is fetched into the Hugging Face cache first, at once where it is there already.
+        step = .adapter
+        do {
+            child = try record.start(
+                runtime.loopAdapterCommand(adapter),
+                environment: runtime.environment,
+                log: log,
+                from: start,
+                line: { [weak self] in self?.fetching($0) },
+                exited: { [weak self] in self?.fetched($0, model: model, from: start) }
+            )
+        } catch {
+            phase = .failed("Splash couldn’t get the Loop adapter: \(error.localizedDescription)")
+        }
+    }
+
+    /// Runs the server of the start under way, its run in the log from `start`.
+    private func serve(_ model: String, from start: UInt64) {
         do {
             // It stops as SIGTERM stops it once this app has ended, a crash too, giving its memory
             // back then rather than at the app's next launch.
@@ -303,6 +337,36 @@ final class Server {
         let pid = child!.pid
         self.pid = pid
         watch = Task { [weak self] in await self?.follow(pid) }
+    }
+
+    /// What the fetch of the Loop adapter reported as it ended, which a failure is worded by.
+    private var adapterFailure: Installer.Failure?
+
+    private func fetching(_ line: String) {
+        if let failure = Installer.Failure(line: line) {
+            adapterFailure = failure
+        } else if let progress = Installer.Progress(line: line) {
+            adapterDownload = progress
+        }
+    }
+
+    /// The fetch of the Loop adapter ended: the server starts, unless a stop or a switch came
+    /// meanwhile, or the fetch failed, which the start then did, saying why.
+    private func fetched(_ status: Int32, model: String, from start: UInt64) {
+        child = nil
+        if let queued {
+            self.queued = nil
+            launch(queued.model, settings: queued.settings)
+        } else if stopRequested {
+            phase = .stopped
+        } else if status != 0 {
+            let reason = adapterFailure.map { Installer.problem($0, model: settings["--loop-adapter"] ?? "") }
+            phase = .failed("Splash couldn’t get the Loop adapter. " + (reason ?? "The log has the details."))
+        } else {
+            step = .starting
+            stepSince = .now
+            serve(model, from: start)
+        }
     }
 
     /// Fails a start before it runs anything, saying why in the log too.

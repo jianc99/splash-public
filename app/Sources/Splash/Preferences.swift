@@ -163,7 +163,8 @@ struct ServeSettings: Equatable {
 /// sets itself (`--model`, `--model-dir`, `--offline`), those of one model rather than every
 /// start (`--revision`, `--draft-model`, `--draft-revision`, `--mmproj`, `--chat-template-file`)
 /// and `--reasoning-effort` and `--ple-file-cache`, left to the command line. `--loop-adapter`
-/// takes the adapters of Looped-Qwen4-35B-A3B's repository, which only Qwen4-35B-A3B runs.
+/// takes the adapters of Looped-Qwen4-35B-A3B's repository, which only Qwen4-35B-A3B runs and a
+/// start fetches before the server starts offline (`Server`).
 struct LaunchOption: Identifiable, Sendable {
     enum Section: String, CaseIterable {
         case main = "Launch Options", memory = "Memory", cache = "SSD Cache"
@@ -469,7 +470,7 @@ extension LaunchOption {
             section: .main, kind: .toggle(on: true)),
         LaunchOption(
             flag: "--loop-adapter", title: "Loop",
-            help: "Runs the model’s middle layers two or three times a token with Looped-Qwen4-35B-A3B’s adapter, a 24 MB download: each answer comes about a quarter slower with two passes and about two fifths slower with three.",
+            help: "Runs the model’s middle layers two or three times a token with Looped-Qwen4-35B-A3B’s adapter, which the first start with it downloads, 24 MB: each answer comes about a quarter slower with two passes and about two fifths slower with three.",
             section: .main,
             kind: .choice(standard: "Off",
                           choices: [("\(LaunchOption.loopedQwen4):mlx/default_t2", "2 Passes"),

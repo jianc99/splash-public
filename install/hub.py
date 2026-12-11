@@ -33,6 +33,8 @@ import time
 from contextlib import contextmanager, suppress
 from pathlib import Path
 
+from server import serve_options
+
 from . import models
 from .paths import PIN_OWNERS
 
@@ -899,6 +901,27 @@ class Repository:
 
     def identity(self):
         return {"repo": self.name, "revision": self.revision}
+
+
+def loop_adapter_folder(adapter, *, cached=False):
+    """The local folder --loop-adapter names: a local one as it is; a Hub
+    repository's (serve_options.HubLoopAdapter) once its files are in the Hub
+    cache, the commit the default branch names asked for and fetched unless
+    HF_HUB_OFFLINE is set (Repository.resolve). With cached, the files the
+    Hub cache holds at the commit it records for that branch are taken
+    without a request: `install/models.py prepare --loop-adapter` fetches an
+    adapter once, ahead of the offline starts that serve it."""
+    if not isinstance(adapter, serve_options.HubLoopAdapter):
+        return adapter
+    if cached:
+        for commit in _cached_commits(adapter.repo, None, None):
+            path = snapshot(adapter.repo, commit) / adapter.folder
+            if all(
+                (path / name).is_file() for name in serve_options.LOOP_ADAPTER_FILES
+            ):
+                return path
+    names = [f"{adapter.folder}/{name}" for name in serve_options.LOOP_ADAPTER_FILES]
+    return Repository.resolve(adapter.repo).download(names)[names[0]].parent
 
 
 def _paths(directory):
