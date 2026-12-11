@@ -762,7 +762,10 @@ SERVE_OPTIONS = (
             help="recurrent state storage of cached states (default: int8): int8 "
             "codes take about a quarter of an fp32 state, and a restored state "
             "can differ at near ties; exact keeps --state-format's, so a "
-            "restore is exact",
+            "restore gives back the state it cached, but the rows after it are "
+            "computed again in chunks of their own and the draft's context comes "
+            "back from 4-bit codes, so a request the cache serves need not "
+            "repeat a cold one's output",
         ),
         engine=EngineArgument("--cached-states"),
         needs="recurrent_state",
@@ -1128,7 +1131,9 @@ SERVE_OPTIONS = (
             default="auto",
             help="rows each decode cycle verifies: all verifies every eligible row of "
             "each lane's draft block. To repeat greedy or seeded output, run one "
-            "request at a time with the same cached prefixes "
+            "request at a time with the same cached prefixes and memory to spare: "
+            "a repeat the prefix cache serves can differ, so compare cold runs, "
+            "each with a fresh cache_salt "
             "(default: auto, where each cycle takes the step of the most "
             "expected accepted tokens per cost, by the costs the Mac measured "
             "at a start and the cost of a long history and the acceptance "
