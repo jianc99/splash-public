@@ -2728,9 +2728,8 @@ qwen4TransformersTensors(const model::QwenTargetDimensions &g,
 // rows of the target's width or of 160, Qwen3.8-Flash-Next-FP8's. Every
 // tensor plans: the convolutions as the MLX shape of their bytes holds them,
 // the indexer's queries and key the bf16 rows of index_qk_proj as float
-// segments, and the table the shards' rows back to back as bf16 rows, in
-// 64-element blocks or, at 160, as stored, each value g e4m3 rounded once,
-// loaded or streamed.
+// segments, and the table the shards' rows back to back as bf16 rows as
+// stored, each value g e4m3 rounded once, loaded or streamed.
 // With float16, every unquantized tensor F16, as AWQ's and GPTQ's F16
 // checkpoints hold them (cyankiwi/Qwen3.6-35B-A3B-AWQ-4bit): the norms load
 // as their F32 1 + w, the convolution and time bias as the bf16 values they
@@ -2740,7 +2739,6 @@ void checkQwen4Transformers(const std::filesystem::path &directory, uint32_t tab
   model::QwenTargetDimensions g = qwen4TransformersGeometry();
   g.pleHeadDimension = tableWidth;
   const bool blocks = tableWidth % 64 == 0;
-  const uint32_t format = blocks ? GGUF_FMT_BF1664 : GGUF_FMT_BF16;
   const std::string width = " of " + std::to_string(tableWidth) + " values";
   constexpr uint64_t kShards = 4, kShardRows = 5;
   constexpr float kScale = 0.005126953125F;
@@ -2819,22 +2817,21 @@ void checkQwen4Transformers(const std::filesystem::path &directory, uint32_t tab
     }
     const model::gguf::Image &plan = images.back();
     model::gguf::Repack rows;
-    rows.format = format;
+    rows.format = GGUF_FMT_BF16;
     rows.rows = kShards * kShardRows;
     rows.columns = columns;
     for (const model::gguf::Copy &copy : plan.copies) rows.sources.push_back(copy.source);
-    const bool streamed = plan.streamedRows && plan.streamedRows->format == format &&
+    const bool streamed = plan.streamedRows && plan.streamedRows->format == GGUF_FMT_BF16 &&
                           plan.streamedRows->rows == rows.rows && plan.streamedRows->rowBytes == columns * 2 &&
                           plan.streamedRows->columns == columns;
     check(plan.name == "ple.bin" && rows.sources.size() == kShards &&
               std::ranges::all_of(rows.sources,
                                   [&](const model::gguf::TensorRows &source) {
-                                    return source.type == kQuantFormats[format].ggml_type &&
-                                           source.rows == kShardRows && source.rowBytes == columns * 2;
+                                    return source.type == model::ggml::kBF16 && source.rows == kShardRows &&
+                                           source.rowBytes == columns * 2;
                                   }) &&
               streamed == stream,
-          std::string("planner takes Qwen4's FP8 table shards as bf16 rows ") +
-              (blocks ? "in 64-element blocks" : "as stored") + mode);
+          "planner takes Qwen4's FP8 table shards as bf16 rows as stored" + mode);
     if (rows.sources.size() != kShards) continue;
     std::vector<uint8_t> written(rows.rows * columns * 2);
     model::readRepackRows(rows, 0, rows.rows, written.data());
