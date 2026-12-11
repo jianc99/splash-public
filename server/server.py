@@ -107,6 +107,12 @@ TCP_KEEPALIVE_OPTIONS = (
     (socket.IPPROTO_TCP, socket.TCP_KEEPINTVL, 10),
     (socket.IPPROTO_TCP, socket.TCP_KEEPCNT, 3),
 )
+# A stream writes each event as the engine produces it, and Nagle's algorithm
+# holds a small write until the client has acknowledged the one before, a
+# round trip or longer: a stream's connection sends each write as it is made.
+# A response written whole leaves at once without it, as its connection
+# closes after it.
+STREAM_TCP_OPTIONS = ((socket.IPPROTO_TCP, socket.TCP_NODELAY, 1),)
 ROOT = Path(__file__).parents[1]
 CHAT_HTML = Path(__file__).with_name("chat.html").read_bytes()
 CHAT_ASSETS = {
@@ -241,23 +247,25 @@ class FrontendHandler(BaseHTTPRequestHandler):
         # The native job submitted last, which a failure cancels.
         self._submitted = None
         self._last_sse_write = time.monotonic()
+        self._set_tcp_options(TCP_KEEPALIVE_OPTIONS)
+        super().setup()
+        self.connection.settimeout(HTTP_IO_TIMEOUT)
+
+    def _set_tcp_options(self, options):
         # A UNIX socket's peer is a process on this Mac, whose end closes the
         # connection, and macOS refuses the TCP options on one.
-        keepalive = (
-            () if self.request.family == socket.AF_UNIX else TCP_KEEPALIVE_OPTIONS
-        )
+        if self.request.family == socket.AF_UNIX:
+            return
         try:
-            for level, option, value in keepalive:
+            for level, option, value in options:
                 self.request.setsockopt(level, option, value)
         except OSError as error:
-            # macOS refuses options on a connection its client reset before
-            # it was served (EINVAL): it ends as any reset does. Any other
-            # refusal is the server's to report.
+            # macOS refuses options on a connection its client reset (EINVAL):
+            # it ends as any reset does. Any other refusal is the server's to
+            # report.
             if error.errno != errno.EINVAL:
                 raise
             raise ConnectionResetError from error
-        super().setup()
-        self.connection.settimeout(HTTP_IO_TIMEOUT)
 
     def finish(self):
         if self._unread_body:
@@ -936,6 +944,7 @@ class FrontendHandler(BaseHTTPRequestHandler):
     def start_event_stream(self):
         if self.response_started:
             return
+        self._set_tcp_options(STREAM_TCP_OPTIONS)
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.send_header("Cache-Control", "no-cache")
