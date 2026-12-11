@@ -84,7 +84,10 @@ final class AppState {
     /// The launch options the next start uses; their API key reaches the Keychain once typed
     /// (`keepKey`).
     var options: ServeSettings {
-        didSet { options.save(defaults) }
+        didSet {
+            options.save(defaults)
+            shareGpu()
+        }
     }
     /// The API key the Keychain holds, as last read or written.
     @ObservationIgnored private var keptKey: String?
@@ -130,7 +133,10 @@ final class AppState {
         }
         // A start prepares model files on this Mac, which then have a family, and the model that
         // runs stays listed only while it runs.
-        server.phaseChanged = { [weak self] in self?.refresh() }
+        server.phaseChanged = { [weak self] in
+            self?.refresh()
+            self?.shareGpu()
+        }
         // Asked from the page, which then has the keyboard: the composer takes it back.
         transcript.askAgain = { [weak self] in
             self?.retry()
@@ -229,6 +235,14 @@ final class AppState {
     var optionsChanged: Bool {
         guard server.phase == .ready, let model = server.model else { return false }
         return server.settings.differs(from: settings(for: model), model: model, family: family(of: model))
+    }
+
+    /// Gives the model running the GPU use set where it runs with another: the one option it takes at
+    /// once, set while it runs or while it started.
+    private func shareGpu() {
+        guard server.phase == .ready, let model = server.model else { return }
+        let set = settings(for: model)["--gpu-share"]
+        if set != server.settings["--gpu-share"] { server.share(set) }
     }
 
     /// What the family of `model`, a listed one, makes of the launch options; unknown for model

@@ -1376,6 +1376,42 @@ void testConstrainedMaskExchange() {
 
 } // namespace
 
+// The GPU share serve-native's --gpu-share sets takes effect at Ready, after
+// the warmup that measures the decode steps' costs at a whole share, and so
+// does one a GpuShare frame sets before Ready, in its place; a frame after
+// Ready sets another at once, answered with the status as a status request
+// is, a command in flight or not.
+void testTheGpuShareTakesEffectAtReadyAndByItsFrame() {
+  for (const bool frameBeforeReady : {false, true}) {
+    engine::NativeLoopConfig config;
+    config.engine.maxContext = 1024;
+    config.gpuSharePercent = 60;
+    LoopFixture fixture(config);
+    engine::NativeRuntime &loop = fixture.loop;
+    if (frameBeforeReady)
+      require(loop.receive(protocol::peer::serialize(protocol::GpuShareFrame{76, 40})),
+              "the GPU share frame before Ready failed");
+    require(loop.statusSnapshot().gpuSharePercent == 100, "the GPU share took effect before Ready");
+    loop.announceReady(protocol::peer::kTestReady);
+    require(loop.statusSnapshot().gpuSharePercent == (frameBeforeReady ? 40U : 60U),
+            "the GPU share did not take effect at Ready");
+    if (frameBeforeReady)
+      continue;
+    require(loop.receive(protocol::peer::serialize(request(1))) && loop.tick() && loop.commandInFlight(),
+            "the request did not start a command");
+    require(loop.receive(protocol::peer::serialize(protocol::GpuShareFrame{77, 100})), "the GPU share frame failed");
+    const auto messages = fixture.events();
+    require(std::ranges::any_of(messages,
+                                [](const auto &message) {
+                                  const auto *event = std::get_if<protocol::StatusJsonEvent>(&message);
+                                  return event && event->correlationId == 77;
+                                }) &&
+                loop.statusSnapshot().gpuSharePercent == 100,
+            "the GPU share frame was not applied and answered");
+    runUntilIdle(loop);
+  }
+}
+
 std::span<const test::TestCase> wireTests() {
   static constexpr test::TestCase kTests[] = {
       {"testWireLifecycleAndCacheHit", testWireLifecycleAndCacheHit},
@@ -1412,6 +1448,7 @@ std::span<const test::TestCase> wireTests() {
       {"testPrefillTimeCountsFromTheStart", testPrefillTimeCountsFromTheStart},
       {"testInvalidScoreFailsOneRequestAndKeepsTheBatch", testInvalidScoreFailsOneRequestAndKeepsTheBatch},
       {"testConstrainedMaskExchange", testConstrainedMaskExchange},
+      {"testTheGpuShareTakesEffectAtReadyAndByItsFrame", testTheGpuShareTakesEffectAtReadyAndByItsFrame},
   };
   return kTests;
 }

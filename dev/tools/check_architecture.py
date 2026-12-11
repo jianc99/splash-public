@@ -471,8 +471,12 @@ NOTE_ALLOWANCE: dict[str, int] = {
 # 35,683 adds 45 for a request that leaves out the pixels of images its
 # cached prefix holds: the span flag the protocol reads, and the refusal,
 # before it takes anything, of one whose restored prefix does not hold them
-# (Engine::pixelsNeeded), with its outcome.
-ENGINE_LINE_BUDGET = 35_683
+# (Engine::pixelsNeeded), with its outcome. 35,841 adds 158 for the GPU
+# share: the pause the commands owe below a whole share, its credit for a late
+# wake and its payment while the engine idles, the share's frame, which waits
+# for Ready, its option and its status (Engine::setGpuShare,
+# NativeRuntime::handleGpuShare).
+ENGINE_LINE_BUDGET = 35_841
 C_LIKE_SUFFIXES = SOURCE_SUFFIXES | {".swift"}
 HASH_COMMENT_SUFFIXES = {"", ".sh", ".bash", ".fish", ".mk", ".yml", ".yaml", ".toml"}
 C_LIKE_COMMENT = re.compile(

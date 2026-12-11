@@ -572,6 +572,8 @@ class MultiplexedRuntime:
         self._ready_at: float | None = None
         # The first engine's Ready, whose context every relaunch asks for.
         self._first_ready: wire.ReadyEvent | None = None
+        # The GPU share set_gpu_share set last (gpu_share).
+        self._gpu_share: int | None = None
         # The latest engine's Ready, kept while a failed one is relaunched.
         self._latest_ready: wire.ReadyEvent | None = None
         # The seconds the latest engine took from its spawn to Ready, which a
@@ -791,17 +793,58 @@ class MultiplexedRuntime:
         `--idle-release off` too; the status JSON that answers shows which
         (`weights`: `released` and not `restoring`). The next request restores
         them, as after the idle release."""
-        return self._status(timeout, None, False, release=True)
+        return self._status(timeout, None, False, wire.ReleaseRequestFrame)
+
+    def set_gpu_share(
+        self, percent: int, timeout: float = 5.0
+    ) -> wire.StatusJsonEvent | None:
+        """Sets the share of the time the engine keeps the GPU at work, in
+        percent (wire.GpuShareFrame), from its next command on; the status
+        JSON that answers reports it (`gpu_share`). The engine takes its
+        frames in order, so the share is set once the frame is written: each
+        engine started after it starts with it (gpu_share), and where the
+        engine does not answer within `timeout` (a long command) this returns
+        None, and the engine takes it once that command ends."""
+        written = False
+
+        def take() -> None:
+            nonlocal written
+            written = True
+            with self._state_lock:
+                self._gpu_share = percent
+
+        try:
+            return self._status(
+                timeout,
+                None,
+                False,
+                lambda correlation_id: wire.GpuShareFrame(correlation_id, percent),
+                take,
+            )
+        except TimeoutError:
+            if written:
+                return None
+            raise
+
+    @property
+    def gpu_share(self) -> int | None:
+        """The GPU share set_gpu_share set last, which a relaunched engine
+        starts with; None while every engine starts with its command's."""
+        with self._state_lock:
+            return self._gpu_share
 
     def _status(
         self,
         timeout: float,
         generation: int | None,
         fail_unanswered: bool,
-        release: bool = False,
+        frame: Callable[[int], wire.ClientMessage] = wire.StatusRequestFrame,
+        written: Callable[[], None] | None = None,
     ) -> wire.StatusJsonEvent:
         """Asks the engine of ``generation``, or the current one when None, so
-        that a probe never measures a newer engine."""
+        that a probe never measures a newer engine, with the frame `frame`
+        makes of the correlation id, which a status JSON answers; `written`
+        runs once the frame is written."""
         if not math.isfinite(timeout) or timeout <= 0:
             raise ValueError("status timeout must be positive")
         deadline = time.monotonic() + timeout
@@ -816,16 +859,14 @@ class MultiplexedRuntime:
             waiter = _StatusWaiter()
             self._status_waiters[correlation_id] = waiter
         try:
-            encoded = wire.serialize_message(
-                wire.ReleaseRequestFrame(correlation_id)
-                if release
-                else wire.StatusRequestFrame(correlation_id)
-            )
+            encoded = wire.serialize_message(frame(correlation_id))
             self._write_bytes(encoded, generation, deadline=deadline)
         except BaseException:
             with self._state_lock:
                 self._status_waiters.pop(correlation_id, None)
             raise
+        if written is not None:
+            written()
         if not waiter.event.wait(max(0.0, deadline - time.monotonic())):
             expired = False
             with self._state_lock:

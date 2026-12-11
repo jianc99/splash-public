@@ -182,6 +182,8 @@ PROMETHEUS_SERIES = {
     "splash_streamed_experts_shrinks_total": ("streamed_experts", "shrinks"),
     "splash_streamed_experts_regrows_total": ("streamed_experts", "regrows"),
     "splash_kv_spill_converted_total": ("kv_spill", "requests", "converted"),
+    "splash_gpu_share_percent": ("gpu_share", "percent"),
+    "splash_gpu_share_paused_milliseconds_total": ("gpu_share", "paused_ms"),
     "splash_loop_max_tick_milliseconds": ("loop", "max_tick_ms"),
     "splash_loop_tick_host_p99_milliseconds": ("loop", "tick_host_ms", "p99"),
     "splash_loop_tick_host_max_milliseconds": ("loop", "tick_host_ms", "max"),
