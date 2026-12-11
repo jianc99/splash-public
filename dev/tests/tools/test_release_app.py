@@ -160,6 +160,12 @@ class ReleaseAppTests(unittest.TestCase):
                 release_app.checkout_problems("1.5.0"),
                 ["the checkout has changes: README.md, notes.md"],
             )
+            # Whatever the checkout's git configuration hides of them.
+            git("config", "status.showUntrackedFiles", "no")
+            self.assertEqual(
+                release_app.checkout_problems("1.5.0"),
+                ["the checkout has changes: README.md, notes.md"],
+            )
             git("add", "README.md", "notes.md")
             git("commit", "-q", "-m", "Second")
             self.assertEqual(
@@ -332,6 +338,36 @@ class ReleaseAppTests(unittest.TestCase):
                         f"{ARCHIVE} is not built from a clean checkout of HEAD: "
                         "remove dist/'s files of 1.5.0, then make package and "
                         "make package-bottle",
+                    )
+
+            # Nor is one that records no checkout: an archive whose
+            # release.json is missing, a folder, not JSON or no object, or no
+            # archive at all, as one copied in by hand or damaged.
+            def entry(name, content=b"", kind=tarfile.REGTYPE):
+                member = tarfile.TarInfo(name)
+                member.type, member.size = kind, len(content)
+                return member, content
+
+            record = f"{ARCHIVE.removesuffix('.tar.gz')}/release.json"
+            for kind, members in (
+                ("missing", [entry("other.json", b"{}")]),
+                ("folder", [entry(record, kind=tarfile.DIRTYPE)]),
+                ("not JSON", [entry(record, b"{")]),
+                ("no object", [entry(record, b"[]")]),
+                ("no archive", None),
+            ):
+                with self.subTest(archive=kind):
+                    self.command_line()
+                    path = self.root / "dist" / ARCHIVE
+                    if members is None:
+                        path.write_bytes(b"not an archive")
+                    else:
+                        with tarfile.open(path, "w:gz") as made:
+                            for member, content in members:
+                                made.addfile(member, io.BytesIO(content))
+                    self.assertRegex(
+                        release_app.command_line("1.5.0", "26.4")[2],
+                        f"^{re.escape(ARCHIVE)} is not built from a clean checkout",
                     )
 
     def precheck(self, *findings, stdout=None):

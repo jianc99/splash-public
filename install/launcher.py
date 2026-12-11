@@ -182,6 +182,15 @@ def _ensure_runtime():
                 if subprocess.run(
                     command, cwd=ROOT, pass_fds=(lock.fileno(),)
                 ).returncode:
+                    if "install-environment" in command and os.environ.get(
+                        "PIP_NO_INDEX"
+                    ):
+                        # pip said which package it found no index for.
+                        raise LauncherError(
+                            "source build failed: under --offline the "
+                            "environment installs no package it lacks; start "
+                            "it once without --offline"
+                        )
                     raise LauncherError("source build failed")
     # The engine refuses an unsupported Mac only once the model is prepared;
     # its own check refuses it before tens of GB are downloaded.

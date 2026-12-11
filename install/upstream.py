@@ -57,10 +57,11 @@ CHAT_TEMPLATE = "chat_template.jinja"
 # release its own), transformers' Inkling 2 (as its MLX conversions keep
 # them), and MLX-LM's (as ukisai/Swift-1.5-4bit-MLX keeps its quantized one).
 VISION_TOWER = ("vision_tower.", "model.visual.", "model.vision_tower.", "visual.")
-# The tensors a quantized module keeps beside its packed weight, MLX's and
-# Model Optimizer's, which no vision tower the engine prepares holds
-# (VisionLoader.cpp bindCheckpoint).
-QUANTIZED_SCALES = (".scales", ".weight_scale")
+# The tensors a quantized module keeps beside its packed weight, MLX's (as
+# GPTQ's and AWQ's), Model Optimizer's (as compressed-tensors') and a
+# fine-grained FP8 checkpoint's block scales' inverses, which no vision tower
+# the engine prepares holds (VisionLoader.cpp bindCheckpoint).
+QUANTIZED_SCALES = (".scales", ".weight_scale", ".weight_scale_inv")
 # Where an MLX repository keeps its image processor's configuration: a file of
 # its own, or the image_processor object of processor_config.json, where newer
 # Transformers releases save it.
@@ -920,7 +921,11 @@ def borrowed_tokenizer(repo, release, resolve):
             f"{repo.name} holds no {', '.join(missing)} of {release.repo}'s "
             "tiktoken tokenizer" + unserved
         )
-    own = repo.download(set(pinned) | ({CHAT_TEMPLATE} & repo.files))
+    # File by file, as the draft's configuration is read (_draft): a check of
+    # a few small files is no download of the commit's, which would record
+    # it as the default branch's (hub._record_default_branch) before its
+    # weights, or a refused tokenizer's commit that has none.
+    own = {n: repo.file(n) for n in set(pinned) | ({CHAT_TEMPLATE} & repo.files)}
     if changed := sorted(n for n in pinned if models.sha256(own[n]) != pinned[n]):
         raise models.ModelError(
             f"{repo.name}'s {', '.join(changed)} "
@@ -1073,12 +1078,17 @@ def safetensors_headers(repo, shards, scratch):
     as it plans a GGUF from its headers (check_model)."""
     directory = Path(tempfile.mkdtemp(prefix="headers-", dir=scratch))
     names = sorted(shards)
-    # The Hub answers a few range requests at once as fast as one.
-    with ThreadPoolExecutor(HEADER_READERS) as pool:
-        for name, (header, _) in zip(
-            names, pool.map(lambda n: _safetensors_header(repo, n), names)
-        ):
-            (directory / name).write_bytes(header)
+
+    def read():
+        # The Hub answers a few range requests at once as fast as one.
+        with ThreadPoolExecutor(HEADER_READERS) as pool:
+            return list(pool.map(lambda n: _safetensors_header(repo, n), names))
+
+    # On a thread of its own, so that Ctrl+C stops the wait for the reads in
+    # flight at once, as a download's (hub._interruptible): a read stalled
+    # where the network is gone takes its timeout and retries, a minute.
+    for name, (header, _) in zip(names, hub._interruptible(read)):
+        (directory / name).write_bytes(header)
     return directory
 
 

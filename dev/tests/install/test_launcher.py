@@ -1354,6 +1354,42 @@ class LauncherTests(unittest.TestCase):
                 with (runtime / "build.lock").open("a+") as probe:
                     fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
+    def test_an_offline_source_build_says_its_packages_come_from_no_index(self):
+        # Under --offline (PIP_NO_INDEX) a source checkout's environment
+        # installs no package it lacks, as a new pin after an update: its
+        # failure says how to install them. A compile's failure, or one
+        # online, is the build's alone.
+        for offline, failing, said in (
+            (True, "install-environment", "start it once without --offline"),
+            (True, "all", None),
+            (False, "install-environment", None),
+        ):
+            with (
+                tempfile.TemporaryDirectory() as temporary,
+                self.subTest(offline=offline, failing=failing),
+            ):
+                environment = {"PIP_NO_INDEX": "1"} if offline else {}
+
+                def run(command, **options):
+                    return subprocess.CompletedProcess(command, int(failing in command))
+
+                with (
+                    mock.patch.dict(os.environ, environment),
+                    mock.patch.object(launcher.paths, "PACKAGED", False),
+                    mock.patch.object(launcher, "RUNTIME_DIR", Path(temporary)),
+                    mock.patch.object(launcher.subprocess, "run", side_effect=run),
+                    self.assertRaises(launcher.LauncherError) as raised,
+                ):
+                    if not offline:
+                        os.environ.pop("PIP_NO_INDEX", None)
+                    launcher._ensure_runtime()
+                message = str(raised.exception)
+                self.assertTrue(message.startswith("source build failed"), message)
+                if said:
+                    self.assertIn(said, message)
+                else:
+                    self.assertEqual(message, "source build failed")
+
     def test_source_build_says_when_it_waits_for_another(self):
         with tempfile.TemporaryDirectory() as temporary:
             runtime = Path(temporary)

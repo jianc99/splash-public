@@ -263,6 +263,23 @@ class InstallerTest(unittest.TestCase):
                 self.assertRaises(SystemExit),
             ):
                 installer.parse_args(command)
+        # A model's options without one are refused, not dropped.
+        adapter = ["prepare", "--loop-adapter", str(other)]
+        for options, refusal in (
+            (["--revision", "main"], "--revision needs --model"),
+            (["--language-only"], "--language-only needs --model"),
+            (
+                ["--draft-model", "owner/draft", "--draft-revision", "main"],
+                "--draft-model and --draft-revision need --model",
+            ),
+        ):
+            with (
+                self.subTest(options=options),
+                mock.patch("sys.stderr", io.StringIO()) as error,
+                self.assertRaises(SystemExit),
+            ):
+                installer.parse_args([*options, *adapter])
+            self.assertIn(refusal, error.getvalue())
 
     def test_a_loop_adapter_download_that_fails_is_worded_by_its_kind(self):
         """A connection that drops once the Hub has named the adapter's
