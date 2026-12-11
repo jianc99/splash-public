@@ -464,7 +464,7 @@ std::unique_ptr<ServingRuntime> ServingRuntime::start(
   // or else is refused before it takes any (Engine::imagesFit).
   if (config.nativeLoop.engine.maxImagePatches)
     config.nativeLoop.engine.residentTokensBeside = [plan = resources->memoryPlan()](uint64_t bytes) {
-      return plan.residentTokensBeside(bytes);
+      return plan.residentTokensBeside(bytes, true);
     };
 
   std::unique_ptr<model::RuntimeModel> modelRuntime;
