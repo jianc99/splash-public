@@ -1625,6 +1625,19 @@ one unit, since on the grid they were rounded to a correction below half a unit 
 The rows `t` and those sums are linear scratch of the arenas, sized from the projections' shapes
 (`ProjectionShape::loraValues`).
 
+The vocabulary head's update is added to its fp32 logits in place (`lora_tile_f32`), and the
+draft's head is the target's without it, as the draft runs without the adapter. A GDN layer's modules
+update its packed input's q|k|v and z segments and its output projection, whose A takes a GGUF's
+tiled value-head order (`QwenGdnWeights::outputHeadOrder`). A Qwen4 MoE's shared expert runs inside
+the MoE passes, which have no update; where an adapter names it, the passes read zeros for its
+planes (views of one region of the adapter's buffer, which `loraAdapterBytes` counts) and the target
+runs the shared expert as a dense FFN of its own beside them (`Qwen4ExpTarget::addPrefillExperts`),
+gated by the block's scalar gate, into the branch the combine reads.
+
+Without an adapter none of this runs: the LoRA kernels are instances of their own, the plain
+kernels compile as before (`kernel_identity` compares every one equal to a library without them),
+and a projection's shape, its plans and the arenas are those without updates.
+
 The [Neural Engine split](#neural-engine-prefill) takes updates of one rank on every layer's gate,
 up and down, or none: the program adds gate's and up's `B t` over the ANE's channels as a small FP16
 product beside its int8 one, and down's rotated A runs as int8 rows after down's own, whose products
@@ -1635,12 +1648,17 @@ codes over its ANE channels with their scales, so that a share computes what a s
 computes, as it does without an adapter. An adapter that leaves the FFN alone leaves the split as it
 is, and one that updates only some layers' FFN keeps the FFN on the GPU.
 
-With an adapter of rank 32 on every module of Qwen3.8-27B MLX 4-bit on a 20-core M5 Pro, a decode
-cycle takes 72.1-73.3 ms against 71.2-71.3 without, and a 9.3K-token prompt
-prefills at 857-893 tokens/s against 915-945 (747-761 against 770-786 with `--disable-ane`). The
-memory plan holds 304 MiB for the adapter, 71 MiB more of linear scratch and 96 MiB more for the
-split.
-`lora-projection` checks each path against the float product on the device.
+With an adapter of rank 32 on every module of Qwen3.8-27B MLX 4-bit, the memory plan holds 304 MiB for
+the adapter, 71 MiB more of linear scratch and 96 MiB more for the split; an adapter's rank is stored
+rounded up to a multiple of 32. With a rank-16 adapter on every module and `lm_head`, a decode step of
+Qwen3.6-35B-A3B UD-Q2_K_XL takes 5.2-6.9% longer on an M6 at 1, 2, 8 and 16 rows and four lanes of
+8, and of Qwen3.6-35B-A3B UD-Q4_K_M 4.7-10.1% longer on an M5 Max; of Qwen3.8-27B UD-IQ3_XXS on the M6
+Max 5.7% at one lane and 12% at four. The DFlash2 draft runs without the update: such an adapter, random,
+takes its accepted tokens a cycle from 3.08 to 2.89 at one lane and from 12.06 to 11.70 at four.
+`lora-projection` checks each path against the float product on the device. `lora-peft` checks an adapter
+as PEFT saves it through the loader against PEFT's own formula in fp64 on the CPU, in every weight format and
+on every plan a decode step's 1 to 128 rows and a prefill chunk's take, `B = 0` against the model without an
+adapter, and a start's memory plan with an adapter.
 
 ## Sparse attention
 

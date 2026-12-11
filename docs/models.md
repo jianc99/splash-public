@@ -1791,25 +1791,47 @@ prepared model, as a projector is: its digest is in the assembly's record, so
 a retrained adapter is another model with its own SSD cache entries, and
 serving another adapter, or none, takes a restart with another `--lora`.
 
-An adapter is one for the served target's architecture: its modules are the
-layers' `self_attn.q_proj`, `k_proj`, `v_proj` and `o_proj` and, on a target
-with a dense FFN, `mlp.gate_proj`, `up_proj` and `down_proj`, each of the
-projection's shape, in F32, F16 or BF16. A layer whose mixer is not an
-attention has no `self_attn` modules, and a MoE layer's FFN none. The engine
-refuses at startup an adapter with a tensor of any other name, a module that
-does not match its projection, and a configuration that changes what a module
-computes: DoRA, a bias, `modules_to_save`, per-module ranks or alphas
-(`rank_pattern`, `alpha_pattern`) and `fan_in_fan_out`. rsLoRA's scale,
-`alpha / sqrt(r)`, is applied. An adapter trained on the unquantized model
-runs on any quantization of it, GGUF or MLX; an adapter trained with a chat
-template of its own needs that template too
+An adapter is one for the served target's architecture, of one rank up to
+256, each module of its projection's shape, in F32, F16 or BF16. Its modules
+may be:
+
+- an attention layer's `self_attn.q_proj`, `k_proj`, `v_proj` and `o_proj`;
+- a GDN layer's `linear_attn.in_proj_qkv`, `in_proj_z` and `out_proj`;
+- a dense FFN's `mlp.gate_proj`, `up_proj` and `down_proj`;
+- on Qwen4-35B-A3B and Qwen3.8-Flash-Next, not looped, a MoE layer's shared
+  expert, `mlp.shared_expert.gate_proj`, `up_proj` and `down_proj`, which then
+  runs as an FFN of its own beside the routed experts: its extra BF16
+  roundings change the output even where B is zero, by about what
+  `--activations auto` changes (a KL of 0.0006-0.006 a token on
+  Qwen3.8-Flash-Next);
+- the vocabulary head, `lm_head`.
+
+A MoE layer's routed experts take none, and neither do the other families'
+shared experts, Inkling 2's layers or a vision tower. The engine refuses at
+startup an adapter with a tensor of any other name, a module of a layer that
+has no such projection, a module that does not match its projection, and a
+configuration that changes what a module computes: DoRA, a bias,
+`modules_to_save`, per-module ranks or alphas (`rank_pattern`,
+`alpha_pattern`) and `fan_in_fan_out`. rsLoRA's scale, `alpha / sqrt(r)`, is
+applied. An adapter trained on the unquantized model runs on any quantization
+of it, GGUF or MLX: a GGUF keeps the GDN output in llama.cpp's order of value
+heads, and the engine moves `out_proj`'s A to it. An adapter trained with a
+chat template of its own needs that template too
 ([custom chat templates](#custom-chat-templates)).
 
-An adapter costs its own size in memory at BF16, about 300 MB at rank 32 on
-every module of Qwen3.8-27B, with about 170 MB more of scratch and of the
-Neural Engine split's own rows, and some speed: on a 20-core M5 Pro with
-Qwen3.8-27B MLX 4-bit and that adapter a decode cycle takes 1-3% longer and a
-9K-token prompt prefills 6% slower
+The DFlash2 draft runs without the adapter: its layers are its own, and with
+an `lm_head` module it keeps the head's weights alone. Its proposals are
+checked by the adapted target as always, so the output is the adapted
+model's; where the adapter moves the target's choices, fewer of them are
+accepted.
+
+An adapter costs its own size in memory at BF16 with its rank rounded up to
+a multiple of 32 (a rank-8 adapter takes four times its own BF16 size), about
+300 MB at rank 32 on every module of Qwen3.8-27B, with about 170 MB more of
+scratch and of the Neural Engine split's own rows, and some speed: with a
+rank-16 adapter on every module and `lm_head`, a decode step of Qwen3.6-35B-A3B
+or Qwen3.8-27B GGUF takes 5-7% longer on an M6 and 5-10% longer on an M5
+Max at 1 to 16 rows, up to 12% at four lanes of Qwen3.8-27B
 ([how it runs](internals.md#lora-updates)).
 
 ## Splash packages
