@@ -134,13 +134,17 @@ void section(const std::string &what) {
 // outputs lie outside their fp64 bounds (q4k, K 2048, one lane: -11.8125 where the bound is [12.0625, 12.5]), so it
 // must gain a law there only with these cases passing.
 bool matrixRuns(const Linear &linear) { return linear.calibration().projection.matrixSplits.has_value(); }
-// Whether this device's family walks the staged tile's K spread (ProjectionCalibration::spreadFromCores: Apple10's
-// and Apple11's rows). A family whose plans never walk it runs none of the walk's decode, fused and one-pass cases:
-// on an Apple9 GPU (10-core M4) under shader validation, zp4g32's 64-row residual tile summed one bf16 step off on
-// the spread walk alone (K 320, 640 and 2304, seven lanes: -11.5 where the bound is [-11.4375, -11.4375]), its
-// lockstep walk and every run without validation exact, so it must gain a spread law there only with these cases
-// passing.
-bool spreadRuns(const Linear &linear) { return linear.calibration().projection.spreadFromCores != kNever; }
+// The staged tile's K walks this device's family plans: in lockstep, and spread where ProjectionCalibration::
+// spreadFromCores lets a core count walk it (Apple10's and Apple11's rows, the only ones with int8 tiles, whose cases
+// walk both). The decode, fused and one-pass cases in bf16 activations run the walks of this list alone: Apple9's row
+// never walks spread, and on an Apple9 GPU (10-core M4) under shader validation zp4g32's 64-row residual tile summed
+// one bf16 step off on the spread walk alone (K 320, 640 and 2304, seven lanes: -11.5 where the bound is [-11.4375,
+// -11.4375]), its lockstep walk and every run without validation exact, so Apple9 must gain a spread law only with
+// these cases passing there.
+std::vector<bool> stagedWalks(const Linear &linear) {
+  if (linear.calibration().projection.spreadFromCores == kNever) return {false};
+  return {false, true};
+}
 
 const char *tileName(LinearTile tile) {
   return tile == LinearTile::GgufRegister ? "register" : tile == LinearTile::GgufMatrix ? "matrix" : "staged";
@@ -557,11 +561,6 @@ LinearWorkload decode(LinearMatrix matrix, uint32_t lanes, LinearEpilogue epilog
 // each lane's rows equal to a one-lane projection of them, on the staged tile's 16-row tile too.
 void decodeTile(MetalBackend &backend, const Linear &linear, LinearTile tile, bool spread, uint32_t K,
                 const std::vector<Fmt> &formats) {
-  if (spread && !spreadRuns(linear)) {
-    section(walkName(tile, spread) + " decode at K " + std::to_string(K) +
-            ": skipped, the family never walks the staged tile spread");
-    return;
-  }
   constexpr uint32_t N = 512, columns = N + kPadding;
   // The staged and matrix tiles round their weights to half; the staged tile holds the decode tiles' 64 rows, the
   // matrix tile a decode step's 128 in two row groups.
@@ -778,10 +777,6 @@ void columnTile(MetalBackend &backend, const Linear &linear, const std::vector<u
 // to the 8-row tile. The register tile's K holds a 256-input unit per partition at the most splits, so that every
 // triple takes every split.
 void fusedDecode(MetalBackend &backend, const Linear &linear, LinearTile tile, bool spread) {
-  if (spread && !spreadRuns(linear)) {
-    section(walkName(tile, spread) + " fused: skipped, the family never walks the staged tile spread");
-    return;
-  }
   const uint32_t K = tile == LinearTile::GgufRegister ? 256 * LinearConfig::kMaximumSplits : decodeInputs(spread);
   const std::vector<Fmt> formats = tileFormats(tile);
   uint32_t mostSplits = 1;
@@ -934,11 +929,6 @@ void gateUpPairs(MetalBackend &backend, const Linear &linear, LinearTile tile) {
 // Q4_K and MLX 4-bit at the 27B's [17408, 5120]: at every lane count, K split the tile takes and walk, and for one
 // lane on the 16-row tile too, bitwise the output of the gate and up passes, whatever the partials held before.
 void oneGateUpPass(MetalBackend &backend, const Linear &linear, bool spread) {
-  if (spread && !spreadRuns(linear)) {
-    section(walkName(LinearTile::GgufStaged, spread) +
-            " one-pass gate/up: skipped, the family never walks the staged tile spread");
-    return;
-  }
   uint32_t mostSplits = 1;
   const auto pairs = [&](Fmt f, uint32_t N, uint32_t K, uint32_t columns, std::span<const uint32_t> lanes) {
     const Tensor g = tensor(backend, f, N, K), u = tensor(backend, f, N, K);
@@ -2337,6 +2327,7 @@ int main(int argc, char **argv) {
     try {
       MetalBackend backend(argv[1]);
       const Linear linear(backend.capabilities(), Int8Activations::On, StepKind::Prefill);
+      const std::vector<bool> walks = stagedWalks(linear);
       for (const LinearTile tile : {LinearTile::GgufRegister, LinearTile::GgufStaged}) {
         if (!wants(tile == LinearTile::GgufRegister ? "register" : "staged")) continue;
         decodeTile(backend, linear, tile, false, decodeInputs(false), tileFormats(tile));
@@ -2353,14 +2344,18 @@ int main(int argc, char **argv) {
         }
       }
       if (wants("spread")) {
-        decodeTile(backend, linear, LinearTile::GgufStaged, true, decodeInputs(true),
-                   tileFormats(LinearTile::GgufStaged));
-        fusedDecode(backend, linear, LinearTile::GgufStaged, true);
+        if (walks.size() > 1) {
+          decodeTile(backend, linear, LinearTile::GgufStaged, true, decodeInputs(true),
+                     tileFormats(LinearTile::GgufStaged));
+          fusedDecode(backend, linear, LinearTile::GgufStaged, true);
+        } else {
+          section("staged spread decode and fused: skipped, the family never walks the staged tile spread");
+        }
       }
       if (wants("column")) columnTile(backend, linear);
       if (wants("side-by-side")) sideBySidePlans(backend);
       if (wants("one-pass"))
-        for (const bool spread : {false, true}) oneGateUpPass(backend, linear, spread);
+        for (const bool spread : walks) oneGateUpPass(backend, linear, spread);
       if (wants("prefill")) prefill(backend, linear, 1024, tileFormats(LinearTile::GgufStaged));
       if (wants("int8")) {
         decodeInt8(backend, linear);
@@ -2405,9 +2400,8 @@ int main(int argc, char **argv) {
                                        fmtNamed("zp4g128"), fmtNamed("zp8g128"), PQ20};
       if (wants("narrow")) {
         for (const uint32_t K : {320u, 640u}) {
-          for (const LinearTile tile : {LinearTile::GgufRegister, LinearTile::GgufStaged})
-            decodeTile(backend, linear, tile, false, K, narrow);
-          decodeTile(backend, linear, LinearTile::GgufStaged, true, K, narrow);
+          decodeTile(backend, linear, LinearTile::GgufRegister, false, K, narrow);
+          for (const bool spread : walks) decodeTile(backend, linear, LinearTile::GgufStaged, spread, K, narrow);
           prefill(backend, linear, K, narrow);
         }
         for (const LinearTile tile : {LinearTile::GgufRegister, LinearTile::GgufStaged})
@@ -2415,8 +2409,7 @@ int main(int argc, char **argv) {
         // Rows that are not whole 256-element blocks, in NVFP4's form of 64-element blocks: K 1152 (an expert down
         // projection's), on the staged tile, its spread walk and the prefill tile (the register tile takes whole
         // 256-input units of a format of several groups a meta unit).
-        for (const bool spread : {false, true})
-          decodeTile(backend, linear, LinearTile::GgufStaged, spread, 1152, {NVFP464});
+        for (const bool spread : walks) decodeTile(backend, linear, LinearTile::GgufStaged, spread, 1152, {NVFP464});
         prefill(backend, linear, 1152, {NVFP464});
       }
       if (wants("float16")) {
@@ -2427,7 +2420,7 @@ int main(int argc, char **argv) {
         // prefill tile (the register tile takes whole 256-input units of a format of several groups a meta unit,
         // quant_register_tensor).
         for (const uint32_t K : {192u, 320u, 640u, 1152u}) {
-          for (const bool spread : {false, true})
+          for (const bool spread : walks)
             decodeTile(backend, linear, LinearTile::GgufStaged, spread, K, {BF1664, F1664});
           if (K > 192) prefill(backend, linear, K, {BF1664, F1664});
         }
@@ -2435,8 +2428,7 @@ int main(int argc, char **argv) {
       }
       if (wants("groups128")) {
         for (const uint32_t K : {128u, 384u, 640u, 896u}) {
-          for (const bool spread : {false, true})
-            decodeTile(backend, linear, LinearTile::GgufStaged, spread, K, groups128);
+          for (const bool spread : walks) decodeTile(backend, linear, LinearTile::GgufStaged, spread, K, groups128);
           if (K > 128) prefill(backend, linear, K, groups128);
         }
         columnTile(backend, linear, {128u, 384u, 640u, 896u}, groups128);
