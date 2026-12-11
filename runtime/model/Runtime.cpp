@@ -2819,9 +2819,9 @@ struct Runtime::Impl {
     return buffers;
   }
 
-  // The draft step of a decode cycle: its layers, unless they ran ahead in
-  // the last cycle's tail (`layers` false: encodeDraftAhead), its head and
-  // its proposals.
+  // The draft step of a decode cycle: its layers, over the cache lengths it
+  // writes for their attention, unless they ran ahead in the last cycle's
+  // tail (`layers` false: encodeDraftAhead), its head and its proposals.
   void encodeDraftBatchGraph(CommandGraph &graph,
                              std::span<Request *const> entries,
                              std::span<const uint64_t> logicalPositions,
@@ -2881,8 +2881,12 @@ struct Runtime::Impl {
     }
     const DFlashDraftStep draft = draftModel.step(std::span(cacheLengths).first(lanes),
                                                   std::span(tokens).first(lanes), std::span(trees).first(lanes));
-    if (layers)
-      draftModel.addLayers(graph, buffers, lanes, draft.cacheLengths);
+    if (layers) {
+      const MetalBuffer lengths = decodeArena->get(0, DecodeTensor::DraftAttentionLengths);
+      ops::DraftAttention::writeLengths(lengths, draft.cacheLengths,
+                                        operators.draftAttention(geometry.draft.attentionShape(), lanes));
+      draftModel.addLayers(graph, buffers, lanes, lengths);
+    }
     draftModel.addHead(graph, buffers, draft);
     const ops::DraftSelectorBuffers selection{
         d(DecodeTensor::Logits),          d(DecodeTensor::TopPartialIds),   d(DecodeTensor::TopPartialValues),
@@ -2924,7 +2928,7 @@ struct Runtime::Impl {
     targetModel->addDraftEmbedding(graph, decodeArena->batchSlice(DecodeTensor::DraftInputTokens, lanes),
                                    decodeArena->batchSlice(DecodeTensor::DraftHidden0, lanes), lanes * kDraftRows);
     draftModel.addMaskRows(graph, decodeArena->batchSlice(DecodeTensor::DraftHidden0, lanes), lanes);
-    draftModel.addLayers(graph, draftDecodeBuffers(entries), lanes, {}, &lengths);
+    draftModel.addLayers(graph, draftDecodeBuffers(entries), lanes, lengths);
   }
 
   // Each lane's next position and anchor as the tail of the cycle whose
