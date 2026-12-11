@@ -8,6 +8,7 @@
 #include "TestModel.hpp"
 #include "ane/Program.hpp"
 
+#include <algorithm>
 #include <cstdlib>
 #include <functional>
 #include <iostream>
@@ -206,10 +207,8 @@ private:
 
 class Harness final {
 public:
-  explicit Harness(int throwingStep = -1)
-      : backing_(model::ExecutionLimits::warmupKvPages, 4096, 4),
-        pool_(backing_, model::ExecutionLimits::warmupKvPages),
-        executor_(throwingStep) {}
+  explicit Harness(int throwingStep = -1, uint32_t runwayPages = model::ExecutionLimits::warmupKvPages)
+      : backing_(runwayPages, 4096, 4), pool_(backing_, runwayPages), executor_(throwingStep) {}
 
   Executor &executor() noexcept { return executor_; }
   KvPool &pool() noexcept { return pool_; }
@@ -346,6 +345,60 @@ void testBudgetLimitedWarmupTriesOnlyWidthsThatFit() {
     }
     require(harness.progress == counted(6, 6), "a budget-skipped decode was not counted done");
   }
+}
+
+// The restore warmup caches a state beside the lanes the decodes warmed,
+// taking one they left idle (Runtime::warmupCompositeStateRestore), and the
+// audit counts it with them: the decodes leave it its room, and where a lane
+// and it do not fit beside the KV runway, the restore is what memory keeps
+// from its warmup. Every budget from the least the plan takes to four lanes
+// more starts on the runway that least counts (a 27B of 8 lanes on a 24 GB
+// M6 failed its start's audit by 15 MiB: its decodes' lanes left 26 MiB
+// beside a cached state of 41).
+void testWarmupLeavesTheRestoreItsState() {
+  const EngineMemoryPlan least = memoryPlan();
+  const uint64_t lane = least.breakdown().laneStateBytes;
+  const uint64_t cached = least.model().footprint.cachedStateBytes;
+  require(cached && cached < lane, "the test model's cached state is not less than its lane's state");
+  const kv::Layout &layout = least.model().targetKvLayout;
+  const uint32_t runwayPages = model::ExecutionLimits::runwayPages(
+      layout.minimumExtentPages(), least.breakdown().maximumBatchWidth, layout.blockPages());
+  uint32_t restored = 0, kept = 0;
+  for (uint64_t extra = 0; extra <= 4 * lane; extra += cached / 3) {
+    const EngineMemoryPlan plan =
+        test::requireMemoryPlan(device(), test::modelMemoryProfile(2 * kGiB, 1 * kGiB, 1 * kGiB),
+                                least.breakdown().minimumRequiredBytes + extra);
+    const auto &budget = plan.breakdown();
+    Harness harness(-1, runwayPages);
+    const uint64_t runway = uint64_t{runwayPages} * budget.kvPageBytes;
+    // The memory the warmups allocated: the lanes of the widest decode they
+    // ran, and the state the restore cached, where it ran.
+    const auto allocated = [&] {
+      uint64_t lanes = 0;
+      bool cachedOne = false;
+      for (const int step : harness.executor().calls) {
+        if (step >= 1 && static_cast<uint32_t>(step) <= budget.maximumBatchWidth)
+          lanes = std::max<uint64_t>(lanes, static_cast<uint64_t>(step));
+        cachedOne |= step == 5;
+      }
+      ActualMemoryReport actual = validActual(plan, runway);
+      actual.stateAllocatedBytes = lanes * lane + (cachedOne ? cached : 0);
+      actual.backendAllocatedBytes += actual.stateAllocatedBytes - lane;
+      actual.deviceCurrentAllocatedBytes = actual.devicePeakAllocatedBytes = actual.backendPeakAllocatedBytes =
+          actual.backendAllocatedBytes;
+      return actual;
+    };
+    const RuntimeBootstrapReport report = ServingRuntime::requireWarmup(
+        plan, {}, harness.executor(), harness.pool(), harness.recorder(), allocated);
+    requireReady(report);
+    const bool restoreFits = budget.dynamicBudgetBytes - runway >= lane + cached;
+    require(report.warmup.compositeStateRestore ==
+                (restoreFits ? WarmupStepStatus::Complete : WarmupStepStatus::MemoryLimited),
+            "the restore warmup ran where a lane and its state did not fit, or memory kept one that did");
+    require(harness.progress == counted(6, 6), "a warmup step memory kept was not counted done");
+    ++(restoreFits ? restored : kept);
+  }
+  require(restored && kept, "the budgets did not both keep the restore from its warmup and run it");
 }
 
 // At the tightest budgets a width's preparation may fail, for memory or
@@ -873,6 +926,7 @@ int main() {
     testWarmupHoldsTheRunway();
     testPrefillRowClassesAreRequired();
     testBudgetLimitedWarmupTriesOnlyWidthsThatFit();
+    testWarmupLeavesTheRestoreItsState();
     testAFailedPreparationStillServes();
     testOptionalAllocationFailuresAreMemoryLimited();
     testResourceFailureClassificationSurvivesBootstrap();

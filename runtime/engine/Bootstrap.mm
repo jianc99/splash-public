@@ -318,13 +318,16 @@ RuntimeBootstrapReport ServingRuntime::requireWarmup(
       run(RuntimeBootstrapStage::PrefillRowClasses, report.warmup.prefillRowClasses,
           [&] { return modelRuntime.warmupPrefill(rows); });
     const auto &budget = memoryPlan.breakdown();
-    // Startup exercises only widths that fit this budget. This is not a
+    // Startup exercises only what fits this budget beside the KV runway: the
+    // state the restore below caches, beside a lane the decodes left idle,
+    // and the decodes' lanes in the rest. Where a lane and that state do not
+    // fit, the restore is what memory keeps from its warmup. This is not a
     // serving concurrency limit: the engine still admits lanes dynamically.
+    const uint64_t room = budget.dynamicBudgetBytes - uint64_t{kvPool.runwayPages()} * budget.kvPageBytes;
+    const uint64_t restoreBytes = memoryPlan.model().footprint.cachedStateBytes;
+    const bool restoreFits = room >= budget.laneStateBytes + restoreBytes;
     const uint32_t affordableWidth = static_cast<uint32_t>(std::min<uint64_t>(
-        budget.maximumBatchWidth,
-        (budget.dynamicBudgetBytes -
-         uint64_t{kvPool.runwayPages()} * budget.kvPageBytes) /
-            budget.laneStateBytes));
+        budget.maximumBatchWidth, (room - (restoreFits ? restoreBytes : 0)) / budget.laneStateBytes));
     for (uint32_t width = 1; width <= budget.maximumBatchWidth; ++width) {
       WarmupStepStatus &status = report.warmup.decodeBatches[width - 1];
       if (width > affordableWidth ||
@@ -350,9 +353,13 @@ RuntimeBootstrapReport ServingRuntime::requireWarmup(
         logWarning("The decode pipelines of ", width, " lanes were not created at the start: ", error.what());
       }
     }
-    run(RuntimeBootstrapStage::CompositeStateRestore,
-        report.warmup.compositeStateRestore,
-        [&] { return modelRuntime.warmupCompositeStateRestore(); }, true);
+    if (restoreFits) {
+      run(RuntimeBootstrapStage::CompositeStateRestore, report.warmup.compositeStateRestore,
+          [&] { return modelRuntime.warmupCompositeStateRestore(); }, true);
+    } else {
+      report.warmup.compositeStateRestore = WarmupStepStatus::MemoryLimited;
+      ended();
+    }
   }
 
   const auto audit = [&] {

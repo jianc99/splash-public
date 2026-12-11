@@ -117,6 +117,11 @@ struct ModelMemoryFootprint final {
   // one request's K/V (StreamedMemoryPlan::cachedStatesBytes), which the K/V
   // capacity does not take; zero otherwise.
   uint64_t cachedStatesBytes = 0;
+  // A cached state's buffers as the runtime caches them
+  // (model::CompositeStateLayout::cachedBytes), one of which the start's
+  // restore warmup caches beside the lanes its decodes warmed
+  // (ServingRuntime::requireWarmup).
+  uint64_t cachedStateBytes = 0;
 };
 
 // What a spill-capable target plans for long requests' K/V on the SSD cache

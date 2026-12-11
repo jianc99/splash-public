@@ -487,7 +487,12 @@ NOTE_ALLOWANCE: dict[str, int] = {
 # 35,862 adds 5 for the count of requests refused for the pixels of images
 # they left out, which the server sends again with them, apart from the
 # failed requests (EngineSnapshot::pixelsNeeded, requests.pixels_needed).
-ENGINE_LINE_BUDGET = 35_862
+# 35,875 adds 13 for the state the start's restore warmup caches, which the
+# decode widths warmed before it leave room for, and the restore memory keeps
+# from its warmup where a lane and that state do not fit, so that the warmup
+# allocates only what the plan counts (ModelMemoryFootprint::cachedStateBytes,
+# ServingRuntime::requireWarmup).
+ENGINE_LINE_BUDGET = 35_875
 C_LIKE_SUFFIXES = SOURCE_SUFFIXES | {".swift"}
 HASH_COMMENT_SUFFIXES = {"", ".sh", ".bash", ".fish", ".mk", ".yml", ".yaml", ".toml"}
 C_LIKE_COMMENT = re.compile(

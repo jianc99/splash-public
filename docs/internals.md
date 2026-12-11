@@ -999,13 +999,15 @@ every projection
   command runs, so a memory-limited restore warmup leaves none of its kernels
   to serving, and what a state captured inside a chunk runs, which no warmup
   captures (Flash-Next's PLE history, `QwenTarget::addInsideCapture`);
-- a decode of each width the memory plan holds, and a state restore. Each
-  decode also creates, without running it, its verify after the longest
-  history the target serves: each choice a verify's history makes has one
-  threshold, whose other side the decodes' short history does not take,
-  INT8 queries past 7.2K tokens on Apple10 and Flash-Next's sparse attention
-  past 2,048 (its indexer's scoring and selection, and the attention's block
-  lists, which a prefill past 2,048 tokens runs too);
+- a decode of each width the memory plan holds beside the state a restore
+  caches, and that restore where the plan holds a lane beside its state (it
+  takes a lane the decodes left idle). Each decode also creates, without
+  running it, its verify after the longest history the target serves: each
+  choice a verify's history makes has one threshold, whose other side the
+  decodes' short history does not take, INT8 queries past 7.2K tokens on
+  Apple10 and Flash-Next's sparse attention past 2,048 (its indexer's
+  scoring and selection, and the attention's block lists, which a prefill
+  past 2,048 tokens runs too);
 
 and it prepares the sampling kernels' dispatches without running them
 (`MetalBackend::preparePipelines`). What memory keeps from running
