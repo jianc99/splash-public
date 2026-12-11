@@ -1838,7 +1838,9 @@ layer that has no such projection, a module that does not match its
 projection, and a configuration that changes what a module computes: DoRA, a
 bias,
 `modules_to_save` and `fan_in_fan_out`. rsLoRA's scale, `alpha / sqrt(r)`, is
-applied. An adapter trained on the unquantized model runs on any quantization
+applied, and an adapter of some layers (`layers_to_transform`, with or without
+`layers_pattern`) updates the layers whose modules it holds, as PEFT does. An
+adapter trained on the unquantized model runs on any quantization
 of it, GGUF or MLX: a GGUF keeps the GDN output in llama.cpp's order of value
 heads, and the engine moves `out_proj`'s A to it. An adapter trained with a
 chat template of its own needs that template too

@@ -24,10 +24,12 @@
 //   byte the plan leaves uncounted that the same start without the adapter does not;
 // - a Qwen4 shared expert: its segments zeroed in the adapter's own buffer for the MoE passes, its dense
 //   projections updated, and the shared expert of a layer the adapter leaves with its own segments and no update;
-//   and refusals by name of tensors and shapes no module of the target takes.
+//   and refusals by name of tensors and shapes no module of the target takes;
+// - an adapter of some layers by PEFT's layers_to_transform and layers_pattern, its configuration through the check
+//   every start runs.
 // The section "negative" checks the checks, with references gone wrong that they must refuse.
 //
-//   lora-peft METALLIB [formats] [zero] [shared] [refusals] [plan] [negative] [NAME of a format...]
+//   lora-peft METALLIB [formats] [zero] [layers] [shared] [refusals] [plan] [negative] [NAME of a format...]
 #include "GgufFormatReference.hpp"
 #include "LinearNumerics.hpp"
 #include "SyntheticModels.hpp"
@@ -132,14 +134,16 @@ struct Module {
 };
 std::string pefted(const std::string &module) { return "base_model.model." + module; }
 
-// adapter_config.json as PEFT 0.17 writes it, with `extra` fields after.
+// adapter_config.json as PEFT 0.17 writes it, with `extra` fields after; `layers` and `layersPattern` its
+// layers_to_transform and layers_pattern.
 std::string adapterConfig(uint32_t r, double alpha, bool rslora, const std::string &extra = "",
-                          const std::string &rankPattern = "{}", const std::string &alphaPattern = "{}") {
+                          const std::string &rankPattern = "{}", const std::string &alphaPattern = "{}",
+                          const std::string &layers = "null", const std::string &layersPattern = "null") {
   std::ostringstream s;
   s << "{\"alpha_pattern\": " << alphaPattern << ", \"auto_mapping\": null, \"base_model_name_or_path\": \"synthetic\", \"bias\": \"none\", "
        "\"corda_config\": null, \"eva_config\": null, \"exclude_modules\": null, \"fan_in_fan_out\": false, "
-       "\"inference_mode\": true, \"init_lora_weights\": true, \"layer_replication\": null, \"layers_pattern\": null, "
-       "\"layers_to_transform\": null, \"loftq_config\": {}, \"lora_alpha\": "
+       "\"inference_mode\": true, \"init_lora_weights\": true, \"layer_replication\": null, \"layers_pattern\": "
+    << layersPattern << ", \"layers_to_transform\": " << layers << ", \"loftq_config\": {}, \"lora_alpha\": "
     << alpha << ", \"lora_bias\": false, \"lora_dropout\": 0.05, \"megatron_config\": null, \"megatron_core\": "
        "\"megatron.core\", \"modules_to_save\": null, \"peft_type\": \"LORA\", \"qalora_group_size\": 16, \"r\": "
     << r << ", \"rank_pattern\": " << rankPattern << ", \"revision\": null, \"target_modules\": [\"q_proj\"], \"target_parameters\": null, "
@@ -1091,6 +1095,58 @@ void zero(MetalBackend &backend) {
   section("B = 0: the projections without updates bit for bit (residual plans and the FFN within 2^-7 rms)");
 }
 
+// PEFT's layers_to_transform with layers_pattern ("layers", the part of a module's name before its layer's number):
+// an adapter of the layer's decoder layers 0 and 2, whose file holds their modules alone, as PEFT saves one. The
+// check of its configuration every start runs (model::loraAdapterLayout) gives the layout of the same adapter without
+// them; it applies whole, layers 0 and 2 against PEFT's formula, layer 1 and the head without an update.
+void layers(MetalBackend &backend) {
+  const Linear decode(backend.capabilities(), Int8Activations::On, StepKind::Decode);
+  const Linear prefill(backend.capabilities(), Int8Activations::On, StepKind::Prefill);
+  const test::TemporaryDirectory root("splash-lora-layers");
+  for (const uint32_t f : {uint32_t(Q4K), uint32_t(MXFP4), uint32_t(FMT_COUNT)}) {
+    const std::string name = formatName(f);
+    try {
+      auto layer = makeLayer(backend, f, false);
+      Adapter a = randomAdapter(*layer, 16, 32, false, Dtype::BF16, 0.7);
+      // Layer 1's modules and the head, which PEFT trains none of: B = 0 in its model.
+      for (Module *m : {&a.qkv, &a.z, &a.beta, &a.gdnAlpha, &a.outTiled, &a.head}) *m = zeroModule(*m);
+      const fs::path dir = root.path() / name;
+      writeAdapter(dir, {a.q, a.v, a.o, a.gate, a.up, a.down, a.outGrouped}, a.dtype,
+                   adapterConfig(a.rank, a.alpha, a.rslora, "", a.rankPattern(), a.alphaPattern(), "[0, 2]",
+                                 "\"layers\""));
+      const model::LoraAdapterLayout layout = model::loraAdapterLayout(dir);
+      if (!(layout == a.layout())) fail(name + ": layers_to_transform and layers_pattern gave the adapter another layout");
+      const Updated base = withoutUpdates(*layer);
+      const uint64_t planned = model::loraAdapterBytes(dir, layout, layerShapes());
+      const std::vector<model::LoraLayerTargets> t = targets(*layer);
+      const uint64_t before = backend.memoryStats().allocatedBytes;
+      model::attachLoraAdapter(backend, t, dir, layout, layer->weights, false, kGdnHeads);
+      const uint64_t allocated = backend.memoryStats().allocatedBytes - before;
+      if (allocated < planned || allocated > planned + 16384)
+        fail(name + ": the adapter allocates " + std::to_string(allocated) + " bytes where loraAdapterBytes plans " +
+             std::to_string(planned));
+      for (const Projection *p : {&layer->attention, &layer->output, &layer->gateP, &layer->upP, &layer->downP,
+                                  &layer->gdnOutGrouped})
+        if (!p->lora) fail(name + ": a projection of layer 0 or 2 holds no update");
+      for (const Projection *p : {&layer->gdnIn, &layer->gdnOutTiled, &layer->weights.logitsProjection})
+        if (p->lora) fail(name + ": a projection of layer 1 or the head holds an update");
+      const Updated lora = copies(*layer);
+      std::map<std::string, Tally> tally;
+      std::vector<std::string> paths;
+      for (const uint32_t rows : {1u, 4u, 16u, 37u})
+        checkRows(backend, decode, *layer, lora, base, a, rows, 0, name + " decode", tally, paths);
+      checkRows(backend, prefill, *layer, lora, base, a, 100, 0, name + " prefill", tally, paths);
+      Tally all;
+      for (const auto &[kind, t] : tally) all.add(t);
+      note(name + ": " + std::to_string(all.values) + " values, " + std::to_string(all.outside) +
+           " outside; update rms error " + fixed(100 * all.deltaRelative(), 3) + "%");
+    } catch (const std::exception &e) {
+      fail(name + ": " + e.what());
+    }
+  }
+  section("layers_to_transform with layers_pattern: an adapter of layers 0 and 2, whole, against PEFT's formula");
+}
+
 // Fails unless loraAdapterBytes refuses the adapter in `dir` over a target of `shapes`, naming `name`.
 void rejects(const fs::path &dir, const model::LoraAdapterLayout &layout, const model::LoraTargetShapes &shapes,
              const std::string &name, const std::string &what) {
@@ -1446,7 +1502,7 @@ void plan(const char *metallib) {
 int main(int argc, char **argv) {
   @autoreleasepool {
     if (argc < 2) {
-      std::cerr << "usage: lora-peft METALLIB [formats] [zero] [shared] [refusals] [plan] [NAME of a format...]\n";
+      std::cerr << "usage: lora-peft METALLIB [formats] [zero] [layers] [shared] [refusals] [plan] [NAME of a format...]\n";
       return 2;
     }
     std::vector<std::string> sections(argv + 2, argv + argc);
@@ -1458,8 +1514,8 @@ int main(int argc, char **argv) {
       const size_t named = only.size();
       for (uint32_t f = 0; f <= FMT_COUNT; ++f)
         if (formatName(f) == s) only.push_back(f);
-      if (only.size() == named && s != "formats" && s != "zero" && s != "shared" && s != "refusals" && s != "plan" &&
-          s != "negative") {
+      if (only.size() == named && s != "formats" && s != "zero" && s != "layers" && s != "shared" && s != "refusals" &&
+          s != "plan" && s != "negative") {
         std::cerr << "lora-peft: " << s << " is no section and no format\n";
         return 2;
       }
@@ -1476,6 +1532,7 @@ int main(int argc, char **argv) {
       }
       if (wants("formats") || !only.empty()) formats(backend, only);
       if (wants("zero")) zero(backend);
+      if (wants("layers")) layers(backend);
       if (wants("shared")) shared(backend);
       if (wants("refusals")) refusals(backend);
       if (wants("plan")) plan(argv[1]);
