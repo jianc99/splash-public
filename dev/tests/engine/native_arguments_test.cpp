@@ -290,13 +290,13 @@ void testPleFileCacheDefault() {
               model::ModelLoadOptions{}.tableFileCache == Auto,
           "--ple-file-cache is not auto unless given");
   for (const uint64_t memory : {48 * kGiB, 64 * kGiB, 128 * kGiB})
-    require(model::tableFileCacheOf(asked, false, memory) == Auto,
+    require(model::tableFileCacheOf(asked, true, memory) == Auto,
             "by default an MLX table read uncached on a Mac of 48 GiB or more");
   for (const uint64_t memory : {48 * kGiB - 16384, 36 * kGiB, 24 * kGiB, 16 * kGiB})
-    require(model::tableFileCacheOf(asked, false, memory) == Off,
+    require(model::tableFileCacheOf(asked, true, memory) == Off,
             "by default an MLX table read through the file cache on a Mac under 48 GiB");
   for (const uint64_t memory : {16 * kGiB, 48 * kGiB, 128 * kGiB})
-    require(model::tableFileCacheOf(asked, true, memory) == Off,
+    require(model::tableFileCacheOf(asked, false, memory) == Off,
             "by default a GGUF's table read through the file cache");
 }
 
