@@ -268,6 +268,14 @@ struct DraftKernelCalibration final {
   uint32_t topThreadgroupsPerFourCores;
 };
 
+// A decode step's GDN threadgroups (kernels/decode/gdn.metal), a value head
+// of a lane each: the simdgroups each takes where the step's threadgroups are
+// no more than the GPU's cores, a core each (GDN::decodeSimdgroups); eight
+// where they share cores.
+struct GdnKernelCalibration final {
+  uint32_t ownCoreSimdgroups;
+};
+
 // Every measured constant of kernel selection for one device.
 struct KernelCalibration final {
   // DeviceCapabilities::plannedGpuCores.
@@ -278,6 +286,7 @@ struct KernelCalibration final {
   AttentionCalibration attention;
   MoeCalibration moe;
   DraftKernelCalibration draft;
+  GdnKernelCalibration gdn;
   // The memory rate of the device's class (DeviceCapabilities::memoryBytesPerSecond: a plain read in bytes a
   // second, by GPU family and core count), which the laws take per core over `cores`; 0 for a device that reports
   // no core count.
@@ -756,6 +765,21 @@ inline constexpr uint32_t kApple9MoeNarrowRows = 8;
 // past it at 2 (119.6 against 4 shards' 111.0). Apple9 takes it unmeasured.
 inline constexpr DraftKernelCalibration kApple10Draft{.topThreadgroupsPerFourCores = 6};
 
+// ---- GDN decode ---------------------------------------------------------------
+
+// A threadgroup's chain of state rows sets a GDN decode layer's time, below
+// DRAM's rate while each threadgroup has a core: sixteen simdgroups halve
+// each one's rows. The 35B's 30 layers of one lane (32 threadgroups) in one
+// command on a 32-core M5 Max took 0.20 ms less a step at 8 rows (25.4 us a
+// layer to 18.6, a tree's rows) and 0.27 ms less at 16 (29.9 to 20.8), and
+// its UD-Q4_K_M decode cycles 1.2-1.4% less time at 4K and 32K tokens of
+// context, 8 and 16 rows a lane (0.24-0.32 ms of GPU time, 256 cycles, two
+// ABBA blocks). Where threadgroups share cores they run at DRAM's rate and
+// sixteen take longer: 0.10 ms more a step at 8 rows on a 20-core M5 Pro,
+// whose 32 threadgroups share 20 cores. Apple9 keeps eight, unmeasured.
+inline constexpr GdnKernelCalibration kApple10Gdn{.ownCoreSimdgroups = 16};
+inline constexpr GdnKernelCalibration kApple9Gdn{.ownCoreSimdgroups = 8};
+
 // ---- The device's row ------------------------------------------------------
 
 // Apple11 takes the rows measured on the 12-core M6 (kApple11Projection and
@@ -779,8 +803,9 @@ inline KernelCalibration KernelCalibration::of(const DeviceCapabilities &device)
             gpu == GpuClass::Apple11            ? kApple11Projection
             : cores >= kApple10LargeGpuCores ? kApple10LargeProjection
                                               : kApple10Projection,
-            kApple10FloatTile, kApple10DenseTile, attention, moe, kApple10Draft, device.memoryBytesPerSecond};
-  return {cores, kApple9Projection, kApple9FloatTile, kApple9DenseTile, attention, moe, kApple10Draft,
+            kApple10FloatTile, kApple10DenseTile, attention, moe, kApple10Draft, kApple10Gdn,
+            device.memoryBytesPerSecond};
+  return {cores, kApple9Projection, kApple9FloatTile, kApple9DenseTile, attention, moe, kApple10Draft, kApple9Gdn,
           device.memoryBytesPerSecond};
 }
 

@@ -216,6 +216,10 @@ uint32_t ExecutionPlans::draftSelectorShards(uint32_t lanes) const {
   return DraftSelector::shards(lanes, calibration().cores, calibration().draft.topThreadgroupsPerFourCores);
 }
 
+uint32_t ExecutionPlans::gdnDecodeSimdgroups(const GdnShape &shape, uint32_t lanes) const {
+  return GDN::decodeSimdgroups(shape, lanes, calibration().cores, calibration().gdn.ownCoreSimdgroups);
+}
+
 MoePlan ExecutionPlans::moe(MoeShape shape, uint32_t routerFormat, uint32_t rows, StepKind step) const {
   const MoeConfig config = selectMoe(calibration(), linear_.int8Activations(), step, shape, routerFormat, rows);
   if (config.int8Passes) Int8PathsTaken::mark(taken_->prefillTile);
