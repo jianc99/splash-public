@@ -1357,7 +1357,7 @@ struct ServerTests {
         """.write(to: runtime.python, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: runtime.python.path)
         let server = Server(runtime: runtime, log: root.appending(path: "server.log"), defaults: .kept(in: root))
-        let needs = "It needs \(10.1.formatted()) GB of memory but this Mac can give it 1 GB. "
+        let needs = "It needs \(10.1.formatted()) GB of memory but this Mac can give it \(1.formatted()) GB. "
         for (takesWeights, weights, said) in [
             (true, nil, "Set Weights to Auto in Launch Options, which loads its 16-bit weights in 8 bits, or choose a "
                 + "smaller model."),
