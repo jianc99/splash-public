@@ -102,17 +102,20 @@ public:
   static void addPrepare(metal::CommandGraph &graph,
                          DraftPrepareBuffers buffers,
                          const DraftAttentionPlan &plan);
-  static void addDecode(metal::CommandGraph &graph,
-                        DraftDecodeAttentionBuffers buffers,
-                        std::span<const uint32_t> cacheLengths,
-                        const DraftAttentionPlan &plan);
-  // The same attention over each lane's history up to the cache length the
-  // GPU wrote to `lengths`, a DraftAttentionBatchParams of this plan's
-  // (addAhead), before the step's command runs.
+  // The attention over each lane's history up to its cache length in
+  // `lengths`, a DraftAttentionBatchParams of this plan's, which the host
+  // (writeLengths) or the GPU (addAhead) writes before the step runs.
   static void addDecode(metal::CommandGraph &graph,
                         DraftDecodeAttentionBuffers buffers,
                         const metal::MetalBuffer &lengths,
                         const DraftAttentionPlan &plan);
+  // Writes the attention's parameters of `plan` to `lengths` from the host,
+  // each lane's cache length of `cacheLengths` and the lanes past the plan's
+  // at zero, as addAhead writes them; no command that reads them may be in
+  // flight.
+  static void writeLengths(const metal::MetalBuffer &lengths,
+                           std::span<const uint32_t> cacheLengths,
+                           const DraftAttentionPlan &plan);
   // The inputs of the draft step of `plan` that follows a verify, from what
   // it left (metal/abi/DraftAttention.h DraftAheadParams): each lane's
   // positions of its verify block in `positions` (a lane's kRopeRows, from

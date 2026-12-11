@@ -278,15 +278,9 @@ void DFlashDraft::addContextKv(metal::CommandGraph &graph,
   }
 }
 
-void DFlashDraft::addDecode(metal::CommandGraph &graph, DFlashDecodeBuffers buffers,
-                            const DFlashDraftStep &step) const {
-  addLayers(graph, buffers, static_cast<uint32_t>(step.cacheLengths.size()), step.cacheLengths);
-  addHead(graph, buffers, step);
-}
-
 void DFlashDraft::addLayers(metal::CommandGraph &graph, const DFlashDecodeBuffers &buffers, uint32_t lanes,
-                            std::span<const uint32_t> cacheLengths, const metal::MetalBuffer *lengths) const {
-  if (!lanes || lanes > ExecutionLimits::maximumBatchWidth || (lengths ? !cacheLengths.empty() : cacheLengths.size() != lanes) ||
+                            const metal::MetalBuffer &lengths) const {
+  if (!lanes || lanes > ExecutionLimits::maximumBatchWidth ||
       buffers.persistentKeys.size() != weights_.layout.layers ||
       buffers.persistentValues.size() != weights_.layout.layers) {
     throw std::invalid_argument("invalid draft decode batch");
@@ -326,10 +320,7 @@ void DFlashDraft::addLayers(metal::CommandGraph &graph, const DFlashDecodeBuffer
     const ops::DraftDecodeAttentionBuffers attention{buffers.attention, buffers.persistentKeys[layer],
                                                      buffers.persistentValues[layer], buffers.queryKeys,
                                                      buffers.queryValues};
-    if (lengths)
-      ops::DraftAttention::addDecode(graph, attention, *lengths, attentionPlan);
-    else
-      ops::DraftAttention::addDecode(graph, attention, cacheLengths, attentionPlan);
+    ops::DraftAttention::addDecode(graph, attention, lengths, attentionPlan);
     linear.add(graph, {.input = buffers.attention, .output = buffers.projected, .scratch = scratch},
                weights.outputProjection, linear.plan(weights.outputProjection, rows));
     ops::DraftAttention::addConvolution(
