@@ -52,7 +52,6 @@ void QwenTargetGeometry::finish(std::span<const ops::BlockMoeWeights *const> moe
   // whole vocabulary it is the head's shape without one.
   ops::ProjectionShape subset = logits.shape();
   subset.loraValues = 0;
-  subset.float32Output = false;
   if (logits.lora) decodeProjections.push_back(subset);
   subset.outputSize = draftVocabulary.columns(vocabularySize);
   decodeProjections.push_back(subset);
