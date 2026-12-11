@@ -209,6 +209,25 @@ void checkDense(const std::filesystem::path &directory) {
             "planner refuses mismatched KV rows by name: " + name + " rows=" + std::to_string(rows));
     }
   }
+
+  // A projection of F32 values, as a whole-F32 GGUF holds them, is a type the
+  // planes do not hold: refused by name, and the refusal names the variant
+  // that loads. Another type's refusal says nothing of F32.
+  std::vector<Tensor> float32 = target.tensors;
+  Tensor &key = tensorNamed(float32, "blk.1.attn_k.weight");
+  key.type = model::ggml::kF32;
+  key.data.resize(key.dims[0] * key.dims[1] * sizeof(float));
+  writeGguf(path, float32, g);
+  check(names(plan(path, g), {"attn_k.weight (F32) in 1 layer",
+                              "; projections, experts and heads load quantized or as BF16 or F16, not F32: take "
+                              "the repository's BF16 variant"}),
+        "planner refuses an F32 projection naming the variant that loads");
+  key.type = kQ8_1;
+  key.data.resize(key.dims[0] * key.dims[1] / 32 * 36);
+  writeGguf(path, float32, g);
+  const Plan other = plan(path, g);
+  check(names(other, {"attn_k.weight (Q8_1) in 1 layer"}) && other.error->find("F32") == std::string::npos,
+        "planner names F32 where no F32 projection is refused");
 }
 
 // alpha/beta of any one GGUF tensor type of a format but BF16 and F16
@@ -1088,7 +1107,7 @@ void checkSplitUnread(const std::filesystem::path &directory) {
     parts.push_back(split / ("part-" + std::to_string(number) + ".gguf"));
     splash::test::writeFile(parts.back(), test_gguf::file(keys, tensors));
   }
-  const model::OpenGguf gguf(parts, model::GgufContents::Headers);
+  const model::OpenGguf gguf(parts, model::SourceContents::Headers);
   std::string refusal;
   const auto start = std::chrono::steady_clock::now();
   try {
@@ -2483,13 +2502,13 @@ void checkFloat16Weights(const std::filesystem::path &directory) {
         "planner loads a checkpoint's 16-bit projections as stored by default");
   // What the app offers --weights by (model-check): a checkpoint with 16-bit
   // projections plans otherwise under auto, one of quantized modules alike.
-  check(model::weightsAutoChanges(model::safetensorsTargetPlan(flint), checkpoint),
+  check(model::weightModes(model::safetensorsTargetPlan(flint), checkpoint).differ,
         "a checkpoint with BF16 projections was found to load alike under --weights auto");
   const std::filesystem::path quantizedRoot = directory / "quantized-mlx";
   std::filesystem::create_directories(quantizedRoot);
   splash::test::writeSyntheticShard(quantizedRoot / "model.safetensors",
                                     splash::test::mlxTargetTensors(flint, bitsAndGroup));
-  check(!model::weightsAutoChanges(model::safetensorsTargetPlan(flint), model::SafetensorsCheckpoint(quantizedRoot)),
+  check(!model::weightModes(model::safetensorsTargetPlan(flint), model::SafetensorsCheckpoint(quantizedRoot)).differ,
         "a checkpoint of quantized modules was found to load otherwise under --weights auto");
   for (const bool isQ8 : {true, false}) {
     const std::vector<model::gguf::Image> &images = isQ8 ? mlxQ8 : mlxPublished;
@@ -2759,6 +2778,149 @@ void checkQwen4Transformers(const std::filesystem::path &directory, bool float16
     check(differing == 0, "planner's Qwen4 FP8 table rows are each value g e4m3 rounded once to bf16 (" +
                               std::to_string(differing) + " differ)" + mode);
   }
+  // Its shards' headers alone plan the images its files plan, loaded or
+  // streamed, without reading a value; and so do those of the table as MLX's
+  // 8-bit rows in groups of 64 under the per-tensor scale of 1 an oQ
+  // conversion keeps, which a start reads (unitScale).
+  std::vector<splash::test::SyntheticTensor> affineTable;
+  for (const splash::test::SyntheticTensor &tensor : tensors) {
+    if (tensor.name.find(".ngram_embedding.") == std::string::npos) {
+      affineTable.push_back(tensor);
+    } else if (tensor.name.ends_with(".weight")) {
+      const std::string module = tensor.name.substr(0, tensor.name.size() - std::string_view(".weight").size());
+      affineTable.push_back({module + ".weight", "U32", {kShardRows, columns / 4}});
+      affineTable.push_back({module + ".scales", "BF16", {kShardRows, columns / 64}});
+      affineTable.push_back({module + ".biases", "BF16", {kShardRows, columns / 64}});
+    } else {
+      const float one = 1.0F;
+      std::vector<uint8_t> scale(sizeof one);
+      std::memcpy(scale.data(), &one, sizeof one);
+      affineTable.push_back({tensor.name, "F32", {1}, std::move(scale)});
+    }
+  }
+  struct Table final {
+    std::string_view name, directory;
+    const std::vector<splash::test::SyntheticTensor> *tensors;
+  };
+  for (const Table &table : {Table{"FP8", "fp8", &tensors}, Table{"8-bit MLX", "mlx8", &affineTable}}) {
+    const std::filesystem::path files = directory / ("qwen4-transformers-files-" + std::string(table.directory)),
+                                headers = directory / ("qwen4-transformers-headers-" + std::string(table.directory));
+    splash::test::writeSyntheticShard(files / "model.safetensors", *table.tensors);
+    splash::test::writeSyntheticHeader(headers / "model.safetensors", *table.tensors);
+    for (const bool stream : {false, true}) {
+      const auto planned = [&](const model::SafetensorsCheckpoint &checkpoint) {
+        std::vector<std::string> result;
+        for (const model::gguf::Image &image : model::safetensors::planImages(
+                 checkpoint, g, model::safetensors::NormStorage::BelowMultipliers, {.streamTable = stream}))
+          result.push_back(image.name + " " + std::to_string(image.bytes) + " " + model::gguf::imageFormats(image));
+        return result;
+      };
+      std::vector<std::string> fromHeaders, fromFiles;
+      std::string refused;
+      try {
+        fromFiles = planned(model::SafetensorsCheckpoint(files));
+        fromHeaders = planned(model::SafetensorsCheckpoint(headers, model::SourceContents::Headers));
+      } catch (const std::exception &error) {
+        refused = error.what();
+      }
+      check(refused.empty() && !fromFiles.empty() && fromHeaders == fromFiles,
+            "a Qwen4 checkpoint of transformers names and its " + std::string(table.name) +
+                " table plans from its headers alone the images its files plan" + (stream ? " (streamed)" : "") +
+                (refused.empty() ? "" : ": " + refused));
+    }
+  }
+}
+
+// The MLX tensors of a MoE's routed experts as NVFP4, in place of the affine
+// ones of tensors (mlxTargetTensors): each switch_mlp module's U32 codes and
+// U8 E4M3 scales in groups of 16, its gate and up projections beside MLX's
+// global_scale of each expert (2688, its 6 * 448 range: g 1) and its down
+// projection beside mlx-lm's weight_scale_2 (1), the values the plan reads as
+// the experts' scales (expertScaleValues).
+std::vector<splash::test::SyntheticTensor>
+withNvfp4Experts(const std::vector<splash::test::SyntheticTensor> &tensors) {
+  const auto floats = [](uint64_t count, float value) {
+    std::vector<uint8_t> bytes(count * sizeof(float));
+    for (uint64_t at = 0; at < count; ++at) std::memcpy(bytes.data() + at * sizeof(float), &value, sizeof(float));
+    return bytes;
+  };
+  std::vector<splash::test::SyntheticTensor> result;
+  for (const splash::test::SyntheticTensor &tensor : tensors) {
+    if (tensor.name.find(".switch_mlp.") == std::string::npos) {
+      result.push_back(tensor);
+      continue;
+    }
+    if (!tensor.name.ends_with(".weight")) continue;
+    const std::string module = tensor.name.substr(0, tensor.name.size() - std::string_view(".weight").size());
+    const uint64_t experts = tensor.shape[0], rows = tensor.shape[1], columns = tensor.shape[2] * 8;
+    result.push_back({module + ".weight", "U32", {experts, rows, columns / 8}});
+    result.push_back({module + ".scales", "U8", {experts, rows, columns / 16}});
+    const bool down = module.ends_with("down_proj");
+    result.push_back({module + (down ? ".weight_scale_2" : ".global_scale"), "F32", {experts},
+                      floats(experts, down ? 1.0F : 2688.0F)});
+  }
+  return result;
+}
+
+// A safetensors checkpoint of its shards' headers alone, as the installer
+// copies them before any download (SourceContents::Headers), plans the
+// images its files plan, the same images of the same formats and bytes,
+// without reading a value: of an MLX target of each family's layout (4-bit in
+// groups of 64, a MoE's router and shared-expert gate 8-bit, as
+// mlx-community's releases keep them), whose q and k norms tell multipliers,
+// and of a MoE whose routed experts are NVFP4 beside the global scales its
+// files' plan reads (withNvfp4Experts). Its tensors' data lies past its
+// files, which a checkpoint of whole files refuses, and a tensor it lacks is
+// refused alike, by name.
+void checkSafetensorsHeaders(const std::filesystem::path &directory) {
+  const auto releaseBits = [](const std::string &module) {
+    return module.ends_with(".gate") || module.ends_with("shared_expert_gate") ? std::pair{8u, 64u}
+                                                                                : std::pair{4u, 64u};
+  };
+  const auto images = [](const model::SafetensorsCheckpoint &checkpoint, const auto &layout) {
+    std::vector<std::string> result;
+    for (const model::gguf::Image &image :
+         model::safetensors::planImages(checkpoint, layout, model::safetensors::normStorage(checkpoint, layout)))
+      result.push_back(image.name + " " + std::to_string(image.bytes) + " " + model::gguf::imageFormats(image));
+    return result;
+  };
+  const auto planned = [&](const auto &layout, const std::string &name, auto made) {
+    const std::filesystem::path files = directory / ("safetensors-files-" + name),
+                                headers = directory / ("safetensors-headers-" + name);
+    std::vector<splash::test::SyntheticTensor> tensors = made(splash::test::mlxTargetTensors(layout, releaseBits));
+    splash::test::writeSyntheticShard(files / "model.safetensors", tensors);
+    splash::test::writeSyntheticHeader(headers / "model.safetensors", tensors);
+    const model::SafetensorsCheckpoint whole(files), header(headers, model::SourceContents::Headers);
+    check(whole.holdsValues() && !header.holdsValues() &&
+              model::safetensors::normStorage(header, layout) == model::safetensors::NormStorage::Multipliers,
+          "a checkpoint of headers alone holds no values to read: " + name);
+    check(images(header, layout) == images(whole, layout),
+          "a checkpoint of headers alone plans the images its files plan: " + name);
+    std::string refused;
+    try {
+      const model::SafetensorsCheckpoint asFiles(headers);
+    } catch (const std::exception &error) {
+      refused = error.what();
+    }
+    check(refused == "safetensors data range is invalid",
+          "a checkpoint of headers alone opened as files was not refused: " + name);
+    const std::string dropped = tensors[tensors.size() / 2].name;
+    std::erase_if(tensors, [&](const splash::test::SyntheticTensor &tensor) { return tensor.name == dropped; });
+    splash::test::writeSyntheticHeader(headers / "model.safetensors", tensors);
+    refused.clear();
+    try {
+      const model::SafetensorsCheckpoint lacking(headers, model::SourceContents::Headers);
+      static_cast<void>(images(lacking, layout));
+    } catch (const std::exception &error) {
+      refused = error.what();
+    }
+    check(refused.find(dropped) != std::string::npos,
+          "a checkpoint of headers alone lacking " + dropped + " was not refused by name: " + refused);
+  };
+  const auto asSaved = [](std::vector<splash::test::SyntheticTensor> tensors) { return tensors; };
+  planned(model::Qwen3_8Layout{}, "dense", asSaved);
+  planned(model::Qwen3_6MoeLayout{}, "moe", asSaved);
+  planned(model::Qwen3_6MoeLayout{}, "moe-nvfp4-experts", withNvfp4Experts);
 }
 
 } // namespace
@@ -2790,6 +2952,7 @@ int main() {
     guarded("planner on Qwen4's transformers layout", [&] { checkQwen4Transformers(directory.path()); });
     guarded("planner on Qwen4's transformers layout in F16",
             [&] { checkQwen4Transformers(directory.path(), true); });
+    guarded("planner on a safetensors checkpoint's headers", [&] { checkSafetensorsHeaders(directory.path()); });
     std::printf("%s (%d failures)\n", failures ? "GGUF planner tests FAILED" : "GGUF planner tests passed", failures);
     return failures ? 1 : 0;
   }

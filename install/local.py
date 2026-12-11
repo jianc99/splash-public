@@ -156,7 +156,7 @@ def _prepared_tower(target, mmproj, source, inspected, scratch):
             inspected,
             source.paths,
             scratch,
-            lambda: upstream.mlx_target(source, True),
+            lambda: upstream.mlx_target(source, True, scratch),
         )
     except models.VisionError as error:
         fix = "omit mmproj" if mmproj else "pass language_only=True"
@@ -188,7 +188,7 @@ def _inspect(target, mmproj, language_only, scratch):
                 )
             try:
                 inspected = upstream.with_text_fallback(
-                    lambda text_only: upstream.mlx_target(repo, text_only),
+                    lambda text_only: upstream.mlx_target(repo, text_only, scratch),
                     language_only,
                 )
             except models.VisionError as error:

@@ -51,6 +51,12 @@ inline constexpr uint64_t kBlockReadBytes = 64 << 10;
   return ((bytes + block - 1) / block * block + block + page - 1) / page * page;
 }
 
+// What a model's source files hold: whole files, whose tensor data must lie
+// in them, or only their headers, as the installer copies a GGUF's or a
+// safetensors checkpoint's before any download for the engine's model check,
+// which plans the target from them (inspectSourceConfiguration).
+enum class SourceContents : uint8_t { Files, Headers };
+
 // A source file of a model's weights, open until the model is unloaded: its
 // images are written from it again whenever their memory is restored
 // (WeightImages). Its parser reads the metadata through descriptor() and

@@ -10,6 +10,7 @@
 //   model-configuration FIXTURES
 
 #include "GgufFixtures.hpp"
+#include "TestCheckpoint.hpp"
 #include "TestChecks.hpp"
 #include "TestDrafts.hpp"
 #include "TestFiles.hpp"
@@ -431,13 +432,9 @@ void testQuantization(const std::filesystem::path &fixtures) {
     std::string_view from, to, error;
   };
   for (const Refused &refused : std::initializer_list<Refused>{
-           // MLX's own object, not the quantization_config a transformers
-           // checkpoint (GPTQ, AWQ, ...) states.
-           {dense, R"("quantization": {)", R"("unused": {)",
-            "this model requires an MLX checkpoint (affine 2, 3, 4, 5, 6 or 8 bits in groups of 32, 64 or 128, mxfp4, "
-            "mxfp8 or nvfp4), an NVFP4, FP8 or MXFP8 checkpoint of Model Optimizer or compressed-tensors, a "
-            "fine-grained FP8 checkpoint, a GPTQ, AWQ, AutoRound or compressed-tensors integer checkpoint, or a "
-            "supported GGUF"},
+           // MLX's own object, not the copy of it mlx-lm writes as a
+           // quantization_config, which names no method.
+           {dense, R"("quantization": {)", R"("unused": {)", "quantization_config quant_method must be a string"},
            {dense, R"("bits": 4)", R"("bits": 7)",
             "quantization is affine 7-bit in groups of 64; MLX weights load as affine 2, 3, 4, 5, 6 or 8 bits in "
             "groups of 32, 64 or 128, or as mxfp4, mxfp8 or nvfp4"},
@@ -451,6 +448,28 @@ void testQuantization(const std::filesystem::path &fixtures) {
        })
     refuses(refused.model.with(&SourceModel::config, refused.from, refused.to), refused.error,
             "an MLX quantization was accepted with " + std::string(refused.to));
+  // A checkpoint that states no quantization, or states null, holds its
+  // weights unquantized, as the releases of every family do, whatever its
+  // dtype keys say: the images load them as 16-bit weights and refuse a
+  // tensor of another type by name. A transformers quantization_config of a
+  // method the images do not load is refused by its name.
+  const auto unquantizedCheckpoint = [&](const SourceModel &model) {
+    return withQuantizationConfig(model, "null").with(&SourceModel::config, R"("quantization_config")",
+                                                      R"("unused_config")");
+  };
+  for (const SourceModel &model : {dense, moe}) {
+    static_cast<void>(inspect(unquantizedCheckpoint(model)));
+    static_cast<void>(inspect(withQuantizationConfig(model, "null")));
+  }
+  static_cast<void>(inspect(unquantizedCheckpoint(dense).with(&SourceModel::config, R"("dtype": "bfloat16")",
+                                                              R"("dtype": "float32")")));
+  for (const std::string_view method : {"bitsandbytes", "hqq"})
+    refuses(withQuantizationConfig(dense, R"({"quant_method": ")" + std::string(method) + R"(", "bits": 4})"),
+            "quantization_config quant_method " + std::string(method) +
+                " is no method Splash loads: it loads checkpoints of quant_method modelopt",
+            "a quantization_config of " + std::string(method) + " was accepted");
+  refuses(withQuantizationConfig(dense, R"(["gptq"])"), "quantization_config must be an object",
+          "a quantization_config of no object was accepted");
   // A projection of each kind and the head left unquantized, which the images
   // load as their 16-bit values.
   struct Unquantized final {
@@ -914,7 +933,7 @@ void testConfigurationCheck(const std::filesystem::path &fixtures) {
   const test::TemporaryDirectory directory("splash-model-check");
   uint32_t checks = 0;
   // Whether the last check found weights --weights auto loads otherwise.
-  std::optional<bool> quantizable;
+  std::optional<model::gguf::WeightModes> weights;
   const auto check = [&](std::string_view targetFormat, std::string_view visionFormat, std::string_view config,
                          const std::optional<GgufHeaders> &headers, std::optional<std::string_view> draft) {
     // Each check's files in a directory of their own.
@@ -933,9 +952,9 @@ void testConfigurationCheck(const std::filesystem::path &fixtures) {
       }
     }
     if (draft) test::writeFile(draftConfig.emplace(root / "draft.json"), *draft);
-    quantizable.reset();
+    weights.reset();
     return std::string(model::inspectSourceConfiguration(targetFormat, visionFormat, root / "config.json",
-                                                         headerDirectory, draftConfig, &quantizable));
+                                                         headerDirectory, draftConfig, &weights));
   };
   const SourceModel dense = mlxModel(fixtures, "qwen3.8-27b");
   const SourceModel moe = mlxModel(fixtures, "qwen3.6-35b-a3b");
@@ -958,15 +977,65 @@ void testConfigurationCheck(const std::filesystem::path &fixtures) {
               check("gguf", "none", kMoeGgufConfig, moeHeaders, std::nullopt) == "Qwen3.6-35B-A3B",
           "a GGUF's derived config and headers were not found to be its family");
   // A GGUF none of whose tensors is 16-bit loads the same under either
-  // --weights; one with a BF16 head does not; a checkpoint's weights the
-  // check does not read.
-  require(quantizable == false, "a GGUF of quantized tensors was found to load otherwise under --weights auto");
+  // --weights, in as many bytes; one with a BF16 head does not: its head's
+  // planes take BF16's 516 bytes a 256-value block as stored and Q8_0's 34 a
+  // 32-value block under auto, each plane in whole weight-file alignments; a
+  // checkpoint's weights the check does not read.
+  require(weights && !weights->differ && weights->originalBytes == weights->autoBytes,
+          "a GGUF of quantized tensors was found to load otherwise under --weights auto");
+  const model::Qwen3_8Layout denseLayout;
+  const auto headPlanes = [&](uint32_t format) {
+    const model::GgufPlaneBytes planes =
+        model::ggufPlaneBytes(kQuantFormats[format], denseLayout.vocabularySize, denseLayout.hiddenSize);
+    return planes.plane0 + planes.plane1 + planes.meta;
+  };
+  const uint64_t headBytes = headPlanes(GGUF_FMT_BF16) - headPlanes(GGUF_FMT_Q80);
+  const auto bf16Head = [&] {
+    return weights && weights->differ && weights->originalBytes > weights->autoBytes &&
+           weights->originalBytes - weights->autoBytes + 3 * model::kWeightFileAlignment > headBytes &&
+           weights->originalBytes - weights->autoBytes < headBytes + 3 * model::kWeightFileAlignment;
+  };
   require(check("gguf", "none", kDenseGgufConfig, ggufHeaders(model::Qwen3_8Layout{}, gguf_fixtures::ggmlType("BF16")),
                 std::nullopt) == "Qwen3.8-27B" &&
-              quantizable == true,
+              bf16Head(),
           "a GGUF with a BF16 head was not found to load otherwise under --weights auto");
-  require(check("mlx-affine", "none", moe.config, std::nullopt, std::nullopt) == "Qwen3.6-35B-A3B" && !quantizable,
+  require(check("mlx-affine", "none", moe.config, std::nullopt, std::nullopt) == "Qwen3.6-35B-A3B" && !weights,
           "a checkpoint's check named what --weights auto does to weights it did not read");
+  // A safetensors target with its shards' headers alone, as the installer
+  // reads them before any download: an MLX Qwen3.8-27B 4-bit in groups of 64
+  // (test::mlxTargetTensors), planned as every start plans its checkpoint,
+  // which loads the same under either --weights, or with its head BF16 does
+  // not; one that lacks a tensor is refused, naming it, as its start would
+  // refuse it.
+  const auto shards = [&](const std::vector<test::SyntheticTensor> &tensors) {
+    const std::filesystem::path root = directory.path() / std::to_string(++checks), target = root / "target";
+    std::filesystem::create_directories(target);
+    test::writeFile(root / "config.json", dense.config);
+    test::writeSyntheticHeader(target / "model.safetensors", tensors);
+    weights.reset();
+    return std::string(
+        model::inspectSourceConfiguration("mlx-affine", "none", root / "config.json", target, std::nullopt, &weights));
+  };
+  const auto fourBit = [](const std::string &) { return std::pair{4u, 64u}; };
+  std::vector<test::SyntheticTensor> checkpoint = test::mlxTargetTensors(model::Qwen3_8Layout{}, fourBit);
+  require(shards(checkpoint) == "Qwen3.8-27B" && weights && !weights->differ &&
+              weights->originalBytes == weights->autoBytes,
+          "a checkpoint's headers were not found to plan as its family's");
+  std::vector<test::SyntheticTensor> unquantizedHead;
+  for (const test::SyntheticTensor &tensor : checkpoint)
+    if (!tensor.name.starts_with("language_model.lm_head."))
+      unquantizedHead.push_back(tensor);
+    else if (tensor.name.ends_with(".weight"))
+      unquantizedHead.push_back({tensor.name, "BF16", {tensor.shape[0], tensor.shape[1] * 8}});
+  require(shards(unquantizedHead) == "Qwen3.8-27B" && bf16Head(),
+          "a checkpoint with a BF16 head was not found to load otherwise under --weights auto");
+  std::erase_if(checkpoint, [](const test::SyntheticTensor &tensor) {
+    return tensor.name.starts_with("language_model.model.layers.3.self_attn.o_proj.");
+  });
+  rejects([&] { static_cast<void>(shards(checkpoint)); },
+          "safetensors weights this build cannot load: missing source tensor: "
+          "language_model.model.layers.3.self_attn.o_proj.weight",
+          "a checkpoint's headers lacking a projection were accepted");
   // A split GGUF's headers, each part's under its name; a part alone is not
   // the target.
   require(check("gguf", "none", kMoeGgufConfig, moeHeaders.split(3), std::nullopt) == "Qwen3.6-35B-A3B",
@@ -985,6 +1054,28 @@ void testConfigurationCheck(const std::filesystem::path &fixtures) {
               check("gguf", "none", kLargeMoeGgufConfig, ggufHeaders(model::kQwen3_5_122BLayout), largeMoe.draft) ==
                   "Qwen3.5-122B-A10B",
           "a Qwen3.5-122B-A10B's configuration was not found to be its family");
+  // Qwen's release of it (release-config.json: Qwen/Qwen3.5-122B-A10B's
+  // config.json at dc4d348443bc), of BF16 weights, states
+  // tie_word_embeddings at its top level alone, where transformers'
+  // composite config keeps it: the text model's keys a text_config leaves
+  // out are read there, and held to the family's alike; one a text_config
+  // states is its own.
+  SourceModel release = largeMoe;
+  release.config = text(fixtures / "qwen3.5-122b-a10b" / "release-config.json");
+  require(check("mlx-affine", "none", release.config, std::nullopt, largeMoe.draft) == "Qwen3.5-122B-A10B",
+          "Qwen's Qwen3.5-122B-A10B release config was not found to be its family");
+  rejects([&] {
+    static_cast<void>(check(
+        "mlx-affine", "none",
+        release.with(&SourceModel::config, R"("tie_word_embeddings": false)", R"("tie_word_embeddings": true)").config,
+        std::nullopt, largeMoe.draft));
+  }, "text config tie_word_embeddings must be false", "a release's tied head at its top level was accepted");
+  require(check("mlx-affine", "none",
+                moe.with(&SourceModel::config, R"("architectures": [)",
+                         R"("tie_word_embeddings": true, "architectures": [)")
+                    .config,
+                std::nullopt, moe.draft) == "Qwen3.6-35B-A3B",
+          "a text_config's own tie_word_embeddings did not stand over its config's");
   rejects([&] { static_cast<void>(check("mlx-affine", "none", moe.config, std::nullopt, largeMoe.draft)); },
           "draft config hidden_size mismatch: checkpoint 3072, runtime 2048", "a larger family's draft was accepted");
   rejects([&] { static_cast<void>(check("mlx-affine", "none", largeMoe.config, std::nullopt, moe.draft)); },
@@ -1236,10 +1327,11 @@ void testFlint(const std::filesystem::path &fixtures) {
     refuses(masked(token), "is not one of the target's reserved tokens 150019 to 150143",
             "a Flint draft's mask token outside the reserved tokens was accepted");
   // mlx-community's MLX Flint (its quantization trimmed to a few layers'
-  // entries) makes the same layout from safetensors; the release's
-  // config.json, which states no quantization, is no MLX checkpoint.
+  // entries) makes the same layout from safetensors, and so does the
+  // release's config.json, which states no quantization: its BF16
+  // checkpoint's.
   SourceModel mlx = flint.with(&SourceModel::record, R"("gguf")", R"("mlx-affine")");
-  refuses(mlx, "this model requires an MLX checkpoint", "an MLX Flint without its quantization was accepted");
+  require(inspect(mlx).target == descriptor.target, "the release's Flint made another descriptor than its GGUF");
   mlx.config = text(fixtures / "flint" / "mlx-config.json");
   const model::ModelDescriptor mlxDescriptor = inspect(mlx);
   require(mlxDescriptor.targetSource == model::TargetSource::Safetensors && mlxDescriptor.family() == "Flint" &&
@@ -1353,6 +1445,11 @@ void testInkling2(const std::filesystem::path &fixtures) {
   refuses(derived.with(&SourceModel::config, R"("num_experts": 128, "eos_token_id": 200006)",
                        R"("num_experts": 128, "eos_token_id": 200007)"),
           "text config eos_token_id mismatch", "another stop token was accepted");
+  // The release states its stop token at its config's top level alone,
+  // which its text model's keys are read from where a text_config leaves
+  // them out.
+  refuses(release.with(&SourceModel::config, R"("eos_token_id": 200006)", R"("eos_token_id": 200007)"),
+          "text config eos_token_id mismatch", "the release's other stop token was accepted");
   refuses(release.with(&SourceModel::config, R"("qk_l2_clip_threshold": 22.627416997969522)",
                        R"("qk_l2_clip_threshold": 22.7)"),
           "text config qk_l2_clip_threshold mismatch", "another query clip was accepted");

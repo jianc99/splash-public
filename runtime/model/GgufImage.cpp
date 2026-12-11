@@ -147,6 +147,16 @@ public:
     entry->second += layered;
   }
   [[nodiscard]] bool empty() const noexcept { return faults_.empty(); }
+  // Whether a projection, routed experts or head it holds is F32, as a
+  // whole-F32 GGUF's are, which its refusal tells apart (refusal).
+  bool float32Planes = false;
+  // The refusal of a plan of these faults.
+  [[nodiscard]] std::string refusal() const {
+    return "GGUF tensors this build cannot load: " + text() +
+           (float32Planes ? "; projections, experts and heads load quantized or as BF16 or F16, not F32: take the "
+                            "repository's BF16 variant"
+                          : "");
+  }
   [[nodiscard]] std::string text() const {
     std::string result;
     for (const auto &entry : faults_) {
@@ -523,6 +533,7 @@ private:
     const GgufTensor *tensor = file_.find(name);
     if (tensor) problems_.read(*tensor);
     if (tensor && accepted(tensor->type)) return tensor;
+    if (tensor && accepted == quantizedType && floatType(tensor->type)) problems_.float32Planes = true;
     reject(name, tensor);
     return nullptr;
   }
@@ -894,7 +905,7 @@ std::vector<Image> targetImages(const GgufFile &file, const QwenTargetDimensions
   const GgufMetadata &metadata = file.metadata();
   problems.addUnread(file, layerImages,
                      metadata.unsignedValue(metadata.architecture() + ".nextn_predict_layers").value_or(0));
-  if (!problems.empty()) throw GgufError("GGUF tensors this build cannot load: " + problems.text());
+  if (!problems.empty()) throw GgufError(problems.refusal());
   return images;
 }
 

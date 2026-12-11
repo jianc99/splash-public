@@ -81,11 +81,12 @@ For long reasoning on Qwen4-35B-A3B we recommend the GGUF
 ([why](docs/models.md#mlx-targets)).
 
 MLX checkpoints support 2-, 3-, 4-, 5-, 6- and 8-bit affine quantization,
-MXFP4, MXFP8 and NVFP4, including mixed precision across layers.
+MXFP4, MXFP8 and NVFP4, including mixed precision across layers, and
+unquantized BF16 or F16 weights.
 
-GGUFs include Unsloth’s 1–8-bit variants, mixed-precision UD and NVFP4.
-Choose a quantized variant with `--model OWNER/REPO:VARIANT`. GGUFs with
-more floating-point than quantized weight values are unsupported.
+GGUFs include Unsloth’s 1–8-bit variants, mixed-precision UD, NVFP4 and
+BF16. Choose a variant with `--model OWNER/REPO:VARIANT`. BF16 weights take
+about twice the memory of Q8_0; `--weights auto` loads them as Q8_0.
 
 Splash also supports NVFP4 checkpoints from NVIDIA, RadixArk and Unsloth,
 and Ternary Bonsai 2 and 2.5 with vision.

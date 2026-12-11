@@ -9,21 +9,33 @@ runs the engine's own check on it, `model-check` (`build/splash model-check`
 in a checkout, `engine/splash model-check` in a packaged installation), which
 holds it to the rules every start applies to the installation
 (`inspectSourceConfiguration` in `ModelDescriptor.mm`) and names the family
-it describes. For a GGUF the check also takes the headers of its files,
-which the installer copies as it reads them, and plans the target from them
-as every start plans the file (`gguf::planImages`): its metadata (sizes, RoPE
-base, dimensions and scaling, RMS epsilon, GDN sizes, FFN widths, experts and
-a family's arrays) and each tensor's presence, type and shape. The target's
+it describes. The check also takes the headers of the target's files, which
+the installer copies as it reads them, and plans the target from them as
+every start plans it: a GGUF's (`gguf::planImages`), its metadata (sizes,
+RoPE base, dimensions and scaling, RMS epsilon, GDN sizes, FFN widths,
+experts and a family's arrays) and each tensor's presence, type and shape;
+a safetensors checkpoint's, each of its target shards' 8-byte length and
+JSON header, one HTTP range request of its first 64 KiB (a second for a
+longer header), eight shards at a time (`upstream.safetensors_headers`; 3.6 s for the 131 of
+`Qwen/Qwen3.8-Flash-Next`, 12-10), every tensor the family's images read by
+name, dtype and shape (`safetensorsTargetPlan`, of a
+`SafetensorsCheckpoint` of headers alone). Of a checkpoint's values the plan
+reads none: what they decide at a start (whether its norms are stored as
+their multipliers or 1 below them, a table's scale of 1, an MLX NVFP4
+expert's global scales) the start reads, as it reads a 16-bit expert's
+values to tell whether they are MXFP8's. The target's
 text configuration is checked before its vision tower (a GGUF's projector, an
 MLX target's processor and the shards holding its tower) and the tower's
 configuration, so a model of no family Splash serves is told so whatever its
 tower, and the check runs again with the draft's `config.json` once the
 family's draft is chosen.
-A GGUF that holds most of its values unquantized is refused first
-(`gguf.require_quantized`, [GGUF targets](#gguf-targets)), and a model the
-engine refuses with its reason; no weight file is downloaded for either. An MLX
-target's tensor shapes are checked only when the model loads; an MLX vision
-tower's weights, which must not be quantized (`VisionLoader.cpp`), once its
+A model the engine refuses is refused with its reason, and no weight file is
+downloaded for it: a checkpoint lacking a tensor the images read, or
+holding one of a type or shape they do not, as `safetensors weights this
+build cannot load: missing source tensor: NAME` (or `source tensor type or
+shape does not match: NAME`), where 1.8.0 said so at its first start, after
+the download. An MLX vision tower's weights,
+which must not be quantized (`VisionLoader.cpp`), are checked once its
 files have downloaded ([Vision](#vision)) and at every load.
 `families.FAMILIES` names the draft trained for each family (incoai's;
 `incoai/Qwen4-35B-A3B-DFlash2` is a fine-tune of RadixArk's
@@ -96,6 +108,22 @@ lists the model installed so alone as it lists one installed without it;
 deleting it in the app removes every installation of the model.
 
 ## MLX targets
+
+A safetensors target's config names its quantization: MLX's `quantization`
+object (below), or a transformers `quantization_config` of a `quant_method`
+the images load, `modelopt` ([Model Optimizer
+targets](#model-optimizer-targets)), `compressed-tensors`
+([Compressed-tensors targets](#compressed-tensors-targets)), `fp8`
+([Fine-grained FP8 targets](#fine-grained-fp8-targets)), `gptq`, `awq` or
+`auto-round` ([Integer targets](#integer-targets)), one list in the engine
+(`kQuantizationMethods`, `ModelDescriptor.mm`) that both the check and its
+refusal of any other method (`bitsandbytes`, `hqq`, ...) read, by name. A
+config that states neither, or states `null`, is a checkpoint of unquantized
+weights, as each family's release and MLX's bf16 conversions are: its
+projections, experts and head load as [16-bit weights](#16-bit-weights) and
+its other tensors as an MLX target's unquantized ones do, each by the dtype
+its header gives it; a config's `dtype` or `torch_dtype`, which Qwen's
+releases state in `text_config` and Flint's at the top, plays no part.
 
 An MLX target's `quantization` gives a mode, bits and group size, and may give
 a module its own, as mlx-lm writes it; a module's entry wins, and its mode
@@ -562,13 +590,15 @@ Q8_0 under `--weights auto`, and with `--weights original`, the default, its pla
 stored, with an FP32 scale of 1 per 256 values ([16-bit
 weights](#16-bit-weights)); the staged tiles round each value once to half, the
 Apple9 register tile reads BF16 exactly and takes no F16, so a projection with
-an F16 weight stages there. Whole-BF16 and F16 models are not a target: before
-any weight download, and before the engine's model check, the installer
-refuses a GGUF whose BF16, F16 and F32 tensors hold more of its values than
-its quantized ones (`gguf.require_quantized`), with one message that asks for
-a quantized variant. A whole-BF16 file with its token table quantized is still
-refused; these files pass, and so does a MoE whose routed experts alone are
-quantized. The native loader does not check this.
+an F16 weight stages there. A whole-BF16 or F16 GGUF, such as unsloth's
+`BF16` variants, is a target like any other: its tensors are of formats the
+image holds, and the engine's model check plans it from its headers before
+any download (unsloth's `BF16` of Qwen3.6-35B-A3B, Qwen4-35B-A3B,
+Qwen3.8-27B, Qwen3.8-Flash-Next, Flint and Ornith-1.5-122B, 12-10). An F32
+projection, routed expert or
+head, as a whole-F32 file holds, is a type the planes do not hold, which the
+model check refuses by name before any download, naming the repository's BF16
+variant, which holds a BF16 release's values in half the bytes.
 
 Routed experts of BF16 or F16 values load as MXFP8 where every 32 of their
 values are exactly an MXFP8 block's (an E8M0 power of two times E4M3 values),
@@ -738,6 +768,23 @@ exact BF16 and a Q8_0 projector's projections as Q8_0
 image's record names the format every tensor loads in, so the two modes of a
 model with 16-bit projections never share a
 [persistent cache](server.md#persistent-cache).
+
+A model whose weights are all 16-bit, a GGUF's `BF16` variant or a
+family's release, takes about twice the memory of its Q8_0: Qwen4-35B-A3B's
+BF16 GGUF 65.8 GiB of weights as stored and 35.2 GiB under `--weights auto`,
+its PLE table besides, which streams where memory is short. The engine's
+model check of its headers reports both (`weight_bytes` beside
+`quantizable_weights`), and where the Mac's memory holds less than the
+weights as stored and at least them under `auto`, the installer says so
+before any download, naming `--weights auto` (the app's Weights: Auto): as
+stored, a MoE model's routed experts would stream from the SSD, twice
+Q8_0's bytes at every step, and a dense model would not load. It says
+nothing of a model that fits as stored, or of one, such as Unsloth's
+UD-Q4_K_M and UD-Q8_K_XL, that keeps a few projections 16-bit. No suggested
+model (`install/suggested-models.tsv`) is a 16-bit variant: one installs by
+its ID, such as `unsloth/Qwen3.6-35B-A3B-GGUF:BF16` or
+`mlx-community/Qwen3.6-35B-A3B-bf16`, and `--weights` stays `original` by
+default.
 
 What the mode costs, on Inkling-2-Mini's release
 (thinkingmachines/Inkling-2-Mini, BF16 attention projections and head) on a
@@ -1675,7 +1722,7 @@ or have no use.
   directory by default ([files Splash writes](server.md#files-splash-writes)).
 
 The files are checked as a download is, by the engine's `model-check` on their
-metadata and a GGUF's headers ([Upstream model
+metadata and headers, a GGUF's or a checkpoint's shards' ([Upstream model
 loading](#upstream-model-loading)) and its `vision-check` on a vision tower's
 weights ([Vision](#vision)). When Splash cannot serve them without a
 download (a missing file or split part, an unsupported format, a draft of

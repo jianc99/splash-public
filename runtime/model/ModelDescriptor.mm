@@ -885,29 +885,48 @@ void requireFineGrainedFp8Quantization(NSDictionary *quantization) {
   }
 }
 
-// A safetensors target's quantization: MLX's "quantization" object, or the
-// quantization_config of Model Optimizer, compressed-tensors, transformers'
-// fine-grained FP8, GPTQ, AWQ or AutoRound. A checkpoint with none of them
-// holds BF16 weights, or another method's that a transformers
-// quantization_config states (bitsandbytes, HQQ, ...).
+// The quantization methods of a transformers quantization_config whose
+// weights the images load, each with the check of its configuration: the one
+// list both the check and its refusal of any other method read.
+struct QuantizationMethod final {
+  std::string_view name;
+  void (*check)(NSDictionary *);
+};
+constexpr QuantizationMethod kQuantizationMethods[]{
+    {"modelopt", requireModelOptimizerQuantization},
+    {"compressed-tensors", requireCompressedTensorsQuantization},
+    {"fp8", requireFineGrainedFp8Quantization},
+    {"gptq", requireGptqQuantization},
+    {"awq", requireAwqQuantization},
+    {"auto-round", requireAutoRoundQuantization},
+};
+
+// A safetensors target's quantization: MLX's "quantization" object, or a
+// transformers quantization_config of a method the images load
+// (kQuantizationMethods). A checkpoint that states neither (or states null,
+// as a config saved from Python may) holds its weights unquantized, as the
+// releases of every family do: the images load them as 16-bit weights and
+// refuse a tensor of another type by name, which its dtype keys do not tell
+// (Qwen's releases state theirs in text_config, Flint's as torch_dtype).
 void requireQuantization(NSDictionary *config) {
   NSDictionary *mlxQuantization = config[@"quantization"];
   if ([mlxQuantization isKindOfClass:[NSDictionary class]]) return requireMlxQuantization(mlxQuantization);
-  NSDictionary *quantization = config[@"quantization_config"];
-  if ([quantization isKindOfClass:[NSDictionary class]]) {
-    if ([quantization[@"quant_method"] isEqual:@"modelopt"]) return requireModelOptimizerQuantization(quantization);
-    if ([quantization[@"quant_method"] isEqual:@"compressed-tensors"])
-      return requireCompressedTensorsQuantization(quantization);
-    if ([quantization[@"quant_method"] isEqual:@"fp8"]) return requireFineGrainedFp8Quantization(quantization);
-    if ([quantization[@"quant_method"] isEqual:@"gptq"]) return requireGptqQuantization(quantization);
-    if ([quantization[@"quant_method"] isEqual:@"awq"]) return requireAwqQuantization(quantization);
-    if ([quantization[@"quant_method"] isEqual:@"auto-round"]) return requireAutoRoundQuantization(quantization);
-  }
-  throw std::invalid_argument("this model requires an MLX checkpoint (" + std::string(safetensors::kMlxAffineFormats) +
-                              ", " + std::string(safetensors::kMlxFloatFormats) +
-                              "), an NVFP4, FP8 or MXFP8 checkpoint of Model Optimizer or compressed-tensors, a "
-                              "fine-grained FP8 checkpoint, a GPTQ, AWQ, AutoRound or compressed-tensors integer "
-                              "checkpoint, or a supported GGUF");
+  id quantization = stated(config, @"quantization_config");
+  if (!quantization) return;
+  if (![quantization isKindOfClass:[NSDictionary class]])
+    throw std::invalid_argument("quantization_config must be an object");
+  const std::string method = requireString(quantization, @"quant_method", "quantization_config quant_method");
+  for (const QuantizationMethod &known : kQuantizationMethods)
+    if (method == known.name) return known.check(quantization);
+  std::string methods;
+  for (const QuantizationMethod &known : kQuantizationMethods)
+    methods += (methods.empty() ? "" : &known == std::end(kQuantizationMethods) - 1 ? " or " : ", ") +
+               std::string(known.name);
+  throw std::invalid_argument("quantization_config quant_method " + method +
+                              " is no method Splash loads: it loads checkpoints of quant_method " + methods +
+                              ", MLX checkpoints (" + std::string(safetensors::kMlxAffineFormats) + ", " +
+                              std::string(safetensors::kMlxFloatFormats) +
+                              "), unquantized BF16 or F16 checkpoints and supported GGUFs");
 }
 
 // A DFlash2 checkpoint's config: the draft's layout. Its attention heads
@@ -1179,6 +1198,17 @@ ModelDescriptor describeSourceModel(std::string name, std::string_view targetFor
   // install/gguf.py names a GGUF's checkpoint by the same rule).
   const std::string type = text[@"model_type"] ? requireString(text, @"model_type", "text model type")
                                                : requireString(config, @"model_type", "model type") + "_text";
+  // The rest of the text model's keys: text_config's, and where it states
+  // none, the config's own, where transformers' composite configs keep the
+  // keys their model reads beside its text model (its head's
+  // tie_word_embeddings, its generation's eos_token_id): the releases of
+  // Qwen3.5-122B-A10B state tie_word_embeddings, and Inkling 2's
+  // eos_token_id, at their top level alone.
+  if (!flat) {
+    NSMutableDictionary *keys = [config mutableCopy];
+    [keys addEntriesFromDictionary:text];
+    text = keys;
+  }
   TargetSource targetSource;
   // "mlx-affine" names every safetensors target, as installations record it.
   if (targetFormat == "mlx-affine") targetSource = TargetSource::Safetensors;
@@ -1423,7 +1453,7 @@ std::string_view inspectSourceConfiguration(std::string_view targetFormat, std::
                                             const std::filesystem::path &config,
                                             const std::optional<std::filesystem::path> &targetHeaders,
                                             const std::optional<std::filesystem::path> &draft,
-                                            std::optional<bool> *quantizableWeights) {
+                                            std::optional<gguf::WeightModes> *weights) {
   @autoreleasepool {
     NSDictionary *target = readObject(config, "upstream model config");
     NSDictionary *checkpoint = draft ? readObject(*draft, "draft config") : nil;
@@ -1431,29 +1461,28 @@ std::string_view inspectSourceConfiguration(std::string_view targetFormat, std::
     const ModelDescriptor descriptor = describeSourceModel({}, targetFormat, visionFormat, target, checkpoint);
     if (descriptor.targetSource == TargetSource::Gguf) {
       if (!targetHeaders) throw std::invalid_argument("a GGUF target is checked with its headers");
-      const OpenGguf headers(findTargetGgufs(*targetHeaders), GgufContents::Headers);
-      std::visit(
+      const OpenGguf headers(findTargetGgufs(*targetHeaders), SourceContents::Headers);
+      const gguf::WeightModes modes = std::visit(
           [&](const auto &layout) {
-            const auto formats = [&](gguf::Float16Weights weights) {
-              std::vector<std::string> result;
-              for (const gguf::Image &image : ggufTargetPlan(layout).images(headers.file(), {.weights = weights}))
-                result.push_back(gguf::imageFormats(image));
-              return result;
-            };
-            const bool differ = formats(gguf::Float16Weights::Q8_0) != formats(gguf::Float16Weights::Published);
-            if (quantizableWeights) *quantizableWeights = differ;
+            const GgufTargetPlan plan = ggufTargetPlan(layout);
+            return gguf::weightModes(
+                [&](const gguf::PlanOptions &options) { return plan.images(headers.file(), options); },
+                plan.layerImages + 2);
           },
           descriptor.target);
-    } else if (targetHeaders && quantizableWeights) {
-      // A checkpoint whose headers do not plan is refused when it loads, not
-      // here: what --weights auto does to it stays unsaid.
+      if (weights) *weights = modes;
+    } else if (targetHeaders) {
+      // The checkpoint planned from its shards' headers as every start plans
+      // it, which refuses it where a start would: a tensor missing, or of a
+      // type or shape the images do not read.
       try {
-        const SafetensorsCheckpoint checkpoint(*targetHeaders);
-        *quantizableWeights = std::visit(
-            [&](const auto &layout) { return weightsAutoChanges(safetensorsTargetPlan(layout), checkpoint); },
+        const SafetensorsCheckpoint checkpoint(*targetHeaders, SourceContents::Headers);
+        const gguf::WeightModes modes = std::visit(
+            [&](const auto &layout) { return weightModes(safetensorsTargetPlan(layout), checkpoint); },
             descriptor.target);
-      } catch (const std::exception &) {
-        quantizableWeights->reset();
+        if (weights) *weights = modes;
+      } catch (const WeightStoreError &error) {
+        throw WeightStoreError(std::string("safetensors weights this build cannot load: ") + error.what());
       }
     }
     return descriptor.family();

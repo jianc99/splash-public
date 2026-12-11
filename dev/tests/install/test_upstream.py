@@ -19,6 +19,7 @@ from unittest import mock
 import httpx
 from huggingface_hub.errors import IncompleteSnapshotError, RepositoryNotFoundError
 
+from dev.tests import fixture_files
 from dev.tests.install.test_cached import cached_main, qwen4_gguf, vision_target
 from dev.tests.installer_fixtures import (
     CONFIGS,
@@ -52,10 +53,12 @@ from dev.tests.installer_fixtures import (
     listing,
     missing_repository,
     missing_revision,
+    mlx_shards,
     mlx_target,
     pin_owners,
     pins,
     prepared_towers,
+    safetensors_tensors,
     selection,
     tensor_table,
     tiktoken_target,
@@ -259,7 +262,7 @@ class UpstreamTest(unittest.TestCase):
             write_target(
                 directory / "model.gguf", fixture(family=family), tensor_table(family)
             )
-            return {"gguf_headers": directory}
+            return {"headers": directory}
 
         for family in GGUF_CONFIGS:
             configs = CONFIGS / family.name.lower()
@@ -290,7 +293,7 @@ class UpstreamTest(unittest.TestCase):
                 "gguf",
                 "none",
                 configs / "config.json",
-                gguf_headers=unsloth,
+                headers=unsloth,
                 draft=configs / "draft" / "config.json",
             ),
             INKLING,
@@ -377,8 +380,7 @@ class UpstreamTest(unittest.TestCase):
     def test_gguf_selection_passes_over_mtp_heads_and_importance_matrices(self):
         # ggml-org/Qwen4-35B-A3B-GGUF's files: an MTP head beside each quant
         # and an importance matrix at the root are no targets, so each
-        # quant's name selects it; its BF16 file is selected too, which the
-        # installer's header check then refuses as unquantized.
+        # quant's name selects it; so is its BF16 file.
         files = {
             "Qwen4-35B-A3B-BF16.gguf",
             "Qwen4-35B-A3B-Q4_K_M.gguf",
@@ -1090,20 +1092,20 @@ class UpstreamTest(unittest.TestCase):
             return build
 
         fake = fake_hub(self, self.cache)
-        required = (
-            r"this model requires an MLX checkpoint \(affine 2, 3, 4, 5, 6 or 8 bits "
-            r"in groups of 32, 64 or 128, mxfp4, mxfp8 or nvfp4\), an NVFP4, FP8 or "
-            r"MXFP8 checkpoint of Model Optimizer or compressed-tensors, a fine-grained "
-            r"FP8 checkpoint, a GPTQ, AWQ, AutoRound or compressed-tensors integer "
-            r"checkpoint, or a supported GGUF"
-        )
+
+        def unloaded(method):
+            return (
+                f"quantization_config quant_method {method} is no method Splash "
+                "loads: it loads checkpoints of quant_method modelopt"
+            )
+
         formats = (
             r"; MLX weights load as affine 2, 3, 4, 5, 6 or 8 bits in groups of 32, "
             "64 or 128, or as mxfp4, mxfp8 or nvfp4"
         )
         for name, quantization, refusal in (
-            # A transformers quantization_config alone of a method the engine
-            # does not load.
+            # A transformers quantization_config of a method the images do
+            # not load is refused by its name.
             (
                 "bitsandbytes",
                 {
@@ -1112,7 +1114,7 @@ class UpstreamTest(unittest.TestCase):
                         "load_in_4bit": True,
                     }
                 },
-                required,
+                unloaded("bitsandbytes"),
             ),
             (
                 "hqq",
@@ -1123,7 +1125,7 @@ class UpstreamTest(unittest.TestCase):
                         "group_size": 64,
                     }
                 },
-                required,
+                unloaded("hqq"),
             ),
             (
                 "nvfp4-g32",
@@ -1176,7 +1178,8 @@ class UpstreamTest(unittest.TestCase):
                 self.assertEqual(fake.downloads, [f"someone/{name}/config.json"])
         # MLX writes both keys, and states the mode only in newer versions; a
         # module's entry gives it its own format, affine unless it says. Model
-        # Optimizer and compressed-tensors write a quantization_config alone.
+        # Optimizer and compressed-tensors write a quantization_config alone,
+        # and a checkpoint of unquantized weights neither.
         modelopt = {
             "quant_method": "modelopt",
             "quant_algo": "NVFP4",
@@ -1203,6 +1206,7 @@ class UpstreamTest(unittest.TestCase):
         for name, quantization in (
             ("modelopt", {"quantization_config": modelopt}),
             ("compressed-tensors", {"quantization_config": compressed_tensors}),
+            ("bf16", {}),
         ):
             fake.publish(f"someone/{name}", "c" * 40, target(quantization))
             self.prepare(selection(self.root, f"someone/{name}"))
@@ -1246,11 +1250,38 @@ class UpstreamTest(unittest.TestCase):
             self.prepare(selection(self.root, f"someone/{name}"))
             assembly.verify(selection(self.root, f"someone/{name}").link)
 
+    def test_a_target_s_weights_are_told_where_weights_auto_loads_them_otherwise(self):
+        # As the engine's check of its headers planned them: said only where
+        # they take more than the Mac's memory as stored and fit it under
+        # --weights auto, naming the option.
+        # Qwen4-35B-A3B's BF16 GGUF, as the engine plans it.
+        stored, quantized = 70_684_000_000, 37_810_000_000
+        planned = {
+            "family": DENSE.name,
+            "quantizable_weights": True,
+            "weight_bytes": {"original": stored, "auto": quantized},
+        }
+        self.assertEqual(
+            upstream.weights_note(planned, memory=64 * 2**30),
+            "Its weights take 65.8 GiB as stored (--weights original, the "
+            "default), more than this Mac's 64 GiB of memory, and 35.2 GiB under "
+            "--weights auto, which loads its BF16 and F16 projections, experts "
+            "and head as Q8_0: start it with --weights auto (Weights: Auto in the "
+            "app), or as stored a MoE model's routed experts stream from the SSD "
+            "and a dense model does not load.",
+        )
+        for checked, memory in (
+            (planned, 128 * 2**30),
+            (planned, 32 * 2**30),
+            (planned | {"quantizable_weights": False}, 64 * 2**30),
+            ({"family": DENSE.name}, 64 * 2**30),
+        ):
+            self.assertIsNone(upstream.weights_note(checked, memory=memory))
+
     def test_a_model_splash_cannot_serve_is_refused_before_its_vision_tower(self):
-        # With vision or without, a BF16 release as transformers saves it,
-        # its tower named model.visual.*, and a model of another size with an
-        # MLX tower, as Qwen3.5-4B is, are refused for what they are, before
-        # anything but config.json is fetched.
+        # With vision or without, a model of another size with an MLX tower,
+        # as Qwen3.5-4B is, is refused for what it is, before anything but
+        # config.json is fetched.
         def tower(root, prefix):
             (root / "model.safetensors").unlink()
             shards = {
@@ -1264,28 +1295,12 @@ class UpstreamTest(unittest.TestCase):
                 (root / name).write_text(name)
             (root / "preprocessor_config.json").write_text(json.dumps(PROCESSOR))
 
-        def transformers_release(root):
-            mlx_target(root, DENSE)
-            config = json.loads((root / "config.json").read_text())
-            del config["quantization"], config["quantization_config"]
-            (root / "config.json").write_text(json.dumps(config))
-            tower(root, "model.visual.")
-
         def other_size(root):
             mlx_target(root, DENSE, changes={"hidden_size": 2560})
             tower(root, "vision_tower.")
 
         fake = FakeHub(self, self.cache)
         for model, build, refusal in (
-            (
-                "Qwen/Qwen3.8-27B",
-                transformers_release,
-                r"this model requires an MLX checkpoint \(affine 2, 3, 4, 5, 6 or 8 "
-                r"bits in groups of 32, 64 or 128, mxfp4, mxfp8 or nvfp4\), an NVFP4, "
-                r"FP8 or MXFP8 checkpoint of Model Optimizer or compressed-tensors, a "
-                r"fine-grained FP8 checkpoint, a GPTQ, AWQ, AutoRound or "
-                r"compressed-tensors integer checkpoint, or a supported GGUF",
-            ),
             (
                 "mlx-community/Qwen3.5-4B-MLX-4bit",
                 other_size,
@@ -1441,9 +1456,10 @@ class UpstreamTest(unittest.TestCase):
         )
         record = assembly.verify(chosen.link)
         self.assertEqual(record["family"], MOE.name)
-        # Its shard's header is not one: what --weights auto does to its
-        # weights is recorded as unsaid, and the app does not offer the option.
-        self.assertIsNone(record["quantizable_weights"])
+        # The engine planned its shard's header: --weights auto loads its
+        # quantized weights as the default does, and the app does not offer
+        # the option.
+        self.assertIs(record["quantizable_weights"], False)
         self.assertEqual(
             record["sources"],
             {
@@ -1480,12 +1496,7 @@ class UpstreamTest(unittest.TestCase):
 
         def target(root):
             mlx_target(root, DENSE)
-            (root / "model.safetensors").unlink()
-            (root / "model.safetensors.index.json").write_text(
-                json.dumps({"weight_map": shards})
-            )
-            for name in set(shards.values()):
-                (root / name).write_text(name)
+            mlx_shards(root, DENSE, shards, "model-00002-of-00002.safetensors")
             (root / "preprocessor_config.json").write_text(json.dumps(PROCESSOR))
 
         fake = fake_hub(self, self.cache)
@@ -1531,16 +1542,11 @@ class UpstreamTest(unittest.TestCase):
         def target(processor):
             def build(root):
                 mlx_target(root, DENSE)
-                (root / "model.safetensors").unlink()
                 shards = {
                     "vision_tower.blocks.0.attn.qkv.weight": "model-00001-of-00002.safetensors",
                     "language_model.lm_head.weight": "model-00002-of-00002.safetensors",
                 }
-                (root / "model.safetensors.index.json").write_text(
-                    json.dumps({"weight_map": shards})
-                )
-                for name in set(shards.values()):
-                    (root / name).write_text(name)
+                mlx_shards(root, DENSE, shards, "model-00002-of-00002.safetensors")
                 (root / "processor_config.json").write_text(json.dumps(processor))
 
             return build
@@ -1589,13 +1595,7 @@ class UpstreamTest(unittest.TestCase):
 
         def target(root):
             mlx_target(root, DENSE)
-            (root / "model.safetensors").unlink()
-            (root / "model.safetensors.index.json").write_text(
-                json.dumps({"weight_map": shards})
-            )
-            for name in set(shards.values()):
-                (root / name).parent.mkdir(parents=True, exist_ok=True)
-                (root / name).write_text(name)
+            mlx_shards(root, DENSE, shards, "model-00002-of-00002.safetensors")
             (root / "preprocessor_config.json").write_text(json.dumps(PROCESSOR))
 
         fake = fake_hub(self, self.cache)
@@ -1647,34 +1647,20 @@ class UpstreamTest(unittest.TestCase):
             shards = {
                 f"{prefix}blocks.0.attn.qkv.weight": "model-00002-of-00002.safetensors",
                 f"{prefix}blocks.0.attn.qkv{scales}": "model-00002-of-00002.safetensors",
-                "language_model.model.embed_tokens.weight": "model-00001-of-00002.safetensors",
-                "language_model.lm_head.weight": "model-00001-of-00002.safetensors",
             }
 
             def build(root):
                 mlx_target(root, DENSE)
-                (root / "model.safetensors").unlink()
-                (root / "model.safetensors.index.json").write_text(
-                    json.dumps({"weight_map": shards})
-                )
-                for name in set(shards.values()):
-                    (root / name).write_text(name)
+                mlx_shards(root, DENSE, shards, "model-00001-of-00002.safetensors")
                 (root / "preprocessor_config.json").write_text(json.dumps(PROCESSOR))
 
             return build
 
         def single(root):
             mlx_target(root, DENSE)
-            tensors = ["visual.blocks.0.attn.qkv.scales", "lm_head.weight"]
-            header = json.dumps(
-                {
-                    t: {"dtype": "U8", "shape": [1], "data_offsets": [0, 1]}
-                    for t in tensors
-                }
-            ).encode()
-            (root / "model.safetensors").write_bytes(
-                len(header).to_bytes(8, "little") + header + b"\0"
-            )
+            tensors = safetensors_tensors(DENSE)
+            tensors["visual.blocks.0.attn.qkv.scales"] = ("BF16", [1])
+            fixture_files.write_safetensors_header(root / "model.safetensors", tensors)
             (root / "preprocessor_config.json").write_text(json.dumps(PROCESSOR))
 
         fake = fake_hub(self, self.cache)
@@ -1741,40 +1727,28 @@ class UpstreamTest(unittest.TestCase):
         self.assertNotIn(f"{MODEL}/model-*.safetensors", fake.downloads)
 
     def test_a_single_checkpoint_file_is_searched_for_the_tower_by_header(self):
-        def checkpoint(tensors):
+        def checkpoint(tower):
             def build(root):
                 mlx_target(root, DENSE)
-                header = json.dumps(
-                    {
-                        t: {"dtype": "U8", "shape": [1], "data_offsets": [0, 1]}
-                        for t in tensors
-                    }
-                    | {"__metadata__": {"format": "mlx"}}
-                ).encode()
-                (root / "model.safetensors").write_bytes(
-                    len(header).to_bytes(8, "little") + header + b"\0"
+                tensors = safetensors_tensors(DENSE)
+                if tower:
+                    tensors["vision_tower.patch_embed.weight"] = ("BF16", [1])
+                fixture_files.write_safetensors_header(
+                    root / "model.safetensors", tensors
                 )
                 (root / "preprocessor_config.json").write_text(json.dumps(PROCESSOR))
 
             return build
 
         fake = fake_hub(self, self.cache)
-        fake.publish(
-            MODEL,
-            "b" * 40,
-            checkpoint(
-                ["vision_tower.patch_embed.weight", "language_model.lm_head.weight"]
-            ),
-        )
+        fake.publish(MODEL, "b" * 40, checkpoint(True))
         chosen = selection(self.root, language_only=False)
         self.prepare(chosen)
         self.assertEqual(
             sorted(p.name for p in (chosen.link / "vision").iterdir()),
             ["model.safetensors"],
         )
-        fake.publish(
-            "someone/text", "c" * 40, checkpoint(["language_model.lm_head.weight"])
-        )
+        fake.publish("someone/text", "c" * 40, checkpoint(False))
         with self.assertRaisesRegex(models.ModelError, "no vision tower"):
             self.prepare(selection(self.root, "someone/text", language_only=False))
         # Its header was read by range requests, not a download.
