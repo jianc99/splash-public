@@ -166,24 +166,61 @@ constant constexpr uint kPrefillStages = 2 * GGUF_TILE_COLUMNS * GGUF_PREFILL_ST
 // up value, as the Apple9 register kernels do. The destination's type Out is bf16, or fp32 for the plain epilogue's
 // logits (a_f32, ops::Projection::destination). Each column tile walks its partition from the step staged_first_step
 // gives it (kernels/common/gguf_staged_tile.h): in lockstep, or spread when p.spread is set.
-template <class F, ushort Rows, GgufEpilogue Ep, class Out>
-inline void gguf_decode_tile(device bfloat *input, device uchar *w0, device uchar *w1, device uchar *meta, device Out *output,
-                             device coherent(device) float *partials, device atomic_uint *counters, device bfloat *aux,
-                             constant GgufDecodeParams &p, uint2 group, uint simd_lane, uint simd_group,
-                             threadgroup half *stage, threadgroup half2 *tl, threadgroup uint *arrival) {
-  const uint per = p.input_size / GGUF_STAGED_STEP / p.splits, sb = group.y * per, se = sb + per,
-             origin = group.x * GGUF_TILE_COLUMNS + simd_group * GGUF_STAGED_COLUMNS, column0 = p.out_offset + origin;
-  threadgroup half *my = stage + simd_group * kStagedSimdgroupStage;
-  auto acc = staged_accumulator<Rows, GGUF_STAGED_COLUMNS, GGUF_STAGED_STEP>(input, p.input_size, my);
-  gguf_zero(acc);
-  staged_accumulate<F, Rows, GGUF_STAGED_COLUMNS, GGUF_STAGED_STEP>(input, w0, w1, meta, p.input_size, origin, my, tl, simd_lane, sb, se,
-                                          staged_first_step(group.x, sb, se, p.spread), acc);
-  gguf_store_sums<Rows>(acc, p.splits, group.y, partials, counters + p.out_offset / GGUF_TILE_COLUMNS + group.x, p.out_stride, column0,
-                        simd_group * 32 + simd_lane, arrival, [&](uint row, uint column, float v) {
-    const ulong o = ulong(row) * p.out_stride + column0 + column;
-    output[o] = gguf_epilogue<Ep, Out>(v, aux, o);
-  });
+//
+// A LoRA update (ops::ProjectionLora, GgufLora) runs as the _lora instances of these kernels, which add a correction
+// B t to the sums of a tile's columns. B t is the matmul of the rows t = A x, which a dispatch before wrote as bf16,
+// with the columns' rows of B, so the tile adds it as further steps of its accumulation: `rank` more inputs, B staged
+// as half like a step's weights. The sum a tile stores is then the one it would hold with those inputs and weights
+// appended to its own, and its store and epilogue are the plain kernel's. Of a K split, partition 0 adds the
+// correction.
+template <ushort Rows, class Acc>
+inline void gguf_lora_steps(device const bfloat *t, device const bfloat4 *b, GgufLora l, uint index, uint origin,
+                            uint lane, threadgroup half *stage, thread Acc &acc) {
+  constexpr ushort Cols = GGUF_STAGED_COLUMNS, KS = GGUF_STAGED_STEP;
+  auto a = tensor(const_cast<device bfloat *>(t) + l.t_offset[index], dextents<int, 2>{int(l.rank), Rows},
+                  array<int, 2>{1, int(l.t_stride)});
+  constexpr auto descriptor = matmul2d_descriptor(Rows, Cols, KS, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<descriptor, execution_simdgroups<1>> operation;
+  tensor<threadgroup half, dextents<int, 2>, tensor_inline> bt(stage, dextents<int, 2>{KS, Cols}, array<int, 2>{1, KS});
+  auto staged = bt.slice<KS, Cols>(0, 0);
+  // Lane l stages column l, as a step's weights are staged.
+  device const bfloat4 *row = b + ulong(origin + lane) * (l.rank / 4);
+  for (uint step = 0; step * KS < l.rank; ++step) {
+#pragma unroll
+    for (ushort i = 0; i < KS / 4; ++i) {
+      const half4 values = half4(float4(row[step * (KS / 4) + i]));
+      threadgroup half *out = stage + lane * KS + 4 * i;
+      out[0] = values.x;
+      out[1] = values.y;
+      out[2] = values.z;
+      out[3] = values.w;
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    auto a_slice = a.template slice<KS, Rows>(step * KS, 0);
+    operation.run(a_slice, staged, acc);
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+  }
 }
+// A tile's correction: the rows t, its tensor's rows of B, the parameters, and the correction `term` of them it adds
+// (GgufLora::t_offset, flags), a tensor's own (0), a one-pass gate/up's gate's (0) or up's (1), or a fused projection's
+// segment's.
+struct StagedLora {
+  device const bfloat *t;
+  device const bfloat4 *b;
+  GgufLora lora;
+  uint term;
+};
+// Partition `split` 0 adds the correction, where it is present, to the sums of its tile's columns from `origin`.
+template <ushort Rows, class Acc>
+inline void gguf_lora_add(StagedLora l, uint split, uint origin, uint lane, threadgroup half *stage, thread Acc &acc) {
+  if (split == 0 && ((l.lora.flags >> l.term) & 1u)) gguf_lora_steps<Rows>(l.t, l.b, l.lora, l.term, origin, lane, stage, acc);
+}
+// A staged kernel's threadgroup memory: the codebook formats' pair table, the stages and the split's arrival.
+#define GGUF_STAGED_MEMORY(F, thread_index, threads, stages)                                                       \
+  threadgroup half2 tl[F::Kind == QuantCodebook ? kQuantPairTableEntries : 1];                                     \
+  quant_pair_table<F>(tl, thread_index, threads);                                                                  \
+  threadgroup half stage[stages];                                                                                  \
+  threadgroup uint arrival
 // The staged decode kernels: grid (column tiles, K partitions, row groups), two simdgroups. A plan of more rows than
 // a tile holds runs two row groups of the tile of half its rows in one dispatch (ops::stagedRowGroups): row group z
 // computes rows [z Rows, (z + 1) Rows) with its own split partials (after the groups before it, splits x Rows rows
@@ -192,21 +229,18 @@ inline void gguf_decode_tile(device bfloat *input, device uchar *w0, device ucha
 // 48 rows and 1.12 at 97-128 on two of 64, against 1.07 and 1.32 on the 128-row prefill tile and 0.90-0.96 and
 // 1.04-1.19 as two dispatches of the decode tiles (64 rows and the rest), in one run. The groups of a
 // column tile in one threadgroup, whose simdgroups then wait on each other, were no faster.
-template <class F, ushort Rows, GgufEpilogue Ep, class Out>
-kernel void gguf_decode(device bfloat *input [[buffer(0)]], device uchar *w0 [[buffer(1)]], device uchar *w1 [[buffer(2)]],
-                        device uchar *meta [[buffer(3)]], device Out *output [[buffer(4)]],
-                        device coherent(device) float *partials [[buffer(5)]], device atomic_uint *counters [[buffer(6)]],
-                        device bfloat *aux [[buffer(7)]], constant GgufDecodeParams &p [[buffer(8)]],
-                        uint3 group [[threadgroup_position_in_grid]], uint simd_lane [[thread_index_in_simdgroup]],
-                        uint simd_group [[simdgroup_index_in_threadgroup]]) {
-  threadgroup half2 tl[F::Kind == QuantCodebook ? kQuantPairTableEntries : 1];
-  quant_pair_table<F>(tl, simd_group * 32 + simd_lane, GGUF_STAGED_THREADS);
-  threadgroup half stage[kStagedStages];
-  threadgroup uint arrival;
-  // Row group z's rows, outputs, partials and counters, taken past the first group alone. With the offsets computed
-  // in every dispatch, shader validation rejected loads inside an IQ4_NL plane on the 16- and 32-row tiles of a
-  // 16-core M5 Pro, and the rejected codes read as zero (a two-pass gate/up of 32 rows in 16 partitions differed
-  // from its lanes' own projections in 600 of 600 runs, and in none with the offsets taken so).
+// gguf_decode_tile runs threadgroup `group`'s tile, in the memory its kernel declares (GGUF_STAGED_MEMORY), with a
+// correction where it is given one (Lora, one StagedLora or none).
+template <class F, ushort Rows, GgufEpilogue Ep, class Out, class... Lora>
+inline void gguf_decode_tile(device bfloat *input, device uchar *w0, device uchar *w1, device uchar *meta, device Out *output,
+                             device coherent(device) float *partials, device atomic_uint *counters, device bfloat *aux,
+                             constant GgufDecodeParams &p, uint3 group, uint simd_lane, uint simd_group,
+                             threadgroup half *stage, threadgroup half2 *tl, threadgroup uint *arrival, Lora... lora) {
+  static_assert(sizeof...(Lora) <= 1, "a staged tile adds one correction or none");
+  // Row group z's rows, outputs, partials and counters, and its rows t, taken past the first group alone. With the
+  // offsets computed in every dispatch, shader validation rejected loads inside an IQ4_NL plane on the 16- and 32-row
+  // tiles of a 16-core M5 Pro, and the rejected codes read as zero (a two-pass gate/up of 32 rows in 16 partitions
+  // differed from its lanes' own projections in 600 of 600 runs, and in none with the offsets taken so).
   if (group.z != 0) {
     const ulong rows = ulong(group.z) * Rows;
     input += rows * p.input_size;
@@ -214,25 +248,76 @@ kernel void gguf_decode(device bfloat *input [[buffer(0)]], device uchar *w0 [[b
     partials += rows * p.splits * p.out_stride;
     counters += group.z * (p.out_stride / GGUF_TILE_COLUMNS);
     aux += rows * p.out_stride;
+    ((lora.t += rows * lora.lora.t_stride), ...);
   }
-  gguf_decode_tile<F, Rows, Ep>(input, w0, w1, meta, output, partials, counters, aux, p, group.xy, simd_lane, simd_group,
+  const uint per = p.input_size / GGUF_STAGED_STEP / p.splits, sb = group.y * per, se = sb + per,
+             origin = group.x * GGUF_TILE_COLUMNS + simd_group * GGUF_STAGED_COLUMNS, column0 = p.out_offset + origin;
+  threadgroup half *my = stage + simd_group * kStagedSimdgroupStage;
+  auto acc = staged_accumulator<Rows, GGUF_STAGED_COLUMNS, GGUF_STAGED_STEP>(input, p.input_size, my);
+  gguf_zero(acc);
+  staged_accumulate<F, Rows, GGUF_STAGED_COLUMNS, GGUF_STAGED_STEP>(input, w0, w1, meta, p.input_size, origin, my, tl, simd_lane, sb, se,
+                                          staged_first_step(group.x, sb, se, p.spread), acc);
+  (gguf_lora_add<Rows>(lora, group.y, origin, simd_lane, my, acc), ...);
+  gguf_store_sums<Rows>(acc, p.splits, group.y, partials, counters + p.out_offset / GGUF_TILE_COLUMNS + group.x, p.out_stride, column0,
+                        simd_group * 32 + simd_lane, arrival, [&](uint row, uint column, float v) {
+    const ulong o = ulong(row) * p.out_stride + column0 + column;
+    output[o] = gguf_epilogue<Ep, Out>(v, aux, o);
+  });
+}
+template <class F, ushort Rows, GgufEpilogue Ep, class Out>
+kernel void gguf_decode(device bfloat *input [[buffer(0)]], device uchar *w0 [[buffer(1)]], device uchar *w1 [[buffer(2)]],
+                        device uchar *meta [[buffer(3)]], device Out *output [[buffer(4)]],
+                        device coherent(device) float *partials [[buffer(5)]], device atomic_uint *counters [[buffer(6)]],
+                        device bfloat *aux [[buffer(7)]], constant GgufDecodeParams &p [[buffer(8)]],
+                        uint3 group [[threadgroup_position_in_grid]], uint simd_lane [[thread_index_in_simdgroup]],
+                        uint simd_group [[simdgroup_index_in_threadgroup]]) {
+  GGUF_STAGED_MEMORY(F, simd_group * 32 + simd_lane, GGUF_STAGED_THREADS, kStagedStages);
+  gguf_decode_tile<F, Rows, Ep>(input, w0, w1, meta, output, partials, counters, aux, p, group, simd_lane, simd_group,
                                 stage, tl, &arrival);
+}
+// gguf_decode with a correction, into bf16: its buffers, then t and B before the parameters.
+template <class F, ushort Rows, GgufEpilogue Ep>
+kernel void gguf_decode_lora(device bfloat *input [[buffer(0)]], device uchar *w0 [[buffer(1)]],
+                             device uchar *w1 [[buffer(2)]], device uchar *meta [[buffer(3)]],
+                             device bfloat *output [[buffer(4)]],
+                             device coherent(device) float *partials [[buffer(5)]],
+                             device atomic_uint *counters [[buffer(6)]], device bfloat *aux [[buffer(7)]],
+                             device const bfloat *t [[buffer(8)]], device const bfloat4 *lb [[buffer(9)]],
+                             constant GgufDecodeLoraParams &q [[buffer(10)]],
+                             uint3 group [[threadgroup_position_in_grid]], uint simd_lane [[thread_index_in_simdgroup]],
+                             uint simd_group [[simdgroup_index_in_threadgroup]]) {
+  GGUF_STAGED_MEMORY(F, simd_group * 32 + simd_lane, GGUF_STAGED_THREADS, kStagedStages);
+  gguf_decode_tile<F, Rows, Ep>(input, w0, w1, meta, output, partials, counters, aux, q.base, group, simd_lane,
+                                simd_group, stage, tl, &arrival, StagedLora{t, lb, q.lora, 0});
 }
 template <class Out>
 using GgufDecodeKernel = void(device bfloat *, device uchar *, device uchar *, device uchar *, device Out *,
                               device coherent(device) float *, device atomic_uint *, device bfloat *,
                               constant GgufDecodeParams &, uint3, uint, uint);
+using GgufDecodeLoraKernel = void(device bfloat *, device uchar *, device uchar *, device uchar *, device bfloat *,
+                                  device coherent(device) float *, device atomic_uint *, device bfloat *,
+                                  device const bfloat *, device const bfloat4 *, constant GgufDecodeLoraParams &,
+                                  uint3, uint, uint);
 #define GGUF_DECODE(F, f, R, ep, Ep, Out) \
   template [[host_name("gguf_decode_" #f "_m" #R "_" #ep)]] kernel GgufDecodeKernel<Out> gguf_decode<F, R, Ep, Out>;
+#define GGUF_DECODE_LORA(F, f, R, ep, Ep) \
+  template [[host_name("gguf_decode_lora_" #f "_m" #R "_" #ep)]] kernel GgufDecodeLoraKernel gguf_decode_lora<F, R, Ep>;
 #define GGUF_DECODE_ROWS(F, f, ep, Ep, Out)                                                                     \
   GGUF_DECODE(F, f, 8, ep, Ep, Out) GGUF_DECODE(F, f, 16, ep, Ep, Out) GGUF_DECODE(F, f, 32, ep, Ep, Out)       \
   GGUF_DECODE(F, f, 48, ep, Ep, Out) GGUF_DECODE(F, f, 64, ep, Ep, Out)
+#define GGUF_DECODE_LORA_ROWS(F, f, ep, Ep)                                                                       \
+  GGUF_DECODE_LORA(F, f, 8, ep, Ep) GGUF_DECODE_LORA(F, f, 16, ep, Ep) GGUF_DECODE_LORA(F, f, 32, ep, Ep)         \
+  GGUF_DECODE_LORA(F, f, 48, ep, Ep) GGUF_DECODE_LORA(F, f, 64, ep, Ep)
 #define GGUF_DECODE_FORMAT(F, f)                                                                                  \
   GGUF_DECODE_ROWS(F, f, a, EpNone, bfloat) GGUF_DECODE_ROWS(F, f, a_f32, EpNone, float)                          \
-  GGUF_DECODE_ROWS(F, f, r, EpResidual, bfloat) GGUF_DECODE_ROWS(F, f, g, EpUpWithGate, bfloat)
+  GGUF_DECODE_ROWS(F, f, r, EpResidual, bfloat) GGUF_DECODE_ROWS(F, f, g, EpUpWithGate, bfloat)                   \
+  GGUF_DECODE_LORA_ROWS(F, f, a, EpNone) GGUF_DECODE_LORA_ROWS(F, f, r, EpResidual)                               \
+  GGUF_DECODE_LORA_ROWS(F, f, g, EpUpWithGate)
 QUANT_FORMATS(GGUF_DECODE_FORMAT)
 #undef GGUF_DECODE_FORMAT
+#undef GGUF_DECODE_LORA_ROWS
 #undef GGUF_DECODE_ROWS
+#undef GGUF_DECODE_LORA
 #undef GGUF_DECODE
 
 // Gate/up in one dispatch, where gate and up share their format (ops::Linear, LinearConfig::oneGateUpPass): grid
@@ -241,18 +326,15 @@ QUANT_FORMATS(GGUF_DECODE_FORMAT)
 // tensors' sums of every row, so the pair holds up to 32 rows (kMaximumPairRows); 64 run two passes. Each walks from the step its
 // 64-column tile walks from in the two passes, so at the same K split gate and up are the bits of the gate pass's and
 // of the up pass's sums, and the output is bf16(up) * silu(bf16(gate)) as the up pass writes it (gguf_store_gate_up).
-template <class F, ushort Rows>
-kernel void gguf_decode_gate_up(device bfloat *input [[buffer(0)]], device uchar *gw0 [[buffer(1)]],
-                                device uchar *gw1 [[buffer(2)]], device uchar *gmeta [[buffer(3)]],
-                                device uchar *uw0 [[buffer(4)]], device uchar *uw1 [[buffer(5)]],
-                                device uchar *umeta [[buffer(6)]], device bfloat *output [[buffer(7)]],
-                                device coherent(device) float *partials [[buffer(8)]],
-                                device atomic_uint *counters [[buffer(9)]], constant GgufDecodeParams &p [[buffer(10)]],
-                                uint2 group [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
-  threadgroup half2 tl[F::Kind == QuantCodebook ? kQuantPairTableEntries : 1];
-  quant_pair_table<F>(tl, lane, GGUF_GATE_UP_THREADS);
-  threadgroup half stage[2 * GGUF_STAGED_COLUMNS * GGUF_STAGED_STEP];
-  threadgroup uint arrival;
+// The _lora instances add the gate's correction (term 0) and the up's (1), each where it is present: Lora is the two
+// StagedLora, or none.
+template <class F, ushort Rows, class... Lora>
+inline void gguf_decode_gate_up_tile(device bfloat *input, device uchar *gw0, device uchar *gw1, device uchar *gmeta,
+                                     device uchar *uw0, device uchar *uw1, device uchar *umeta, device bfloat *output,
+                                     device coherent(device) float *partials, device atomic_uint *counters,
+                                     constant GgufDecodeParams &p, uint2 group, uint lane, threadgroup half *stage,
+                                     threadgroup half2 *tl, threadgroup uint *arrival, Lora... lora) {
+  static_assert(sizeof...(Lora) == 0 || sizeof...(Lora) == 2, "a pair adds the gate's and the up's corrections or none");
   const uint per = p.input_size / GGUF_STAGED_STEP / p.splits, sb = group.y * per, se = sb + per,
              origin = group.x * GGUF_STAGED_COLUMNS, column0 = p.out_offset + origin;
   auto gate = staged_accumulator<Rows, GGUF_STAGED_COLUMNS, GGUF_STAGED_STEP>(input, p.input_size, stage);
@@ -261,15 +343,59 @@ kernel void gguf_decode_gate_up(device bfloat *input [[buffer(0)]], device uchar
   gguf_zero(up);
   gguf_staged_pair_steps<F, Rows>(input, gw0, gw1, gmeta, uw0, uw1, umeta, p.input_size, origin, stage, tl, lane, sb,
                                   se, staged_first_step(group.x / 2, sb, se, p.spread), gate, up);
+  if constexpr (sizeof...(Lora) == 2) {
+    const StagedLora l[2] = {lora...};
+    gguf_lora_add<Rows>(l[0], group.y, origin, lane, stage, gate);
+    gguf_lora_add<Rows>(l[1], group.y, origin, lane, stage, up);
+  }
   gguf_store_gate_up<Rows>(gate, up, p.splits, group.y, partials,
                            counters + p.out_offset / GGUF_STAGED_COLUMNS + group.x, p.out_stride, column0, lane,
-                           &arrival, output);
+                           arrival, output);
+}
+constant constexpr uint kGateUpStages = 2 * GGUF_STAGED_COLUMNS * GGUF_STAGED_STEP;
+template <class F, ushort Rows>
+kernel void gguf_decode_gate_up(device bfloat *input [[buffer(0)]], device uchar *gw0 [[buffer(1)]],
+                                device uchar *gw1 [[buffer(2)]], device uchar *gmeta [[buffer(3)]],
+                                device uchar *uw0 [[buffer(4)]], device uchar *uw1 [[buffer(5)]],
+                                device uchar *umeta [[buffer(6)]], device bfloat *output [[buffer(7)]],
+                                device coherent(device) float *partials [[buffer(8)]],
+                                device atomic_uint *counters [[buffer(9)]], constant GgufDecodeParams &p [[buffer(10)]],
+                                uint2 group [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+  GGUF_STAGED_MEMORY(F, lane, GGUF_GATE_UP_THREADS, kGateUpStages);
+  gguf_decode_gate_up_tile<F, Rows>(input, gw0, gw1, gmeta, uw0, uw1, umeta, output, partials, counters, p, group, lane,
+                                    stage, tl, &arrival);
+}
+// gguf_decode_gate_up with the gate's and the up's corrections: its buffers, then t and the gate's and up's B
+// before the parameters. A correction that is not present binds a B the kernel does not read.
+template <class F, ushort Rows>
+kernel void gguf_decode_gate_up_lora(device bfloat *input [[buffer(0)]], device uchar *gw0 [[buffer(1)]],
+                                     device uchar *gw1 [[buffer(2)]], device uchar *gmeta [[buffer(3)]],
+                                     device uchar *uw0 [[buffer(4)]], device uchar *uw1 [[buffer(5)]],
+                                     device uchar *umeta [[buffer(6)]], device bfloat *output [[buffer(7)]],
+                                     device coherent(device) float *partials [[buffer(8)]],
+                                     device atomic_uint *counters [[buffer(9)]],
+                                     device const bfloat *t [[buffer(10)]],
+                                     device const bfloat4 *gb [[buffer(11)]], device const bfloat4 *ub [[buffer(12)]],
+                                     constant GgufDecodeLoraParams &q [[buffer(13)]],
+                                     uint2 group [[threadgroup_position_in_grid]],
+                                     uint lane [[thread_index_in_simdgroup]]) {
+  GGUF_STAGED_MEMORY(F, lane, GGUF_GATE_UP_THREADS, kGateUpStages);
+  gguf_decode_gate_up_tile<F, Rows>(input, gw0, gw1, gmeta, uw0, uw1, umeta, output, partials, counters, q.base, group,
+                                    lane, stage, tl, &arrival, StagedLora{t, gb, q.lora, 0},
+                                    StagedLora{t, ub, q.lora, 1});
 }
 using GgufDecodeGateUpKernel = void(device bfloat *, device uchar *, device uchar *, device uchar *, device uchar *,
                                     device uchar *, device uchar *, device bfloat *, device coherent(device) float *,
                                     device atomic_uint *, constant GgufDecodeParams &, uint2, uint);
-#define GGUF_DECODE_GATE_UP(F, f, R) \
-  template [[host_name("gguf_decode_" #f "_m" #R "_gate_up")]] kernel GgufDecodeGateUpKernel gguf_decode_gate_up<F, R>;
+using GgufDecodeGateUpLoraKernel = void(device bfloat *, device uchar *, device uchar *, device uchar *,
+                                        device uchar *, device uchar *, device uchar *, device bfloat *,
+                                        device coherent(device) float *, device atomic_uint *, device const bfloat *,
+                                        device const bfloat4 *, device const bfloat4 *,
+                                        constant GgufDecodeLoraParams &, uint2, uint);
+#define GGUF_DECODE_GATE_UP(F, f, R)                                                                              \
+  template [[host_name("gguf_decode_" #f "_m" #R "_gate_up")]] kernel GgufDecodeGateUpKernel gguf_decode_gate_up<F, R>; \
+  template [[host_name("gguf_decode_lora_" #f "_m" #R "_gate_up")]] kernel GgufDecodeGateUpLoraKernel            \
+      gguf_decode_gate_up_lora<F, R>;
 #define GGUF_DECODE_GATE_UP_FORMAT(F, f) GGUF_DECODE_GATE_UP(F, f, 8) GGUF_DECODE_GATE_UP(F, f, 16) GGUF_DECODE_GATE_UP(F, f, 32)
 QUANT_FORMATS(GGUF_DECODE_GATE_UP_FORMAT)
 #undef GGUF_DECODE_GATE_UP_FORMAT
@@ -283,6 +409,31 @@ QUANT_FORMATS(GGUF_DECODE_GATE_UP_FORMAT)
 // A fused pipeline decodes its dispatch's segment formats alone (fused_formats, kernels/common/gguf_segments.h): the
 // GPU compiler builds a staged loop for each format a pipeline decodes, and a cold 16-row fused pipeline took 18 s to
 // build with all 44 on the 16-core M5 Pro, 0.5 s with three.
+// gguf_decode_fused_tile runs segment s's column tile `local`, with the segment's correction in the _lora kernels.
+template <ushort Rows, class... Lora>
+inline void gguf_decode_fused_tile(device bfloat *input, device uchar *w0, device uchar *w1, device uchar *meta, uint s,
+                                   uint local, device bfloat *output, device coherent(device) float *partials,
+                                   device atomic_uint *counters, constant GgufDecodeFusedParams &p, uint2 group,
+                                   uint simd_lane, uint simd_group, threadgroup half *stage, threadgroup half2 *tl,
+                                   threadgroup uint *arrival, Lora... lora) {
+  static_assert(sizeof...(Lora) <= 1, "a fused tile adds its segment's correction or none");
+  const uint per = p.input_size / GGUF_STAGED_STEP / p.splits;
+  const uint sb = group.y * per, se = sb + per;
+  const uint origin = local * GGUF_TILE_COLUMNS + simd_group * GGUF_STAGED_COLUMNS, column0 = p.offset[s] + origin;
+  threadgroup half *my = stage + simd_group * kStagedSimdgroupStage;
+  auto acc = staged_accumulator<Rows, GGUF_STAGED_COLUMNS, GGUF_STAGED_STEP>(input, p.input_size, my);
+  gguf_zero(acc);
+  staged_accumulate_any<Rows, GGUF_STAGED_COLUMNS, GGUF_STAGED_STEP>(p.fmt[s], input, w0, w1, meta, p.input_size, origin,
+                                                                     my, tl, simd_group * 32 + simd_lane, simd_lane,
+                                                                     sb, se, staged_first_step(local, sb, se, p.spread),
+                                                                     acc, fused_formats());
+  (gguf_lora_add<Rows>(lora, group.y, origin, simd_lane, my, acc), ...);
+  gguf_store_sums<Rows>(acc, p.splits, group.y, partials, counters + p.offset[s] / GGUF_TILE_COLUMNS + local,
+                        p.out_stride, column0, simd_group * 32 + simd_lane, arrival,
+                        [&](uint row, uint column, float v) { output[ulong(row) * p.out_stride + column0 + column] = bfloat(v); });
+}
+#define GGUF_DECODE_FUSED_MEMORY                                                                                   \
+  threadgroup half stage[kStagedStages]; threadgroup half2 tl[kQuantPairTableEntries]; threadgroup uint arrival
 #define GGUF_DECODE_FUSED(R)                                                                                       \
   kernel void gguf_decode_fused_m##R(device bfloat *input [[buffer(0)]], GGUF_SEGMENTS,                          \
                                      device bfloat *output [[buffer(10)]],                                        \
@@ -292,23 +443,40 @@ QUANT_FORMATS(GGUF_DECODE_GATE_UP_FORMAT)
                                      uint2 group [[threadgroup_position_in_grid]],                                \
                                      uint simd_lane [[thread_index_in_simdgroup]],                                \
                                      uint simd_group [[simdgroup_index_in_threadgroup]]) {                        \
-    threadgroup half stage[kStagedStages]; threadgroup half2 tl[kQuantPairTableEntries]; threadgroup uint arrival; \
+    GGUF_DECODE_FUSED_MEMORY;                                                                                      \
     GGUF_SEGMENT_OF(group.x, p.cols, GGUF_TILE_COLUMNS);                                                           \
-    const uint per = p.input_size / GGUF_STAGED_STEP / p.splits;                                                  \
-    const uint sb = group.y * per, se = sb + per;                                                                 \
-    const uint origin = local * GGUF_TILE_COLUMNS + simd_group * GGUF_STAGED_COLUMNS, column0 = p.offset[s] + origin; \
-    threadgroup half *my = stage + simd_group * kStagedSimdgroupStage;                                            \
-    auto acc = staged_accumulator<R, GGUF_STAGED_COLUMNS, GGUF_STAGED_STEP>(input, p.input_size, my);                                         \
-    gguf_zero(acc);                                                                                               \
-    staged_accumulate_any<R, GGUF_STAGED_COLUMNS, GGUF_STAGED_STEP>(p.fmt[s], input, w0, w1, meta, p.input_size, origin, my, tl, \
-                                            simd_group * 32 + simd_lane, simd_lane, sb, se,                       \
-                                            staged_first_step(local, sb, se, p.spread), acc, fused_formats());    \
-    gguf_store_sums<R>(acc, p.splits, group.y, partials, counters + p.offset[s] / GGUF_TILE_COLUMNS + local,       \
-                       p.out_stride, column0, simd_group * 32 + simd_lane, &arrival,                              \
-                       [&](uint row, uint column, float v) { output[ulong(row) * p.out_stride + column0 + column] = bfloat(v); }); \
+    gguf_decode_fused_tile<R>(input, w0, w1, meta, s, local, output, partials, counters, p, group, simd_lane,      \
+                              simd_group, stage, tl, &arrival);                                                    \
   }
-GGUF_DECODE_FUSED(8) GGUF_DECODE_FUSED(16) GGUF_DECODE_FUSED(32) GGUF_DECODE_FUSED(48) GGUF_DECODE_FUSED(64)
+// gguf_decode_fused_m* with a correction per segment of the dispatch: its buffers, then t and each segment's B
+// before the parameters.
+#define GGUF_DECODE_FUSED_LORA(R)                                                                                  \
+  kernel void gguf_decode_fused_lora_m##R(device bfloat *input [[buffer(0)]], GGUF_SEGMENTS,                     \
+                                          device bfloat *output [[buffer(10)]],                                   \
+                                          device coherent(device) float *partials [[buffer(11)]],                 \
+                                          device atomic_uint *counters [[buffer(12)]],                            \
+                                          device const bfloat *t [[buffer(13)]],                                  \
+                                          device const bfloat4 *lba [[buffer(14)]],                               \
+                                          device const bfloat4 *lbb [[buffer(15)]],                               \
+                                          device const bfloat4 *lbc [[buffer(16)]],                               \
+                                          constant GgufDecodeFusedLoraParams &q [[buffer(17)]],                   \
+                                          uint2 group [[threadgroup_position_in_grid]],                           \
+                                          uint simd_lane [[thread_index_in_simdgroup]],                           \
+                                          uint simd_group [[simdgroup_index_in_threadgroup]]) {                   \
+    GGUF_DECODE_FUSED_MEMORY;                                                                                      \
+    GGUF_SEGMENT_OF(group.x, q.base.cols, GGUF_TILE_COLUMNS);                                                      \
+    gguf_decode_fused_tile<R>(input, w0, w1, meta, s, local, output, partials, counters, q.base, group, simd_lane, \
+                              simd_group, stage, tl, &arrival,                                                     \
+                              StagedLora{t, s == 0 ? lba : s == 1 ? lbb : lbc, q.lora, s});                        \
+  }
+#define GGUF_DECODE_FUSED_ROWS(R) GGUF_DECODE_FUSED(R) GGUF_DECODE_FUSED_LORA(R)
+GGUF_DECODE_FUSED_ROWS(8) GGUF_DECODE_FUSED_ROWS(16) GGUF_DECODE_FUSED_ROWS(32) GGUF_DECODE_FUSED_ROWS(48)
+GGUF_DECODE_FUSED_ROWS(64)
+#undef GGUF_DECODE_FUSED_ROWS
+#undef GGUF_DECODE_FUSED_LORA
 #undef GGUF_DECODE_FUSED
+#undef GGUF_DECODE_FUSED_MEMORY
+#undef GGUF_STAGED_MEMORY
 
 // The prefill kernels: grid (GGUF_PREFILL_ROWS-row tiles of the chunk, column tiles), four simdgroups; the residual
 // and gate kernels run one tensor and read aux at buffer 5.
@@ -731,183 +899,6 @@ GGUF_DECODE_INT8_FORMAT(FmtPQ20, pq20)
 #undef GGUF_DECODE_INT8_FORMAT
 #undef GGUF_DECODE_INT8_ROWS
 #undef GGUF_DECODE_INT8
-// ---------------- LoRA (ops::ProjectionLora): the staged decode kernels above with a correction B t in each sum
-// (GgufLora).
-// B t over a tile's columns is the matmul of the rows t = A x, which a dispatch before wrote as bf16, with the
-// columns' rows of B, so the tile adds it as further steps of its accumulation: `rank` more inputs, B staged as half
-// like a step's weights. The sum a tile stores is then the one it would hold with those inputs and weights appended
-// to its own, and its store and epilogue are the plain kernel's. Of a K split, partition 0 adds the correction.
-template <ushort Rows, class Acc>
-inline void gguf_lora_steps(device const bfloat *t, device const bfloat4 *b, GgufLora l, uint index, uint origin,
-                            uint lane, threadgroup half *stage, thread Acc &acc) {
-  constexpr ushort Cols = GGUF_STAGED_COLUMNS, KS = GGUF_STAGED_STEP;
-  auto a = tensor(const_cast<device bfloat *>(t) + l.t_offset[index], dextents<int, 2>{int(l.rank), Rows},
-                  array<int, 2>{1, int(l.t_stride)});
-  constexpr auto descriptor = matmul2d_descriptor(Rows, Cols, KS, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
-  matmul2d<descriptor, execution_simdgroups<1>> operation;
-  tensor<threadgroup half, dextents<int, 2>, tensor_inline> bt(stage, dextents<int, 2>{KS, Cols}, array<int, 2>{1, KS});
-  auto staged = bt.slice<KS, Cols>(0, 0);
-  // Lane l stages column l, as a step's weights are staged.
-  device const bfloat4 *row = b + ulong(origin + lane) * (l.rank / 4);
-  for (uint step = 0; step * KS < l.rank; ++step) {
-#pragma unroll
-    for (ushort i = 0; i < KS / 4; ++i) {
-      const half4 values = half4(float4(row[step * (KS / 4) + i]));
-      threadgroup half *out = stage + lane * KS + 4 * i;
-      out[0] = values.x;
-      out[1] = values.y;
-      out[2] = values.z;
-      out[3] = values.w;
-    }
-    simdgroup_barrier(mem_flags::mem_threadgroup);
-    auto a_slice = a.template slice<KS, Rows>(step * KS, 0);
-    operation.run(a_slice, staged, acc);
-    simdgroup_barrier(mem_flags::mem_threadgroup);
-  }
-}
-// gguf_decode with a correction: the plain, residual and up-with-gate epilogues.
-template <class F, ushort Rows, GgufEpilogue Ep>
-kernel void gguf_decode_lora(device bfloat *input [[buffer(0)]], device uchar *w0 [[buffer(1)]],
-                             device uchar *w1 [[buffer(2)]], device uchar *meta [[buffer(3)]],
-                             device bfloat *output [[buffer(4)]],
-                             device coherent(device) float *partials [[buffer(5)]],
-                             device atomic_uint *counters [[buffer(6)]], device bfloat *aux [[buffer(7)]],
-                             device const bfloat *t [[buffer(8)]], device const bfloat4 *lb [[buffer(9)]],
-                             constant GgufDecodeLoraParams &q [[buffer(10)]],
-                             uint3 group [[threadgroup_position_in_grid]], uint simd_lane [[thread_index_in_simdgroup]],
-                             uint simd_group [[simdgroup_index_in_threadgroup]]) {
-  threadgroup half2 tl[F::Kind == QuantCodebook ? kQuantPairTableEntries : 1];
-  quant_pair_table<F>(tl, simd_group * 32 + simd_lane, GGUF_STAGED_THREADS);
-  threadgroup half stage[kStagedStages];
-  threadgroup uint arrival;
-  const GgufDecodeParams p = q.base;
-  // Row group z (gguf_decode): its rows of the input and of t, its outputs, partials and counters.
-  if (group.z != 0) {
-    const ulong group_rows = ulong(group.z) * Rows;
-    input += group_rows * p.input_size;
-    output += group_rows * p.out_stride;
-    aux += group_rows * p.out_stride;
-    partials += group_rows * p.splits * p.out_stride;
-    counters += group.z * (p.out_stride / GGUF_TILE_COLUMNS);
-    t += group_rows * q.lora.t_stride;
-  }
-  const uint per = p.input_size / GGUF_STAGED_STEP / p.splits, sb = group.y * per, se = sb + per,
-             origin = group.x * GGUF_TILE_COLUMNS + simd_group * GGUF_STAGED_COLUMNS, column0 = p.out_offset + origin;
-  threadgroup half *my = stage + simd_group * kStagedSimdgroupStage;
-  auto acc = staged_accumulator<Rows, GGUF_STAGED_COLUMNS, GGUF_STAGED_STEP>(input, p.input_size, my);
-  gguf_zero(acc);
-  staged_accumulate<F, Rows, GGUF_STAGED_COLUMNS, GGUF_STAGED_STEP>(input, w0, w1, meta, p.input_size, origin, my, tl,
-                                                                    simd_lane, sb, se,
-                                                                    staged_first_step(group.x, sb, se, p.spread), acc);
-  if (group.y == 0) gguf_lora_steps<Rows>(t, lb, q.lora, 0, origin, simd_lane, my, acc);
-  gguf_store_sums<Rows>(acc, p.splits, group.y, partials, counters + p.out_offset / GGUF_TILE_COLUMNS + group.x,
-                        p.out_stride, column0, simd_group * 32 + simd_lane, &arrival,
-                        [&](uint row, uint column, float v) {
-    const ulong o = ulong(row) * p.out_stride + column0 + column;
-    output[o] = gguf_epilogue<Ep, bfloat>(v, aux, o);
-  });
-}
-using GgufDecodeLoraKernel = void(device bfloat *, device uchar *, device uchar *, device uchar *, device bfloat *,
-                                  device coherent(device) float *, device atomic_uint *, device bfloat *,
-                                  device const bfloat *, device const bfloat4 *, constant GgufDecodeLoraParams &,
-                                  uint3, uint, uint);
-#define GGUF_DECODE_LORA(F, f, R, ep, Ep) \
-  template [[host_name("gguf_decode_lora_" #f "_m" #R "_" #ep)]] kernel GgufDecodeLoraKernel gguf_decode_lora<F, R, Ep>;
-#define GGUF_DECODE_LORA_ROWS(F, f, ep, Ep)                                                                       \
-  GGUF_DECODE_LORA(F, f, 8, ep, Ep) GGUF_DECODE_LORA(F, f, 16, ep, Ep) GGUF_DECODE_LORA(F, f, 32, ep, Ep)         \
-  GGUF_DECODE_LORA(F, f, 48, ep, Ep) GGUF_DECODE_LORA(F, f, 64, ep, Ep)
-#define GGUF_DECODE_LORA_FORMAT(F, f)                                                                             \
-  GGUF_DECODE_LORA_ROWS(F, f, a, EpNone) GGUF_DECODE_LORA_ROWS(F, f, r, EpResidual)                               \
-  GGUF_DECODE_LORA_ROWS(F, f, g, EpUpWithGate)
-QUANT_FORMATS(GGUF_DECODE_LORA_FORMAT)
-#undef GGUF_DECODE_LORA_FORMAT
-#undef GGUF_DECODE_LORA_ROWS
-#undef GGUF_DECODE_LORA
-
-// gguf_decode_gate_up with the gate's correction (0) and the up's (1).
-template <class F, ushort Rows>
-kernel void gguf_decode_gate_up_lora(device bfloat *input [[buffer(0)]], device uchar *gw0 [[buffer(1)]],
-                                     device uchar *gw1 [[buffer(2)]], device uchar *gmeta [[buffer(3)]],
-                                     device uchar *uw0 [[buffer(4)]], device uchar *uw1 [[buffer(5)]],
-                                     device uchar *umeta [[buffer(6)]], device bfloat *output [[buffer(7)]],
-                                     device coherent(device) float *partials [[buffer(8)]],
-                                     device atomic_uint *counters [[buffer(9)]],
-                                     device const bfloat *t [[buffer(10)]],
-                                     device const bfloat4 *gb [[buffer(11)]], device const bfloat4 *ub [[buffer(12)]],
-                                     constant GgufDecodeLoraParams &q [[buffer(13)]],
-                                     uint2 group [[threadgroup_position_in_grid]],
-                                     uint lane [[thread_index_in_simdgroup]]) {
-  threadgroup half2 tl[F::Kind == QuantCodebook ? kQuantPairTableEntries : 1];
-  quant_pair_table<F>(tl, lane, GGUF_GATE_UP_THREADS);
-  threadgroup half stage[2 * GGUF_STAGED_COLUMNS * GGUF_STAGED_STEP];
-  threadgroup uint arrival;
-  const GgufDecodeParams p = q.base;
-  const GgufLora l = q.lora;
-  const uint per = p.input_size / GGUF_STAGED_STEP / p.splits, sb = group.y * per, se = sb + per,
-             origin = group.x * GGUF_STAGED_COLUMNS, column0 = p.out_offset + origin;
-  auto gate = staged_accumulator<Rows, GGUF_STAGED_COLUMNS, GGUF_STAGED_STEP>(input, p.input_size, stage);
-  auto up = staged_accumulator<Rows, GGUF_STAGED_COLUMNS, GGUF_STAGED_STEP>(input, p.input_size, stage);
-  gguf_zero(gate);
-  gguf_zero(up);
-  gguf_staged_pair_steps<F, Rows>(input, gw0, gw1, gmeta, uw0, uw1, umeta, p.input_size, origin, stage, tl, lane, sb,
-                                  se, staged_first_step(group.x / 2, sb, se, p.spread), gate, up);
-  if (group.y == 0) {
-    if (l.flags & 1u) gguf_lora_steps<Rows>(t, gb, l, 0, origin, lane, stage, gate);
-    if (l.flags & 2u) gguf_lora_steps<Rows>(t, ub, l, 1, origin, lane, stage, up);
-  }
-  gguf_store_gate_up<Rows>(gate, up, p.splits, group.y, partials,
-                           counters + p.out_offset / GGUF_STAGED_COLUMNS + group.x, p.out_stride, column0, lane,
-                           &arrival, output);
-}
-using GgufDecodeGateUpLoraKernel = void(device bfloat *, device uchar *, device uchar *, device uchar *,
-                                        device uchar *, device uchar *, device uchar *, device bfloat *,
-                                        device coherent(device) float *, device atomic_uint *, device const bfloat *,
-                                        device const bfloat4 *, device const bfloat4 *,
-                                        constant GgufDecodeLoraParams &, uint2, uint);
-#define GGUF_DECODE_GATE_UP_LORA(F, f, R)                                                                         \
-  template [[host_name("gguf_decode_lora_" #f "_m" #R "_gate_up")]] kernel GgufDecodeGateUpLoraKernel            \
-      gguf_decode_gate_up_lora<F, R>;
-#define GGUF_DECODE_GATE_UP_LORA_FORMAT(F, f) \
-  GGUF_DECODE_GATE_UP_LORA(F, f, 8) GGUF_DECODE_GATE_UP_LORA(F, f, 16) GGUF_DECODE_GATE_UP_LORA(F, f, 32)
-QUANT_FORMATS(GGUF_DECODE_GATE_UP_LORA_FORMAT)
-#undef GGUF_DECODE_GATE_UP_LORA_FORMAT
-#undef GGUF_DECODE_GATE_UP_LORA
-
-// gguf_decode_fused_m* with a correction per segment of the dispatch.
-#define GGUF_DECODE_FUSED_LORA(R)                                                                                  \
-  kernel void gguf_decode_fused_lora_m##R(device bfloat *input [[buffer(0)]], GGUF_SEGMENTS,                     \
-                                          device bfloat *output [[buffer(10)]],                                   \
-                                          device coherent(device) float *partials [[buffer(11)]],                 \
-                                          device atomic_uint *counters [[buffer(12)]],                            \
-                                          device const bfloat *t [[buffer(13)]],                                  \
-                                          device const bfloat4 *lba [[buffer(14)]],                               \
-                                          device const bfloat4 *lbb [[buffer(15)]],                               \
-                                          device const bfloat4 *lbc [[buffer(16)]],                               \
-                                          constant GgufDecodeFusedLoraParams &q [[buffer(17)]],                   \
-                                          uint2 group [[threadgroup_position_in_grid]],                           \
-                                          uint simd_lane [[thread_index_in_simdgroup]],                           \
-                                          uint simd_group [[simdgroup_index_in_threadgroup]]) {                   \
-    threadgroup half stage[kStagedStages]; threadgroup half2 tl[kQuantPairTableEntries]; threadgroup uint arrival; \
-    const GgufDecodeFusedParams p = q.base;                                                                       \
-    GGUF_SEGMENT_OF(group.x, p.cols, GGUF_TILE_COLUMNS);                                                          \
-    device const bfloat4 *lb = s == 0 ? lba : s == 1 ? lbb : lbc;                                                 \
-    const uint per = p.input_size / GGUF_STAGED_STEP / p.splits;                                                  \
-    const uint sb = group.y * per, se = sb + per;                                                                 \
-    const uint origin = local * GGUF_TILE_COLUMNS + simd_group * GGUF_STAGED_COLUMNS, column0 = p.offset[s] + origin; \
-    threadgroup half *my = stage + simd_group * kStagedSimdgroupStage;                                            \
-    auto acc = staged_accumulator<R, GGUF_STAGED_COLUMNS, GGUF_STAGED_STEP>(input, p.input_size, my);            \
-    gguf_zero(acc);                                                                                               \
-    staged_accumulate_any<R, GGUF_STAGED_COLUMNS, GGUF_STAGED_STEP>(p.fmt[s], input, w0, w1, meta, p.input_size, origin, my, tl, \
-                                            simd_group * 32 + simd_lane, simd_lane, sb, se,                       \
-                                            staged_first_step(local, sb, se, p.spread), acc, fused_formats());    \
-    if (group.y == 0 && ((q.lora.flags >> s) & 1u)) gguf_lora_steps<R>(t, lb, q.lora, s, origin, simd_lane, my, acc); \
-    gguf_store_sums<R>(acc, p.splits, group.y, partials, counters + p.offset[s] / GGUF_TILE_COLUMNS + local,       \
-                       p.out_stride, column0, simd_group * 32 + simd_lane, &arrival,                              \
-                       [&](uint row, uint column, float v) { output[ulong(row) * p.out_stride + column0 + column] = bfloat(v); }); \
-  }
-GGUF_DECODE_FUSED_LORA(8) GGUF_DECODE_FUSED_LORA(16) GGUF_DECODE_FUSED_LORA(32) GGUF_DECODE_FUSED_LORA(48)
-GGUF_DECODE_FUSED_LORA(64)
-#undef GGUF_DECODE_FUSED_LORA
 
 // A projection's LoRA update where its plan's tile does not add it (Linear::add): the plan writes its sums, rounded,
 // and these kernels add B t to them as the decode tiles do, a matmul of the rows t with the tile's rows of B, before
