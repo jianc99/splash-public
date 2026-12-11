@@ -877,6 +877,34 @@ class ServerRecoveryTests(HarnessTestCase):
         self.assertEqual(self.outcome_of(backend, runtime, poison)[0], "done")
         self.assertEqual(len(factory.processes), 2)
 
+    def test_a_failed_run_the_finalizer_ends_after_the_relaunch_is_re_run(self):
+        """The relaunch a failure owes may take the parked requests before the
+        finalizer, a thread of its own, has ended a failed run (CI, 12-11, the
+        test above): that request is re-run on the relaunched engine all the
+        same."""
+        poison = (1, 2, 3)
+        crashes = [self.crash(b"engine_execution_failed")]
+        factory, runtime, backend = self.quarantine_server(
+            lambda process, frame: (
+                crashes.pop()
+                if frame.prompt_tokens == poison and crashes
+                else self.serve
+            )(process, frame)
+        )
+        finalize = backend._finalize
+
+        def behind_the_relaunch(state, call):
+            deadline = time.monotonic() + 2
+            while time.monotonic() < deadline and not (
+                runtime.restart_count == 1 and backend.restart_due is None
+            ):
+                time.sleep(0.005)
+            finalize(state, call)
+
+        self.enterContext(mock.patch.object(backend, "_finalize", behind_the_relaunch))
+        self.assertEqual(self.outcome_of(backend, runtime, poison)[0], "done")
+        self.assertEqual(len(factory.processes), 2)
+
     def test_requests_started_at_two_kills_are_not_quarantined(self):
         """A kill (jetsam's, the user's, the server's own fence) says nothing
         about the requests in flight."""
