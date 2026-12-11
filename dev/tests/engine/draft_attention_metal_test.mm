@@ -302,6 +302,87 @@ void runCase(MetalBackend &backend, uint32_t lanes, DraftAttentionShape shape,
   }
 }
 
+// The draft's inputs of the step after a verify (DraftAttention::addAhead):
+// each lane's verify block's positions from its start plus the rows it
+// retained, its draft block's tokens its anchor, the last token it retained
+// by its lane rows, then the mask token (the mask token alone for a lane that
+// retained none), and the attention's parameters with each lane's cache
+// length, the lanes past the step's at zero; and the attention over the
+// lengths the GPU wrote, bitwise the one given them.
+void aheadCase(MetalBackend &backend, uint32_t lanes, DraftAttentionShape shape,
+               const std::array<uint32_t, kLanes> &starts, const std::array<uint32_t, kLanes> &retained,
+               uint32_t splits) {
+  constexpr uint32_t kMaskToken = 248077;
+  Random random(0xa11ead00ULL + starts[0] + retained[0]);
+  const DraftAttentionPlan plan = DraftAttention::plan(shape, lanes, splits);
+  // Every lane's rows of a step, an unaligned first row each.
+  std::vector<LaneRows> layout;
+  for (uint32_t lane = 0; lane < lanes; ++lane)
+    layout.push_back({lane * kRopeRows + lane % 3, kRopeRows - lane % 3});
+  MetalBuffer laneRows = laneRowsBuffer(backend, layout);
+  const uint32_t outputRows = kLanes * kRopeRows + 8;
+  MetalBuffer outputTokens = backend.allocateBuffer(outputRows * sizeof(uint32_t), BufferStorage::Shared, "outputs");
+  auto *output = static_cast<uint32_t *>(outputTokens.contents());
+  for (uint32_t row = 0; row < outputRows; ++row) output[row] = static_cast<uint32_t>((random.unit() + 1.0F) * 120000.0F);
+  MetalBuffer counts = backend.allocateBuffer(lanes * sizeof(uint32_t), BufferStorage::Shared, "retained");
+  std::copy_n(retained.begin(), lanes, static_cast<uint32_t *>(counts.contents()));
+  MetalBuffer tokens = backend.allocateBuffer(lanes * kRows * sizeof(uint32_t), BufferStorage::Shared, "tokens");
+  MetalBuffer positions =
+      backend.allocateBuffer(lanes * kRopeRows * sizeof(uint32_t), BufferStorage::Shared, "positions");
+  MetalBuffer lengths =
+      backend.allocateBuffer(sizeof(DraftAttentionBatchParams), BufferStorage::Shared, "lengths");
+  for (const MetalBuffer *stale : {&tokens, &positions, &lengths})
+    std::memset(stale->contents(), 0xa5, stale->sizeBytes());
+
+  // Two copies of the same attention inputs: one over the lengths the GPU
+  // writes, one over the lengths given.
+  const uint64_t ringElements = ringElementsOf(shape);
+  std::vector<MetalBuffer> keys, values;
+  for (uint32_t lane = 0; lane < kLanes; ++lane) {
+    keys.push_back(randomBfloat(backend, ringElements, random, "draft keys"));
+    values.push_back(randomBfloat(backend, ringElements, random, "draft values"));
+  }
+  MetalBuffer queryKeys = randomBfloat(backend, uint64_t{lanes} * shape.kvHeads * kRows * kHeadDim, random, "qk");
+  MetalBuffer queryValues = randomBfloat(backend, uint64_t{lanes} * shape.kvHeads * kHeadDim * kRows, random, "qv");
+  const uint64_t queryBytes = plan.workspace().groupedQueriesBytes;
+  MetalBuffer ahead = randomBfloat(backend, queryBytes / 2, random, "draft queries");
+  MetalBuffer given = backend.allocateBuffer(queryBytes, BufferStorage::Shared, "draft queries given");
+  std::memcpy(given.contents(), ahead.contents(), queryBytes);
+
+  CommandGraph graph;
+  DraftAttention::addAhead(graph, counts, laneRows, outputTokens, tokens, positions, lengths,
+                           std::span(starts).first(lanes), kMaskToken, plan);
+  DraftAttention::addDecode(graph, {ahead, keys, values, queryKeys, queryValues}, lengths, plan);
+  std::array<uint32_t, kLanes> cacheLengths{};
+  for (uint32_t lane = 0; lane < lanes; ++lane) cacheLengths[lane] = starts[lane] + retained[lane];
+  DraftAttention::addDecode(graph, {given, keys, values, queryKeys, queryValues}, std::span(cacheLengths).first(lanes),
+                            plan);
+  static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+
+  const auto *written = static_cast<const uint32_t *>(tokens.contents());
+  const auto *rows = static_cast<const uint32_t *>(positions.contents());
+  const auto *params = static_cast<const DraftAttentionBatchParams *>(lengths.contents());
+  require(params->value_stride == kWindow && params->lanes == lanes && params->splits == splits,
+          "a draft step ahead wrote other attention parameters");
+  for (uint32_t lane = 0; lane < kLanes; ++lane) {
+    if (lane >= lanes) {
+      require(params->cache_length[lane] == 0, "a draft step ahead left a lane past its own a cache length");
+      continue;
+    }
+    const uint32_t start = starts[lane] + retained[lane];
+    require(params->cache_length[lane] == start, "a draft step ahead wrote the wrong cache length");
+    for (uint32_t row = 0; row < kRopeRows; ++row)
+      require(rows[lane * kRopeRows + row] == start + row, "a draft step ahead wrote the wrong positions");
+    const uint32_t anchor =
+        retained[lane] ? output[layout[lane].first + retained[lane] - 1] : kMaskToken;
+    require(written[lane * kRows] == anchor, "a draft step ahead wrote the wrong anchor");
+    for (uint32_t row = 1; row < kRows; ++row)
+      require(written[lane * kRows + row] == kMaskToken, "a draft step ahead wrote the wrong block token");
+  }
+  require(std::memcmp(ahead.contents(), given.contents(), uint64_t{lanes} * kRows * shape.attentionSize * 2) == 0,
+          "the draft attention over lengths the GPU wrote differs from the one given them");
+}
+
 void planGeometry() {
   for (const auto shape : kShapes) {
     for (uint32_t lanes = 1; lanes <= kLanes; ++lanes) {
@@ -1156,6 +1237,11 @@ int main(int argc, char **argv) {
         runCase(backend, 4, shape, {2046, 2049, 4095, 4096}, splits);
         runCase(backend, 2, shape, {8191, 262144, 0, 0}, splits);
         runCase(backend, kLanes, shape, {262137, 4094, 500, 6143, 512, 2049, 0, 8191}, splits);
+        aheadCase(backend, 1, shape, {0}, {1}, splits);
+        aheadCase(backend, 2, shape, {2040, 4090, 0, 0}, {16, 7, 0, 0}, splits);
+        aheadCase(backend, 3, shape, {262120, 2047, 9, 0}, {3, 0, 16, 0}, splits);
+        aheadCase(backend, kLanes, shape, {5000, 0, 2047, 2048, 4094, 300, 8190, 1}, {1, 2, 3, 4, 5, 6, 7, 16},
+                  splits);
       }
     }
     std::cout << "draft_attention_metal_test: PASS\n";

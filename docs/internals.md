@@ -3310,6 +3310,27 @@ while the GPU may read, so it writes no buffer (`Runtime::decodeAsync`). A
 second part that cannot be built leaves the command its first part, and the
 backend as healthy as a refused command leaves it.
 
+A decode cycle also leaves the next cycle's draft layers behind it, a tail
+(`MetalBackend::submitCommandPartsAsync`): a buffer committed after the
+cycle's last, outside its command, which the GPU runs while the host takes
+the cycle's results and plans the next cycle. Its inputs come from what the
+verify left, on the GPU (`ops::DraftAttention::addAhead`): each lane's
+anchor, the last token it retained, and its next position, the cycle's plus
+the rows it retained, which give the draft's block, its RoPE rows and its
+attention's cache lengths. The next cycle continues the tail, its first part
+the draft's head and proposals, only where the same lanes in the same state
+lanes decode at the positions and anchors the tail derived, no constrained
+lane among them, and no command came between (`Runtime::Impl::
+continuesDraftAhead`); its time then runs from the tail's start. Any other
+command, and a release of memory, waits for the tail first, and a decode
+cycle that does not continue it writes its own draft inputs only then. The
+tail computes what the cycle's own draft step would, so outputs are those of
+a cycle built whole. Without it the GPU stood between a verify's end and the
+next draft's start for the completion's notice, the results' reading, the
+next plan and the draft's encoding, and the commit's start: 0.25-0.27 ms a
+cycle on a 16-core M5 Pro and 0.31-0.34 ms on a 32-core M5 Max
+(Qwen4-35B-A3B, one lane, 4K, decode-profile).
+
 Greedy, sampled and constrained requests share decode batches; each lane keeps
 its own sampling policy and RNG, and a greedy lane takes the argmax path in any
 batch. A batch with a constrained lane runs its cycle as three commands around
