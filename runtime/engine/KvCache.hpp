@@ -398,8 +398,8 @@ public:
   // not in use or in use, which leaves RAM only through a write while the
   // tier takes one and needs its chain from then on. Used: the state at it
   // is in use, which a reclaim of the ordinary class keeps. Wanted: a chain
-  // a waiting request restores ends at it (countWanted). Idle: a chain an
-  // idle conversation goes on from ends at it (countIdle). A request that
+  // a waiting request restores ends at it (countChain). Idle: a chain an
+  // idle conversation goes on from ends at it (countChain). A request that
   // holds a page holds every page above it, so the chains of Used, Wanted
   // and Idle count no page from one a request holds up.
   enum class Keep : uint8_t { Busy, Moving, Uncopied, Writer, UsedWriter, Used, Wanted, Idle };
@@ -680,7 +680,7 @@ private:
     RecencyOrder::Node windowNode;
     // What keeps its page, and those above it, in place (Keep): its state's
     // reasons and whether that state needs its KV (setStateMarks), the
-    // waiting chains that end at it and whether it is the resume point;
+    // waiting and idle chains that end at it;
     // from those and its own fields the reasons at it, and those at it or
     // below it with the children that have each, and whether a state that
     // needs its KV sits at it or below, with the children below which one

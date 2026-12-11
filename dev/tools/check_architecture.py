@@ -510,7 +510,11 @@ NOTE_ALLOWANCE: dict[str, int] = {
 # conversation, idle, holds its next turn's states among the newest a lane's
 # count of conversations (Cache::setIdleChains), in place of the one resume
 # point the state cache guessed.
-ENGINE_LINE_BUDGET = 36_052
+# 36,079 adds 27 so that an idle conversation holds its reply's last state only
+# where its turn keeps it ordinary, its states' leaving ends its chains
+# (Engine::idleStateLeft), and a lane's state is its newest of either kind,
+# which no peer's rolling retirement takes (Engine::heldByPeer).
+ENGINE_LINE_BUDGET = 36_079
 C_LIKE_SUFFIXES = SOURCE_SUFFIXES | {".swift"}
 HASH_COMMENT_SUFFIXES = {"", ".sh", ".bash", ".fish", ".mk", ".yml", ".yaml", ".toml"}
 C_LIKE_COMMENT = re.compile(

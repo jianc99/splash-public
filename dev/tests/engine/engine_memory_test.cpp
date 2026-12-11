@@ -6051,7 +6051,9 @@ void testPacedPassKeepsInServiceReplayPoint() {
 }
 
 // A replay point the host alone refuses, with nothing left its class may take, passes the host as its request's KV
-// would.
+// would. So does the next turn's: the first's point, which the next turn resumes from, is its lane's state through
+// its prefill (Cache::laneState), which the host's passes leave, as a prefill's checkpoint, until the lane publishes
+// its own. 1.8.0 let them take that point, which the next turn's then recycled.
 void testReplayPointAdmittedInMarginBand() {
   test::metalStatistics() = {};
   metal::MetalBackend backend("unused");
@@ -6094,15 +6096,15 @@ void testReplayPointAdmittedInMarginBand() {
               governor.snapshot().hostHeadroomBytes < kHostMarginBytes,
           "the host's margin refused the replay point of the request in service");
 
-  // The next turn resumes there, and its own point recycles the first's.
+  // The next turn resumes there, and its own point passes the host beside the first's.
   prompt.insert(prompt.end(), events.outputs[1].begin(), events.outputs[1].end());
   prompt.resize(140, 7);
   engine.submit(request(2, prompt));
   tickUntil(engine, now, [&] { return idle(engine); }, "the second turn did not finish");
   require(events.starts.back() == 64 && engine.snapshot().replayStatePublications == 2 &&
-              engine.snapshot().recycledStatePublications == 1 && given == stateBytes &&
+              engine.snapshot().recycledStatePublications == 0 && given == 2 * stateBytes &&
               events.completedCount == 2 && events.failedCount == 0,
-          "the second turn did not resume from the first turn's replay point");
+          "the second turn did not resume from the first turn's replay point, or its own did not pass the host");
 }
 
 // Every end of a decoding request releases its replay point: cancellation, failure, deadline and capacity

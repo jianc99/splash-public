@@ -237,8 +237,7 @@ public:
   [[nodiscard]] std::optional<CacheEvictionCandidate>
   ordinaryCandidate(const std::optional<CacheEvictionCandidate> &after = {}) const noexcept;
   // Oldest RAM copy of a state in use, which only work of class InUse takes
-  // (ReclaimClass), or the next after `after`. The resume point is never in
-  // use.
+  // (ReclaimClass), or the next after `after`.
   [[nodiscard]] std::optional<CacheEvictionCandidate>
   inUseCandidate(const std::optional<CacheEvictionCandidate> &after = {}) const noexcept;
   // Newest unpinned ordinary state in RAM, or checkpoint, or the next older
@@ -421,8 +420,7 @@ private:
   [[nodiscard]] std::optional<CompositeStateLease>
   acquireBlock(uint64_t kvBlock);
   // Places the entry in the orders its copies call for, and names what it
-  // asks of its KV (marks), whether it has a RAM copy and the resume point to
-  // the KV cache.
+  // asks of its KV (marks) and whether it has a RAM copy to the KV cache.
   void reindex(uint64_t kvBlock, Entry &entry) noexcept;
   // A RAM copy a reclaim may take: in the order of its class.
   [[nodiscard]] bool candidate(uint64_t kvBlock, const Entry &entry) const noexcept;

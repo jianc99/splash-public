@@ -1234,6 +1234,7 @@ void Engine::completeAdmission(Request &active, CacheLookup &lookup,
   if (resuming)
     scheduler_.resumeFromResources(active.request.id, resumeBoundary, active.replayTokens);
   active.latestCheckpoint = {};
+  active.latestState = 0;
   active.unprovenState.reset();
   // A start shows whether its conversation renders replies back; a
   // suspended lane's resume, through its own reply, shows nothing.
@@ -1253,8 +1254,10 @@ void Engine::completeAdmission(Request &active, CacheLookup &lookup,
     if (!resuming && std::erase_if(idle_, [&](const IdleConversation &each) { return on(each.point) || on(each.reply); }))
       markIdleChains();
     active.unprovenState = lookup.state->kvBlock();
-    if (!active.replySeed)
+    if (!active.replySeed) {
       active.latestCheckpoint = cache_.checkpointState(lookup.state->kvBlock());
+      active.latestState = lookup.state->kvBlock();
+    }
     // A restored replay point of the prompt already has the ordinary state
     // the lane needs, in whichever tier holds it: a promotion that found no
     // cache slot leaves it on disk. Other restored progress points, the end of
@@ -1459,13 +1462,10 @@ void Engine::discardPendingStateBoundaries(Request &active) noexcept {
   active.stateBoundaryCursor = 0;
 }
 
-bool Engine::checkpointShared(const Request &active) const {
-  const auto point = active.latestCheckpoint;
-  return point && std::any_of(requests_.begin(), requests_.end(), [&](const auto &entry) {
-           const auto &peer = entry.second;
-           return &peer != &active && !peer.finalized &&
-                  peer.latestCheckpoint.kvBlock == point.kvBlock &&
-                  peer.latestCheckpoint.publication == point.publication;
+bool Engine::heldByPeer(const Request &active, uint64_t block) const {
+  return block && std::ranges::any_of(requests_, [&](const auto &entry) {
+           const Request &peer = entry.second;
+           return &peer != &active && !peer.finalized && (peer.replySeed == block || peer.latestState == block);
          });
 }
 
@@ -1477,19 +1477,22 @@ bool Engine::checkpointReclaimable(const Request &active) const {
 }
 
 bool Engine::checkpointPinned(const Request &active) const {
-  return !checkpointShared(active) && cache_.checkpointPinned(active.latestCheckpoint);
+  return !heldByPeer(active, active.latestCheckpoint.kvBlock) && cache_.checkpointPinned(active.latestCheckpoint);
 }
 
 void Engine::noteLaneStates(const Request &active) {
   if (active.lane)
-    cache_.setLaneStates(active.request.id, active.replySeed, active.latestCheckpoint.kvBlock);
+    cache_.setLaneStates(active.request.id, active.replySeed, active.latestState);
 }
 
 bool Engine::retireCheckpoint(Request &active) {
   // Shared progress points remain disposable under memory pressure, but a
-  // lane's normal rolling replacement must not retire its peer's recovery point.
-  if (!checkpointShared(active) && !cache_.retireCheckpointState(active.latestCheckpoint))
+  // lane's normal rolling replacement must not retire its peer's state.
+  if (!heldByPeer(active, active.latestCheckpoint.kvBlock) &&
+      !cache_.retireCheckpointState(active.latestCheckpoint))
     return false;
+  if (active.latestState == active.latestCheckpoint.kvBlock)
+    active.latestState = 0;
   active.latestCheckpoint = {};
   noteLaneStates(active);
   return true;
@@ -1497,11 +1500,8 @@ bool Engine::retireCheckpoint(Request &active) {
 
 bool Engine::yieldState(Request &active, uint64_t block) {
   const bool latest = block == active.latestCheckpoint.kvBlock;
-  if (!block || (!latest && block != active.replySeed))
+  if (!block || (!latest && block != active.replySeed) || heldByPeer(active, block))
     return false;
-  for (const auto &[_, peer] : requests_)
-    if (&peer != &active && !peer.finalized && (peer.replySeed == block || peer.latestCheckpoint.kvBlock == block))
-      return false;
   if (latest)
     return retireCheckpoint(active);
   if (!cache_.retireState(block))
@@ -1703,6 +1703,7 @@ bool Engine::publishStateBoundary(Request &active, Request::StateBoundary object
     active.replySeed = active.latestCheckpoint.kvBlock;
   active.latestCheckpoint = checkpoint ? cache_.checkpointState(block)
                                        : StateCheckpoint{};
+  active.latestState = block;
   noteLaneStates(active);
   // The head's state goes to write-behind as a head, which new conversations
   // start from whether or not this one goes on from it.
@@ -2413,26 +2414,31 @@ void Engine::finish(Request &active, EngineFinishReason reason,
                     active.speculation);
   if (reason != EngineFinishReason::Cancelled)
     ++counters_.completed;
-  const StateCheckpoint reply = active.rendersReplies ? active.latestCheckpoint : StateCheckpoint{};
-  passOn(active, Leaving::Ended);
+  // Where its prompt rendered a reply back, its reply's last state is its
+  // conversation's to go on from (passOn): it becomes ordinary, stamped after
+  // the replay point, and is written behind as it, where it lies past the
+  // block the reply shares with its prompt: on a block the reply filled
+  // whole, which a prompt renders back or leaves (Cache::superseded). One at
+  // that shared block's end, a short reply's or the last capture memory
+  // allowed, stays opportunistic: it saves its follow-up under 32 tokens of
+  // prefill and kept would cost a state's write every turn of a tool loop.
+  // Elsewhere it stays opportunistic too, the first state any claim takes,
+  // a first turn's among them, which no client tells renders back: kept
+  // ordinary, 11 chats' replies at a 22 GB limit left 1 cached prefix of 22,
+  // where keeping none left 18, and held for their conversations, 4 lanes'
+  // chats at the wall lost 4 to 23 more of 44 follow-ups' replay points to
+  // optional work. reuseStoredState, which makes it ordinary, comes after the
+  // replay point's release: an ordinary reply state is one written behind.
+  const StateCheckpoint last = active.latestCheckpoint;
+  const uint64_t reply = active.rendersReplies && last && active.lastTokenMilliseconds &&
+                                 cache_.checkpointState(last.kvBlock).publication == last.publication &&
+                                 cache_.stateDepth(last.kvBlock) >= active.promptTokens + KvCache::pageTokens
+                             ? last.kvBlock
+                             : 0;
+  passOn(active, Leaving::Ended, reply);
   release(active);
-  // Where its prompt rendered a reply back, its reply's last state becomes
-  // ordinary, stamped after the replay point, and is written behind as it,
-  // where it lies past the block the reply shares with its prompt: on a
-  // block the reply filled whole, which a prompt renders back or leaves
-  // (Cache::superseded). One at that shared block's end, a short reply's or
-  // the last capture memory allowed, stays opportunistic: it saves its
-  // follow-up under 32 tokens of prefill and kept would cost a state's
-  // write every turn of a tool loop. Elsewhere it stays opportunistic too:
-  // kept ordinary, 11 chats' replies at a 22 GB limit left 1 cached prefix
-  // of 22, where keeping none left 18.
-  // reuseStoredState, which makes it ordinary, comes after every test: an
-  // ordinary reply state is one written behind.
-  if (reply && active.lastTokenMilliseconds &&
-      cache_.checkpointState(reply.kvBlock).publication == reply.publication &&
-      cache_.stateDepth(reply.kvBlock) >= active.promptTokens + KvCache::pageTokens &&
-      cache_.reuseStoredState(reply.kvBlock))
-    writeBehind_.published(reply.kvBlock, cache_.stateDepth(reply.kvBlock), *active.lastTokenMilliseconds);
+  if (reply && cache_.reuseStoredState(reply))
+    writeBehind_.published(reply, cache_.stateDepth(reply), *active.lastTokenMilliseconds);
 }
 
 void Engine::finishFailure(Request &active, LaneEnd end) {
@@ -2443,7 +2449,7 @@ void Engine::finishFailure(Request &active, LaneEnd end) {
   release(active);
 }
 
-void Engine::passOn(Request &active, Leaving leaving) {
+void Engine::passOn(Request &active, Leaving leaving, uint64_t reply) {
   // Suspended, the lane's latest state is its queued request's, the point it
   // resumes from, which a reclaim meanwhile writes, once, rather than drop.
   if (leaving == Leaving::Suspended) {
@@ -2451,13 +2457,12 @@ void Engine::passOn(Request &active, Leaving leaving) {
     return;
   }
   // Ended, its conversation holds what its next turn goes on from: its
-  // prompt's replay point and its reply's last state, rendered back or not,
-  // which no client tells before that turn; failed, the prompt's alone, which
-  // a retry sends again. The newest a lane's count of conversations hold
-  // theirs, as vLLM, SGLang, llama.cpp and mlx-lm keep each conversation's
-  // newest state, with no one point for all.
-  const IdleConversation idle{active.replayPoint.block(),
-                              leaving == Leaving::Ended ? active.latestCheckpoint.kvBlock : 0};
+  // prompt's replay point, and its reply's last state where finish keeps it
+  // ordinary (`reply`), its prompt having rendered a reply back; failed, the
+  // prompt's alone, which a retry sends again. The newest a lane's count of
+  // conversations hold theirs, as vLLM, SGLang, llama.cpp and mlx-lm keep
+  // each conversation's newest state, with no one point for all.
+  const IdleConversation idle{active.replayPoint.block(), reply};
   if (!idle.point && !idle.reply)
     return;
   idle_.push_front(idle);
@@ -2466,15 +2471,22 @@ void Engine::passOn(Request &active, Leaving leaving) {
   markIdleChains();
 }
 
+bool Engine::idleStateLeft() const {
+  return std::ranges::any_of(idle_, [&](const IdleConversation &each) {
+    return (each.point && !cache_.stateCached(each.point)) || (each.reply && !cache_.stateCached(each.reply));
+  });
+}
+
 void Engine::markIdleChains() {
   std::vector<std::vector<uint64_t>> chains;
   size_t newest = 0;
   for (auto each = idle_.begin(); each != idle_.end();) {
-    const size_t before = chains.size();
-    for (const uint64_t state : {each->point, each->reply})
-      if (state && cache_.stateCached(state))
-        chains.push_back(cache_.chainBlocks(state));
-    each = chains.size() == before ? idle_.erase(each) : std::next(each);
+    for (uint64_t *state : {&each->point, &each->reply})
+      if (*state && cache_.stateCached(*state))
+        chains.push_back(cache_.chainBlocks(*state));
+      else
+        *state = 0;
+    each = each->point || each->reply ? std::next(each) : idle_.erase(each);
     newest = newest ? newest : chains.size();
   }
   cache_.setIdleChains({chains.begin(), chains.end()}, newest);

@@ -3721,7 +3721,7 @@ void testAWarningDeficitReleasesALanesLandedPages() {
 // macOS's warning pressure the host's pass for its deficit releases the lane's landed pages and leaves that state, and
 // so do the claims the host refuses that take in place, a state's buffers at a time until none is left; every count
 // that covered its claim freed what it counted and no release fell short. The lane decodes on and completes. Under
-// 1.8.1 the pass took the lane's state, which only the resume point's protection kept where no ordinary state was in
+// 1.8.0 the pass took the lane's state, which only the resume point's protection kept where no ordinary state was in
 // RAM: here an idle conversation's replay point is.
 void testASpillLaneKeepsItsStateThroughTheHostsWarningPass() {
   FlashNextGoverned lanes;

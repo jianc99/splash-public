@@ -557,8 +557,8 @@ public:
   void beginRequest(uint64_t requestId, KvMode mode = KvMode::Resident);
   void endRequest(uint64_t requestId);
   // The states the lane of a request in service goes back to, its seed first,
-  // then its latest checkpoint (Engine::Request): its one state is the first
-  // in RAM (laneState). Every walk keeps the lanes' states but those of
+  // then the last state it published or resumed from, checkpoint or ordinary
+  // (Engine::Request): its one state is the first in RAM (laneState). Every walk keeps the lanes' states but those of
   // claims that take them (TakeRights::laneStates), which take them last by
   // use where their leaving loses them; no tail of one is released.
   void setLaneStates(uint64_t requestId, uint64_t seed, uint64_t latest);
@@ -950,7 +950,7 @@ public:
   // state restores through,
   // ordinary states and resident leaves by one recency order, then, for a
   // claim that reaches InUse, states in use and the KV they restore through.
-  // The units of certain reuse, the resume point and the wanted chains, and
+  // The units of certain reuse, the idle and the wanted chains, and
   // what is in use come in their place only to a claim whose rights take
   // them (walkFor, TakeRights).
   //
@@ -1114,7 +1114,7 @@ private:
     // are absent (cutPageTable).
     uint32_t windowFrom = 0;
     std::vector<uint64_t> cachedBlocks;
-    // Its lane's seed and latest checkpoint (setLaneStates).
+    // Its lane's seed and latest state (setLaneStates).
     std::array<uint64_t, 2> laneStates{};
     KvMode mode = KvMode::Resident;
     // The last cut (cutPageTable) and the first page changed since, if any.
@@ -1276,8 +1276,8 @@ private:
   };
   // The releases of states for their tails' window units, in the order
   // every claim's walk takes them (the Tails phase): superseded history,
-  // then the points behind the running lanes but each lane's newest, by
-  // recency. A lane's plan prices no tails, so a lane at the wall reaches
+  // then the points behind the running lanes but the lanes' states
+  // (laneState), by recency. A lane's plan prices no tails, so a lane at the wall reaches
   // its plan's length only by the tails behind it (1.7.3's #824/#842 rule).
   enum class TailRelease : uint8_t { History, BehindLanes };
   // What a walk goes over: what is in use too with InUse, only the leaves
@@ -1336,8 +1336,8 @@ private:
   // starts writes at all, which the reclaims of what frees with no write
   // (ReclaimPhase::Now) do not (writes); what it passes over then
   // (stateReclaim);
-  // what it keeps beside what is in use, the resume point and the restored
-  // chains; the shortfall a transfer in flight must cover for a step that
+  // what it keeps beside what is in use, the lanes' states and the restored,
+  // idle and reused chains; the shortfall a transfer in flight must cover for a step that
   // finds nothing to report pending (returnsInFlight), any transfer without
   // one; whether the runway stays; and a query's need: a device need's bytes
   // (its unit the memory reclaims up to an extent released or a state given
@@ -1354,8 +1354,10 @@ private:
     ReclaimTiming timing = ReclaimTiming::CanWait;
     bool writes = true;
     // The chains it keeps: those queued requests restore (wanted_), those
-    // idle conversations go on from (idle_), and the chain a start's
-    // placement reuses (VictimQuery::kept), which a count walks.
+    // idle conversations go on from (idle_), and the chains it reuses: a
+    // start's placement's (VictimQuery::kept), which a count walks, the
+    // refused starts' for the host's pass for them, the newest idle
+    // conversation's for a pool's growth and the host's pass for its margin.
     const RestoredChains *restored = nullptr;
     const RestoredChains *idle = nullptr;
     const RestoredChains *reused = nullptr;
@@ -1860,7 +1862,7 @@ private:
   //   a copy in use (`inUse`)              rank 3 too
   // With nothing worth less left the write is refused, and its item leaves
   // without a copy (quotaRefused_). Never given up for a copy: the state the
-  // resume point or a queued request restores (certainReuse), and so the K/V
+  // idle conversation or a queued request restores (certainReuse), and so the K/V
   // copies it restores through, nor what a running request uses; only a
   // running lane's active KV takes them. A state on the SSD is history
   // (diskHistory) when a deeper state of its chain supersedes it and holds an

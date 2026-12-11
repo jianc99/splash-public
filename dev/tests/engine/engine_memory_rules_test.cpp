@@ -911,7 +911,7 @@ std::vector<uint32_t> tokensFrom(uint32_t first, uint32_t count = 60) {
 // buffers in the cycle sure to reach its page, one token short of it (each cycle keeps a row at least). With a token a
 // cycle the lane captures every page, with three each page such a cycle reaches; the states' buffers never grow, and
 // the next turn resumes at the reply's last page captured. With no SSD tier, one that writes, and one whose write
-// budget is spent. Under 1.8.1 the host's passes gave back the idle buffers a capture would take, and a capture, its
+// budget is spent. Under 1.8.0 the host's passes gave back the idle buffers a capture would take, and a capture, its
 // lane's latest state pinned, found nothing in place: the reply captured no page short of the margin.
 void testAReplyKeepsItsStateThroughTheHostsPasses() {
   for (const Tier tier : {Tier::None, Tier::Writes, Tier::Spent})
@@ -980,7 +980,7 @@ void testAReplyKeepsItsStateThroughTheHostsPasses() {
 // last page (672), where turn 3 resumes; turn 3's seed is turn 2's last state, ordinary as its conversation renders
 // replies back, and turn 4 resumes at 1024. Turn 1 ends with room to spare, at its reply's last page (352), or short
 // of the margin, where its chain, with no seed, never starts: turn 2 then resumes at turn 1's replay point (32), its
-// seed, which is no reply's state. With an SSD tier and without one. Under 1.8.1 the host's first pass took the
+// seed, which is no reply's state. With an SSD tier and without one. Under 1.8.0 the host's first pass took the
 // seed, and each next turn resumed at its prompt's replay point.
 void testATurnRenderingItsReplyBackStartsItsChainShortOfTheMargin() {
   for (const Tier tier : {Tier::None, Tier::Writes})
@@ -1036,26 +1036,83 @@ void testANonCapturingLanesCheckpointIsItsState() {
   band.runUntil([&] { return h.events.usage.contains(1); }, "the turn did not complete");
 }
 
-// #1155: a conversation's first turn, which renders no reply back yet, leaves its next turn its reply's last state
-// through the host's passes short of its margin: the newest conversation whose request ended holds its prompt's replay
-// point and its reply's last state (Engine::passOn), which the host's pass for its margin keeps, as 1.8.1 kept one
-// resume point, while an older conversation's states go. Turn 2, rendering turn 1's reply back, resumes at its last
-// page (352). Under 1.8.1 the reply's last state stayed opportunistic, the first the host's pass took: turn 2 resumed
-// at turn 1's replay point (32) and prefilled the whole reply again.
-void testAFirstTurnsReplyStateOutlivesTheHostsPasses() {
+// #1155: once its conversation renders replies back, a turn leaves its next turn its reply's last state through the
+// host's passes short of its margin: the newest conversation whose request ended holds its prompt's replay point and
+// that state (Engine::passOn), which the host's pass for its margin keeps, while an older conversation's states go.
+// Turn 3, rendering turn 2's reply back, resumes at its last page (672). A first turn, which no client tells renders
+// its reply back, leaves its reply's last state opportunistic, as 1.8.0 did, the first state the host's passes take:
+// held for its conversation, chats that render no reply back lost their replay points to it at the wall (Engine::finish).
+void testATurnsReplyStateOutlivesTheHostsPassesOnceItsConversationRendersRepliesBack() {
   ReplyBand band;
   test::EngineHarness &h = band.h;
   const std::vector<uint32_t> older = band.converse(9, tokensFrom(50'001), 300);
-  const std::vector<uint32_t> prompt = band.converse(1, tokensFrom(1), 300);
+  const std::vector<uint32_t> first = band.converse(1, tokensFrom(1), 300);
+  const std::vector<uint32_t> second = band.converse(2, renderedBack(first), 300);
+  require(band.start(2) == 352, "fixture: turn 2 resumed at " + std::to_string(band.start(2)));
   band.shortHost(true);
   for (uint32_t each = 0; each < 8; ++each)
     band.step();
   band.shortHost(false);
   require(!h.cache.stateResident(test::stateAt(h.cache, older, 352)),
           "fixture: the host's passes left the older conversation's reply state");
-  static_cast<void>(band.converse(2, renderedBack(prompt), 1));
-  require(band.start(2) == 352, "turn 2 resumed at " + std::to_string(band.start(2)) +
-                                    ", not at turn 1's reply's last page, 352");
+  require(!h.cache.stateResident(test::stateAt(h.cache, first, 352)),
+          "the host's passes left turn 1's reply state, which no prompt had rendered back");
+  static_cast<void>(band.converse(3, renderedBack(second), 1));
+  require(band.start(3) == 672, "turn 3 resumed at " + std::to_string(band.start(3)) +
+                                    ", not at turn 2's reply's last page, 672");
+}
+
+// #1155: a lane's state is the state it goes back to, ordinary or not. A chat whose client renders no reply back
+// starts its turn 2 from turn 1's replay point (32), an ordinary state, and prefills 3,000 tokens of its own short of
+// the host's margin: the host's passes leave that point, the lane's to resume from should it be suspended, as they
+// leave a prefill's checkpoint, until the lane publishes a state past it (its replay point, 3,072). Only the lane's
+// latest checkpoint was its state: the host's first pass took the point, and 1.8.0 kept it only from the tails.
+void testAChatsTurnKeepsTheOrdinaryStateItResumedFrom() {
+  ReplyBand band;
+  test::EngineHarness &h = band.h;
+  const std::vector<uint32_t> first = band.converse(1, tokensFrom(1), 300);
+  std::vector<uint32_t> prompt = tokensFrom(1);
+  prompt.resize(first.size(), 43);
+  prompt.resize(prompt.size() + 2'760, 500);
+  const uint64_t point = test::stateAt(h.cache, first, 32);
+  require(point && !h.cache.checkpointState(point), "fixture: turn 1's replay point is no ordinary state");
+  band.submit(2, prompt, 1);
+  band.runUntil([&] { return std::ranges::find(h.events.startIds, uint64_t{2}) != h.events.startIds.end(); },
+                "turn 2 did not start");
+  require(band.start(2) == 32, "fixture: turn 2 resumed at " + std::to_string(band.start(2)));
+  band.shortHost(true);
+  uint32_t passes = 0;
+  for (; passes < 200 && h.engine.snapshot().replayStatePublications < 2; ++passes) {
+    require(h.cache.stateResident(point),
+            "the host's pass " + std::to_string(passes) + " took the state turn 2 resumed from, its lane's");
+    band.step();
+  }
+  require(h.cache.laneState(2) != point, "turn 2's lane still holds the point it published a state past");
+  band.shortHost(false);
+  require(passes > 1, "fixture: turn 2's prefill took " + std::to_string(passes) + " passes");
+  band.runUntil([&] { return h.events.usage.contains(2); }, "turn 2 did not complete");
+}
+
+// #1155: an idle conversation whose states went holds its chain's KV no more. A conversation's turn 2 renders turn
+// 1's reply back, so its replay point (384) and its reply's last state (672) are its idle conversation's; once both
+// leave, before any request ends or starts, optional work, which takes no idle conversation's chain, takes the KV of
+// the chain, which no state restores through, as it takes any such KV. Counted as the idle conversation's still,
+// it stayed out of every optional claim's reach, and the newest one's out of the host's own passes', until the next
+// request ended or started.
+void testAnIdleConversationsKvGoesOnceItsStatesLeft() {
+  ReplyBand band;
+  test::EngineHarness &h = band.h;
+  const std::vector<uint32_t> second = band.converse(2, renderedBack(band.converse(1, tokensFrom(1), 300)), 300);
+  for (const uint32_t at : {384U, 672U}) {
+    const uint64_t state = test::stateAt(h.cache, second, at);
+    require(state, "fixture: the conversation holds no state at " + std::to_string(at));
+    h.cache.invalidateState(state);
+  }
+  band.pass();
+  const FreeResult freed =
+      test::freeFromCache(h.cache, {.cls = ClaimClass::Optional, .requestId = 99, .timing = NeedTiming::Immediate},
+                          {.pages = 1});
+  require(freed.gave(), "optional work took no KV of an idle conversation whose states left");
 }
 
 // #1155: two replies decoding side by side short of the host's margin each keep their own state: neither's capture
@@ -1085,7 +1142,7 @@ void testTwoRepliesKeepTheirStatesFromEachOtherShortOfTheMargin() {
 // long and keep as many tokens a cycle, so that both lanes stay in service while the host's passes run (an ended
 // one's cache, KV and all, would go to them before its next turn), at positions 10 tokens apart. Each next turn
 // resumes within a few pages of the reply before it, the pages after its last cycle one token short of a page, about
-// one cycle in the tokens a cycle keeps; 1.8.1 resumed at the turn's replay point, a whole reply short. Every count
+// one cycle in the tokens a cycle keeps; 1.8.0 resumed at the turn's replay point, a whole reply short. Every count
 // that covered its claim freed what it counted.
 void testAgentTurnsShortOfTheMarginResumeNearTheirReplies() {
   for (const uint64_t seed : {1U, 2U, 3U}) {
@@ -1199,7 +1256,7 @@ void testAWindowedReplyKeepsItsStateShortOfTheMargin() {
 // macOS's critical pressure takes a decoding lane's state as it did before #1155's change, by the host and work not
 // optional: an optional claim there, another lane's capture or prefill state's, keeps it, and the host's pass then
 // gives the host the lane's latest reply state with the rest. With room again the chain starts over, and the next
-// turn resumes at the reply's last page. Under 1.8.1 every optional claim but a capture took it there.
+// turn resumes at the reply's last page. Under 1.8.0 every optional claim but a capture took it there.
 void testCriticalPressureTakesAReplysStateAsBefore() {
   ReplyBand band;
   test::EngineHarness &h = band.h;
@@ -1228,7 +1285,7 @@ void testCriticalPressureTakesAReplysStateAsBefore() {
 // #1155 in the host's band above its margin, where the host refuses optional work but admits work in service, with the
 // engine at its own limit: work in service there, a lane's KV growth, takes the idle conversations' states before a
 // decoding lane's latest reply state, with no SSD tier and one whose write budget is spent, and the chain goes on,
-// capturing each page to its last, where the next turn resumes. 1.8.1 took the reply's state first there: a lane's
+// capturing each page to its last, where the next turn resumes. 1.8.0 took the reply's state first there: a lane's
 // recovery point went before what else was lost. Where a tier writes the idle states, what frees with no write goes
 // first in each claim's order (ReclaimPhase), the reply's state among it, as before.
 void aReplyAboveTheMarginKeepsItsChain(Tier tier) {
@@ -1321,7 +1378,7 @@ void testAReplyAboveTheMarginKeepsItsChainWhileIdleStatesLast() {
 // refuses passes the host on its in-service exemption rather than take it, and a prefill checkpoint (6,000 tokens of
 // tool output past turn 1's reply, one at 4,096) does not retire it, as it is never the lane's latest checkpoint. Turn
 // 2's chain starts from it at its first capture in a cycle sure to reach its page, and turn 3 resumes at turn 2's last
-// page. Under 1.8.1 the replay point took it, and turn 3 resumed at turn 2's replay point.
+// page. Under 1.8.0 the replay point took it, and turn 3 resumed at turn 2's replay point.
 void testASeedThatIsACheckpointOutlivesItsPrefillShortOfTheMargin() {
   for (const uint32_t tool : {40U, 6'000U}) {
     ReplyBand band;
@@ -1362,7 +1419,7 @@ void testASeedThatIsACheckpointOutlivesItsPrefillShortOfTheMargin() {
 // takes its lane past 4,560: it keeps its reply's newest state (Cache::keepReply). Once the arrival ends it resumes
 // from that state, and from its resume on the host is short of its margin: the host's passes leave that state, its
 // lane's, until its replay publishes the next from its buffers, and its decode there goes on from that one's, so the
-// next turn resumes at the reply's last page. Under 1.8.1 the host's pass took the state the lane resumed from, and
+// next turn resumes at the reply's last page. Under 1.8.0 the host's pass took the state the lane resumed from, and
 // the next turn resumed at the replay's end (4,544).
 void testAResumedReplyKeepsItsStateThroughItsReplayShortOfTheMargin() {
   ReplyBand band(Tier::None, 1);
@@ -1419,8 +1476,8 @@ void testAResumedReplyKeepsItsStateThroughItsReplayShortOfTheMargin() {
 // #1155: a reply short of the host's margin stopped while a cycle is in flight. Stopped in a cycle short of its page,
 // its chain head stays through the drain, and the next turn resumes there, at the page before (224). Stopped in the
 // cycle sure to reach its page, whose capture took the chain head's buffers, the capture goes with the drain and the
-// turn ends with no reply state: the next turn resumes at its prompt's replay point (32), where 1.8.1 resumed at the
-// last state captured with room to spare. Under 1.8.1 a reply short of the margin captured no page.
+// turn ends with no reply state: the next turn resumes at its prompt's replay point (32), where 1.8.0 resumed at the
+// last state captured with room to spare. Under 1.8.0 a reply short of the margin captured no page.
 void testAStopInFlightShortOfTheMargin() {
   for (const bool sure : {false, true}) {
     ReplyBand band;
@@ -1454,8 +1511,8 @@ void testAStopInFlightShortOfTheMargin() {
 // #1155: a seed may be a junction another conversation shares. Conversations X and Y share 3,008 tokens, where Y's
 // start leaves a junction; the states past it of both are gone (invalidated), so X's next turn, rendering X's reply
 // back, resumes at the junction, its seed, short of the host's margin through its prefill. The host's passes leave
-// it to X, whose decode then has room, and Y's next turn resumes there. Under 1.8.1 the host's passes took it, and
-// Y's next turn resumed at 0: a junction seed leaves the other conversation no less than 1.8.1 did.
+// it to X, whose decode then has room, and Y's next turn resumes there. Under 1.8.0 the host's passes took it, and
+// Y's next turn resumed at 0: a junction seed leaves the other conversation no less than 1.8.0 did.
 void testAJunctionSeedLeavesTheOtherConversationItsReuse() {
   ReplyBand band;
   test::EngineHarness &h = band.h;
@@ -1490,7 +1547,7 @@ void testAJunctionSeedLeavesTheOtherConversationItsReuse() {
 // #1155's seed is a conversation's that renders its replies back, on a model that captures states in its decode: a
 // turn that renders the reply before it otherwise (a client that drops reasoning), or one on a model that captures
 // none, holds no state as its lane's through its prefill short of the host's margin, and the state it resumed from,
-// turn 1's replay point, goes before its decode, as under 1.8.1. A turn that renders it back keeps it.
+// turn 1's replay point, goes before its decode, as under 1.8.0. A turn that renders it back keeps it.
 void testATurnHoldsASeedOnlyWhereItRendersItsReplyBack() {
   enum class Turn { RendersBack, RendersOtherwise, CapturesNone };
   for (const Turn turn : {Turn::RendersBack, Turn::RendersOtherwise, Turn::CapturesNone}) {
@@ -2853,7 +2910,10 @@ std::span<const test::TestCase> rulesTests() {
       {"testAReplyAboveTheMarginKeepsItsChainWhileIdleStatesLast", testAReplyAboveTheMarginKeepsItsChainWhileIdleStatesLast},
       {"testAFirstTurnStartsItsChainShortOfTheMargin", testAFirstTurnStartsItsChainShortOfTheMargin},
       {"testANonCapturingLanesCheckpointIsItsState", testANonCapturingLanesCheckpointIsItsState},
-      {"testAFirstTurnsReplyStateOutlivesTheHostsPasses", testAFirstTurnsReplyStateOutlivesTheHostsPasses},
+      {"testATurnsReplyStateOutlivesTheHostsPassesOnceItsConversationRendersRepliesBack",
+       testATurnsReplyStateOutlivesTheHostsPassesOnceItsConversationRendersRepliesBack},
+      {"testAnIdleConversationsKvGoesOnceItsStatesLeft", testAnIdleConversationsKvGoesOnceItsStatesLeft},
+      {"testAChatsTurnKeepsTheOrdinaryStateItResumedFrom", testAChatsTurnKeepsTheOrdinaryStateItResumedFrom},
       {"testASeedThatIsACheckpointOutlivesItsPrefillShortOfTheMargin",
        testASeedThatIsACheckpointOutlivesItsPrefillShortOfTheMargin},
       {"testAResumedReplyKeepsItsStateThroughItsReplayShortOfTheMargin",

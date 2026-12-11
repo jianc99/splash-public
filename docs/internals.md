@@ -2597,7 +2597,9 @@ every source of units reads (`MemoryLedger::Order`, `Cache::walkFor`):
 Under critical pressure every claim that takes units takes the next lane's buffers
 first, with the idle ones, and the empty extent the next request starts from,
 never the Index runway, and every claim but optional work takes the lanes'
-states. The host reaches the lanes' landed pages whenever
+states. The host of a released engine passes as the host does for the starts
+it refused (`CertainReuse::ForStarts`), which with no request queued keeps
+nothing, so it takes all. The host reaches the lanes' landed pages whenever
 macOS's pressure is above normal: under warning its pass for its deficit
 releases them, the lowest-ranked lane's first, as its pass under critical
 pressure does, which gives the host what a lane gave back as its copies landed
@@ -2615,18 +2617,30 @@ llama.cpp and mlx-lm keep each conversation's newest state with no one point
 for all: a lane in service its lane's state
 ([below](#replay-points-and-checkpoints)), a queued request the chain it will
 restore, and the newest conversations whose requests ended, as many as the
-model runs lanes, the states their next turns go on from, the prompt's replay
-point and the reply's last state, rendered back or not, as no client tells
-before its next turn, the prompt's alone for a failed turn, which a retry sends
-again (`Engine::passOn`, `Cache::setIdleChains`). A conversation leaves the
-idle list as its next turn starts from a state it held, or as newer ones push
-it out. Only the KV of the lanes in service is never taken: every other claim
+model runs lanes, the states their next turns go on from: the prompt's replay
+point, and the reply's last state where the turn keeps it ordinary, its prompt
+having rendered a reply back
+([below](#replay-points-and-checkpoints)); the prompt's alone for a failed
+turn, which a retry sends again (`Engine::passOn`, `Cache::setIdleChains`). A
+reply's last state no prompt rendered back, a first turn's among them, as no
+client tells before its next turn whether it renders replies back, stays
+opportunistic, the first state any claim takes, as in 1.8.0: held for its
+conversation, optional work, which takes none, took the replay point of a chat
+whose turn came sooner, and 11 chats that render no reply back, taking turns
+on 4 lanes near a 22 GB limit's wall with no SSD cache, resumed 30, 35 and 10
+of 44 follow-ups at their replay points where 1.8.0 resumed 42, 44 and 33. A
+conversation leaves the idle list as its next turn starts from a state it
+held, as newer ones push it out, or as its states leave, which no chain then
+holds KV for (`Engine::collectLandings`). Only the KV of the lanes in service is never taken: every other claim
 takes the queued chains and the idle conversations' states in its recency
 order, starts and in-service work among them, but optional work, which takes
 none, but for the KV its lane takes anyway, which takes the idle
 conversations', and a pool's growth and the host's pass for its margin, which
-take the idle conversations' but the newest's, as 1.8.1 kept one resume point
-(the newest ordinary state in RAM). Kept from starts and the host's pass,
+take the idle conversations' but the newest's: its replay point, and where it
+renders replies back its reply's last state with that reply's KV, one state
+more than the one resume point 1.8.0 kept (the newest ordinary state in RAM),
+which in engine-sim's churns kept a start the host refused waiting up to 4 s
+longer. Kept from starts and the host's pass,
 queued chains made sessions arriving together take turns (#758). The host's own pass takes certain reuse only while a start it refused
 waits, and then not the chains those starts restore themselves, or at critical
 pressure. Room made for a start never takes what the start restores, as vLLM's
@@ -3097,12 +3111,13 @@ walk and its count both read:
    passes: what leaves at no loss (an SSD copy stays, or a write makes one),
    then what is lost, then the lanes' states whose leaving loses them, for
    the claims that take a lane's state
-   ([below](#replay-points-and-checkpoints)): with the tier or without, a
-   lane at the memory wall gives up an idle conversation's state before the
-   reply state it has just captured (1.8.1 took a lane's rolling checkpoint
-   first with no tier writing). A lane's state the tier writes goes in its
-   place, at no loss, and within each claim what frees with no write goes
-   before what a write frees (`ReclaimPhase`);
+   ([below](#replay-points-and-checkpoints)): with no tier writing, a lane
+   at the memory wall gives up an idle conversation's state before the reply
+   state it has just captured (1.8.0 took a lane's rolling checkpoint first).
+   A lane's state the tier writes goes in its place, at no loss, and within
+   each claim what frees with no write goes before what a write frees
+   (`ReclaimPhase`), so with the tier writing a lane's growth takes the chain
+   head it drops before an idle state it writes, as 1.8.0 did;
 7. what is in use, at no loss before lost, which only the claims
    [above](#memory-rules) may take.
 
@@ -3407,12 +3422,12 @@ share a server. A lane leaves service by one rule (`Engine::passOn`): suspended,
 it keeps its reply's newest state (`StateCache::keepReply`), whatever its client
 and its reply's length, the point its queued request resumes from, which a
 reclaim meanwhile writes, once, and which its next capture after the resume
-retires (1.8.1 left one under `WriteBehind::kMinimumTokens` past the replay
+retires (1.8.0 left one under `WriteBehind::kMinimumTokens` past the replay
 point opportunistic, and the lane then replayed its whole reply); ended, its
-conversation turns idle and holds its replay point and its reply's last state,
-an opportunistic one among them, which the claims that take idle conversations'
-states take first (step 1 above), so a chat client that renders no reply back
-loses nothing it kept before. A lane suspended right after the cycle that captured the
+conversation turns idle and holds its replay point and its reply's last state
+where the turn kept that ordinary; an opportunistic one is no conversation's,
+the first state any claim takes (step 1 above), so a chat client that renders
+no reply back keeps what it kept before. A lane suspended right after the cycle that captured the
 page its KV ends at resumes below that state whichever it keeps, as a resume
 replays a token at least. A decoding lane's latest state retires
 only once the next is published, beside which its cycle holds that next state's
@@ -3427,17 +3442,25 @@ cached state the window alone, and `state.idle_gdn_cells` and
 `idle_cached_cells` stay 0.
 
 Every lane in service owns one state, the one it goes back to or retires next:
-its seed, else its latest checkpoint, the first of the two in RAM. The engine
-names both to the cache as they change (`Cache::setLaneStates`), and every
-walk and count reads the cache's own record (`Cache::laneState`), the one
-definition of a lane's state. Before its reply's chain starts the seed is the
+its seed, else its latest state, checkpoint or ordinary, the state it resumed
+from and then each it publishes, the first of the two in RAM. The engine names
+both to the cache as they change (`Cache::setLaneStates`), and every walk and
+count reads the cache's own record (`Cache::laneState`), the one definition of
+a lane's state; another lane's seed or latest state no lane's rolling
+retirement or yield takes (`Engine::heldByPeer`). Before its reply's chain starts the seed is the
 state its start resumed from where its prompt renders an earlier reply back,
 short of the prompt's replay point, which then supersedes it (never a head
 every new conversation shares), or else the checkpoint its replay point kept
 cached, a new prompt's last prefill checkpoint, as llama.cpp keeps a
 checkpoint short of a prompt's end (`Request::replySeed`); then its latest
-checkpoint, its reply's chain head in decode, its recovery point in prefill,
-and the kept reply state it resumed from while it replays. Two claims alone
+state, its reply's chain head in decode, its recovery point in prefill, a
+chat's previous replay point it resumed from among them until it publishes a
+state past it, and the kept reply state it resumed from while it replays.
+1.8.0 kept each lane's newest state from the tails alone, and its passes took
+an ordinary one the lane would go back to, which short of the host's margin a
+lane's next replay point then recycled; now that replay point passes the host
+as the lane's other memory does, one state a lane, until the host's next pass
+takes the point it supersedes. Two claims alone
 take it (`TakeRights::laneStates`): in-service work that can wait, which the
 host did not refuse, last by use where its leaving loses it, as a lane's KV
 growth at the memory wall does, so the plan and the maximum context stay as
