@@ -52,6 +52,7 @@ using splash::metal::CommandGraph;
 using splash::metal::CommandTicket;
 using splash::metal::CommandTiming;
 using splash::metal::ComputeDispatch;
+using splash::metal::DispatchSnapshot;
 using splash::metal::EventStep;
 using splash::metal::HostStepGpu;
 using splash::metal::HostStepTiming;
@@ -2950,6 +2951,44 @@ void hostStepBesideDispatches(const std::string &metallibPath) {
     std::cout << "PASS a host step's beside dispatches run while its work runs\n";
 }
 
+// A snapshot (BackendInstrumentation::snapshotEvery) of a dispatch among a
+// host step's beside dispatches, as decode-profile's --census and --experts
+// take a MoE route's while a streamed PLE table's rows stage, is taken right
+// after it: the beside dispatches up to it stay beside the step's work, and
+// those after it run after the work, each over what the one before wrote.
+void snapshotAmongBesideDispatches(const std::string &metallibPath) {
+    MetalBackend backend(metallibPath);
+    MetalBuffer buffer = sharedBuffer(backend, sizeof(uint32_t));
+    MetalBuffer source = sharedBuffer(backend, sizeof(uint32_t));
+    MetalBuffer copy = sharedBuffer(backend, sizeof(uint32_t));
+    auto *value = static_cast<volatile uint32_t *>(buffer.contents());
+    *value = 0;
+    *static_cast<uint32_t *>(source.contents()) = 7;
+    *static_cast<uint32_t *>(copy.contents()) = 0;
+    const uint32_t count = 1, one = 1;
+    // The step after the first dispatch, the copy and the addition after it
+    // beside its work, and the snapshot of the copy's destination after it.
+    const std::vector<ComputeDispatch> dispatches{
+        addition(buffer, count, one),
+        {"test_copy_u32", {{0, source}, {1, copy}}, {{2, &count, sizeof(count)}}, {1, 1, 1}, {1, 1, 1}},
+        addition(copy, count, one), addition(buffer, count, one)};
+    EventStep step{1, {}, 0, EventStep::Kind::Host, [&] { *value += 1000; }};
+    step.beside = 2;
+    step.writes = {buffer};
+    BackendInstrumentation::snapshotEvery(backend, "test_copy", 0);
+    (void)backend.submitCommandAsync(Command{dispatches, {&step, 1}}).wait();
+    BackendInstrumentation::snapshotEvery(backend, {}, 0);
+    const std::vector<DispatchSnapshot> snapshots = BackendInstrumentation::takeSnapshots(backend);
+    uint32_t copied = 0;
+    if (snapshots.size() == 1 && snapshots[0].buffer.size() >= sizeof(copied))
+        std::memcpy(&copied, snapshots[0].buffer.data(), sizeof(copied));
+    require(snapshots.size() == 1 && copied == 7 && *static_cast<uint32_t *>(copy.contents()) == 8 &&
+                *value == 1002 && backend.healthy(),
+            "a snapshot among a host step's beside dispatches was not taken right after its dispatch, or the "
+            "command did not run as without it");
+    std::cout << "PASS a snapshot among a host step's beside dispatches\n";
+}
+
 // A command whose host step's beside dispatches use a 128-byte line of a
 // buffer the step's work writes (EventStep::writes) is refused before any of
 // it runs: a beside dispatch that binds a view of one, binds another view in
@@ -3713,6 +3752,7 @@ std::span<const splash::test::TestCase> behaviourTests() {
         {"failedCommandRunsNoLaterHostStep", [] { failedCommandRunsNoLaterHostStep(metallib); }},
         {"hostStepThen", [] { hostStepThen(metallib); }},
         {"hostStepBesideDispatches", [] { hostStepBesideDispatches(metallib); }},
+        {"snapshotAmongBesideDispatches", [] { snapshotAmongBesideDispatches(metallib); }},
         {"besideDispatchesUseNoLineTheStepWrites", [] { besideDispatchesUseNoLineTheStepWrites(metallib); }},
         {"failedBesideBufferSkipsLaterSteps", [] { failedBesideBufferSkipsLaterSteps(metallib); }},
         {"hostStepAfterALongWait", [] { (void)hostStepAfterALongWait(metallib); }},
