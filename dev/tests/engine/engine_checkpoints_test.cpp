@@ -812,8 +812,10 @@ void testKeptCheckpointGoesFirstUnderPressure() {
 }
 
 // Two lanes holding one checkpoint at 4096 as their recovery point: the first's
-// next checkpoint retires it only once the second's replay point is published;
-// refused, it stays the second's recovery point.
+// next checkpoint leaves it to the second, whose state it stays (Cache::laneState):
+// its recovery point where its replay point was refused, else its reply's seed,
+// the checkpoint its replay point kept, until its reply captures a state. #1155:
+// the first's rolling retirement took a peer's seed, its reply's chain's start.
 void testSharedCheckpointSurvivesPeerReplayPoint() {
   for (const bool refused : {false, true}) {
     test::EngineHarness h({.pages = 2048, .shape = [](Executor &shape) { shape.maximumLanes = 2; }});
@@ -861,10 +863,11 @@ void testSharedCheckpointSurvivesPeerReplayPoint() {
     tickUntil(h, now, [&] { return engine.snapshot().checkpointPublications == 2; },
               "the first lane did not reach its next checkpoint");
     // Refused, the second lane still resumes from the shared checkpoint;
-    // otherwise its replay point does, and the first's own progress replaced
-    // the shared one.
+    // otherwise its replay point does. Either way the shared one is the
+    // second's state still, beside the first's own progress.
     require(resources.probe(second, {}).cachedTokens() == (refused ? 4096U : 6176U) &&
-                resources.snapshot().stateCache.checkpointEntries == (refused ? 2U : 1U),
+                resources.snapshot().stateCache.checkpointEntries == 2 &&
+                resources.laneState(2) == test::stateAt(resources, first, 4096),
             "the first lane's next checkpoint retired the second lane's recovery point");
     executor.decodeFinishes = true;
     tickUntil(h, now, [&] { return idle(engine); }, "the lanes did not finish");
@@ -873,8 +876,8 @@ void testSharedCheckpointSurvivesPeerReplayPoint() {
                 counters.resources.activeRequests == 0 &&
                 counters.resources.stateCache.pinned == 0 &&
                 counters.resources.stateCache.inUse == 0 &&
-                counters.resources.stateCache.entries == 3 &&
-                counters.resources.stateCache.checkpointEntries == (refused ? 2U : 1U) &&
+                counters.resources.stateCache.entries == (refused ? 3U : 4U) &&
+                counters.resources.stateCache.checkpointEntries == 2 &&
                 resources.probe(first, {}).cachedTokens() == 12192,
             "the lanes did not both finish, or left something behind");
   }

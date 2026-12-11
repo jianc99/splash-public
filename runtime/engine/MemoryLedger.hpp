@@ -269,7 +269,9 @@ struct TakeRights final {
 // which takes the idle conversations', as does a need the host refused (met
 // past the host); a pool's growth and the host's pass short of critical
 // pressure with no start it refused waiting, which take the idle
-// conversations' but the newest's, as 1.8.1 kept one resume point; and the
+// conversations' but the newest's (its replay point, and where it renders
+// replies back its reply's last state and KV; 1.8.0 kept one resume point,
+// the newest ordinary state in RAM); and the
 // host's pass for such starts, which takes all but those starts' own chains,
 // as vLLM's and SGLang's admissions keep a request's hits: the KV of the lanes in
 // service is the only cache no claim takes outside them, and a start written

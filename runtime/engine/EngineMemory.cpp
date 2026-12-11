@@ -1390,6 +1390,8 @@ void Engine::collectLandings(double now) {
   for (const CacheProbe &probe : probes)
     chains.push_back(probe.restoredChain());
   cache_.setWantedChains(std::move(chains), std::move(hostRefused));
+  if (idleStateLeft())
+    markIdleChains();
 }
 
 } // namespace splash::engine

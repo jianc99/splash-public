@@ -568,6 +568,12 @@ private:
     std::vector<StateBoundary> stateBoundaries;
     size_t stateBoundaryCursor = 0;
     StateCheckpoint latestCheckpoint;
+    // The block of its newest state, checkpoint or ordinary: the one it
+    // resumed from, its seed aside, then the last it published. What it goes
+    // back to suspended or failed, its lane's state beside its seed
+    // (Cache::laneState), as 1.8.0 kept each lane's newest state from the
+    // tails.
+    uint64_t latestState = 0;
     // The page its reply's capture claim was refused at (reserveReplyCapture).
     uint32_t captureRefusedAt = 0;
     // The state its reply's chain starts from, its lane's state
@@ -887,8 +893,9 @@ private:
   [[nodiscard]] DraftContextPlan
   pendingDraftStatePlan(const Request &request, uint32_t stateBoundary) const;
   void discardPendingStateBoundaries(Request &request) noexcept;
-  // Another unfinished lane holds this lane's recovery point as its own.
-  [[nodiscard]] bool checkpointShared(const Request &request) const;
+  // Another unfinished lane holds the state at `block` as its own: its seed
+  // or its latest state, as the cache names them (noteLaneStates).
+  [[nodiscard]] bool heldByPeer(const Request &request, uint64_t block) const;
   // The lane's recovery point is still cached, in either tier, and no reader
   // pins it: a reclaim could take it.
   [[nodiscard]] bool checkpointReclaimable(const Request &request) const;
@@ -897,8 +904,8 @@ private:
   // meanwhile.
   [[nodiscard]] bool checkpointPinned(const Request &request) const;
   [[nodiscard]] bool retireCheckpoint(Request &request);
-  // Names the lane's seed and latest checkpoint to the cache, whose first in
-  // RAM is its one state (Cache::laneState), as either changes.
+  // Names the lane's seed and latest state to the cache, whose first in RAM
+  // is its one state (Cache::laneState), as either changes.
   void noteLaneStates(const Request &request);
   // Gives up the lane's state at `block`, its latest checkpoint or its seed,
   // to a state sure to be published that retires it, which takes its
@@ -1394,10 +1401,14 @@ private:
   // (passOn): a suspension to its queued request, an end to its conversation,
   // idle until its next turn, a failure too, of its prompt alone.
   enum class Leaving : uint8_t { Suspended, Ended, Failed };
-  void passOn(Request &request, Leaving leaving);
+  void passOn(Request &request, Leaving leaving, uint64_t reply = 0);
   // Names the idle conversations' chains to the cache (Cache::setIdleChains),
-  // those whose states all went dropped.
+  // through the states they still hold, those that hold none dropped: as
+  // soon as one leaves (idleStateLeft, collectLandings), as the queued
+  // requests' chains are brought up to date, so that no KV stays held for a
+  // state that went.
   void markIdleChains();
+  [[nodiscard]] bool idleStateLeft() const;
   // Gives back what a lane holds: the command between its passes that
   // holds it, given up, its planned state boundaries, its
   // state (keepContinuation keeps the model's host continuation of a

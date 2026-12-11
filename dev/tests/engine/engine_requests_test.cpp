@@ -904,7 +904,7 @@ void testPreemptedReplyKeepsItsDeepestState() {
 // A preempted reply's newest state, which its lane's resume or its next turn
 // goes on from, is its queued request's whatever the reply's length
 // (Engine::passOn): reclaim writes it to the SSD tier, once, rather than drop
-// it. 1.8.1 dropped one short of WriteBehind::kMinimumTokens past the prompt's
+// it. 1.8.0 dropped one short of WriteBehind::kMinimumTokens past the prompt's
 // replay point.
 void testAShortPreemptedReplyKeepsItsNewestState() {
   test::EngineHarness h({.pages = 512});
@@ -1506,7 +1506,7 @@ void testTwoRepliesAtTheWallKeepEachOthersStates() {
 // idle conversation's newest state: a start beside a decoding lane, refused its lane's state buffers at first, takes
 // the idle conversations' states for them and leaves the lane its latest reply state, which no start takes short of
 // critical pressure; it starts Resident as before, and the lane's next turn resumes at its reply's last page (352). A
-// start with an image, whose memory its start claims too. Under 1.8.1 a start took the lane's state.
+// start with an image, whose memory its start claims too. Under 1.8.0 a start took the lane's state.
 void testAStartAtTheWallLeavesADecodingLanesState() {
   for (const bool image : {false, true}) {
     AtTheWall wall(false);
@@ -1565,7 +1565,7 @@ void testAStartAtTheWallLeavesADecodingLanesState() {
 // with no seed takes in place, it takes no idle conversation's state, which only the lane's KV takes, as many as with
 // no capture at all. Stopped in such a cycle, its capture having taken the
 // chain head, the turn ends with no reply state, and the next turn resumes at its prompt's replay point (32). Under
-// 1.8.1 each such walk passed over its lane's pinned state and took an idle conversation's, and the stopped turn ended
+// 1.8.0 each such walk passed over its lane's pinned state and took an idle conversation's, and the stopped turn ended
 // at its last capture.
 void testASureCaptureAtTheWallTakesItsOwnStateFirst() {
   const auto run = [](bool captures) {
@@ -1615,7 +1615,7 @@ void testASureCaptureAtTheWallTakesItsOwnStateFirst() {
 // or failed command leaves its retry, is its own state: another lane's optional claim, its capture's or its prefill
 // state's, takes no lane's state however much it lacks. A lane whose prompt renders back the reply its conversation's
 // turn 1 ended at 352 holds that seed as its state instead, which the claim leaves, and the claim may take its prefill
-// checkpoint: its retry then goes back to the seed. 1.8.1 kept a running lane's latest checkpoint from captures alone,
+// checkpoint: its retry then goes back to the seed. 1.8.0 kept a running lane's latest checkpoint from captures alone,
 // pinned while a capture's claim ran, and left a seed to every claim.
 void testAPrefillingLanesStateIsKeptFromAnotherLanesOptionalClaim() {
   for (const bool seeded : {false, true}) {
@@ -1763,6 +1763,38 @@ void testClientsThatRenderRepliesBackAndOthersAreJudgedApart() {
   static_cast<void>(wall.converse(5, nextTurn(std::vector<uint32_t>(a.begin(), a.begin() + 401), 300), 1));
   require(h.events.starts.back() == 672,
           "A's next turn resumed at " + std::to_string(h.events.starts.back()) + ", not after its reply");
+}
+
+// #1155 at the wall with no SSD tier: chats whose client renders no reply back (one that drops reasoning), seven
+// taking turns over four lanes, each turn a 100-token reply, find their replay points as 1.8.0 left them: 4 of 21
+// follow-ups resume at their own. A reply's last state that no prompt rendered back stays opportunistic, the first
+// state any claim takes, as a conversation's first turn leaves it, since no client tells it renders back. Held for
+// its idle conversation, optional work, which takes none, took the replay point of a chat whose turn came sooner:
+// 2 of 21 resumed at theirs.
+void testChatsTakingTurnsAtTheWallKeepTheirReplayPoints() {
+  AtTheWall wall(false);
+  test::EngineHarness &h = wall.h;
+  constexpr uint32_t chats = 7;
+  constexpr uint32_t output = 100;
+  std::vector<std::vector<uint32_t>> prompts;
+  for (uint32_t each = 0; each < chats; ++each)
+    prompts.push_back(tokensFrom(10'000 * (each + 1), 72));
+  std::vector<uint32_t> replayPoints(chats);
+  uint32_t followUps = 0, resumed = 0;
+  for (uint32_t turn = 1; turn <= 4; ++turn)
+    for (uint32_t each = 0; each < chats; ++each) {
+      static_cast<void>(wall.converse(1000 * turn + each, prompts[each], output));
+      if (turn > 1) {
+        ++followUps;
+        resumed += h.events.starts.back() >= replayPoints[each];
+      }
+      replayPoints[each] = (static_cast<uint32_t>(prompts[each].size()) - 7) / 32 * 32;
+      // The reply as the client renders it, its reasoning dropped, and a question.
+      prompts[each].resize(prompts[each].size() + output, 43);
+      prompts[each].resize(prompts[each].size() + 40, 500 + turn);
+    }
+  require(resumed >= 4, std::to_string(resumed) + " of " + std::to_string(followUps) +
+                            " follow-ups resumed at their conversation's replay point, 1.8.0's 4");
 }
 
 // A conversation that renders its replies back, then asks for its last turn
@@ -3801,6 +3833,7 @@ std::span<const test::TestCase> requestsTests() {
       {"testABlockSharedWithThePromptShowsNoReplyRenderedBack", testABlockSharedWithThePromptShowsNoReplyRenderedBack},
       {"testAReplyWithNoStateShowsItsConversationRendersRepliesBack",
        testAReplyWithNoStateShowsItsConversationRendersRepliesBack},
+      {"testChatsTakingTurnsAtTheWallKeepTheirReplayPoints", testChatsTakingTurnsAtTheWallKeepTheirReplayPoints},
       {"testClientsThatRenderRepliesBackAndOthersAreJudgedApart",
        testClientsThatRenderRepliesBackAndOthersAreJudgedApart},
       {"testARepeatedTurnResumesAtItsReplayPointAtTheWall", testARepeatedTurnResumesAtItsReplayPointAtTheWall},

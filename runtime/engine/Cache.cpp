@@ -1878,7 +1878,7 @@ Cache::ReleasedUnits Cache::releasedUnits(const Walk &walk, ReclaimClass upTo, u
     }
     for (auto state = inUse || !now.takesLanes ? std::nullopt : laneStateAfter(now, std::nullopt); state && !stop;
          state = laneStateAfter(now, state), ++searchVisits_)
-      if (leftOver(state->id) && drops(state->id))
+      if (leftOver(state->id) && drops(state->id) && !kept({Unit::State, *state}, now))
         release(state->id, evicts(state->id));
   };
   // The tails' releases a stage at a time, each past the one before in the
@@ -2187,7 +2187,7 @@ Cache::ReclaimReach Cache::reach(const Walk &walk, ReclaimClass upTo) const {
   const uint32_t extent = pool_.extentPages();
   const bool inUse = upTo == ReclaimClass::InUse;
   // The states the walk keeps beside those in use, which it passes over:
-  // the resume point and the states the chains it keeps restore from.
+  // the lanes' states and the states the chains it keeps restore from.
   const std::vector<uint64_t> kept = keptStates(walk);
   // The states the walk takes free now when they need no write; the first
   // that needs one while no write holds the staging buffer frees at once
