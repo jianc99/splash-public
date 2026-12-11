@@ -215,10 +215,10 @@ struct Victim final {
 // narrowest: TakeRights{} takes only what costs nothing (the idle buffers)
 // and what lands.
 struct TakeRights final {
-  // The units of certain reuse: none, the newest resume point, all but the
-  // chains of the starts the host refused, or all with the chains queued
-  // requests restore.
-  enum class CertainReuse : uint8_t { None, ResumePoint, ForStarts, All };
+  // The units of reuse to come it takes: none; the idle conversations' but
+  // the newest's; the idle conversations'; those and the chains queued
+  // requests restore but those of the starts the host refused; or all.
+  enum class CertainReuse : uint8_t { None, OlderIdle, Idle, ForStarts, All };
   // The reserves kept for the work to come it may take: none, or the empty
   // extent the next request takes. No claim takes the Index runway: the
   // pages a spill moves land there without an allocation, under critical
@@ -263,12 +263,15 @@ struct TakeRights final {
 // lane; a need the host refused from its own lane, in place; the host from
 // every lane while macOS's pressure is above normal, for its deficit under
 // its warning as for its margin under its critical pressure; no other claim.
-// Certain reuse, a queued request's chain or the resume point, goes to every
-// claim but a pool's growth, which takes none of it, optional work and a need
-// the host refused (met past the host), which take the resume point alone,
-// and the host's pass short of critical pressure, which takes none with no
-// start it refused waiting, else all but those starts' own chains, as vLLM's
-// and SGLang's admissions keep a request's hits: the KV of the lanes in
+// Reuse to come, a queued request's chain or an idle conversation's (the
+// newest conversations' next-turn states, Engine::passOn), goes to every claim
+// but optional work, which takes none of it, but the KV a lane takes anyway,
+// which takes the idle conversations', as does a need the host refused (met
+// past the host); a pool's growth and the host's pass short of critical
+// pressure with no start it refused waiting, which take the idle
+// conversations' but the newest's, as 1.8.1 kept one resume point; and the
+// host's pass for such starts, which takes all but those starts' own chains,
+// as vLLM's and SGLang's admissions keep a request's hits: the KV of the lanes in
 // service is the only cache no claim takes outside them, and a start written
 // to the SSD cache first, where the tier takes the write, costs its request a
 // read-back, not its prefill. Kept from starts, queued chains made sessions

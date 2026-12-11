@@ -1247,6 +1247,11 @@ void Engine::completeAdmission(Request &active, CacheLookup &lookup,
                      resumeBoundary < promptReplayBoundary(active) && !cache_.head(lookup.state->kvBlock());
   active.replySeed = seeds ? lookup.state->kvBlock() : 0;
   if (lookup.state) {
+    // Its conversation goes on from a state it held: idle no more.
+    const std::vector<uint64_t> chain = cache_.chainBlocks(lookup.state->kvBlock());
+    const auto on = [&](uint64_t block) { return block && std::ranges::find(chain, block) != chain.end(); };
+    if (!resuming && std::erase_if(idle_, [&](const IdleConversation &each) { return on(each.point) || on(each.reply); }))
+      markIdleChains();
     active.unprovenState = lookup.state->kvBlock();
     if (!active.replySeed)
       active.latestCheckpoint = cache_.checkpointState(lookup.state->kvBlock());
@@ -2409,6 +2414,7 @@ void Engine::finish(Request &active, EngineFinishReason reason,
   if (reason != EngineFinishReason::Cancelled)
     ++counters_.completed;
   const StateCheckpoint reply = active.rendersReplies ? active.latestCheckpoint : StateCheckpoint{};
+  passOn(active, Leaving::Ended);
   release(active);
   // Where its prompt rendered a reply back, its reply's last state becomes
   // ordinary, stamped after the replay point, and is written behind as it,
@@ -2433,17 +2439,51 @@ void Engine::finishFailure(Request &active, LaneEnd end) {
   scheduler_.fail(active.request.id);
   active.finalized = true;
   events_.failed(active.request.id, end.outcome, std::move(end.message), end.retryAfterSeconds, end.capacity);
+  passOn(active, Leaving::Failed);
   release(active);
+}
+
+void Engine::passOn(Request &active, Leaving leaving) {
+  // Suspended, the lane's latest state is its queued request's, the point it
+  // resumes from, which a reclaim meanwhile writes, once, rather than drop.
+  if (leaving == Leaving::Suspended) {
+    cache_.keepReply(active.latestCheckpoint);
+    return;
+  }
+  // Ended, its conversation holds what its next turn goes on from: its
+  // prompt's replay point and its reply's last state, rendered back or not,
+  // which no client tells before that turn; failed, the prompt's alone, which
+  // a retry sends again. The newest a lane's count of conversations hold
+  // theirs, as vLLM, SGLang, llama.cpp and mlx-lm keep each conversation's
+  // newest state, with no one point for all.
+  const IdleConversation idle{active.replayPoint.block(),
+                              leaving == Leaving::Ended ? active.latestCheckpoint.kvBlock : 0};
+  if (!idle.point && !idle.reply)
+    return;
+  idle_.push_front(idle);
+  if (idle_.size() > model_.commandLimits().lanes)
+    idle_.pop_back();
+  markIdleChains();
+}
+
+void Engine::markIdleChains() {
+  std::vector<std::vector<uint64_t>> chains;
+  size_t newest = 0;
+  for (auto each = idle_.begin(); each != idle_.end();) {
+    const size_t before = chains.size();
+    for (const uint64_t state : {each->point, each->reply})
+      if (state && cache_.stateCached(state))
+        chains.push_back(cache_.chainBlocks(state));
+    each = chains.size() == before ? idle_.erase(each) : std::next(each);
+    newest = newest ? newest : chains.size();
+  }
+  cache_.setIdleChains({chains.begin(), chains.end()}, newest);
 }
 
 void Engine::vacateLane(Request &active, bool keepContinuation) {
   const uint64_t id = active.request.id;
-  // A suspended lane keeps its reply's newest state (Cache::keepReply), the
-  // point it resumes from, which a reclaim then writes once rather than
-  // drop, where it saves a point worth a write (WriteBehind::kMinimumTokens).
-  if (keepContinuation &&
-      active.exactTokens.size() >= promptReplayBoundary(active) + WriteBehind::kMinimumTokens)
-    cache_.keepReply(active.latestCheckpoint);
+  if (keepContinuation)
+    passOn(active, Leaving::Suspended);
   if (passCommand_.holds(id))
     settleEnded(passCommand_.yield());
   discardPendingStateBoundaries(active);

@@ -709,22 +709,23 @@ void testByteLruAndPins() {
           "released state pins did not restore LRU eligibility");
 }
 
-// A newer disposable checkpoint must not displace a warmed ordinary state
-// during speculative reclaim.
-void testCheckpointDoesNotOutrankTheResumePoint() {
+// A newer disposable checkpoint must not displace an idle conversation's
+// state during speculative reclaim.
+void testCheckpointDoesNotOutrankAnIdleConversation() {
   CacheFixture fixture;
   fixture.publish(0, 100);
   auto warm = fixture.lookup(33);
   require(warm.resumeBoundary() == 32, "the warm prefix did not resume");
   warm.state.reset();
+  test::markIdle(fixture.cache, {fixture.blocks.at(0)});
   fixture.cache.publishCompositeState(fixture.blocks.at(2),
                                       std::make_shared<TestState>(100), true);
-  // Growth, which keeps the resume point.
+  // Growth, which keeps the newest idle conversation's state.
   const FreeResult step = test::freeFromCache(
       fixture.cache, {.cls = ClaimClass::Growth, .timing = NeedTiming::Immediate}, {.bytes = 1});
   const auto kept = fixture.cache.snapshot().stateCache;
   require(step.gave() && kept.entries == 1 && kept.checkpointEntries == 0,
-          "a disposable checkpoint outranked the resume point");
+          "a disposable checkpoint outranked an idle conversation's state");
   require(fixture.lookup(33).resumeBoundary() == 32,
           "the warm conversation lost its resumable prefix");
 }
@@ -1472,10 +1473,10 @@ void testAWaitingClaimDemotesAWholeChainRunAtOnce() {
   cache.checkInvariants();
 }
 
-// Certain reuse per claim class: Optional takes the resume point but never a queued chain;
-// Growth takes neither; Start and InService take them oldest first. A need the host refused takes the resume point
-// alone: in place, a queued request's chain cost that request its prefill (#1155), and the need is met past the
-// host where it lacks more.
+// Reuse to come per claim class, of a queued chain and the newest idle conversation's state: Optional, Growth and
+// the host's pass for its margin take neither; Start and InService take them oldest first. A need the host refused
+// takes the idle conversation's alone: in place, a queued request's chain cost that request its prefill (#1155),
+// and the need is met past the host where it lacks more.
 void testCertainReuseByClass() {
   struct Case final {
     ClaimSpec spec;
@@ -1485,7 +1486,7 @@ void testCertainReuseByClass() {
     Need need{.pages = 3};
   };
   for (const Case &each : {Case{{.cls = ClaimClass::Start}, true, false, true},
-                          Case{{.cls = ClaimClass::Optional, .requestId = 1, .timing = NeedTiming::Immediate}, true, true, false},
+                          Case{{.cls = ClaimClass::Optional, .requestId = 1, .timing = NeedTiming::Immediate}, false, true, true},
                           Case{{.cls = ClaimClass::Growth, .timing = NeedTiming::Immediate}, false, true, true},
                           Case{{.cls = ClaimClass::InService}, true, false, true},
                           Case{{.cls = ClaimClass::InService, .requestId = 1}, true, true, false,
@@ -1497,6 +1498,7 @@ void testCertainReuseByClass() {
       prefixes.cache.publishCompositeState(block, std::make_shared<TestState>(100), false);
     const CacheProbe queued = prefixes.cache.probe(prefixes.prompts[0], {});
     prefixes.cache.setWantedChains({queued.restoredChain()});
+    test::markIdle(prefixes.cache, {prefixes.blocks[3]});
     const FreeResult freed = test::freeFromCache(prefixes.cache, each.spec, each.need);
     const bool keptQueued = prefixes.cache.stateResident(prefixes.blocks[0]);
     const bool keptResumePoint = prefixes.cache.stateResident(prefixes.blocks[3]);
@@ -1505,7 +1507,7 @@ void testCertainReuseByClass() {
                 keptResumePoint == each.keepsResumePoint,
             "a " + std::to_string(static_cast<int>(each.spec.cls)) + (each.need.hostRefused ? " host-refused" : "") +
                 " claim took the wrong certain reuse: met " + std::to_string(freed.outcome == FreeOutcome::Met) +
-                ", queued chain kept " + std::to_string(keptQueued) + ", resume point kept " +
+                ", queued chain kept " + std::to_string(keptQueued) + ", idle conversation's kept " +
                 std::to_string(keptResumePoint));
   }
 }
@@ -1753,7 +1755,7 @@ void testAWalkKeepsTheLanesStatesButWhereItTakesThem() {
 // An opportunistic reply's state frees for nothing: of the oldest
 // checkpoint, the first claim takes its RAM copy with no write, before that
 // of a state the SSD holds; no claim takes the newer checkpoint, history its
-// leaving would write, or the resume point. Kept, the reply's state is
+// leaving would write, or the idle conversation's. Kept, the reply's state is
 // written as any point once it leaves, so the newer checkpoint, history 64
 // tokens past it, leaves unwritten (sparse history), first, then that RAM
 // copy; the kept reply's state stays.
@@ -1772,7 +1774,8 @@ void testOpportunisticReplyGoesWithoutAWrite() {
       fixture.cache.keepReply(fixture.cache.checkpointState(fixture.blocks[0]));
     fixture.cache.publishCompositeState(fixture.blocks[1], std::make_shared<TieredState>(control), true);
     const uint64_t offloads = fixture.cache.snapshot().stateCache.offloads;
-    // A pool's growth by one state's buffers, which keeps the resume point.
+    // A pool's growth by one state's buffers, which keeps the newest idle conversation's state.
+    test::markIdle(fixture.cache, {fixture.blocks[3]});
     engine::MemoryLedger ledger;
     ledger.addSource(fixture.cache);
     ledger.setBufferBytes([&control](uint32_t states, bool, bool) { return control->poolBytes(states); });
@@ -4016,34 +4019,23 @@ void testEndRequestStampsOnlyTheReplayPoint() {
   require(fixture.cache.snapshot().stateCache.entries == 0, "the replay point did not go last");
 }
 
-// The resume point is the newest ordinary publication, never a state in use: growth, which keeps
-// it, takes the older ordinary state and its KV and stops there.
-void testKeepResumePointKeepsTheNewestOrdinaryPublication() {
+// Growth keeps the newest idle conversation's state and a state in use, and takes the older ordinary state and its
+// KV and stops there.
+void testGrowthKeepsTheNewestIdleConversationsState() {
   const ClaimSpec growth{.cls = ClaimClass::Growth, .timing = NeedTiming::Immediate};
-  const auto shrink = [&](engine::Cache &cache) {
-    while (test::freeFromCache(cache, growth, {.pages = 1}).gave()) {
-    }
-    while (test::freeFromCache(cache, growth, {.stateBuffers = 1}).gave()) {
-    }
-  };
   CacheFixture fixture;
   fixture.publish(0);
   StateUse running = fixture.cache.useState(fixture.blocks[1]);
   fixture.publish(1);
   fixture.publish(2);
-  const auto held = [&](const CacheFixture &each, uint32_t block) {
-    return each.cache.stateResident(each.blocks[block]);
-  };
-  shrink(fixture.cache);
-  require(!held(fixture, 0) && held(fixture, 1) && held(fixture, 2),
-          "growth took the resume point or the state in use, or left the older ordinary state");
-  // A state in use newer than every ordinary one is not the resume point.
-  CacheFixture newer;
-  newer.publish(0);
-  StateUse newest = newer.cache.useState(newer.blocks[2]);
-  newer.publish(2);
-  shrink(newer.cache);
-  require(held(newer, 0) && held(newer, 2), "the resume point was the state in use, not the newest ordinary one");
+  test::markIdle(fixture.cache, {fixture.blocks[2]});
+  while (test::freeFromCache(fixture.cache, growth, {.pages = 1}).gave()) {
+  }
+  while (test::freeFromCache(fixture.cache, growth, {.stateBuffers = 1}).gave()) {
+  }
+  const auto held = [&](uint32_t block) { return fixture.cache.stateResident(fixture.blocks[block]); };
+  require(!held(0) && held(1) && held(2),
+          "growth took the idle conversation's state or the state in use, or left the older ordinary state");
 }
 
 // A state in use is reusable: a checkpoint there becomes ordinary, and one
@@ -4351,11 +4343,12 @@ void testPageReuseTakesKvBeforeStates() {
               cache.snapshot().stateCache.checkpointEvictions == 0,
           "page reuse took a state before a KV leaf");
   // The first chain's interior block is now its oldest leaf, under the
-  // ordinary state, the resume point.
+  // ordinary state, the newest idle conversation's, which growth keeps.
+  test::markIdle(cache, {ordinary});
   require(scan({.cls = ClaimClass::Growth, .timing = NeedTiming::Immediate}) &&
               cache.stateResident(ordinary) && cache.stateResident(checkpoint) &&
               cache.snapshot().pool.pagesPrefix == 2,
-          "page reuse that keeps the resume point did not take the next leaf");
+          "page reuse that keeps an idle conversation's state did not take the next leaf");
   require(scan(test::kInServiceGrowth) &&
               !cache.stateResident(ordinary) && cache.snapshot().pool.pagesPrefix == 2,
           "page reuse did not take the state on the leaf that goes next");
@@ -8786,9 +8779,9 @@ void testPeekHasNoSideEffects() {
   require(units && observe() == before, "the walk changed the cache");
 }
 
-// The resume point and wanted chains come in their place to in-service work, a start and the host's pass
-// for a start it refused; Growth and the host's pass for its margin alone are never offered them.
-void testResumePointAndWantedChainsAreCertainReuse() {
+// The newest idle conversation's chain and wanted chains come in their place to in-service work, a start and the
+// host's pass for a start it refused; Growth and the host's pass for its margin alone are never offered them.
+void testIdleAndWantedChainsAreReuseToCome() {
   test::TestKvStorage storage{16, 100, 1};
   KvPool pool{storage, 16};
   engine::Cache cache(pool, nullptr, nullptr);
@@ -8807,6 +8800,7 @@ void testResumePointAndWantedChainsAreCertainReuse() {
   const std::vector<uint32_t> newest = cachePrompt(3, 9000);
   CacheProbe probe = cache.probe(wanted, {});
   cache.setWantedChains({probe.restoredChain()});
+  test::markIdle(cache, {cache.probe(newest, {}).restoredChain().back()});
   // The units and pages a claim of the class is offered.
   const auto offered = [&](const ClaimSpec &spec, const Need &need) {
     const VictimQuery query = test::query(spec, need);
@@ -8818,12 +8812,12 @@ void testResumePointAndWantedChainsAreCertainReuse() {
     }
     return units;
   };
-  // Prompt 1's state (wanted), prompt 2's and prompt 3's (the resume point).
+  // Prompt 1's state (wanted), prompt 2's and prompt 3's (the newest idle conversation's).
   for (const ClaimSpec &spec : {ClaimSpec{.cls = ClaimClass::InService}, ClaimSpec{.cls = ClaimClass::Start},
                                 ClaimSpec{.cls = ClaimClass::Host, .takesReuse = true}})
     require(offered(spec, {.stateBuffers = 1}).first == 3,
             "a claim of class " + std::to_string(static_cast<int>(spec.cls)) +
-                " was not offered the resume point and the wanted chain's state");
+                " was not offered the idle conversation's and the wanted chain's state");
   require(offered({.cls = ClaimClass::Host}, {.stateBuffers = 1}).first == 1,
           "the host's pass for its margin alone was offered certain reuse");
   // Growth leaves them: a page need's units free prompt 2's pages alone,
@@ -8840,7 +8834,7 @@ void testResumePointAndWantedChainsAreCertainReuse() {
               cache.stateResident(probe.restoredChain().back()) &&
               cache.probe(newest, {}).cachedTokens() == 2 * KvCache::pageTokens &&
               !cache.probe(other, {}).cachedTokens(),
-          "growth's memory reclaims took the wanted chain or the resume point");
+          "growth's memory reclaims took the wanted chain or the idle conversation's");
   cache.setWantedChains({});
   require(offered({.cls = ClaimClass::Growth}, {.stateBuffers = 1}).first == 1,
           "a chain no request waits for any more stayed of certain reuse");
@@ -8960,7 +8954,7 @@ void testDeviceNeedReachesTheLeavesPastTheStates() {
   cache.checkInvariants();
 }
 
-// A lone request's KV growth that needs the extents of every idle chain but the resume point's, while
+// A lone request's KV growth that needs the extents of every idle chain but one, while
 // each chain's states need writes and one write holds the write slot: the claim's own first write,
 // or with `inFlight` the write of a claim before it. The walk takes each
 // state behind that write as a unit that lands later, the ordinary ones at the chains' leaves (with
@@ -9166,10 +9160,11 @@ void testImmediateWalksOfferWhatLandsLaterInItsPlace() {
   control->capacity = 4;
   fixture.cache.publishCompositeState(fixture.blocks[0], std::make_shared<TieredState>(control), false);
   fixture.cache.publishCompositeState(fixture.blocks[1], std::make_shared<TieredState>(control), false);
-  // A state the tier takes no write of, history beside the resume point below it: it goes at once and before
-  // any other state. Then the resume point.
+  // A state the tier takes no write of, history beside the newest idle conversation's state below it: it goes at
+  // once and before any other state. Then the idle conversation's.
   fixture.publish(2);
   fixture.publish(3);
+  test::markIdle(fixture.cache, {fixture.blocks[3]});
   const auto unitsOf = [&](ClaimClass cls, NeedTiming timing) {
     const ClaimSpec claim{.cls = cls, .timing = timing};
     const VictimQuery query = test::query(claim, {.stateBuffers = 1});
@@ -9289,8 +9284,9 @@ void testDeviceWalkOffersTheStagedWriteAsAUnit() {
   control->capacity = 4;
   fixture.cache.publishCompositeState(fixture.blocks[0], std::make_shared<TieredState>(control), false);
   fixture.cache.publishCompositeState(fixture.blocks[1], std::make_shared<TieredState>(control), false);
-  // The resume point, which growth keeps, and with it the chain.
+  // The newest idle conversation's state, which growth keeps, and with it the chain.
   fixture.publish(3);
+  test::markIdle(fixture.cache, {fixture.blocks[3]});
   const ClaimSpec cannotWait{.cls = ClaimClass::Growth, .timing = NeedTiming::Immediate};
   const VictimQuery query = test::query(cannotWait, {.bytes = 1});
   const auto units = [&] {
@@ -9524,6 +9520,8 @@ void testPageWalkOffersEachDeadLeafOnce() {
   const uint64_t first = cache.blockAt(1, KvCache::pageTokens);
   cache.publishCompositeState(first, std::make_shared<TestState>(100), false);
   cache.endRequest(1);
+  // The conversation's state, which growth keeps.
+  test::markIdle(cache, {first});
   const ClaimSpec growth{.cls = ClaimClass::Growth};
   const auto [counted, freed] = countAndTakePages(cache, pool, test::query(growth, {.pages = 2}));
   require(counted == 1 && freed == 1 && cache.stateResident(first),
@@ -10166,10 +10164,12 @@ void testGrowthCountsNoStateThatWaitsForAWrite() {
   auto control = std::make_shared<TransferControl>();
   const uint64_t dead = cacheConversation(cache, 1, 2);
   static_cast<void>(cacheConversation(cache, 2, 1, std::make_shared<TieredState>(control)));
-  // The resume point, which growth keeps, copied ahead: its write holds the
-  // staging buffer.
+  // The newest idle conversation's state, which growth keeps, copied ahead:
+  // its write holds the staging buffer.
   const uint64_t point = cacheConversation(cache, 3, 1, std::make_shared<TieredState>(control));
-  require(cache.persist(point) == PersistStatus::Started && control->slots == 1, "the resume point was not copied");
+  test::markIdle(cache, {point});
+  require(cache.persist(point) == PersistStatus::Started && control->slots == 1,
+          "the idle conversation's state was not copied");
   static_cast<void>(cache.releaseEmptyExtents(false));
   engine::MemoryLedger ledger;
   ledger.addSource(cache);
@@ -10213,8 +10213,8 @@ void testStagedStateFreesItsCopiedChain() {
     static_cast<void>(cache.pollTransfers());
   }
   require(status == PersistStatus::Durable && tier.demotions == 3, "the newest point was not copied with its chain");
-  // The resume point, which growth keeps, on a block of its own.
-  static_cast<void>(cacheConversation(cache, 2, 1, std::make_shared<TestState>(100)));
+  // The newest idle conversation's state, which growth keeps, on a block of its own.
+  test::markIdle(cache, {cacheConversation(cache, 2, 1, std::make_shared<TestState>(100))});
   static_cast<void>(cache.releaseEmptyExtents(false));
   engine::MemoryLedger ledger;
   ledger.addSource(cache);
@@ -10237,7 +10237,7 @@ int main() {
     testStateUsesAreCountedPerBlock();
     testKvInUseFollowsItsState();
     testEndRequestStampsOnlyTheReplayPoint();
-    testKeepResumePointKeepsTheNewestOrdinaryPublication();
+    testGrowthKeepsTheNewestIdleConversationsState();
     testStatesInUseAreOrdinary();
     testInUseGoesWhenWhatLandsReturnsNoPage();
     testDiskReplacementTakesStatesInUseLast();
@@ -10332,7 +10332,7 @@ int main() {
     testLazyJunctionMaterialization();
     testLazyJunctionOnlyAtABranchPoint();
     testByteLruAndPins();
-    testCheckpointDoesNotOutrankTheResumePoint();
+    testCheckpointDoesNotOutrankAnIdleConversation();
     testKvEvictionInvalidatesStateFirst();
     testStatePublicationValidation();
     testDuplicateProbePromotesStateWithoutLookupAccounting();
@@ -10409,7 +10409,7 @@ int main() {
     testImmediateEvictionCountsNoLandingPage();
     testReturningSplitsLandingAndOwed();
     testPeekHasNoSideEffects();
-    testResumePointAndWantedChainsAreCertainReuse();
+    testIdleAndWantedChainsAreReuseToCome();
     testInUseUnitsComeOnlyWithReachInUse();
     testBurstReclaimTakesWholeExtentsOncePerNeed();
     testGrowthNeedKeepsTheFreePagesItTakes();

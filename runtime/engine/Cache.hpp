@@ -895,6 +895,8 @@ public:
   // A state at this block is in use, published or yet to be: its writes
   // pass the disk tier's write budget.
   [[nodiscard]] bool stateInUse(uint64_t kvBlock) const noexcept { return states_.inUse(kvBlock); }
+  // A state at this block, in either tier.
+  [[nodiscard]] bool stateCached(uint64_t kvBlock) const noexcept { return states_.contains(kvBlock); }
   // The block is where a prompt's head ends (KvCache::noteHead).
   void noteHead(uint64_t kvBlock) { kv_.noteHead(kvBlock); }
   [[nodiscard]] bool head(uint64_t kvBlock) const { return kv_.head(kvBlock); }
@@ -1023,6 +1025,11 @@ public:
   // (`hostRefused`) the host's pass for those starts keeps too.
   void setWantedChains(std::vector<std::span<const uint64_t>> chains,
                        std::vector<std::span<const uint64_t>> hostRefused = {});
+  // The chains idle conversations go on from, the states their next turns
+  // resume at (Engine::passOn), newest first: of reuse to come until the next
+  // call; the host's pass for its margin alone keeps the first `newest`, the
+  // newest conversation's.
+  void setIdleChains(std::vector<std::span<const uint64_t>> chains, size_t newest);
 
   // Releases every empty extent, but one with keepRunway, and returns the
   // bytes released.
@@ -1346,10 +1353,11 @@ private:
     WalkScope scope;
     ReclaimTiming timing = ReclaimTiming::CanWait;
     bool writes = true;
-    bool keepResumePoint = false;
-    // The chains it keeps: those queued requests restore (wanted_), or none,
-    // and the chain a start's placement reuses (VictimQuery::kept).
+    // The chains it keeps: those queued requests restore (wanted_), those
+    // idle conversations go on from (idle_), and the chain a start's
+    // placement reuses (VictimQuery::kept), which a count walks.
     const RestoredChains *restored = nullptr;
+    const RestoredChains *idle = nullptr;
     const RestoredChains *reused = nullptr;
     // The lanes' states (laneState), which it keeps but where it takes them.
     std::vector<uint64_t> laneStates;
@@ -1376,11 +1384,11 @@ private:
       const auto in = [&](const RestoredChains *chains) {
         return chains && std::ranges::find(chains->states(), block) != chains->states().end();
       };
-      return in(restored) || in(reused) || (!takesLanes && lane(block));
+      return in(restored) || in(idle) || in(reused) || (!takesLanes && lane(block));
     }
     [[nodiscard]] bool lane(uint64_t block) const { return std::ranges::find(laneStates, block) != laneStates.end(); }
     [[nodiscard]] bool keepsBlock(uint64_t block) const {
-      return (restored && restored->holds(block)) || (reused && reused->holds(block));
+      return (restored && restored->holds(block)) || (idle && idle->holds(block)) || (reused && reused->holds(block));
     }
     // Whether its releases leave the form one empty extent: the runway its
     // reserves keep, and for every walk the Index runway
@@ -1425,11 +1433,10 @@ private:
   // the write in flight ends the checkpoints, and an older state of the
   // phase that does holds back the newer ones.
   void holdAfter(const Walk &walk, WalkCursor &cursor, uint64_t staged) const;
-  // A step that keeps the resume point, or the restored chains, passes over
-  // the unit.
+  // A step that keeps the unit's state or chain passes over it.
   [[nodiscard]] bool kept(const WalkUnit &unit, const Walk &walk) const;
-  // The state is of certain reuse beside what is in use: the resume point,
-  // a wanted chain's state.
+  // The state is of reuse to come beside what is in use: a wanted chain's or
+  // an idle conversation's.
   [[nodiscard]] bool certainReuse(uint64_t block) const;
   // The ordinary state in RAM is history whose leaving writes nothing
   // (releaseMode): a deeper state superseded it, and it has a complete copy,
@@ -1599,13 +1606,12 @@ private:
   [[nodiscard]] StateReclaim stateReclaim(const Walk &walk, uint64_t block, uint64_t staged = 0,
                                           const std::unordered_set<uint64_t> &gone = {}) const;
   // The states a walk keeps beside those in use, which it passes over: the
-  // resume point while it keeps it, the states the chains it keeps
-  // restore from, and the lanes' states it keeps.
+  // states the chains it keeps restore from and the lanes' states it keeps.
   [[nodiscard]] std::vector<uint64_t> keptStates(const Walk &walk) const;
   // The reasons whose chains a walk's reclaims of a class keep, as the KV
   // cache counts them (KvCache::kChainKeeps): below InUse those of the
   // states in use (Used), the waiting requests' unless the walk takes them
-  // (Wanted), the resume point's while it keeps it (ResumePoint). The chain
+  // (Wanted), the idle conversations' while it keeps them (Idle). The chain
   // a start reuses it walks instead (Walk::reused).
   [[nodiscard]] static KvCache::Keeps keptChains(const Walk &walk, ReclaimClass upTo) noexcept;
   // The first state the walk writes through the idle staging buffer, in its
@@ -2269,9 +2275,14 @@ private:
   StateCache states_;
   std::unordered_map<uint64_t, Request> requests_;
   // The chains requests waiting to start restore, and those of the starts the
-  // host refused (setWantedChains).
+  // host refused (setWantedChains); those idle conversations go on from, and
+  // the newest's (setIdleChains).
   RestoredChains wanted_;
   RestoredChains refusedStarts_;
+  RestoredChains idle_;
+  RestoredChains newestIdle_;
+  // Counts `chains` to the KV cache as `keep`'s in place of `held`.
+  void setChains(KvCache::Keep keep, RestoredChains &held, std::span<const std::span<const uint64_t>> chains);
   // Window parts being read into lanes' unit pages (UnitRead).
   std::vector<UnitRead> unitReads_;
   // Writes in flight, in the order they started. Only reclaim demotions,

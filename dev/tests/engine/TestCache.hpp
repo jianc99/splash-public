@@ -125,6 +125,14 @@ inline engine::FreeResult releaseStep(engine::Cache &cache, engine::ReclaimClass
 inline engine::FreeResult stateStep(engine::Cache &cache, engine::ReclaimClass reach = engine::ReclaimClass::Ordinary) {
   return takeStep(cache, {.cls = engine::ClaimClass::InService, .reach = reach}, {.stateBuffers = 1});
 }
+// Names the states idle conversations go on from, the newest's first, as the engine names them as its requests end
+// (Cache::setIdleChains): a pool's growth and optional work keep them all, the host's pass for its margin the first.
+inline void markIdle(engine::Cache &cache, std::initializer_list<uint64_t> states) {
+  std::vector<std::vector<uint64_t>> chains;
+  for (const uint64_t state : states)
+    chains.push_back(cache.chainBlocks(state));
+  cache.setIdleChains({chains.begin(), chains.end()}, chains.empty() ? 0 : 1);
+}
 // Every state's buffers a claim of `spec` takes of the cache, a state at a
 // time as the ledger frees one for it (freeFromCache), until one gives
 // nothing: Pending once a write it waits for starts. Returns the states

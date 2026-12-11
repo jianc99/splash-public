@@ -99,6 +99,7 @@ TakeRights takeRights(const ClaimSpec &spec, const Need &need, MemoryPressure pr
   const bool critical = pressure == MemoryPressure::Critical;
   const bool host = spec.cls == ClaimClass::Host;
   const bool inService = spec.cls == ClaimClass::InService;
+  const bool optional = spec.cls == ClaimClass::Optional;
   const bool hostCritical = host && critical;
   const bool waits = (host ? !critical : spec.timing == NeedTiming::CanWait) && !need.hostRefused;
   const bool belowALane = highestLane && *highestLane < spec.priority;
@@ -106,11 +107,11 @@ TakeRights takeRights(const ClaimSpec &spec, const Need &need, MemoryPressure pr
           .waitsForWrites = waits,
           .waitsForLandings = waits && !host,
           .inUse = (inService && waits && spec.reach == ReclaimClass::InUse) || hostCritical,
-          .certainReuse = spec.cls == ClaimClass::Growth || (host && !critical && !spec.takesReuse) ? Reuse::None
-                          : spec.cls == ClaimClass::Optional || (inService && need.hostRefused && !critical)
-                              ? Reuse::ResumePoint
+          .certainReuse = optional && !spec.laneNeeds ? Reuse::None
+                          : spec.cls == ClaimClass::Growth || (host && !critical && !spec.takesReuse) ? Reuse::OlderIdle
                           : host && !critical ? Reuse::ForStarts
-                                              : Reuse::All,
+                          : optional || (inService && need.hostRefused && !critical) ? Reuse::Idle
+                                                                                     : Reuse::All,
           .reserves = critical || inService || spec.cls == ClaimClass::Start ? Reserves::NextExtent : Reserves::None,
           .rebuiltPools = !belowALane && spec.cls != ClaimClass::Growth,
           .storeAboveFloor = !belowALane && ((inService && waits) || hostCritical),

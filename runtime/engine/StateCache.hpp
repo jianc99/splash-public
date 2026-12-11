@@ -63,6 +63,8 @@ public:
   ~StateUse() noexcept;
 
   void reset() noexcept;
+  // The block whose state it uses; 0 for none.
+  [[nodiscard]] uint64_t block() const noexcept { return owner_ ? kvBlock_ : 0; }
 
 private:
   friend class StateCache;
@@ -186,7 +188,7 @@ public:
   // writes it, as a next prompt resumes there only if it renders the reply
   // back token for token. keepReply makes it a checkpoint a reclaim writes
   // as any: a suspended lane's newest, which it resumes from
-  // (Engine::vacateLane). A reuse by another publication, or a use, ends
+  // (Engine::passOn). A reuse by another publication, or a use, ends
   // either.
   void markReply(StateCheckpoint checkpoint) noexcept;
   void keepReply(StateCheckpoint checkpoint) noexcept;
@@ -227,10 +229,6 @@ public:
   // In a persistent tier, labels every disk copy again, with its state's
   // block, class and current recency.
   void relabel() const;
-  // The resume point a reclaim may keep (Cache::Walk::keepResumePoint):
-  // the newest unpinned ordinary state in RAM, else the newest such
-  // checkpoint; 0 without either.
-  [[nodiscard]] uint64_t resumePoint() const noexcept;
   // Oldest unpinned checkpoint in RAM, the first class a reclaim frees, or
   // the next after `after`, a candidate that stayed.
   [[nodiscard]] std::optional<CacheEvictionCandidate>
@@ -353,7 +351,7 @@ private:
   friend class StateUse;
 
   // A reply's state (markReply), opportunistic until its request keeps it.
-  enum class Reply : uint8_t { None, Opportunistic, Kept };
+  enum class Reply : uint8_t { None, Opportunistic };
   struct Entry {
     std::shared_ptr<const CompositeState> ram;
     std::shared_ptr<const CompositeState> disk;
@@ -429,8 +427,6 @@ private:
   // A RAM copy a reclaim may take: in the order of its class.
   [[nodiscard]] bool candidate(uint64_t kvBlock, const Entry &entry) const noexcept;
   [[nodiscard]] KvCache::StateMarks marks(uint64_t kvBlock, const Entry &entry) const noexcept;
-  // Names the resume point to the KV cache once it moved.
-  void markResumePoint() noexcept;
   void discardRam(uint64_t kvBlock, Entry &entry) noexcept;
   void discardDisk(uint64_t kvBlock, Entry &entry) noexcept;
   // An ordinary publication or reuse: the block has held a reusable state,
@@ -457,8 +453,6 @@ private:
   RecencyOrder ordinaryWrites_;
   RecencyOrder checkpointWrites_;
   RecencyOrder inUseWrites_;
-  // The resume point the KV cache was last told of.
-  uint64_t resumeMarked_ = 0;
   RecencyOrder duplicates_;
   RecencyOrder diskOnly_;
   RecencyOrder inUseOnDisk_;

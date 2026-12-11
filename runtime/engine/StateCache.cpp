@@ -242,7 +242,7 @@ void StateCache::keepReply(StateCheckpoint checkpoint) noexcept {
   if (found == entries_.end() || found->second.publication != checkpoint.publication ||
       found->second.reply != Reply::Opportunistic)
     return;
-  found->second.reply = Reply::Kept;
+  found->second.reply = Reply::None;
   reindex(checkpoint.kvBlock, found->second);
 }
 
@@ -269,18 +269,6 @@ void StateCache::makeOrdinary(uint64_t kvBlock, Entry &entry) {
 bool StateCache::contains(uint64_t kvBlock) const noexcept {
   const auto found = entries_.find(kvBlock);
   return found != entries_.end() && !found->second.invalid;
-}
-
-uint64_t StateCache::resumePoint() const noexcept {
-  // Speculative protection keeps the newest ordinary publication, such as
-  // the point of a request that just finished, and a checkpoint only without
-  // one: checkpoints can survive cancellation but remain disposable. A state
-  // in use needs no such protection: only a claim that reaches InUse takes
-  // it (ReclaimClass), after everything else.
-  std::optional<CacheEvictionCandidate> newest = ordinary_.newest();
-  if (!newest)
-    newest = checkpoints_.newest();
-  return newest ? newest->id : 0;
 }
 
 bool StateCache::ordinary(uint64_t kvBlock) const noexcept {
@@ -511,12 +499,6 @@ KvCache::StateMarks StateCache::marks(uint64_t kvBlock, const Entry &target) con
   return {.keeps = keeps, .needed = !leaves, .candidate = candidate(kvBlock, target)};
 }
 
-void StateCache::markResumePoint() noexcept {
-  const uint64_t point = resumePoint();
-  if (point != resumeMarked_)
-    kv_.moveResumePoint(std::exchange(resumeMarked_, point), point);
-}
-
 StateEviction StateCache::reclaimOutcome(uint64_t kvBlock) const noexcept {
   // As reclaim() decides it.
   if (persisting(kvBlock) || (reclaimWrites(kvBlock) && pending_))
@@ -664,7 +646,6 @@ StateEviction StateCache::erase(uint64_t kvBlock, bool retirement) noexcept {
   entries_.erase(found);
   kv_.setStateMarks(kvBlock, {}, false);
   kv_.historyChanged(kvBlock, KvCache::Change::State);
-  markResumePoint();
   if (ram)
     kv_.countRamState(kvBlock, false);
   kv_.countState(kvBlock, false, inUse(kvBlock));
@@ -826,7 +807,6 @@ void StateCache::reindex(uint64_t kvBlock, Entry &target) noexcept {
   // Every change of an entry ends here or in erase(): its class, its
   // copies, its write (Cache::superseded reads them).
   kv_.historyChanged(kvBlock, KvCache::Change::State);
-  markResumePoint();
 }
 
 void StateCache::discardRam(uint64_t kvBlock, Entry &target) noexcept {

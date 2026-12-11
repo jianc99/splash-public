@@ -662,28 +662,16 @@ void KvCache::setStateMarks(uint64_t blockId, StateMarks state, bool inRam) noex
   rekeep(entry);
 }
 
-void KvCache::countWanted(uint64_t blockId, bool added) noexcept {
+void KvCache::countChain(Keep keep, uint64_t blockId, bool added) noexcept {
   const auto found = blocks_.find(blockId);
-  if (found == blocks_.end() || (!added && !found->second.wanted))
+  if (found == blocks_.end() || (keep != Keep::Wanted && keep != Keep::Idle))
     std::terminate();
-  Block &entry = found->second;
-  added ? ++entry.wanted : --entry.wanted;
-  if (entry.wanted == (added ? 1u : 0u))
-    rekeep(entry);
-}
-
-void KvCache::moveResumePoint(uint64_t from, uint64_t to) noexcept {
-  if (const auto found = blocks_.find(from); from && found != blocks_.end()) {
-    found->second.resumePoint = false;
+  uint32_t &count = keep == Keep::Wanted ? found->second.wanted : found->second.idle;
+  if (!added && !count)
+    std::terminate();
+  added ? ++count : --count;
+  if (count == (added ? 1u : 0u))
     rekeep(found->second);
-  }
-  if (!to)
-    return;
-  const auto found = blocks_.find(to);
-  if (found == blocks_.end())
-    std::terminate();
-  found->second.resumePoint = true;
-  rekeep(found->second);
 }
 
 KvCache::Reasons KvCache::reasons(const Block &entry, const std::array<uint32_t, kKeeps> &children,
@@ -700,8 +688,8 @@ KvCache::Reasons KvCache::reasons(const Block &entry, const std::array<uint32_t,
     result.here |= keepBit(Keep::Uncopied);
   if (entry.wanted)
     result.here |= keepBit(Keep::Wanted);
-  if (entry.resumePoint)
-    result.here |= keepBit(Keep::ResumePoint);
+  if (entry.idle)
+    result.here |= keepBit(Keep::Idle);
   result.keeps = result.here;
   for (size_t each = 0; each < kKeeps; ++each)
     if (children[each])
@@ -1740,8 +1728,8 @@ void KvCache::checkInvariants(const std::function<bool(uint64_t blockId)> &state
     check(!marks || marks(entry->id) == Marks{.state = entry->state,
                                               .stateInRam = entry->stateInRam,
                                               .wanted = entry->wanted,
-                                              .resumePoint = entry->resumePoint},
-          "a block's marks: what its state asks of its KV, the waiting chains that end at it, the resume point");
+                                              .idle = entry->idle},
+          "a block's marks: what its state asks of its KV, the waiting and idle chains that end at it");
     const Children below = withReason[entry->id];
     check(entry->keepChildren == below.keeps && entry->neededChildren == below.needed,
           "a block counts its children with each reason");
