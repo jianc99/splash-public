@@ -1251,6 +1251,37 @@ class RuntimeTests(unittest.TestCase):
         )
         self.assertEqual(runtime.gpu_share, 30)
 
+    def test_racing_gpu_shares_keep_the_one_written_last(self):
+        # Two shares set at once are kept in the order their frames reach the
+        # engine, whichever caller resumes first after its write.
+        factory = FakeFactory(answer_status)
+        runtime = engine_runtime.MultiplexedRuntime(
+            process_factory=factory, eager_start=True
+        )
+        self.addCleanup(runtime.close)
+        process = factory.processes[0]
+        write = runtime._write_bytes
+        first_written, second_done = threading.Event(), threading.Event()
+
+        def written_then_descheduled(encoded, generation, **arguments):
+            write(encoded, generation, **arguments)
+            if threading.current_thread().name == "first":
+                first_written.set()
+                second_done.wait(2.0)
+
+        runtime._write_bytes = written_then_descheduled
+        first = threading.Thread(
+            target=runtime.set_gpu_share, args=(75, 1.0), name="first"
+        )
+        first.start()
+        self.assertTrue(first_written.wait(2.0))
+        runtime.set_gpu_share(50, timeout=1.0)
+        second_done.set()
+        first.join(2.0)
+        sent = process.stdin.messages(wire.GpuShareFrame)
+        self.assertEqual([share.percent for share in sent], [75, 50])
+        self.assertEqual(runtime.gpu_share, 50)
+
     def test_a_gpu_share_never_written_is_not_kept(self):
         # A frame the runtime could not write sets nothing.
         factory = FakeFactory(answer_status)

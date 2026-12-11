@@ -844,7 +844,7 @@ class MultiplexedRuntime:
         """Asks the engine of ``generation``, or the current one when None, so
         that a probe never measures a newer engine, with the frame `frame`
         makes of the correlation id, which a status JSON answers; `written`
-        runs once the frame is written."""
+        runs once the frame is written, before another frame is."""
         if not math.isfinite(timeout) or timeout <= 0:
             raise ValueError("status timeout must be positive")
         deadline = time.monotonic() + timeout
@@ -860,13 +860,13 @@ class MultiplexedRuntime:
             self._status_waiters[correlation_id] = waiter
         try:
             encoded = wire.serialize_message(frame(correlation_id))
-            self._write_bytes(encoded, generation, deadline=deadline)
+            self._write_bytes(
+                encoded, generation, deadline=deadline, on_written=written
+            )
         except BaseException:
             with self._state_lock:
                 self._status_waiters.pop(correlation_id, None)
             raise
-        if written is not None:
-            written()
         if not waiter.event.wait(max(0.0, deadline - time.monotonic())):
             expired = False
             with self._state_lock:
@@ -1160,10 +1160,12 @@ class MultiplexedRuntime:
         *,
         call: RuntimeCall | None = None,
         deadline: float | None = None,
+        on_written: Callable[[], None] | None = None,
     ) -> None:
         # The caller's deadline bounds only the start of a frame. A started
         # frame must be finished: then only the I/O timeout, counted from the
-        # last write that made progress, bounds it.
+        # last write that made progress, bounds it. `on_written` runs once the
+        # whole frame is written, under the write lock, in wire order.
         limit = time.monotonic() + self._thresholds.write_progress
         if deadline is not None:
             limit = min(deadline, limit)
@@ -1208,6 +1210,8 @@ class MultiplexedRuntime:
                     offset += written
                     limit = time.monotonic() + self._thresholds.write_progress
                 self._crash_trace.record_bytes(generation, "client_to_engine", encoded)
+                if on_written is not None:
+                    on_written()
             except TimeoutError:
                 if offset == 0:
                     raise
