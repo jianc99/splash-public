@@ -137,6 +137,8 @@ metal::MetalBuffer sharedB(const Projection &projection) {
 // where the gate has no update.
 MoeSharedLoraParams sharedLoraParams(const BlockMoeWeights &weights, const LoraRows &t) {
   const ProjectionLora &gate = weights.sharedGateProjection.lora, &up = weights.sharedUpProjection.lora;
+  if (t.stride != (gate ? gate.values() : 0) + (up ? up.values() : 0))
+    throw std::invalid_argument("a MoE shared expert's rows t are not of its gate's and up's updates");
   return {t.stride, t.offsets[0], t.offsets[gate ? 1 : 0], gate ? gate.rank : 0, up ? up.rank : 0};
 }
 

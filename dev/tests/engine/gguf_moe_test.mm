@@ -1854,6 +1854,22 @@ int sharedUpdate(MetalBackend &backend) {
         return w;
       };
       const BlockMoeWeights withUpdate = adapted(false), zeroUpdate = adapted(true);
+      // The passes refuse rows t that are not of the block's gate and up updates: none, or another update's.
+      if (lora.gateRank || lora.upRank) {
+        const MoePlan plan = planOf(updated, steps.front(), false, true);
+        allocate(backend, b, plan);
+        const uint32_t stride = SharedLoraLayout{lora.gateRank, lora.upRank}.stride();
+        for (const splash::ops::LoraRows &rows :
+             {splash::ops::LoraRows{}, splash::ops::LoraRows{t, stride + 32, {0, lora.gateRank}}}) {
+          b.moe.sharedLora = rows;
+          CommandGraph graph;
+          try {
+            splash::test::addMoeStep(graph, b.moe, withUpdate, plan);
+            fail(names + ": the passes took rows t of " + std::to_string(rows.stride) + " values a row");
+          } catch (const std::invalid_argument &) {
+          }
+        }
+      }
       for (const Step &step : steps)
         for (const bool chained : {false, true}) {
           if (li && step.rows % 4 != 1 && step.rows <= 16) continue;
