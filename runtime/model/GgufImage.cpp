@@ -1346,6 +1346,7 @@ StreamedRows tableRows(const GgufFile &file, const std::string &name, uint64_t c
   rows.rows = tensor.rows();
   rows.rowBytes = static_cast<uint32_t>(rowBytes);
   rows.format = format;
+  rows.columns = columns;
   return rows;
 }
 
