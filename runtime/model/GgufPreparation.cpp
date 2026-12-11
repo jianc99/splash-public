@@ -62,7 +62,7 @@ void requireRange(uint64_t offset, uint64_t bytes, uint64_t available) {
 // a GGUF's NVFP4 rows, by quantizing a draft's BF16 weight (into af4g64),
 // from a tensor of BF16 or F16 values, a GGUF's or a checkpoint's (into
 // Q8_0, or exactly into MXFP8), or from E4M3 values and their tensor scale
-// (into BF16's form of 64-element blocks).
+// (into BF16 rows as stored).
 enum class RowReader : uint8_t {
   Stored, Safetensors, Integer, GgufNvfp4, QuantizedBfloat16, QuantizedFloat16, ScaledFloat8
 };

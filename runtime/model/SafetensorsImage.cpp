@@ -369,16 +369,12 @@ public:
 
   // A table module's E4M3 values [rows, columns] as the BF16 rows the writer
   // builds of them, each value g e4m3 for the F32 or BF16 g `scale` holds (of
-  // shape [] or [1]; none is 1): in BF16's form of 64-element blocks, or, for
-  // rows that are not whole 64-value blocks (Qwen3.8-Flash-Next's 160), as
-  // BF16 rows as stored, at any width, as a 16-bit table's load. Both hold
-  // the same bytes, 2 a value.
+  // shape [] or [1]; none is 1): BF16 rows as stored, at any width, as a
+  // 16-bit table's load.
   TensorRows scaledFloat8Rows(const std::string &module, uint64_t rows, uint64_t columns,
                               const std::string &scale) const {
     const SourceTensor &values = require(module + ".weight", {"F8_E4M3"}, {rows, columns});
-    const QuantFormat &blocks = kQuantFormats[GGUF_FMT_BF1664];
-    TensorRows result = this->rows(module, values, columns % blocks.block_elements ? ggml::kBF16 : blocks.ggml_type,
-                                   rows, columns * 2);
+    TensorRows result = this->rows(module, values, ggml::kBF16, rows, columns * 2);
     result.float8RowBytes = columns;
     if (checkpoint_.find(scale)) {
       const SourceTensor &g = scalar(scale, {"F32", "BF16"});

@@ -246,10 +246,10 @@ table is its 128 `split_ngram_parts` shards back to back
 RadixArk's quantizes it as one FP8 layer: E4M3 values under one
 `ngram_embedding.weight_scale` (0.005126953125). Its rows of 128 values are
 no whole 256-value FP8 block, so the table loads as the bf16 rows of `g *
-e4m3` (in BF16's form of 64-element blocks), the values the gather of FP8 rows
-would round them to, built from the checkpoint's bytes as they load or
-stream: 41.0 GB of rows for its 20.5 GB of FP8, which `splash serve` streams
-from the SSD by default ([PLE table streaming](server.md#ple-table-streaming)).
+e4m3`, the values the gather of FP8 rows would round them to, built from the
+checkpoint's bytes as they load or stream: 41.0 GB of rows for its 20.5 GB of
+FP8, which `splash serve` streams from the SSD by default ([PLE table
+streaming](server.md#ple-table-streaming)).
 A table of quantized modules, whose rows the gather reads as stored, takes a
 `weight_scale` of 1 alone.
 
@@ -318,12 +318,10 @@ leave `modules_to_not_convert` (the head, the token table, GDN alpha and beta,
 the router and shared-expert gate, the vision tower, and in Qwen4-35B-A3B and
 Qwen3.8-Flash-Next every projection but the experts') in BF16, which loads as
 an MLX target's 16-bit weights do ([16-bit weights](#16-bit-weights)). Qwen4's
-FP8 PLE table, E4M3 under one `ngram_embedding.weight_scale`, loads as
-RadixArk's does ([Model Optimizer targets](#model-optimizer-targets)), and
-Qwen3.8-Flash-Next-FP8's, of rows of 160 values, no whole 64-value BF16 block,
-as those BF16 rows as stored, as a 16-bit table of that width loads. A
-checkpoint whose rows are not whole 128-value blocks is refused, naming the
-module.
+FP8 PLE table, E4M3 under one `ngram_embedding.weight_scale`, and
+Qwen3.8-Flash-Next-FP8's, of rows of 160 values, load as RadixArk's does
+([Model Optimizer targets](#model-optimizer-targets)). A checkpoint whose rows
+are not whole 128-value blocks is refused, naming the module.
 
 ## Integer targets
 
