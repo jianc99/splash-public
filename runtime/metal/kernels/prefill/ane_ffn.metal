@@ -251,21 +251,19 @@ inline bool ane_ffn_not_finite(half value) { return (as_type<ushort>(value) & 0x
 
 // ANE_FFN_TILE x ANE_FFN_TILE tiles of rows x channels, ANE_FFN_TILE x
 // ANE_FFN_TILE_ROWS threads. Each row's partial values take their token's
-// intermediate scale (row `hidden` of the partial) and input scale in fp32. A
-// partial value or token scale of a row of the chunk that is not finite sets
-// `status`, which the host reads once the command completes. Each output
-// rounds to bf16 once more than on the GPU alone, after the GPU part's
-// residual epilogue: half a bf16 unit, which the split accepts rather than
-// fusing the join into that epilogue.
-kernel void ane_ffn_join(device bfloat *output [[buffer(0)]],
-                         device const half *partial [[buffer(1)]],
-                         device const half *token_scale [[buffer(2)]],
-                         device atomic_uint *status [[buffer(3)]],
-                         constant AneFfnJoinParams &params [[buffer(4)]],
-                         uint2 tile [[threadgroup_position_in_grid]],
-                         uint2 position [[thread_position_in_threadgroup]]) {
-  threadgroup float staged[ANE_FFN_TILE][ANE_FFN_TILE + 1];
-  threadgroup float scale[ANE_FFN_TILE];
+// intermediate scale (row scale_row of the partial) and input scale in fp32,
+// and with LoRA down's correction delta [rows][hidden] (ane_ffn_join_lora),
+// before the output is rounded. A partial value or token scale of a row of
+// the chunk that is not finite sets `status`, which the host reads once the
+// command completes. Each output rounds to bf16 once more than on the GPU
+// alone, after the GPU part's residual epilogue: half a bf16 unit, which the
+// split accepts rather than fusing the join into that epilogue.
+template <class... Delta>
+inline void ane_ffn_join_tile(device bfloat *output, device const half *partial, device const half *token_scale,
+                              device atomic_uint *status, constant AneFfnJoinParams &params, uint2 tile,
+                              uint2 position, threadgroup float (&staged)[ANE_FFN_TILE][ANE_FFN_TILE + 1],
+                              threadgroup float (&scale)[ANE_FFN_TILE], Delta... delta) {
+  static_assert(sizeof...(Delta) <= 1, "a join adds one correction or none");
   const uint row = tile.x * ANE_FFN_TILE, channel = tile.y * ANE_FFN_TILE, token = row + position.x;
   const bool chunk = token < params.rows;
   bool finite = true;
@@ -275,7 +273,7 @@ kernel void ane_ffn_join(device bfloat *output [[buffer(0)]],
     staged[j][position.x] = float(value);
   }
   if (position.y == 0) {
-    const half intermediate = partial[params.hidden * params.stride + token], input = token_scale[token];
+    const half intermediate = partial[params.scale_row * params.stride + token], input = token_scale[token];
     finite &= !(chunk && (ane_ffn_not_finite(intermediate) || ane_ffn_not_finite(input)));
     scale[position.x] = float(intermediate) * float(input);
   }
@@ -284,8 +282,31 @@ kernel void ane_ffn_join(device bfloat *output [[buffer(0)]],
   for (uint j = position.y; j < ANE_FFN_TILE; j += ANE_FFN_TILE_ROWS) {
     if (row + j >= params.rows) continue;
     const uint index = (row + j) * params.hidden + channel + position.x;
-    output[index] = bfloat(float(output[index]) + staged[position.x][j] * scale[j]);
+    output[index] = bfloat(((float(output[index]) + staged[position.x][j] * scale[j]) + ... + float(delta[index])));
   }
+}
+kernel void ane_ffn_join(device bfloat *output [[buffer(0)]],
+                         device const half *partial [[buffer(1)]],
+                         device const half *token_scale [[buffer(2)]],
+                         device atomic_uint *status [[buffer(3)]],
+                         constant AneFfnJoinParams &params [[buffer(4)]],
+                         uint2 tile [[threadgroup_position_in_grid]],
+                         uint2 position [[thread_position_in_threadgroup]]) {
+  threadgroup float staged[ANE_FFN_TILE][ANE_FFN_TILE + 1];
+  threadgroup float scale[ANE_FFN_TILE];
+  ane_ffn_join_tile(output, partial, token_scale, status, params, tile, position, staged, scale);
+}
+kernel void ane_ffn_join_lora(device bfloat *output [[buffer(0)]],
+                              device const half *partial [[buffer(1)]],
+                              device const half *token_scale [[buffer(2)]],
+                              device atomic_uint *status [[buffer(3)]],
+                              device const bfloat *delta [[buffer(4)]],
+                              constant AneFfnJoinParams &params [[buffer(5)]],
+                              uint2 tile [[threadgroup_position_in_grid]],
+                              uint2 position [[thread_position_in_threadgroup]]) {
+  threadgroup float staged[ANE_FFN_TILE][ANE_FFN_TILE + 1];
+  threadgroup float scale[ANE_FFN_TILE];
+  ane_ffn_join_tile(output, partial, token_scale, status, params, tile, position, staged, scale, delta);
 }
 
 // ---------------- LoRA beside the split (metal/abi/AneFfn.h).
@@ -338,37 +359,4 @@ kernel void ane_ffn_lora_down(device const float *gpu [[buffer(0)]],
   if (ane_ffn_not_finite(value) || ane_ffn_not_finite(intermediate) || ane_ffn_not_finite(input))
     atomic_store_explicit(status, 1u, memory_order_relaxed);
   t[index] = bfloat(gpu[index] + float(value) * float(intermediate) * float(input) * params.scale);
-}
-
-// ane_ffn_join with down's correction delta [rows][hidden] added before the output is rounded.
-kernel void ane_ffn_join_lora(device bfloat *output [[buffer(0)]],
-                              device const half *partial [[buffer(1)]],
-                              device const half *token_scale [[buffer(2)]],
-                              device atomic_uint *status [[buffer(3)]],
-                              device const bfloat *delta [[buffer(4)]],
-                              constant AneFfnJoinLoraParams &params [[buffer(5)]],
-                              uint2 tile [[threadgroup_position_in_grid]],
-                              uint2 position [[thread_position_in_threadgroup]]) {
-  threadgroup float staged[ANE_FFN_TILE][ANE_FFN_TILE + 1];
-  threadgroup float scale[ANE_FFN_TILE];
-  const uint row = tile.x * ANE_FFN_TILE, channel = tile.y * ANE_FFN_TILE, token = row + position.x;
-  const bool chunk = token < params.rows;
-  bool finite = true;
-  for (uint j = position.y; j < ANE_FFN_TILE; j += ANE_FFN_TILE_ROWS) {
-    const half value = partial[(channel + j) * params.stride + token];
-    finite &= !(chunk && ane_ffn_not_finite(value));
-    staged[j][position.x] = float(value);
-  }
-  if (position.y == 0) {
-    const half intermediate = partial[params.scale_row * params.stride + token], input = token_scale[token];
-    finite &= !(chunk && (ane_ffn_not_finite(intermediate) || ane_ffn_not_finite(input)));
-    scale[position.x] = float(intermediate) * float(input);
-  }
-  if (!finite) atomic_store_explicit(status, 1u, memory_order_relaxed);
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  for (uint j = position.y; j < ANE_FFN_TILE; j += ANE_FFN_TILE_ROWS) {
-    if (row + j >= params.rows) continue;
-    const uint index = (row + j) * params.hidden + channel + position.x;
-    output[index] = bfloat(float(output[index]) + staged[position.x][j] * scale[j] + float(delta[index]));
-  }
 }
