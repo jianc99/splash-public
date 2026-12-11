@@ -1239,14 +1239,17 @@ void Engine::completeAdmission(Request &active, CacheLookup &lookup,
   // suspended lane's resume, through its own reply, shows nothing.
   if (!resuming)
     active.rendersReplies = lookup.rendersReply;
-  // A start that resumes where an earlier reply ended, short of its replay
-  // point, starts its own reply's chain from that state (replyState).
-  const uint64_t resumed = lookup.state ? lookup.state->kvBlock() : 0;
-  const bool seeds = !resuming && resumed && model_.capturesInDecode() && cache_.heldReply(resumed);
-  active.replySeed = seeds && resumeBoundary < promptReplayBoundary(active) ? resumed : 0;
+  // A start whose prompt renders an earlier reply back, resumed from its
+  // conversation's own state short of its replay point (no head every new
+  // conversation shares), keeps that state as its lane's until its reply's
+  // chain starts (laneState).
+  const bool seeds = model_.capturesInDecode() && !resuming && lookup.rendersReply && lookup.state &&
+                     resumeBoundary < promptReplayBoundary(active) && !cache_.head(lookup.state->kvBlock());
+  active.replySeed = seeds ? lookup.state->kvBlock() : 0;
   if (lookup.state) {
     active.unprovenState = lookup.state->kvBlock();
-    active.latestCheckpoint = cache_.checkpointState(lookup.state->kvBlock());
+    if (!active.replySeed)
+      active.latestCheckpoint = cache_.checkpointState(lookup.state->kvBlock());
     // A restored replay point of the prompt already has the ordinary state
     // the lane needs, in whichever tier holds it: a promotion that found no
     // cache slot leaves it on disk. Other restored progress points, the end of
@@ -1471,14 +1474,13 @@ bool Engine::checkpointPinned(const Request &active) const {
   return !checkpointShared(active) && cache_.checkpointPinned(active.latestCheckpoint);
 }
 
-uint64_t Engine::replyState(const Request &active) const {
-  if (!active.lane || active.finalized || active.pendingEnd)
+uint64_t Engine::laneState(const Request &active) const {
+  if (!active.lane || active.finalized || !model_.capturesInDecode())
     return 0;
-  const Phase phase = scheduler_.phase(active.request.id);
-  if (const uint64_t head = active.latestCheckpoint.kvBlock;
-      head && (phase == Phase::Decode || phase == Phase::WaitingMask) && cache_.stateResident(head))
-    return head;
-  return active.replySeed && cache_.stateResident(active.replySeed) ? active.replySeed : 0;
+  for (const uint64_t state : {active.replySeed, active.latestCheckpoint.kvBlock})
+    if (state && cache_.stateResident(state))
+      return state;
+  return 0;
 }
 
 bool Engine::retireCheckpoint(Request &active) {
@@ -1619,16 +1621,15 @@ bool Engine::publishStateBoundary(Request &active, Request::StateBoundary object
     // checkpoint is taken from the lane now. The replay point and the
     // head's state keep that checkpoint only beside buffers of their own;
     // refused them, each takes the checkpoint's unless a peer still holds
-    // it or it is the lane's reply seed, which the ledger keeps for its
-    // reply where the claim's rights do (replyState). Then what the ledger
-    // frees for the state's claim (stateClaim).
+    // it. Then what the ledger frees for the state's claim (stateClaim). So a
+    // state takes the buffers of the one it retires, as a decode capture
+    // sure to reach its page does (reserveReplyCapture).
     if (fromLane) {
       bool first = true;
       recycled = allocate(
                      [&] {
                        state = model_.snapshot(active.request.id);
                        if (!state && std::exchange(first, false) && keeps && resident &&
-                           active.latestCheckpoint.kvBlock != active.replySeed &&
                            !checkpointShared(active) && retireCheckpoint(active))
                          state = model_.snapshot(active.request.id);
                        return StateBuffers{.ok = state != nullptr};
@@ -2093,6 +2094,10 @@ void Engine::apply(const Pending &command, std::span<const ModelStepResult> resu
       const uint32_t storedTokens =
           static_cast<uint32_t>(active.exactTokens.size()) -
           result.outputTokensWithoutKv;
+      // The reply's pages its stored rows reached, one at most, which /status
+      // counts where no state was published.
+      const uint32_t from = std::min(storedTokens, std::max(active.publishedTokens, active.promptTokens));
+      const uint32_t pagesReached = storedTokens / KvCache::pageTokens - from / KvCache::pageTokens;
       publishCommittedBlocks(active, storedTokens);
       // The state of the page the cycle's retained rows reached, if it
       // captured one: a rolling checkpoint of the reply, which retires the
@@ -2103,17 +2108,23 @@ void Engine::apply(const Pending &command, std::span<const ModelStepResult> resu
       const std::vector<LaneCapture> &reached = captures[index];
       if (result.capturedStates.size() > reached.size())
         throw std::logic_error("model returned mismatched captured states");
+      bool published = false;
       if (!result.capturedStates.empty()) {
         // A capture at a page that holds a checkpoint already, a peer's or
         // one an identical earlier turn kept, reuses it as it is: only a
         // fresh publication is the reply's.
         const bool fresh =
             !cache_.checkpointState(cache_.blockAt(active.request.id, reached.front().tokens));
-        if (publishStateBoundary(active, {.tokens = reached.front().tokens, .disposable = true},
-                                 result.capturedStates.front(), false, false, now) &&
-            fresh)
+        published = publishStateBoundary(active, {.tokens = reached.front().tokens, .disposable = true},
+                                         result.capturedStates.front(), false, false, now);
+        if (published && fresh)
           cache_.markReply(active.latestCheckpoint);
+        // The reply's chain holds a state: its seed is the lane's no more.
+        if (published)
+          active.replySeed = 0;
       }
+      if (model_.capturesInDecode() && pagesReached > published)
+        counters_.replyPagesUncaptured += pagesReached - published;
     }
     const uint64_t completionTokens =
         active.exactTokens.size() - active.promptTokens;

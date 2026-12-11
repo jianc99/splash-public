@@ -487,15 +487,15 @@ NOTE_ALLOWANCE: dict[str, int] = {
 # 35,862 adds 5 for the count of requests refused for the pixels of images
 # they left out, which the server sends again with them, apart from the
 # failed requests (EngineSnapshot::pixelsNeeded, requests.pixels_needed).
-# 35,946 adds 84 for a decoding lane's reply state as the lane's own memory
-# (#1155): the state its reply's next capture retires, or before its chain has
-# one the state its start resumed from at an earlier reply's end, which every
-# claim's walk keeps but in-service work that can wait, critical pressure and
-# the lane's own capture in the cycle sure to reach its page
-# (Engine::replyState, TakeRights::replyChains, VictimSource::statesKept), and
-# /status's count of the pages whose capture memory refused
-# (cache.reply_capture_refusals).
-ENGINE_LINE_BUDGET = 35_946
+# 35,947 adds 85 for the one state each lane in service owns (#1155): its
+# seed, else its latest checkpoint, which every claim's walk keeps but
+# in-service work that can wait, critical pressure's claims but optional work,
+# and the lane's own reply capture in the cycle sure to reach its page
+# (Engine::laneState, TakeRights::laneStates, VictimSource::statesKept), in
+# place of the pin a capture's claim held on the running lanes' checkpoints;
+# and /status's count of the reply pages no state was published at
+# (cache.reply_pages_uncaptured).
+ENGINE_LINE_BUDGET = 35_947
 C_LIKE_SUFFIXES = SOURCE_SUFFIXES | {".swift"}
 HASH_COMMENT_SUFFIXES = {"", ".sh", ".bash", ".fish", ".mk", ".yml", ".yaml", ".toml"}
 C_LIKE_COMMENT = re.compile(

@@ -989,7 +989,10 @@ void testAColdPromptStartsWithinTheOvertakesAmidCachedResends() {
 // critical pressure and the 5 s after it where none yields at twice the limit but one a promotion runs beside a higher
 // priority or one of its priority it ranks above (Scheduler::promoteStarved), and each request ends as it does where
 // the limit and the host hold every request, at twice the limit: with the same output and finish reason (the fake
-// model's tokens do not depend on the K/V it reads). SPLASH_SIM_RELEASE_SEEDS runs more seeds than the four.
+// model's tokens do not depend on the K/V it reads). SPLASH_SIM_RELEASE_SEEDS runs more seeds than the four. Four
+// more add 20 s of other applications leaving the host half its margin short at normal pressure, ten seconds before
+// the critical pressure, while the lanes decode their replies, capturing states in their decode (#1155: the host's
+// passes then leave each lane its one state): no release falls short either.
 void testRandomSchedulesWithReleasesEndAsWithoutThem() {
   Machine tight = kStudio18G;
   tight.name = "studio-17g";
@@ -1001,7 +1004,9 @@ void testRandomSchedulesWithReleasesEndAsWithoutThem() {
   uint64_t releases = 0, promotedTotal = 0, tightReplayed = 0, ampleReplayed = 0;
   const char *seeds = std::getenv("SPLASH_SIM_RELEASE_SEEDS");
   const uint32_t count = seeds ? static_cast<uint32_t>(std::stoul(seeds)) : 4;
-  for (uint32_t seed = 1; seed <= count; ++seed) {
+  uint64_t bandPublications = 0;
+  for (uint32_t seed = 1; seed <= count + 4; ++seed) {
+    const bool band = seed > count;
     std::mt19937 random(seed);
     const auto pick = [&](uint32_t first, uint32_t last) {
       return std::uniform_int_distribution<uint32_t>(first, last)(random);
@@ -1040,9 +1045,14 @@ void testRandomSchedulesWithReleasesEndAsWithoutThem() {
     schedule.push_back(std::move(turn));
     std::ranges::sort(schedule, {}, &Arrival::at);
     const double critical = double(pick(60, 180)) * 1'000.0;
-    const std::vector<test::HostEvent> script{
-        {critical, kStudio18G.otherBytes, engine::MemoryPressure::Critical},
-        {critical + 3'000.0, kStudio18G.otherBytes, engine::MemoryPressure::Normal}};
+    std::vector<test::HostEvent> script{{critical, kStudio18G.otherBytes, engine::MemoryPressure::Critical},
+                                        {critical + 3'000.0, kStudio18G.otherBytes, engine::MemoryPressure::Normal}};
+    // The host's headroom beside the tight engine is 8.0 to 8.6 GiB: 8.2 GiB more of other memory leaves it short
+    // of its margin.
+    if (band)
+      script.insert(script.begin(), {{critical - 30'000.0, kStudio18G.otherBytes + (82ULL << 30) / 10,
+                                      engine::MemoryPressure::Normal},
+                                     {critical - 10'000.0, kStudio18G.otherBytes, engine::MemoryPressure::Normal}});
     // A run's yields outside the critical pressure and the 5 s after it, the calm ones and those of promoted
     // lanes or lanes of their priority, and the tokens it replayed after yields (resource_replay_tokens).
     size_t calmYields = 0, promotedYields = 0;
@@ -1087,9 +1097,12 @@ void testRandomSchedulesWithReleasesEndAsWithoutThem() {
       require(serving.errors.empty(), at(machine) + "seed " + std::to_string(seed) + ": a request failed: " +
                                           (serving.errors.empty() ? std::string() : serving.errors.front()));
       const engine::MemoryLedger::CountChecks checks = serving.fixture.governor->snapshot().countChecks;
-      require(checks.overcountedRuns == 0,
+      require(checks.overcountedRuns == 0 && checks.shortReleases == 0,
               at(machine) + "seed " + std::to_string(seed) + ": " + std::to_string(checks.overcountedRuns) + " of " +
-                  std::to_string(checks.coveredRuns) + " claims whose count covered their need took less");
+                  std::to_string(checks.coveredRuns) + " claims whose count covered their need took less, " +
+                  std::to_string(checks.shortReleases) + " releases fell short");
+      if (band && &machine == &tight)
+        bandPublications += serving.fixture.loop.statusSnapshot().checkpointPublications;
       releases += serving.fixture.cache.spillSnapshot().releases;
       replayed = serving.fixture.loop.statusSnapshot().resourceReplayTokens;
       return serving.endings;
@@ -1106,6 +1119,7 @@ void testRandomSchedulesWithReleasesEndAsWithoutThem() {
     ampleReplayed += replayed;
   }
   require(releases != 0, "no schedule released a lane's pages");
+  require(bandPublications != 0, "no schedule with the host short of its margin captured a state");
   note("random schedules with " + std::to_string(releases) + " releases ended as where nothing was short; at the " +
        "tight limit " + std::to_string(promotedTotal) + " yields of promoted lanes or lanes of their priority " +
        "outside the critical pressure, and " + std::to_string(tightReplayed) + " tokens replayed after yields " +

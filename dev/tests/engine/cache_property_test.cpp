@@ -113,6 +113,7 @@ public:
     // Every count a peek or a take makes of what a reclaim reaches follows
     // its rule over the whole cache, as kv-page-cache's
     // testPageReachFollowsItsRule states it.
+    keptRandom_.seed(seed);
     cache_.checkReaches(true);
     // Every release of a state frees exactly the window units its count
     // names (Cache::releaseState).
@@ -184,6 +185,10 @@ public:
   // with.
   bool inPlaceNeeds_ = false;
   uint64_t inPlaceClaims = 0;
+  // Claims keep states on the chains of the requests in service, as the engine keeps its lanes' (checkTake), drawn
+  // from a stream of their own, so that the pinned seeds keep the claims they were found with.
+  bool keepsLaneStates_ = false;
+  uint64_t keptLaneStates = 0;
   // Releases of whole extents for bytes (releaseExtents): those taken, those whose last extent the free Full pages
   // beside completed, those beside transfers in flight, and those that freed less than their count where the runway
   // held less than an extent before, or where the runway's refill was refused and moved fewer pages.
@@ -255,7 +260,7 @@ public:
     const bool inPlace = device && inPlaceNeeds_ && chance(50);
     const uint32_t placePages = inPlace ? pick(1, 8) : 0;
     inPlaceClaims += inPlace ? 1 : 0;
-    const VictimQuery query =
+    VictimQuery query =
         test::query(claim,
                     inPlace  ? Need{.bytes = pick(1, 8) * 400ull, .pages = placePages, .form = form,
                                     .stateBuffers = stateBuffers}
@@ -264,6 +269,15 @@ public:
                              : Need{.hostRefused = chance(50), .pages = pick(1, 8), .form = form,
                                     .stateBuffers = stateBuffers},
                     chance(10));
+    // The lanes' states the engine keeps for a claim whose rights do not take them (VictimSource::statesKept): at
+    // random, states on the chains of the requests in service, on pages they hold, as a lane's seed and its
+    // latest checkpoint are.
+    if (keepsLaneStates_ && !query.rights.laneStates)
+      for (const auto &[id, request] : requests_)
+        for (uint32_t page = 1; page <= request.pages; ++page)
+          if (const uint64_t block = cache_.blockAt(id, page * KvCache::pageTokens);
+              cache_.stateResident(block) && std::bernoulli_distribution(0.3)(keptRandom_))
+            query.keptStates.push_back(block);
     const bool immediate = !query.rights.waitsForWrites;
     std::vector<uint64_t> inUse;
     for (const auto &[_, request] : requests_)
@@ -536,6 +550,9 @@ public:
     for (const uint64_t block : inUse)
       require(query.rights.inUse || cache_.stateResident(block),
               "a claim that does not reach what is in use took a state in use");
+    for (const uint64_t block : query.keptStates)
+      require(cache_.stateResident(block), "a claim took a lane's state its query keeps");
+    keptLaneStates += query.keptStates.size();
     require(takesCertain || !wantedResident || cache_.stateResident(wanted.back()),
             "a claim that does not take what is of certain reuse took the state a waiting request restores");
     if (!wanted.empty())
@@ -556,6 +573,7 @@ private:
   uint32_t pick(uint32_t first, uint32_t last) {
     return std::uniform_int_distribution<uint32_t>(first, last)(random_);
   }
+  std::mt19937 keptRandom_{std::mt19937::default_seed};
   bool chance(uint32_t percent) { return pick(1, 100) <= percent; }
   std::span<const uint32_t> prompt(const Request &request) const {
     return std::span<const uint32_t>(bases_[request.base]).first(request.pages * KvCache::pageTokens + 1);
@@ -1016,8 +1034,10 @@ void testRandomRuns(const Seeds &seeds) {
 // was never credited gives its bytes now).
 void testTakeNeverExceedsPeek(const Seeds &seeds) {
   uint64_t steps = 0, exact = 0, shortOf = 0, exactNoWrite = 0, shortNoWrite = 0, quotaTakes = 0, bounded = 0,
-           inPlace = 0;
+           inPlace = 0, kept = 0;
   bool inPlaceNeeds = true;
+  // The ranges' claims keep lanes' states at random; the pinned seeds run as they were found.
+  bool laneStates = true;
   // The pinned seeds run as they were found, sparse history at the cache's
   // spacing.
   bool sparse = true;
@@ -1027,6 +1047,7 @@ void testTakeNeverExceedsPeek(const Seeds &seeds) {
       return;
     Run run(seed, kind.windowed, true, usedStates, kind.tight, kind.forked, false, sparse);
     run.inPlaceNeeds_ = inPlaceNeeds;
+    run.keepsLaneStates_ = laneStates;
     try {
       for (int step = 0; step < 600; ++step)
         run.step();
@@ -1044,6 +1065,7 @@ void testTakeNeverExceedsPeek(const Seeds &seeds) {
     quotaTakes += run.quotaTakes;
     bounded += run.boundedCounts;
     inPlace += run.inPlaceClaims;
+    kept += run.keptLaneStates;
   };
   for (const bool usedStates : {false, true})
     for (const Kind kind : kKinds)
@@ -1054,10 +1076,12 @@ void testTakeNeverExceedsPeek(const Seeds &seeds) {
   if (seeds.only) {
     std::cout << "cache take runs ok: " << (*seeds.usedStates ? "used states " : "") << seeds.only->name()
               << "seeds " << seeds.first << " to " << seeds.last << ", " << bounded
-              << " counts bounded short of the full count, " << inPlace << " device claims in place\n";
+              << " counts bounded short of the full count, " << inPlace << " device claims in place, " << kept
+              << " lanes' states kept\n";
     return;
   }
   inPlaceNeeds = false;
+  laneStates = false;
   sparse = false;
   check(3965, {.windowed = true}, false);
   check(380, {}, true);
@@ -1129,7 +1153,7 @@ void testTakeNeverExceedsPeek(const Seeds &seeds) {
             << " and " << shortNoWrite << " of those needing no write, each Pending or Netted); " << quotaTakes
             << " takes that wrote freed window units through the quota's copies given up (Quota); " << bounded
             << " counts stopped short of the full count once they covered the need; " << inPlace
-            << " device claims in place\n";
+            << " device claims in place; " << kept << " lanes' states kept by claims that do not take them\n";
 }
 
 } // namespace

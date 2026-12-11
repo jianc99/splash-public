@@ -109,7 +109,7 @@ struct ClaimSpec final {
   // (MemoryGovernor::setReleased): short of critical pressure, only it takes certain reuse (takeRights).
   bool takesReuse = false;
   // Its decoding lane's reply capture in the cycle sure to reach its page (Engine::reserveReplyCapture): it may
-  // take its own lane's reply state, whose buffers the state it captures takes (TakeRights::ownReplyState).
+  // take its own lane's state, whose buffers the state it captures takes (TakeRights::ownReplyState).
   bool replyCapture = false;
 };
 
@@ -245,10 +245,10 @@ struct TakeRights final {
   uint64_t convertLane = 0;       // the request whose own lane may convert to Spill; 0: none
   Lanes lanes = Lanes::None;
   LaneStart laneStart = LaneStart::Kept;
-  // The reply states of the lanes in service (Engine::replyState), at a
-  // recovery point's place in the cache's order; else every walk keeps them
+  // The state of each lane in service (Engine::laneState), at a recovery
+  // point's place in the cache's order; else every walk keeps them
   // (VictimSource::statesKept) but that of the request ownReplyState names.
-  bool replyChains = false;
+  bool laneStates = false;
   uint64_t ownReplyState = 0;
 
   friend bool operator==(const TakeRights &, const TakeRights &) = default;
@@ -286,14 +286,12 @@ struct TakeRights final {
 // its whole chain. Every other need keeps them: a need of state buffers (a
 // lane's start among them), which their release would only make allocate
 // again, and the model's other memory. At critical pressure every claim
-// takes them first, and the next extent. A lane's reply state, which its
-// reply's next capture retires or starts from (Engine::replyState), is the
-// lane's own: in-service work that can wait, which the host did not refuse,
-// takes it where it takes a recovery point, and at critical pressure every
-// claim does; the lane's capture in a cycle sure to reach its page takes its
-// own (ClaimSpec::replyCapture); every other claim keeps them, the host's
-// passes short of critical pressure among them (#1155: short of the host's
-// margin a reply kept no state). A Floor claim takes nothing
+// takes them first, and the next extent. The one state of a lane in service
+// (Engine::laneState) goes to three claims alone: in-service work that can
+// wait, which the host did not refuse; the host and all but optional work at
+// critical pressure; and the lane's own reply capture in the cycle sure to
+// reach its page (ClaimSpec::replyCapture). Units in use go only with them:
+// inUse implies laneStates. A Floor claim takes nothing
 // (logic_error). The engine's own optional work, an Optional claim of no
 // request (the Index runway's refill with no Spill lane in service, trims
 // with no lane in service), takes no unit: its rights are the narrowest,
@@ -328,8 +326,8 @@ struct VictimQuery final {
   // (FreeResult::nettedCredited), which a release that cancels that landing
   // nets; landing no take credited it cancels nothing of the claim's.
   uint64_t landingCredited = 0;
-  // The states every source's walk keeps for the claim (VictimSource::statesKept): the lanes' reply states its
-  // rights do not take (TakeRights::replyChains). Its count and its takes read the same list.
+  // The states every source's walk keeps for the claim (VictimSource::statesKept): the lanes' states its rights do
+  // not take (TakeRights::laneStates). Its count and its takes read the same list.
   std::vector<uint64_t> keptStates;
 
   // Whether the claim's rights reach the lane of request `lane`, of
@@ -395,7 +393,8 @@ public:
   // The free pages of each form the source's units for `query` count on
   // moving pages into (VictimQuery::movedInto); none by default.
   [[nodiscard]] virtual std::array<uint32_t, kv::kPageForms> movesInto(const VictimQuery &) const { return {}; }
-  // The states no source's units for `query` take (VictimQuery::keptStates); none by default.
+  // The states no source's units for `query` take (VictimQuery::keptStates): KV blocks of the one cache a ledger
+  // serves, whose returning it reads too (setReturning); none by default.
   [[nodiscard]] virtual std::vector<uint64_t> statesKept(const VictimQuery &) const { return {}; }
 };
 

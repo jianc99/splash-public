@@ -3717,6 +3717,59 @@ void testAWarningDeficitReleasesALanesLandedPages() {
   }
 }
 
+// #1155 on a Spill lane: the latest reply state its decode captured is its lane's own, as a Resident lane's is. Under
+// macOS's warning pressure the host's pass for its deficit releases the lane's landed pages and leaves that state, and
+// so do the claims the host refuses that take in place, a state's buffers at a time until none is left; every count
+// that covered its claim freed what it counted and no release fell short. The lane decodes on and completes. Under
+// 1.8.1 the pass took the lane's state, which only the resume point's protection kept where no ordinary state was in
+// RAM: here an idle conversation's replay point is.
+void testASpillLaneKeepsItsStateThroughTheHostsWarningPass() {
+  FlashNextGoverned lanes;
+  Spilling &spill = lanes.spill;
+  // An idle conversation's replay point, the newest ordinary state, which the host's passes keep.
+  spill.engine.submit(Spilling::prompt(9, 9, 200, 1));
+  spill.runUntil([&] { return spill.events.usage.contains(9); }, "the idle conversation did not complete");
+  lanes.startSpill(Spilling::prompt(1, 1, 3'070, 1'000));
+  const auto captured = [&] {
+    std::vector<uint32_t> pages;
+    for (const Executor::Capture &capture : spill.model.captures)
+      if (capture.requestId == 1 && capture.end > 3'070 * engine::KvCache::pageTokens + 1)
+        pages.push_back(capture.tokens);
+    return pages;
+  };
+  spill.runUntil(
+      [&] {
+        const KvSpillSnapshot written = spill.cache.spillSnapshot();
+        return captured().size() >= 2 && written.writeThroughPages >= 3'000 && written.writeThroughInFlight == 0 &&
+               !spill.engine.commandInFlight();
+      },
+      "the Spill lane captured no two reply states beside its landed copies");
+  const uint64_t state = spill.cache.blockAt(1, captured().back());
+  spill.host.pause(true);
+  spill.host.setPressure(MemoryPressure::Warning);
+  static_cast<void>(spill.host.governor.controlPass(spill.now));
+  require(spill.cache.spillSnapshot().releasedPages > 0, "fixture: the host's pass released none of the lane's pages");
+  require(spill.cache.stateResident(state), "the host's pass under warning pressure took the Spill lane's state");
+  MemoryLedger &ledger = spill.host.governor.ledger();
+  const ClaimId optional = ledger.open({.cls = ClaimClass::Optional, .requestId = 2, .timing = NeedTiming::Immediate});
+  for (uint32_t each = 0; each < 32 && ledger.free(optional, {.hostRefused = true, .stateBuffers = 1}, 0,
+                                                     MemoryPressure::Warning)
+                                               .outcome == FreeOutcome::Met;
+       ++each) {
+  }
+  ledger.close(optional);
+  require(spill.cache.stateResident(state), "a claim the host refused took the Spill lane's state in place");
+  const MemoryLedger::CountChecks checks = spill.host.governor.snapshot().countChecks;
+  require(!checks.overcountedRuns && !checks.shortReleases,
+          std::to_string(checks.overcountedRuns) + " counts freed less than they counted, " +
+              std::to_string(checks.shortReleases) + " releases fell short");
+  spill.host.setPressure(MemoryPressure::Normal);
+  spill.host.pause(false);
+  spill.runUntilIdle();
+  require(spill.events.failures.empty() && spill.events.usage.at(1).second == 1'000,
+          "the lane did not complete" + failureDetail(spill.events));
+}
+
 // With Metal memory outside the engine's buffers holding the charge over the engine's limit by more than a Full
 // extent, the host's pass under critical pressure still releases two extents of a lane's pages, 204 MB on
 // Qwen3.8-Flash-Next: each runway's emptied Full extent pays for the next Index extent past the limit as past the
@@ -4929,6 +4982,7 @@ std::span<const test::TestCase> spillTests() {
       {"testACriticalPassReleasesPastTheEnginesLimit", testACriticalPassReleasesPastTheEnginesLimit},
       {"testARefillTheDriverDeniesIsNoOvercount", testARefillTheDriverDeniesIsNoOvercount},
       {"testAWarningDeficitReleasesALanesLandedPages", testAWarningDeficitReleasesALanesLandedPages},
+      {"testASpillLaneKeepsItsStateThroughTheHostsWarningPass", testASpillLaneKeepsItsStateThroughTheHostsWarningPass},
       {"testAHostRefusedGrowthReleasesItsOwnLane", testAHostRefusedGrowthReleasesItsOwnLane},
       {"testAReleaseInPlaceKeepsTheIndexRunway", testAReleaseInPlaceKeepsTheIndexRunway},
       {"testAReleaseInPlaceKeepsTheRunwayTheRoomCannotRefill", testAReleaseInPlaceKeepsTheRunwayTheRoomCannotRefill},

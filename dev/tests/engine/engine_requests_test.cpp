@@ -965,7 +965,9 @@ void testALongPreemptedReplyKeepsItsNewestState() {
 }
 
 // A running reply's checkpoint that reclaim takes is dropped rather than
-// written to the SSD tier, as the lane's next one replaces it a page on.
+// written to the SSD tier, as the lane's next one replaces it a page on. It
+// is the lane's state, which work in service takes and a start does not
+// (Engine::laneState).
 void testRunningReplyCheckpointIsDropped() {
   test::EngineHarness h({.pages = 512});
   Executor &executor = h.model;
@@ -979,7 +981,7 @@ void testRunningReplyCheckpointIsDropped() {
   engine.submit(conversationTurn(1, prompt, 1000));
   tickUntil(h, now, [&] { return capturedAt(executor, 1, 128) && !engine.commandInFlight(); },
             "decode did not capture the reply's page");
-  reclaimUpToInUse(h.cache);
+  static_cast<void>(test::takeStates(h.cache, {.cls = ClaimClass::InService}));
   const StateCacheSnapshot cached = h.cache.snapshot().stateCache;
   require(cached.offloads == 0 && cached.checkpointEvictions == 1,
           "reclaim wrote a running reply's checkpoint rather than dropping it");
@@ -1496,6 +1498,188 @@ void testTwoRepliesAtTheWallKeepEachOthersStates() {
     static_cast<void>(wall.converse(first + 1, nextTurn(tokensFrom(first), 300), 1));
     require(h.events.starts.back() == 352, "a reply's next turn resumed at " + std::to_string(h.events.starts.back()));
   }
+}
+
+// #1155 at the memory wall with no SSD tier, where the cache's order gives up a running lane's recovery point before an
+// idle conversation's newest state: a start beside a decoding lane, refused its lane's state buffers at first, takes
+// the idle conversations' states for them and leaves the lane its latest reply state, which no start takes short of
+// critical pressure; it starts Resident as before, and the lane's next turn resumes at its reply's last page (352). A
+// start with an image, whose memory its start claims too. Under 1.8.1 a start took the lane's state.
+void testAStartAtTheWallLeavesADecodingLanesState() {
+  for (const bool image : {false, true}) {
+    AtTheWall wall(false);
+    test::EngineHarness &h = wall.h;
+    const std::string label = image ? "a start with an image: " : "a start: ";
+    EngineRequest turn = conversationTurn(1, tokensFrom(1), 300);
+    turn.deadlineMilliseconds = 1e9;
+    h.engine.submit(std::move(turn));
+    h.runUntil([&] { return capturedAt(h.model, 1, 160) && !h.engine.commandInFlight(); },
+               label + "the reply did not capture its page at 160");
+    const uint64_t head = h.cache.blockAt(1, 160);
+    // The state its start's last try found after what its claim took.
+    bool kept = false, resident = false;
+    uint32_t tries = 0;
+    h.model.beginObserver = [&] {
+      if (h.model.lastBeginId == 2) {
+        kept = h.cache.stateResident(head);
+        ++tries;
+      }
+    };
+    // A lane's state buffers past what frees at no loss beside it: the idle buffers and the KV no state restores
+    // through.
+    h.model.laneFootprintBytes = 512;
+    h.model.deniedBegins = 1;
+    EngineRequest start = conversationTurn(2, tokensFrom(5001, 300), 1);
+    start.deadlineMilliseconds = 1e9;
+    if (image) {
+      h.model.laneFootprintBytes = 256;
+      h.model.imageBytes = 256;
+      start.images = {{0, 16, 8, 8, 2, 2}};
+      start.imagePixels.assign(start.images.front().pixelBytes(splash::ops::kImagePatchPixels), 1);
+    }
+    h.engine.submit(std::move(start));
+    h.runUntil(
+        [&] {
+          for (const ActiveRequestSnapshot &active : h.engine.snapshot().activeRequests)
+            if (active.id == 2 && active.phase != Phase::Queued)
+              resident = resident || active.kvMode == KvMode::Resident;
+          return h.events.usage.contains(1) && h.events.usage.contains(2);
+        },
+        label + "the turns did not complete");
+    h.model.beginObserver = nullptr;
+    require(tries >= 2, label + "fixture: the start was not refused its lane at first");
+    require(kept, label + "the start took the decoding lane's latest reply state");
+    require(resident, label + "the start did not start Resident");
+    static_cast<void>(wall.converse(3, nextTurn(tokensFrom(1), 300), 1));
+    require(h.events.starts.back() == 352,
+            label + "the reply's next turn resumed at " + std::to_string(h.events.starts.back()));
+  }
+}
+
+// #1155 at the memory wall with no SSD tier: a capture in the cycle sure to reach its page takes its own lane's latest
+// reply state, which the state it captures retires, before an idle conversation's newest state, as the cache's order
+// gives up a running lane's recovery point first there. A lane of a 47-token prompt decoding 16 tokens a cycle
+// reaches each page from 17 tokens short of it, in one cycle sure to reach it, whose capture is the page's first
+// claim: its walk takes no idle conversation's state, which only the lane's KV takes, as many as with no capture at
+// all. Stopped in such a cycle, its capture having taken the chain head, the turn ends with no reply state, and the
+// next turn resumes at its prompt's replay point (32). Under 1.8.1 each such walk passed over its lane's pinned state
+// and took an idle conversation's, and the stopped turn ended at its last capture.
+void testASureCaptureAtTheWallTakesItsOwnStateFirst() {
+  const auto run = [](bool captures) {
+    AtTheWall wall(false);
+    test::EngineHarness &h = wall.h;
+    h.model.decodeStateCaptures = captures;
+    h.model.decodeTokens = 16;
+    const auto idle = [&] {
+      uint32_t resident = 0;
+      for (uint64_t id = 100; id < 120; ++id)
+        resident += test::stateAt(h.cache, std::vector<uint32_t>(72, static_cast<uint32_t>(900 + id)), 64) != 0;
+      return resident;
+    };
+    const uint32_t before = idle();
+    const std::vector<uint32_t> prompt = tokensFrom(1, 47);
+    EngineRequest turn = conversationTurn(1, prompt, 400);
+    turn.deadlineMilliseconds = 1e9;
+    h.engine.submit(std::move(turn));
+    const auto held = [&] { return static_cast<uint32_t>(47 + h.events.outputs[1].size()); };
+    h.runUntil([&] { return held() == 47 + 16 * 23 && !h.engine.commandInFlight(); },
+               "the reply did not reach its stop");
+    // The next cycle is sure to reach 416, its capture refused room at its first try as the wall refuses it; held
+    // in flight, the reply stops.
+    h.model.deniedReservations = 1;
+    h.model.holdDecodeUntil = std::make_shared<std::atomic<bool>>(false);
+    h.runUntil([&] { return h.engine.commandInFlight(); }, "the cycle was not held in flight");
+    h.engine.stop(1);
+    *h.model.holdDecodeUntil = true;
+    h.runUntil([&] { return h.events.usage.contains(1); }, "the reply did not end");
+    const uint32_t taken = before - idle();
+    std::vector<uint32_t> next = prompt;
+    next.resize(held(), 42);
+    static_cast<void>(wall.converse(2, nextTurn(next, 0), 1));
+    return std::pair{taken, h.events.starts.back()};
+  };
+  const auto [taken, resumed] = run(true);
+  const auto [kvTaken, unused] = run(false);
+  static_cast<void>(unused);
+  require(taken <= kvTaken + 1, "the reply's captures took " + std::to_string(taken - kvTaken) +
+                                    " idle conversations' states beside the " + std::to_string(kvTaken) +
+                                    " its KV takes with no capture, its chain's first state among them");
+  require(resumed == 32, "the turn stopped in a cycle whose capture took its chain head ended with a reply state: the "
+                         "next turn resumed at " + std::to_string(resumed));
+}
+
+// A prefilling lane's recovery point, its latest prefill checkpoint (4,096 of a 6,400-token prompt), which a cancelled
+// or failed command leaves its retry, is its own state: another lane's optional claim, its capture's or its prefill
+// state's, takes no lane's state however much it lacks. A lane whose prompt renders back the reply its conversation's
+// turn 1 ended at 352 holds that seed as its state instead, which the claim leaves, and the claim may take its prefill
+// checkpoint: its retry then goes back to the seed. 1.8.1 kept a running lane's latest checkpoint from captures alone,
+// pinned while a capture's claim ran, and left a seed to every claim.
+void testAPrefillingLanesStateIsKeptFromAnotherLanesOptionalClaim() {
+  for (const bool seeded : {false, true}) {
+    test::EngineHarness h({.pages = 1024, .memory = test::FakeMemory::Config{},
+                           .shape = [](Executor &shape) { shape.maximumLanes = shape.lanes = 2; }});
+    h.model.decodeFinishes = false;
+    h.model.restoreControl->ready = true;
+    const std::string label = seeded ? "a seeded lane: " : "a lane: ";
+    std::vector<uint32_t> prompt = tokensFrom(20'001);
+    if (seeded) {
+      h.engine.submit(conversationTurn(3, prompt, 300));
+      h.runUntil([&] { return h.events.usage.contains(3); }, label + "fixture: turn 1 did not complete");
+      prompt.resize(360, 42);
+      prompt.push_back(198);
+    }
+    prompt.resize(6400, 500);
+    const uint64_t seed = seeded ? test::stateAt(h.cache, prompt, 352) : 0;
+    EngineRequest decoding = conversationTurn(1, tokensFrom(1), 20'000);
+    decoding.priority = RequestPriority::Foreground;
+    decoding.deadlineMilliseconds = 1e9;
+    h.engine.submit(std::move(decoding));
+    EngineRequest prefilling = conversationTurn(2, prompt, 1);
+    prefilling.deadlineMilliseconds = 1e9;
+    h.engine.submit(std::move(prefilling));
+    h.runUntil([&] { return test::stateAt(h.cache, prompt, 4096) != 0 && !h.engine.commandInFlight(); },
+               label + "the prefilling lane published no checkpoint at 4,096");
+    const uint64_t checkpoint = test::stateAt(h.cache, prompt, 4096);
+    require(!test::stateAt(h.cache, prompt, 6368), label + "fixture: the prefill reached its replay point");
+    MemoryLedger &ledger = h.governor->ledger();
+    const ClaimId optional =
+        ledger.open({.cls = ClaimClass::Optional, .requestId = 1, .timing = NeedTiming::Immediate});
+    // A state's buffers at a time, as a capture refused by the host takes them in place, until none is left.
+    for (uint32_t each = 0; each < 32 && ledger.free(optional, {.hostRefused = true, .stateBuffers = 1}, 0,
+                                                       MemoryPressure::Normal)
+                                                 .outcome == FreeOutcome::Met;
+         ++each) {
+    }
+    ledger.close(optional);
+    require(h.cache.stateResident(checkpoint) != seeded,
+            label + (seeded ? "the optional claim left the prefill checkpoint of a lane that holds a seed"
+                            : "another lane's optional claim took the prefilling lane's latest checkpoint"));
+    require(!seeded || h.cache.stateResident(seed), label + "another lane's optional claim took the lane's seed");
+    h.engine.cancel(1, 0.0);
+    h.runUntil([&] { return idle(h.engine); }, label + "the requests did not end");
+  }
+}
+
+// A lone lane at the memory wall reaches the context it reaches with no capture in its decode: its KV takes its own
+// reply state where the cache's order gives up a recovery point, as before #1155's change, so the memory plan and
+// the maximum context stay as they were.
+void testALoneLaneAtTheWallReachesTheContextItReachesWithNoCapture() {
+  const auto decoded = [](bool captures) {
+    test::EngineHarness h({.pages = 1024, .pageBytes = 16, .extentPages = 4, .memory = test::FakeMemory::Config{},
+                           .limits = {.limitBytes = 1100}});
+    h.model.decodeFinishes = false;
+    h.model.decodeStateCaptures = captures;
+    EngineRequest turn = conversationTurn(2, tokensFrom(1, 97), 30'000);
+    turn.deadlineMilliseconds = 1e9;
+    h.engine.submit(std::move(turn));
+    h.runUntil([&] { return idle(h.engine); }, "the reply did not end");
+    return std::pair{h.events.outputs[2].size(), h.events.failedCount};
+  };
+  const auto with = decoded(true), without = decoded(false);
+  require(with == without, "a lone lane at the wall decoded " + std::to_string(with.first) + " tokens (" +
+                               std::to_string(with.second) + " failures) with captures, " +
+                               std::to_string(without.first) + " (" + std::to_string(without.second) +
+                               ") with none");
 }
 
 // A reply that captured no state still shows that its conversation renders replies back: turn 1's decode captures
@@ -3609,6 +3793,12 @@ std::span<const test::TestCase> requestsTests() {
       {"testARefusedCaptureClaimsAgainAtTheNextPage", testARefusedCaptureClaimsAgainAtTheNextPage},
       {"testACapturesCountAtTheWallIsWhatItsTakesFree", testACapturesCountAtTheWallIsWhatItsTakesFree},
       {"testTwoRepliesAtTheWallKeepEachOthersStates", testTwoRepliesAtTheWallKeepEachOthersStates},
+      {"testAStartAtTheWallLeavesADecodingLanesState", testAStartAtTheWallLeavesADecodingLanesState},
+      {"testASureCaptureAtTheWallTakesItsOwnStateFirst", testASureCaptureAtTheWallTakesItsOwnStateFirst},
+      {"testAPrefillingLanesStateIsKeptFromAnotherLanesOptionalClaim",
+       testAPrefillingLanesStateIsKeptFromAnotherLanesOptionalClaim},
+      {"testALoneLaneAtTheWallReachesTheContextItReachesWithNoCapture",
+       testALoneLaneAtTheWallReachesTheContextItReachesWithNoCapture},
       {"testABlockSharedWithThePromptShowsNoReplyRenderedBack", testABlockSharedWithThePromptShowsNoReplyRenderedBack},
       {"testAReplyWithNoStateShowsItsConversationRendersRepliesBack",
        testAReplyWithNoStateShowsItsConversationRendersRepliesBack},

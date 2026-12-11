@@ -792,8 +792,9 @@ off` loads every expert, as a SIZE that holds them all does.
   at a time; and only then anything in use. A start, optional work and memory
   the host refused never take a chunk. When the host runs short of its 1 GiB
   margin, the engine gives it cached prefixes and the caches the model rebuilds,
-  never a chunk, nor a running reply's newest state, whose buffers its next
-  state reuses ([replay points](internals.md#replay-points-and-checkpoints));
+  never a chunk, nor each running lane's own state, a decoding one's newest
+  reply state, whose buffers its next state reuses, and a prefilling one's
+  recovery point ([replay points](internals.md#replay-points-and-checkpoints));
   macOS's warning alone takes nothing. A chunk given back keeps
   its experts that fit: they are copied to free slots below it, the experts the
   slots' recycling would recycle first evicted to make room, and later steps

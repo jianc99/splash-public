@@ -121,7 +121,7 @@ TakeRights takeRights(const ClaimSpec &spec, const Need &need, MemoryPressure pr
           .laneStart = critical                         ? LaneStart::First
                        : inService && waits && need.kv ? LaneStart::Last
                                                        : LaneStart::Kept,
-          .replyChains = critical || (inService && waits),
+          .laneStates = (critical && spec.cls != ClaimClass::Optional) || (inService && waits),
           .ownReplyState = spec.replyCapture ? spec.requestId : 0};
 }
 
@@ -892,17 +892,17 @@ uint64_t MemoryLedger::available(const ClaimSpec &spec, const Need &need, uint64
 // refused: the claim takes the memory that appears. A unit takes the room it
 // lacks from cache units that free memory now, in the cache's order, as an
 // Immediate Growth claim: never what is in use, of certain reuse, a lane's
-// reply state, or frees only once a write lands; it takes the state the idle staging buffer
-// writes. Growing into free room alone, the lanes' KV cached after a burst
-// that shrank the store would keep it at its floor. A count (bound) first
-// finds what the cache funds at most; the host then judges the unit's net
-// change (GrowthHost::admits), and a refusal takes nothing. Serving's passes
-// (GrowthHost::paced) try one unit once kRegrowQuietSeconds passed with no
-// request short of memory or taking what costs work later, and no try, so a
-// regrown unit is not retaken soon after and the cache is walked at most
-// once per quiet period; what a try lacks a temporary tier copies ahead
-// (growthLackBytes) for the next. The start grows each pool as far as the
-// room and the host admit.
+// state, or frees only once a write lands; it takes the state the idle staging
+// buffer writes. Growing into free room alone, the lanes' KV cached after a
+// burst that shrank the store would keep it at its floor. A count (bound)
+// first finds what the cache funds at most; the host then judges the unit's
+// net change (GrowthHost::admits), and a refusal takes nothing. Serving's
+// passes (GrowthHost::paced) try one unit once kRegrowQuietSeconds passed with
+// no request short of memory or taking what costs work later, and no try, so a
+// regrown unit is not retaken soon after and the cache is walked at most once
+// per quiet period; what a try lacks a temporary tier copies ahead
+// (growthLackBytes) for the next. The start grows each pool as far as the room
+// and the host admit.
 bool MemoryLedger::grow(uint64_t freeBytes, const GrowthHost &host) {
   // What a pool holds above its cap, which falls below it when the pool's
   // use ends (the SSD cache's state staging while its tier takes no cache
