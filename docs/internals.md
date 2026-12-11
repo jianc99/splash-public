@@ -47,12 +47,14 @@ PEP 366 header. `serve_options.py` defines the options
 help and help group, and how the launcher passes it on; it imports only the
 standard library, since the launcher parses them before `.venv` exists.
 
-The two hyper-connection norm kernels of each compiled width
-(`HYPER_CONNECTION_NORM_WIDTHS`, the Qwen4 families' hidden sizes), which split
-a mix's rows between them, must write the same bits, and so must their combining
-pair and the combine and norm it stands for, and a down projection's low-step
-epilogue and the low step apart, which only an uninstrumented run of
-the production metallib on the release GPU and toolchain shows
+The hyper-connection norm kernels of each compiled width
+(`HYPER_CONNECTION_NORM_WIDTHS`, the Qwen4 families' hidden sizes) that run a
+mix of up to 64 rows, a threadgroup per stream of one row and of two, must write
+the same bits, and so must each combining kernel and the combine and norm it
+stands for, and a down projection's low-step epilogue and the low step apart
+(a mix of more rows runs a threadgroup a row, which adds the injection dots in
+another order: its weights differ by rounding), which only an uninstrumented
+run of the production metallib on the release GPU and toolchain shows
 (`build/engine-tests/qwen4-kernels build/splash.metallib bitwise`, which
 `make test-engine-metal` runs). Shader validation is a separate bounds and
 numerical-closeness gate; it does not establish bitwise equality of
@@ -940,7 +942,11 @@ every projection
   (`ExecutionPlans::prefillRowClasses`): each decode tile and height a chunk
   takes, from 1 (the column tile), 3, 9, 17, 25, 33 and 49 rows (on Apple9
   also 65 and 97, the staged tile's row groups), and the prefill tile, from
-  65 rows (on Apple9 129); a MoE target's expert passes
+  65 rows (on Apple9 129); a hyper-connected target's mix norms in
+  threadgroups of two rows a stream (`ops::HyperConnection::normGroupRows`),
+  from the rows that outnumber the GPU's cores (13 rows on 12 cores; 17 on 16
+  and 33 on 32, where a decode tile's class starts too); a MoE target's
+  expert passes
   (`ops::selectMoe`), each a class: the 32-row staged passes from the rows
   whose routes outnumber its experts (33 on Qwen3.6-35B-A3B and
   Qwen3.5-122B-A10B, 43 on Flint, 52 on Qwen3.8-Flash-Next), the M5 Pro's
@@ -958,7 +964,7 @@ every projection
   over INT8 queries, and elsewhere over the bf16 queries 129 rows take.
   These need no memory the first did not, and are required as it is. Every other kernel choice a
   chunk's rows make has one threshold (the float tiles, the MoE router's
-  tile, the staged norm, the hyper-connection norm's quarters, the block
+  tile, the staged norm, the block
   residual mix's kernel of a threadgroup a row from 65 rows, Inkling-2-Mini's
   message gates' `message_gate_rows` from 129 rows, where 128 and fewer run a
   decode step's two fused kernels on the rows their mixes normalized, and the
