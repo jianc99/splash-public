@@ -244,10 +244,12 @@ public:
     const ClaimClass cls = std::array{ClaimClass::InService, ClaimClass::Start, ClaimClass::Optional,
                                       ClaimClass::Growth, ClaimClass::Host}[pick(0, 4)];
     // A request's claim, but the host's.
-    const ClaimSpec claim{.cls = cls,
-                          .requestId = cls == ClaimClass::Host ? 0u : 1u,
-                          .reach = chance(50) ? ReclaimClass::InUse : ReclaimClass::Ordinary,
-                          .timing = chance(50) ? NeedTiming::Immediate : NeedTiming::CanWait};
+    ClaimSpec claim{.cls = cls,
+                    .requestId = cls == ClaimClass::Host ? 0u : 1u,
+                    .reach = chance(50) ? ReclaimClass::InUse : ReclaimClass::Ordinary,
+                    .timing = chance(50) ? NeedTiming::Immediate : NeedTiming::CanWait};
+    // The host's pass for a start it refused, from a stream of its own so the pinned seeds' runs stay as they were.
+    claim.takesReuse = cls == ClaimClass::Host && std::bernoulli_distribution(0.5)(keptRandom_);
     const kv::PageForm form = !chance(50) || windowed_ ? kv::PageForm::Full : kv::PageForm::Index;
     const uint32_t stateBuffers = chance(30) ? 1u : 0u;
     // A device need, a page need, or a need of state buffers alone.
@@ -286,13 +288,18 @@ public:
     // With states in use, a request waits to start on a prefix of a base
     // prompt: the state its chain restores is of certain reuse, which only
     // work in service and the host under critical pressure take.
-    const bool takesCertain = query.rights.certainReuse == TakeRights::CertainReuse::All;
+    // Its request's start the host refused at random: the host's pass for it keeps its chain too.
+    const bool refusedStart = std::bernoulli_distribution(0.5)(keptRandom_);
+    const bool takesCertain =
+        query.rights.certainReuse == TakeRights::CertainReuse::All ||
+        (query.rights.certainReuse == TakeRights::CertainReuse::ForStarts && !refusedStart);
     std::vector<uint64_t> wanted;
     if (usedStates_) {
       const std::span<const uint32_t> base = bases_[pick(0, static_cast<uint32_t>(bases_.size()) - 1)];
       const CacheProbe probe = cache_.probe(base.first(pick(1, maximumPages_ - 2) * KvCache::pageTokens + 1), {});
       wanted.assign(probe.restoredChain().begin(), probe.restoredChain().end());
-      cache_.setWantedChains({wanted});
+      cache_.setWantedChains({wanted}, refusedStart ? std::vector<std::span<const uint64_t>>{wanted}
+                                                    : std::vector<std::span<const uint64_t>>{});
     }
     const bool wantedResident = !wanted.empty() && cache_.stateResident(wanted.back());
     // A unit's measure: bytes for a device need, pages of its form for a

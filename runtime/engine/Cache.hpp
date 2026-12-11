@@ -1009,8 +1009,10 @@ public:
   // The chains the requests waiting to start restore (their admission
   // probes): the KV of every block of each, and the state at its last, which
   // the request resumes from (CacheProbe::restoredChain), are of certain
-  // reuse until the next call.
-  void setWantedChains(std::vector<std::span<const uint64_t>> chains);
+  // reuse until the next call. Those of them whose starts the host refused
+  // (`hostRefused`) the host's pass for those starts keeps too.
+  void setWantedChains(std::vector<std::span<const uint64_t>> chains,
+                       std::vector<std::span<const uint64_t>> hostRefused = {});
 
   // Releases every empty extent, but one with keepRunway, and returns the
   // bytes released.
@@ -2250,8 +2252,10 @@ private:
   KvCache kv_;
   StateCache states_;
   std::unordered_map<uint64_t, Request> requests_;
-  // The chains requests waiting to start restore (setWantedChains).
+  // The chains requests waiting to start restore, and those of the starts the
+  // host refused (setWantedChains).
   RestoredChains wanted_;
+  RestoredChains refusedStarts_;
   // Window parts being read into lanes' unit pages (UnitRead).
   std::vector<UnitRead> unitReads_;
   // Writes in flight, in the order they started. Only reclaim demotions,

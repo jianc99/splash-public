@@ -2589,10 +2589,10 @@ every source of units reads (`MemoryLedger::Order`, `Cache::walkFor`):
 | `Optional` KV its lane takes anyway (`laneNeeds`) | yes | no | yes | no | its own | no | yes | no | no | no | no |
 | `Optional` of the engine's own, of no request | no | no | no | no | no | no | no | no | no | no | no |
 | `Growth` | yes | no | no | no | no | no | no | no | no | no | no |
-| `Host` with a deficit | yes | yes | yes | no | every lane's under warning pressure; none at normal | no | while a start it refused waits | while a start it refused waits | no | no | no |
+| `Host` with a deficit | yes | yes | yes | no | every lane's under warning pressure; none at normal | no | while a start it refused waits | while a start it refused waits, but those starts' own | no | no | no |
 | `Host` of a released engine | yes | yes | yes | no | none: no lane runs | no | yes | yes | no | no | none: no lane runs |
 | `Host` under critical pressure | yes | no | yes | no | every lane's | yes | yes | yes | yes | first | yes |
-| A need the host refused | in place | no | yes | no | its own, in place | no | as its class | as its class | no | no | under critical pressure, but optional work's; else a capture's own alone |
+| A need the host refused | in place | no | yes | no | its own, in place | no | as its class | a start's; under critical pressure | no | no | under critical pressure, but optional work's; else a capture's own alone |
 
 Under critical pressure every claim that takes units takes the next lane's buffers
 first, with the idle ones, and the empty extent the next request starts from,
@@ -2618,7 +2618,14 @@ order, starts and the host's pass among them, but a pool's growth, which takes
 none, and optional work, which takes the resume point alone. Kept from starts
 and the host's pass, queued chains made sessions arriving together take turns
 (#758). The host's own pass takes certain reuse only while a start it refused
-waits, or at critical pressure: a pass for its margin alone, which other
+waits, and then not the chains those starts restore themselves, or at critical
+pressure. Room made for a start never takes what the start restores, as vLLM's
+and SGLang's admissions keep a request's own hits: in #1155's band each pass
+for a refused start took that start's own chain, which it then prefilled again
+in memory its replay point took back past the host, 20.6K tokens a run on M6.
+A need the host refused, in service, keeps the queued chains too: in place it
+took a queued request's state and pages, which that request prefilled again,
+and it is met past the host where it lacks more. A pass for its margin alone, which other
 applications' growth asks for, keeps it with the SSD cache or without, so an
 idle conversation's next turn finds it in RAM. An engine whose weights are
 released, by the idle release or `POST /v1/memory/release`, keeps nothing for
