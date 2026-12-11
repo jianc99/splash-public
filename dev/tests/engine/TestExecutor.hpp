@@ -215,6 +215,14 @@ private:
 // left only its emitted anchor. Its other members are the tests' knobs and
 // records.
 class Executor final : public model::Model {
+  // As the runtime's activation: the engine activates no request without the
+  // pixels of an image past the prefix it restores (Engine::pixelsNeeded).
+  static void requirePixels(const ModelRequest &request) {
+    for (const ImageSpan &span : request.images)
+      if (span.pixelsOmitted && span.end() > request.restoredTokens)
+        throw std::logic_error("an image without its pixels lies past the restored prefix");
+  }
+
 public:
   explicit Executor(
       uint32_t maximumLanes = model::ExecutionLimits::defaultLanes)
@@ -226,6 +234,7 @@ public:
   }
 
   StateAdmission begin(const ModelRequest &request) override {
+    requirePixels(request);
     ++beginAttempts;
     lastBeginId = request.id;
     lastRestoredTokens = request.restoredTokens;
@@ -279,6 +288,7 @@ public:
       *kvGrowthBlocked = false;
   }
   StateAdmission resume(const ModelRequest &request) override {
+    requirePixels(request);
     ++resumeAttempts;
     lastRestoredTokens = request.restoredTokens;
     outputLimits[request.id] = request.maxNewTokens;
