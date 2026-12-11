@@ -247,11 +247,11 @@ MoePlan::MoePlan(MoeShape shape, uint32_t rows, MoeConfig config)
   if (config.narrowRows > MOE_NARROW_ROWS)
     throw std::invalid_argument("invalid MoE narrow rows: past the in-place matmul's");
   // The chained passes are compiled for the decode tiles (moe_gguf.metal): 8 rows in one or two K partitions,
-  // both passes alike, 16 in one.
+  // both passes alike, 16 and 32 in one.
   if (config.chainedPasses &&
       (config.int8Passes || config.gateUpPartitions != config.downPartitions ||
-       (config.expertTile != MoeExpertTile::M8 &&
-        (config.expertTile != MoeExpertTile::M16 || config.gateUpPartitions != 1)) ||
+       (config.expertTile != MoeExpertTile::M8 && config.expertTile != MoeExpertTile::M16 &&
+        config.expertTile != MoeExpertTile::M32) ||
        shape.hiddenSize / GGUF_TILE_COLUMNS > MOE_CHAINED_MAX_DOWN_COLUMNS))
     throw std::invalid_argument("invalid MoE chained passes: no kernel of the plan's tiles and partitions");
   workspace_ = workspaceFor(shape, rows, tileRows(), config.int8Passes, narrow(), config.chainedPasses);

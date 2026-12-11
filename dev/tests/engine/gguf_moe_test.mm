@@ -1400,7 +1400,9 @@ int moe(MetalBackend &backend) {
   // 32-row tiles: its routes run the same tile kinds on both (an expert's only
   // tile of at most GGUF_COLUMN_ROWS rows is its only tile on either), and the
   // 64-row matmul sums a row's products in the order of the 8-, 16- and 32-row
-  // ones.
+  // ones. A chunk of at most the decode tiles' 64 rows also runs its passes
+  // chained (MoeConfig::chainedPasses), bitwise its passes apart, with down
+  // threadgroups that poll and with ones that hand their tile off at once.
   const auto prefill32 = [&](const Model &m, std::map<std::pair<uint32_t, uint32_t>, GateUp> &products,
                              const std::string &formats) {
     for (const FloatTile router : {FloatTile::Simdgroup, FloatTile::NeuralAccelerator}) {
@@ -1415,6 +1417,16 @@ int moe(MetalBackend &backend) {
         const std::string label = formats + " prefill rows=" + std::to_string(rows) +
                                   (router == FloatTile::NeuralAccelerator ? " (accelerator router)" : "");
         const MoeRun result = runPlan(backend, m, b, plan, products, stats, label);
+        if (router == FloatTile::Simdgroup && rows <= splash::ops::kMaximumDecodeTileRows) {
+          MoeConfig chain = config;
+          chain.chainedPasses = true;
+          for (const uint32_t polls : {MOE_CHAINED_POLLS, 0u}) {
+            const std::string chained = label + " chained, " + std::to_string(polls) + " polls";
+            failures += compareRepeat(
+                result, runPlan(backend, m, b, MoE::plan(shape, rows, chain), products, stats, chained, false, polls),
+                chained);
+          }
+        }
         if (router == FloatTile::Simdgroup && kWideTiles) {
           config.expertTile = MoeExpertTile::M64;
           const MoeRun wide = runPlan(backend, m, b, MoE::plan(shape, rows, config), products, stats,
@@ -1500,7 +1512,7 @@ int moe(MetalBackend &backend) {
       const MoePlan plan = MoE::plan(shape, lanes * SPLASH_DRAFT_QUERY_ROWS, MoeConfig{MoeExpertTile::M8});
       const std::string label = formats + " staged decode B" + std::to_string(lanes);
       const MoeRun run = runPlan(backend, m, b, plan, products, stats, label);
-      if (lanes <= 2 || lanes == SPLASH_MAXIMUM_BATCH_WIDTH)
+      if (lanes <= 4 || lanes == SPLASH_MAXIMUM_BATCH_WIDTH)
         compareChained(lanes * SPLASH_DRAFT_QUERY_ROWS, MoeConfig{MoeExpertTile::M8}, run, label);
       // A row's result depends on its own routes and the tile kinds they
       // run only, not on the rows it is batched with (the tile rows of one
@@ -2074,10 +2086,10 @@ int stagedTiles(MetalBackend &backend, const char *metallib) {
 }
 
 // A decode step's chained passes (MoeConfig::chainedPasses) against its passes apart, bitwise, `iterations` times on
-// fresh rows: 8-row tiles in one and two K partitions at 8 rows (read in place) and 16 (gathered), 16-row tiles at 12
-// and 16 rows, each with down threadgroups that poll for their tile and with ones that hand it at once to the tile's
-// last gate/up threadgroup, over the 35B UD-Q4_K_M's formats (as they fit the test's shape) and MLX affine 4-bit
-// experts. Returns the iterations that failed.
+// fresh rows: 8-row tiles in one and two K partitions at 8 rows (read in place) and 16 (gathered), in one at 32,
+// 16-row tiles at 12 and 16 rows and 32-row tiles at 40 and 64, each with down threadgroups that poll for their tile
+// and with ones that hand it at once to the tile's last gate/up threadgroup, over the 35B UD-Q4_K_M's formats (as
+// they fit the test's shape) and MLX affine 4-bit experts. Returns the iterations that failed.
 int chainedStress(MetalBackend &backend, int iterations) {
   const MoeShape shape = kShape;
   const uint32_t H = kHidden, I = kIntermediate;
@@ -2091,12 +2103,14 @@ int chainedStress(MetalBackend &backend, int iterations) {
   for (const std::array<Fmt, 6> &formats : formatSets) models.push_back(makeModel(backend, shape, formats));
   MoeConfig split{MoeExpertTile::M8};
   split.gateUpPartitions = split.downPartitions = 2;
-  const MoeConfig eight{MoeExpertTile::M8}, sixteen{MoeExpertTile::M16};
-  const std::array<std::pair<uint32_t, MoeConfig>, 6> steps{std::pair{8u, eight},   std::pair{16u, eight},
-                                                            std::pair{8u, split},   std::pair{16u, split},
-                                                            std::pair{12u, sixteen}, std::pair{16u, sixteen}};
+  const MoeConfig eight{MoeExpertTile::M8}, sixteen{MoeExpertTile::M16}, thirtyTwo{MoeExpertTile::M32};
+  const std::array<std::pair<uint32_t, MoeConfig>, 9> steps{
+      std::pair{8u, eight},    std::pair{16u, eight},    std::pair{32u, eight},
+      std::pair{8u, split},    std::pair{16u, split},    std::pair{12u, sixteen},
+      std::pair{16u, sixteen}, std::pair{40u, thirtyTwo}, std::pair{64u, thirtyTwo}};
+  constexpr uint32_t kRows = splash::ops::kMaximumDecodeTileRows;
   Buffers b;
-  b.moe.output = zeros(backend, uint64_t{MOE_NARROW_ROWS} * H * 2, "moe-output");
+  b.moe.output = zeros(backend, uint64_t{kRows} * H * 2, "moe-output");
   // The output of `plan`'s step, its chained passes' down threadgroups making `polls` loads.
   const auto run = [&](const Model &m, const MoePlan &plan, uint32_t polls) {
     allocate(backend, b, plan);
@@ -2119,8 +2133,8 @@ int chainedStress(MetalBackend &backend, int iterations) {
   int failed = 0;
   uint32_t runs = 0;
   for (int iteration = 0; iteration < iterations; ++iteration) {
-    b.input = activations(uint64_t{MOE_NARROW_ROWS} * H);
-    b.residual = activations(uint64_t{MOE_NARROW_ROWS} * H);
+    b.input = activations(uint64_t{kRows} * H);
+    b.residual = activations(uint64_t{kRows} * H);
     b.moe.input = bfloatBuffer(backend, b.input, "moe-input");
     b.moe.residual = bfloatBuffer(backend, b.residual, "moe-residual");
     bool same = true;
