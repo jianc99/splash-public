@@ -35,8 +35,10 @@ holding one of a type or shape they do not, as `safetensors weights this
 build cannot load: missing source tensor: NAME` (or `source tensor type or
 shape does not match: NAME`), where 1.8.0 said so at its first start, after
 the download. An MLX vision tower's weights,
-which must not be quantized (`VisionLoader.cpp`), are checked once its
-files have downloaded ([Vision](#vision)) and at every load.
+which must not be quantized (`VisionLoader.cpp`), are refused before the
+download where their names keep a quantized module's scales, and their
+types are checked once its files have downloaded ([Vision](#vision)) and at
+every load.
 `families.FAMILIES` names the draft trained for each family (incoai's;
 `incoai/Qwen4-35B-A3B-DFlash2` is a fine-tune of RadixArk's
 `RadixArk/Qwen4-35B-A3B-Dflash2`); repository names and model-card `base_model`
@@ -180,9 +182,9 @@ leading layers' FFN is dense and its shared expert, two routed experts wide and
 ungated, runs as two slices.
 
 For long reasoning on Qwen4-35B-A3B we recommend its GGUF, and the app
-suggests `unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M` on every Mac
-(`install/suggested-models.tsv` lists it before the MLX conversion, for the
-same memory). In our tests on a 36 GB M5 Max, 108 runs of each quantization
+suggests `unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M` on every Mac it suggests
+Qwen4-35B-A3B on, 24 GB or more (`install/suggested-models.tsv` lists it
+before the MLX conversion, for the same memory). In our tests on a 36 GB M5 Max, 108 runs of each quantization
 over twelve long-reasoning prompts at a 16K-token cap,
 `mlx-community/Qwen4-35B-A3B-4bit`, which quantizes every linear layer to
 4-bit affine in groups of 64, attention and GDN included, ran out of tokens
@@ -264,13 +266,13 @@ llm-compressor's `FP8_BLOCK` scheme writes it), MXFP4 or MXFP8
 groups of 32, such as `RedHatAI/Qwen3.8-27B-MXFP4` and intel-ai's AutoRound
 MXFP8 releases) or integers (`pack-quantized`, [below](#integer-targets)),
 each the one its scheme names in a `mixed-precision` checkpoint whose groups
-name no format, and in their stored column order (no `actorder` `group`),
-floats symmetric; anything else is refused before any weight download, naming
-the group. So is a `transform_config` rotation (QuIP's, SpinQuant's) applied at
-inference, at a module's `input` or `output` or attention's `q_attn` or
-`k_cache`; one at a weight's input or output (`weight_input`,
-`weight_output`) is in the values stored. A projection no
-group quantizes, or one an `ignore` entry names, such as the BF16 head of
+name no format, and in their stored column order (no `actorder` `group`, or
+its aliases `dynamic` and `true`), floats symmetric; anything else is refused
+before any weight download, naming the group. So is a `transform_config`
+rotation (QuIP's, SpinQuant's) applied at inference, at a module's `input` or
+`output` or attention's `q_attn` or `k_cache`; one at a weight's input or
+output (`weight_input`, `weight_output`) is in the values stored. A projection
+no group quantizes, or one an `ignore` entry names, such as the BF16 head of
 RedHatAI's checkpoints, loads as an MLX target's does ([16-bit
 weights](#16-bit-weights)). An
 NVFP4
@@ -332,9 +334,9 @@ AutoAWQ's GEMM, such as `QuantTrio/Qwen3.6-35B-A3B-AWQ`), AutoRound
 `Intel/Qwen3.5-122B-A10B-int4-AutoRound`) and compressed-tensors
 (`pack-quantized`, such as `RedHatAI/Qwen3.8-27B-INT4` and
 `cyankiwi/Qwen3.8-27B-AWQ-INT4`) load as safetensors targets beside MLX's.
-Their weights are `s * (q - z)`: a b-bit code `q`, 4 or 8 bits, and its
-group's F16 or BF16 scale `s` and integer zero point `z`, in groups of a
-multiple of 32 columns or of a whole row. They load in the zero-point formats
+Their weights are `s * (q - z)`: a b-bit code `q`, 4 or 8 bits (AWQ's 4
+alone), and its group's F16 or BF16 scale `s` and integer zero point `z`, in
+groups of a multiple of 32 columns or of a whole row. They load in the zero-point formats
 of `runtime/metal/abi/QuantFormat.h` (`zp<b>g<32, 64 or 128>`, the largest
 group that divides the checkpoint's: a row's scale repeats in each 128): the
 codes in the planes the MLX affine formats of their width use, and per group
@@ -356,9 +358,10 @@ codes, beside GPTQ's `.scales`. A `g_idx` (GPTQ's, compressed-tensors'
 `.weight_g_idx`) whose groups each keep their columns together loads in the
 order it gives the groups; one of act-order groups, whose columns the
 weight's groups would need permuted (GPTQ's `desc_act` without
-`static_groups`, compressed-tensors' `actorder` `group`), is refused, by the
-config before any download and by the loader otherwise. A module's bits and
-group size are read from its tensors' shapes, so GPTQModel's `dynamic` and
+`static_groups`, compressed-tensors' `actorder` `group`, `dynamic` or `true`),
+is refused, by the config before any download and by the loader otherwise. A
+module's bits and group size are read from its tensors' shapes, so
+GPTQModel's `dynamic` and
 AutoRound's `extra_config` overrides load as they state, each checked for the
 bits, groups and act order served. Those shapes tell a group of a power of two
 only when it divides the row: a remainder is a group of its own
@@ -817,7 +820,9 @@ every expert's values are MXFP8's. A BF16 or F16 PLE table loads as stored at
 any width, loaded or streamed, as a GGUF's does: Qwen4-35B-A3B's release keeps
 rows of 128 values, Qwen3.8-Flash-Next's of 160. A norm a checkpoint keeps in
 F32 (Qwen3.5-122B-A10B's release keeps its GDN gated norms so) loads as the
-values its BF16 form would.
+values its BF16 form would: where the image holds its norms as stored, in
+BF16, a start refuses one whose values BF16 does not hold exactly (`NAME is
+not bf16-exact`).
 
 What the mode costs, on Inkling-2-Mini's release
 (thinkingmachines/Inkling-2-Mini, BF16 attention projections and head) on a

@@ -523,7 +523,7 @@ back as written. A grammar constrains the output when any of these holds:
 
 A grammar's output ends no thinking on a stop token. Without one, a request
 that offers tools ends its thinking only at its close under
-`--strict-thinking auto` or `on`, which are off by default ([strict
+`--strict-thinking auto` or `on`; the default is `off` ([strict
 thinking](server.md#strict-thinking)).
 
 The grammar holds each call to the template's layout and an offered tool's
@@ -812,10 +812,10 @@ again.
 An image whose pixels the engine running now was sent with an earlier request
 it answered, under the same `cache_salt`, travels without them where the state
 the engine kept for the next turn holds it (it ends at or before the last
-32-token page boundary ahead of that request's generation prompt), except
-where a request holds it again later: the cached prefix of its conversation
-holds it, so the limit counts only a turn's new screenshots and the one that
-ended the turn before. Where the engine no longer
+32-token page boundary ahead of that request's generation prompt); a copy of
+it later in the same request travels with them. The cached prefix of a
+conversation holds its earlier images, so the limit counts only a turn's new
+screenshots and the one that ended the turn before. Where the engine no longer
 holds that prefix (evicted, another conversation's image, a restore cut
 short), or would let it go for the memory the request needs, it refuses the
 request before it takes any memory, and Splash sends
@@ -1024,7 +1024,7 @@ fields; additional fields may be added:
 | `reasoning_switch` | Whether a request's reasoning effort or `enable_thinking` turns the model's reasoning on and off ([default reasoning effort](server.md#default-reasoning-effort)): `true` for the Qwen families; `false` for Flint, whose model decides each turn, for Inkling 2, whose model is told the effort but opens its reasoning itself and still reasons at `none`, and under `--reasoning-effort`, where the server sets every request's effort |
 | `reasoning_effort` | The effort `--reasoning-effort` gives every request, whatever it asks; `null` without the option |
 | `reasoning_effort_aliases` | Each reasoning effort, a request's own or the server's, that the chat template rejected since the server started, with the alias requests with it were served as, which the log names once ([default reasoning effort](server.md#default-reasoning-effort)): `{"medium": "high"}` once a Qwen4 request asks for `medium`; empty until then |
-| `strict_thinking` | The `--strict-thinking` mode, `auto`, `on` or `off`, and since the server started: the `requests` whose thinking it held to its close, and, of every request, those the output limit ended inside their thinking (`thinking_open_at_length`), whose reply is reasoning alone ([strict thinking](server.md#strict-thinking)) |
+| `strict_thinking` | The `--strict-thinking` mode, `auto`, `on` or `off`, and since the server started: the `requests` it ran under (however each ended), and, of every request, those the output limit ended inside their thinking (`thinking_open_at_length`), whose reply is reasoning alone ([strict thinking](server.md#strict-thinking)) |
 | `chat_template.later_system` | `native`, `patched` or `unsupported`: how system messages after the first render (per name for named templates) |
 | `chat_template.later_tools` | `in_place` or `top_level`: where the tools a system message after the first carries are declared, where it occurs or with the top-level tools ([tool calls](#tool-calls); per name for named templates) |
 | `transport.recovering`, `transport.stopped`, `transport.error` | The engine is restarting, or Splash stopped restarting it after a failure a restart would meet again, or after 6 failures in a row, and the server is exiting ([engine restarts](server.md#engine-restarts-and-sleep)); `error` names its failure, the last failed restart, or why restarts stopped |

@@ -323,9 +323,10 @@ weights, and its quantized tensors of a float projection (Inkling 2's
 message gates, which its fused gate kernels read as F32 rows, and its sink
 projections), which the GPU decodes as GGML does.
 In the second conversion, a
-Model Optimizer, compressed-tensors or fine-grained FP8 target's RMSNorm
-weight `w`, stored 1
-below the weight the norm multiplies by, loads as
+safetensors target's RMSNorm weight `w` stored 1 below the weight the norm
+multiplies by, as transformers' checkpoints store theirs (Model Optimizer's,
+compressed-tensors', fine-grained FP8's, GPTQ's, AWQ's, AutoRound's and the
+16-bit releases', which a start tells by its q and k norms' mean), loads as
 the F32 `1 + w` ([Model Optimizer targets](models.md#model-optimizer-targets)), which
 can round where `|w| < 2^-16` or `|w| >= 2^24`. Loading rounds the draft's
 projections only as MLX's affine quantization does ([Drafts](models.md#drafts)). A
@@ -3405,7 +3406,7 @@ verify left, on the GPU (`ops::DraftAttention::addAhead`): each lane's
 anchor, the last token it retained, and its next position, the cycle's plus
 the rows it retained, which give the draft's block, its RoPE rows and its
 attention's cache lengths. The next cycle continues the tail, its first part
-the draft's head and proposals, only where the same lanes in the same state
+the draft's head and proposals, only where the same requests in the same state
 lanes decode at the positions and anchors the tail derived, no constrained
 lane among them, and no command came between (`Runtime::Impl::
 continuesDraftAhead`); its GPU time then adds the tail's run, not the
