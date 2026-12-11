@@ -329,7 +329,21 @@ OPTIONS = {
     ),
     "--allow-idle-sleep": ([(["--allow-idle-sleep"], True)], []),
     "--no-webui": ([(["--no-webui"], True)], []),
-    "--strict-thinking": ([(["--strict-thinking"], True)], []),
+    # The flag alone is on; 1, true, 0 and false spell on and off, as
+    # SPLASH_STRICT_THINKING may.
+    "--strict-thinking": (
+        [
+            (["--strict-thinking=auto"], "auto"),
+            (["--strict-thinking=off"], "off"),
+            (["--strict-thinking", "off"], "off"),
+            (["--strict-thinking=0"], "off"),
+            (["--strict-thinking=False"], "off"),
+            (["--strict-thinking=1"], "on"),
+            (["--strict-thinking=true"], "on"),
+            (["--strict-thinking"], "on"),
+        ],
+        [["--strict-thinking=yes"], ["--strict-thinking="], ["--strict-thinking=2"]],
+    ),
 }
 
 
@@ -357,6 +371,7 @@ class ServeOptionsTests(unittest.TestCase):
             "SPLASH_DEFAULT_REASONING_EFFORT",
             "SPLASH_THINKING_TOKEN_BUDGET",
             "SPLASH_THINKING_END_TEXT",
+            "SPLASH_STRICT_THINKING",
         ):
             os.environ.pop(name, None)
 
@@ -431,6 +446,9 @@ class ServeOptionsTests(unittest.TestCase):
             ),
             ("SPLASH_THINKING_TOKEN_BUDGET", "4096", 4096, "--thinking-token-budget"),
             ("SPLASH_API_KEY", "environment-key", "environment-key", "--api-key"),
+            ("SPLASH_STRICT_THINKING", "0", "off", "--strict-thinking"),
+            ("SPLASH_STRICT_THINKING", "1", "on", "--strict-thinking"),
+            ("SPLASH_STRICT_THINKING", "auto", "auto", "--strict-thinking"),
         ):
             for parse, required in PARSERS:
                 with (
@@ -495,6 +513,34 @@ class ServeOptionsTests(unittest.TestCase):
         defaults = launcher.parse_args(LAUNCHER_ARGS)
         self.assertEqual(serve_options.serve_argv(defaults), [])
         self.assertEqual(serve_options.serve_environment(defaults), {})
+
+    def test_each_strict_thinking_mode_reaches_the_server(self):
+        # The flag alone, the app's --strict-thinking on or off, and the
+        # environment's spellings; auto, the default, travels as nothing.
+        for arguments, environment, argv, mode in (
+            ([], {}, [], "auto"),
+            (["--strict-thinking"], {}, ["--strict-thinking=on"], "on"),
+            (["--strict-thinking", "off"], {}, ["--strict-thinking=off"], "off"),
+            (
+                ["--strict-thinking", "auto"],
+                {"SPLASH_STRICT_THINKING": "1"},
+                ["--strict-thinking=auto"],
+                "auto",
+            ),
+            ([], {"SPLASH_STRICT_THINKING": "0"}, ["--strict-thinking=off"], "off"),
+            ([], {"SPLASH_STRICT_THINKING": "true"}, ["--strict-thinking=on"], "on"),
+        ):
+            with (
+                self.subTest(arguments=arguments, environment=environment),
+                mock.patch.dict(os.environ, environment),
+            ):
+                args = launcher.parse_args([*LAUNCHER_ARGS, *arguments])
+                self.assertEqual(serve_options.serve_argv(args), argv)
+                # The server inherits the launcher's environment.
+                served = api.parse_args([*SERVER_ARGS, *argv])
+                self.assertEqual(
+                    (args.strict_thinking, served.strict_thinking), (mode, mode)
+                )
 
     def forward_all_but(self, left_out):
         launched = [

@@ -37,12 +37,14 @@ from .errors import (
 from .latency import LatencyMetrics
 from .metrics import is_finite_number
 from .output import MAX_STOP_CHARACTERS, KeywordCounts, RejectedCalls
+from .serve_options import STRICT_THINKING_MODES
 from .tokenization import PromptTokenizer, tokenizable, unquoted
 from .tool_schema import (
     ToolPolicy,
     json_grammar,
     normalize_response_format,
     normalize_tools,
+    offers_calls,
     tool_grammar,
 )
 
@@ -205,7 +207,7 @@ class Frontend:
         default_reasoning_effort=None,
         default_thinking_token_budget=None,
         sampling_defaults=None,
-        strict_thinking=False,
+        strict_thinking="auto",
     ):
         # What the engine serves, from its Ready (backend.runtime.capabilities):
         # the context follows the latest engine (max_context); its lanes are
@@ -261,8 +263,11 @@ class Frontend:
         ):
             raise ValueError("invalid default_thinking_token_budget")
         self.default_thinking_token_budget = default_thinking_token_budget
-        # Whether a thinking request's thinking ends only at its close, never
-        # at a stop token (--strict-thinking).
+        # Which thinking requests end their thinking only at its close, never
+        # at a stop token (--strict-thinking): auto, those that may call a
+        # tool; on, every one; off, none.
+        if strict_thinking not in STRICT_THINKING_MODES:
+            raise ValueError("invalid strict_thinking")
         self.strict_thinking = strict_thinking
         # The served family's published sampling, by field: what a request
         # gets for each of these it leaves out. Each is a value a request may
@@ -367,6 +372,10 @@ class Frontend:
         status["tool_calls"] = {"rejected": self.rejected_calls.stats()}
         status["structured_output"] = {
             "keywords_not_enforced": self.unenforced_keywords.stats()
+        }
+        status["strict_thinking"] = {
+            "mode": self.strict_thinking,
+            **self.backend.strict_thinking_stats(),
         }
         status["image_cache"] = self.images.stats()
         status["tokenizer_cache"] = self.prompt_tokenizer.stats()
@@ -1038,12 +1047,16 @@ class Frontend:
             )
         max_new = self._output_budget(requested, prompt_tokens, output_field)
         # Output a grammar ends, or that ignores its stop tokens, thinks as
-        # the model does.
+        # the model does; auto holds an agent's turns, the output of a
+        # request that may call a tool.
         if (
-            self.strict_thinking
-            and thinking
+            thinking
             and constraint is None
             and not options.ignore_eos
+            and (
+                self.strict_thinking == "on"
+                or (self.strict_thinking == "auto" and offers_calls(tool_policy))
+            )
         ):
             flags |= wire.RequestFlag.STRICT_THINKING
         return self._generation_job(

@@ -22,7 +22,7 @@ from .errors import APIError, CapacityError, ConstraintError, ContextLengthError
 from .latency import RequestLatency
 from .metrics import metrics_dict
 from .output import SPELLED_TAG_MARK, StopSearch, mark_spelled_tags
-from .tool_schema import MAX_NAME_LENGTH, ToolPolicy
+from .tool_schema import MAX_NAME_LENGTH, ToolPolicy, offers_calls
 
 # Engine outcomes whose message the engine words from its own limits and
 # counts, never from a request: the console prints it beside the code, and
@@ -187,6 +187,10 @@ class Job:
     # (NativeBackend._thinking_budget).
     thinking_token_budget: int | None = None
     reasoning_tokens: int = 0
+    # The output limit ended the output inside its reasoning: thinking strict
+    # thinking cannot finish, which the Done line marks and /status counts
+    # (NativeBackend.strict_thinking_stats).
+    thinking_open_at_length: bool = False
     events: queue.Queue = field(default_factory=queue.Queue)
     cancelled: threading.Event = field(default_factory=threading.Event)
     # The failure the server cancelled the job for (NativeBackend.cancel).
@@ -234,9 +238,8 @@ class Job:
 
     @property
     def may_call_tools(self):
-        """Whether the output may call a tool: tools are offered under a
-        choice other than none."""
-        return self.tool_policy is not None and bool(self.tool_policy.schemas)
+        """Whether the output may call a tool (offers_calls)."""
+        return offers_calls(self.tool_policy)
 
     @property
     def output_clamped_to_context(self):
@@ -474,8 +477,18 @@ class CallbackStreamer:
         of its reasoning blocks, whose opening the model may split with the
         name of its message (Inkling 2's: its message token, a name, then
         the thinking kind); none for a request without a chat format."""
+        return self._reasoning(chat_format, thinking, tool_calls)[0]
+
+    def reasoning_open(self, chat_format, thinking, tool_calls=False):
+        """Whether the output ends inside its reasoning, as
+        count_reasoning_tokens reads it."""
+        return self._reasoning(chat_format, thinking, tool_calls)[1]
+
+    def _reasoning(self, chat_format, thinking, tool_calls):
+        """The reasoning's tokens (count_reasoning_tokens), and whether the
+        output ends inside it."""
         if chat_format is None:
-            return 0
+            return 0, False
         opening = chat_format.think_start_ids
         if chat_format.reasoning_returns:
             count, index, inside = 0, 0, thinking
@@ -492,13 +505,13 @@ class CallbackStreamer:
                         index += len(kind)
                 else:
                     index += 1
-            return count
+            return count, inside
         if thinking:
             start = 0
         elif opening and tuple(self.token_ids[: len(opening)]) == opening:
             start = len(opening)
         else:
-            return 0
+            return 0, False
         calls_end = tool_calls and chat_format.calls_end_reasoning
         for index in range(start, len(self.token_ids)):
             token = self.token_ids[index]
@@ -507,8 +520,8 @@ class CallbackStreamer:
                 and token == chat_format.call_open_id
                 and self._opens_call(index, chat_format.call_syntax.call_open)
             ):
-                return index - start
-        return len(self.token_ids) - start
+                return index - start, False
+        return len(self.token_ids) - start, True
 
     def _name_end(self, index):
         """Where the name of a message that may begin at `index` ends, as
@@ -654,6 +667,11 @@ class NativeBackend:
         # Why the engine cannot serve: its failure, the last failed restart or
         # why restarts stopped.
         self.engine_error = None
+        # The requests that ended with strict thinking, and those the output
+        # limit ended inside their thinking, whatever their mode, since the
+        # server started (strict_thinking_stats).
+        self.thinking_counts = {"requests": 0, "thinking_open_at_length": 0}
+        self.thinking_counts_lock = threading.Lock()
         self.terminals = queue.Queue()
         self.finalizer = threading.Thread(
             target=self._finalize_loop,
@@ -1597,6 +1615,13 @@ class NativeBackend:
                 job.chat_format, job.thinking, job.may_call_tools
             )
             stop_sequence = state.streamer.stop_sequence
+            job.thinking_open_at_length = (
+                stop_sequence is None
+                and done.reason == wire.FinishReason.LENGTH
+                and state.streamer.reasoning_open(
+                    job.chat_format, job.thinking, job.may_call_tools
+                )
+            )
             result = NativeResult(
                 reason=(
                     "stop"
@@ -1783,6 +1808,15 @@ class NativeBackend:
                 "count": job.tools_signature[0],
                 "signature": job.tools_signature[1],
             }
+        strict = bool(job.flags & wire.RequestFlag.STRICT_THINKING)
+        open_at_length = result is not None and job.thinking_open_at_length
+        if strict:
+            record["strict_thinking"] = True
+        if open_at_length:
+            record["thinking_open_at_length"] = True
+        with self.thinking_counts_lock:
+            self.thinking_counts["requests"] += strict
+            self.thinking_counts["thinking_open_at_length"] += open_at_length
         if error:
             record["error_code"] = error.code
             if isinstance(error, CapacityError):
@@ -1793,6 +1827,13 @@ class NativeBackend:
                 record["engine_reason"] = error.message
             error.logged = True
         self._log(record)
+
+    def strict_thinking_stats(self):
+        """What /status reports of strict thinking: the requests that ended
+        with it, and those of every request the output limit ended inside
+        their thinking (Job.thinking_open_at_length)."""
+        with self.thinking_counts_lock:
+            return dict(self.thinking_counts)
 
     def _log(self, record):
         # A request's start, when the engine admits it, and its end.

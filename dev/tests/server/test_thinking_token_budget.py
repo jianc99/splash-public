@@ -104,7 +104,7 @@ class ThinkingTokenBudgetTests(unittest.TestCase):
                 for request in runtime.requests
             ]
 
-        harness, runtime = self.harness(strict_thinking=True)
+        harness, runtime = self.harness(strict_thinking="on")
         # Without a budget, the thinking takes one of the whole output, which
         # gives the engine its end; a budget of its own stands.
         for fields in ({}, {"thinking_token_budget": 7}):
@@ -125,7 +125,7 @@ class ThinkingTokenBudgetTests(unittest.TestCase):
             sent(runtime),
             [(strict, budget(32)), (strict, budget(7)), (0, None), (0, None)],
         )
-        # Off by default.
+        # By default (auto), only for a request that may call a tool.
         harness, runtime = self.harness()
         self.post(harness, "/v1/chat/completions", fixtures.chat_body(max_tokens=32))
         self.assertEqual(sent(runtime), [(0, None)])
