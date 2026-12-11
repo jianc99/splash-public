@@ -15,7 +15,9 @@ repository of Model Optimizer ([Model Optimizer targets](models.md#model-optimiz
 or compressed-tensors ([Compressed-tensors targets](models.md#compressed-tensors-targets))
 such as `nvidia/Qwen3.8-27B-NVFP4` or `unsloth/Qwen3.8-27B-NVFP4`, a fine-grained
 FP8 repository ([Fine-grained FP8 targets](models.md#fine-grained-fp8-targets))
-such as `Qwen/Qwen3.8-27B-FP8`, or a GGUF
+such as `Qwen/Qwen3.8-27B-FP8`, an integer repository of GPTQ, AWQ, AutoRound
+or compressed-tensors ([Integer targets](models.md#integer-targets)) such as
+`RedHatAI/Qwen3.8-27B-INT4` or `cyankiwi/Qwen3.8-27B-AWQ-INT4`, or a GGUF
 repository and variant, `OWNER/REPO:VARIANT`, such as
 `unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_M`.
 Splash identifies the model from its own metadata and pairs the DFlash2 draft

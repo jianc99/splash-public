@@ -280,7 +280,13 @@ Qwen3.8-Flash-Next's hyper-connection up projections of 320 inputs do under
 block-scaled checkpoint's rows take, each 128 values of a row under the scale
 of their 128 × 128 block (`gguf::TensorScale::blocks`; [Fine-grained FP8
 targets](models.md#fine-grained-fp8-targets)), and FP8 rows of one `g` that
-are not whole 256-value blocks. Every MoE layer's image holds its routed
+are not whole 256-value blocks. The integer checkpoints of GPTQ, AWQ,
+AutoRound and compressed-tensors load into the zero-point formats
+(`zp<b>g<g>`), whose native block the writer builds from each layout's codes,
+scales and zero points (`readIntegerRows`: a GPTQ or AWQ tensor's codes,
+stored along the columns, read as whole rows of it for a repack chunk's rows
+at once) and whose kernels share the MLX affine formats' planes ([Integer
+targets](models.md#integer-targets)). Every MoE layer's image holds its routed
 experts' scales after them, F32 [3][experts] (`ImageBuilder::expertScales`):
 a GGUF experts tensor's `.scale` as stored, whatever its type, and 1 for
 experts without one, which the expert passes multiply their sums by
@@ -1400,7 +1406,9 @@ permuted slots across a floor chunk and elastic chunks of other, few slots, the 
 bitwise as in one chunk, and refuses floor and elastic chunks one unit short, a malformed chunk list
 or chunks made for another block; `gguf-moe-e512` runs all of it at Qwen3.8-Flash-Next's 512 experts
 and `gguf-moe-sigmoid` at Flint's routing, a sigmoid router's top 6 and two ungated shared slices, on
-8- and 32-row tiles alone;
+8- and 32-row tiles alone (with `SPLASH_TEST_FORMATS=<kQuantFormats names,...>`, `gguf-dequant`,
+`gguf-projection` and the `gguf-moe` suites run those formats' sections alone, so a format's change
+fits one hold of a shared GPU);
 and `expert-store`, streamed experts at four shapes bitwise against the resident ones, in loads
 of every kind, through a release and a restore, in a floor and three smaller elastic chunks,
 beside a size of one block, which the store reads whole into its floor

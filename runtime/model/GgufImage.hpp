@@ -42,6 +42,27 @@ struct RowOrder {
   bool reversed = false;
 };
 
+// How a checkpoint stores the tensors of a weight [rows, columns] in a
+// zero-point format (metal/abi/QuantFormat.h): b-bit codes and zero points
+// packed 32 / b to an I32 word from its low bits on, along the dimension
+// named, and F16 or BF16 scales, one a row and group.
+//   Rows (compressed-tensors' pack-quantized): codes [rows, columns b / 32]
+//     along the columns, scales [rows, groups] and zero points [rows b / 32,
+//     groups] along the rows; codes and zero points signed values stored
+//     2^(b-1) above them (pack_to_int32), and a symmetric tensor stores no
+//     zero points: its z is 2^(b-1).
+//   Gptq (GPTQ's, and AutoRound's auto_gptq): codes [columns b / 32, rows]
+//     along the columns, scales [groups, rows] and zeros [groups, rows b / 32]
+//     along the rows, each z stored 1 below (GPTQ's v1 format; vLLM's
+//     csrc/quantization/gptq/q_gemm.cu zero_offset).
+//   Awq (AutoAWQ's GEMM, and AutoRound's auto_awq): codes [columns, rows b /
+//     32] and zeros [groups, rows b / 32] along the rows, in AWQ's order of a
+//     word's codes (row 8 w + i at bits 4 kAwqOrder[i], vLLM's awq_triton.py
+//     reverse_awq_order), scales [groups, rows].
+// A column's group is column / group, or its entry of `groups` where the
+// checkpoint states them (GPTQ's g_idx, compressed-tensors' weight_g_idx).
+enum class IntegerLayout : uint8_t { Rows, Gptq, Awq };
+
 // A quantized safetensors tensor's codes and scales, and an affine one's
 // biases, which the writer interleaves into the native rows of its format
 // (metal/abi/QuantFormat.h): per group an affine tensor's bf16 scale, its
@@ -49,15 +70,21 @@ struct RowOrder {
 // codes (GGUF_FMT_MXFP4), or an mxfp8 tensor's E8M0 scale and E4M3 values;
 // per 256 elements (NVFP4_64's 64) an nvfp4 tensor's E4M3 scales, its row's
 // tensor scale (TensorScale) and codes, or per 256 (FP8_128's 128) an fp8
-// tensor's tensor scale of them and E4M3 values. Or a BF16 weight, which the
-// writer quantizes into native af4g64 rows as MLX's affine quantization
-// rounds it (a DFlash2 draft's projections).
+// tensor's tensor scale of them and E4M3 values; per group of a zero-point
+// format its meta unit and codes, from an integer tensor's codes, scales,
+// zero points and column groups, as its layout stores them in groups of
+// `group` columns. Or a BF16 weight, which the writer quantizes into native
+// af4g64 rows as MLX's affine quantization rounds it (a DFlash2 draft's
+// projections).
 struct SafetensorsSource {
   const SourceTensor *codes = nullptr, *scales = nullptr, *biases = nullptr;
   const SourceTensor *bfloat16 = nullptr;
+  const SourceTensor *zeros = nullptr, *groups = nullptr;
+  IntegerLayout layout = IntegerLayout::Rows;
+  uint64_t group = 0;
 };
 // Whether a quantized safetensors tensor may be in a format: MLX affine,
-// mxfp4, mxfp8, nvfp4 or fp8 (of either block size).
+// mxfp4, mxfp8, nvfp4, fp8 (of either block size) or a zero-point format.
 [[nodiscard]] constexpr bool safetensorsFormat(uint32_t format) {
   return quant_loader_format(format) || format == GGUF_FMT_MXFP4;
 }
@@ -128,17 +155,17 @@ struct Fill {
   uint64_t offset = 0;
   std::vector<uint8_t> bytes;
 };
-// How a copy writes each value: as stored, narrowed from F32 to the bf16
-// value it equals exactly (rows the kernels read as bf16), widened from BF16
-// or F16 to the F32 value it equals (rows the kernels read as F32), as the F32
-// decay -exp(A_log) of a safetensors GDN's A_log, BF16 or F32, which
+// How a copy writes each value: as stored, narrowed from F32 or F16 to the
+// bf16 value it equals exactly (rows the kernels read as bf16), widened from
+// BF16 or F16 to the F32 value it equals (rows the kernels read as F32), as
+// the F32 decay -exp(A_log) of a safetensors GDN's A_log, BF16, F16 or F32, which
 // float(-exp(double)) rounds once, as the F32 values of a quantized tensor's
 // rows as stored (decodedColumns), which the GPU decodes as the format's
 // gather does (kernels/common/gguf_embedding_formats.h) and the kernels read
 // unquantized (a safetensors shared-expert gate, GDN alpha and beta of two
 // types or of F16, a GGUF's quantized hyper-connection injection weights and
 // shared-expert scalar gate and its quantized tensors of a float projection),
-// as the F32 1 + w of a BF16 or F32 RMSNorm weight w, which a checkpoint
+// as the F32 1 + w of a BF16, F16 or F32 RMSNorm weight w, which a checkpoint
 // stores 1 below the weight the norm multiplies by (exact but where
 // |w| < 2^-16 or |w| >= 2^24, which it may round once), or as the F32 values of BF16 or F32
 // rows transposed, the source's rows the columns written (a checkpoint's

@@ -158,18 +158,24 @@ NVIDIA's Model Optimizer checkpoints (`quantization_config` with
 `nvidia/Qwen3.6-35B-A3B-NVFP4`, load as safetensors targets beside MLX's. Each
 layer they quantize, by `quantized_layers` or else by `quant_algo` for every
 layer the `ignore` patterns leave, must hold NVFP4 in groups of 16 (`NVFP4`,
-`W4A16_NVFP4`), FP8 with one scale per tensor (`FP8`) or FP8 with one scale
+`W4A16_NVFP4`), FP8 with one scale per tensor (`FP8`), FP8 with one scale
 per 128 × 128 block (`FP8_PB_WO`, its `group_size` 128 where stated, or
 `FP8_BLOCK_SCALES`, the name early Qwen3.8-Flash-Next checkpoints give it,
-which load as [fine-grained FP8 targets](#fine-grained-fp8-targets) do); any
-other algorithm is refused before any weight download, naming the layer, and
-a projection or the head they leave unquantized loads as an MLX target's does ([16-bit
+which load as [fine-grained FP8 targets](#fine-grained-fp8-targets) do) or
+MXFP8 in groups of 32 (`MXFP8`), with the scales Model Optimizer writes by
+default (a layer of another `weight_scale_encoding`, such as
+local-inference-lab's `csf` NVFP4 experts, is refused); any other algorithm
+is refused before any weight download, naming the layer, and a projection or
+the head they leave unquantized loads as an MLX target's does ([16-bit
 weights](#16-bit-weights)). An
 NVFP4 weight is `g * e4m3 * e2m1`: its
 E2M1 code (two per byte of `.weight`, U8), its 16 elements' E4M3 scale
 (`.weight_scale`, F8_E4M3) and the tensor's FP32 `.weight_scale_2`; an FP8
 weight is `g * e4m3`, its E4M3 value (`.weight`, F8_E4M3) and the tensor's
-FP32 `.weight_scale`. The kernels read them weights-only, as NVFP4 and FP8 rows
+FP32 `.weight_scale`; an MXFP8 weight is `2^(e - 127) * e4m3`, its E4M3 value
+(`.weight`) and its 32 values' E8M0 exponent (`.weight_scale`, U8 `[rows,
+columns / 32]`), which load as MLX's mxfp8 of the same bytes does, the same
+native rows bit for bit. The kernels read them weights-only, as NVFP4 and FP8 rows
 of `runtime/metal/abi/QuantFormat.h` whose meta unit holds `g` beside the
 E4M3 scales, so every kernel decodes them through the format table alone;
 FP8 rows of a multiple of 128 inputs but not of 256 take FP8's form of
@@ -211,10 +217,16 @@ llm-compressor's checkpoints (`quantization_config` with `quant_method`
 `compressed-tensors`), such as `unsloth/Qwen3.8-27B-NVFP4` and
 `unsloth/Qwen3.6-35B-A3B-NVFP4`, load as Model Optimizer's do. Each config
 group's weights must be NVFP4 (`nvfp4-pack-quantized`: float 4-bit by
-`tensor_group` in groups of 16) or FP8 (`float-quantized`: float 8-bit by
+`tensor_group` in groups of 16), FP8 (`float-quantized`: float 8-bit by
 `channel`, `tensor` or `block` of `block_structure` `[128, 128]`, as
-llm-compressor's `FP8_BLOCK` scheme writes it), symmetric and in their stored
-column order; anything else is refused before any weight download, naming the group. A projection no
+llm-compressor's `FP8_BLOCK` scheme writes it), MXFP4 or MXFP8
+(`mxfp4-pack-quantized`, `mxfp8-quantized`: float 4- or 8-bit by `group` in
+groups of 32, such as `RedHatAI/Qwen3.8-27B-MXFP4` and intel-ai's AutoRound
+MXFP8 releases) or integers (`pack-quantized`, [below](#integer-targets)),
+each the one its scheme names in a `mixed-precision` checkpoint whose groups
+name no format, and in their stored column order (no `actorder` `group`),
+floats symmetric; anything else is refused before any weight download, naming
+the group. A projection no
 group quantizes, or one an `ignore` entry names, such as the BF16 head of
 RedHatAI's checkpoints, loads as an MLX target's does ([16-bit
 weights](#16-bit-weights)). An
@@ -224,7 +236,11 @@ weight's codes are
 an FP8 weight's F32 or BF16 `.weight_scale` is the tensor's `g` or, `[rows,
 1]`, each row's, which that row's meta units hold, or, `[ceil(rows / 128),
 columns / 128]`, each 128 × 128 block's, which loads as a [fine-grained FP8
-target's](#fine-grained-fp8-targets) does.
+target's](#fine-grained-fp8-targets) does. An MXFP4 weight's codes are
+`.weight_packed` (U8, two a byte, the low nibble first) and an MXFP8 weight's
+values `.weight` (F8_E4M3), each 32 under the U8 E8M0 exponent `e` of
+`.weight_scale` (`2^(e - 127)`, compressed-tensors' `decompress_mx_scale`):
+the bytes MLX's mxfp4 and mxfp8 hold, which they load as, bit for bit.
 
 ## Fine-grained FP8 targets
 
@@ -262,6 +278,56 @@ RadixArk's does ([Model Optimizer targets](#model-optimizer-targets));
 Qwen3.8-Flash-Next-FP8's, of rows of 160 values, no whole 64-value BF16 block,
 is refused, naming the table, as is any checkpoint whose rows are not whole
 128-value blocks.
+
+## Integer targets
+
+The integer checkpoints of GPTQ (`quant_method` `gptq`: AutoGPTQ's and
+GPTQModel's, such as `Qwen/Qwen3.5-122B-A10B-GPTQ-Int4`), AWQ (`awq`:
+AutoAWQ's GEMM, such as `QuantTrio/Qwen3.6-35B-A3B-AWQ`), AutoRound
+(`auto-round`, packed as GPTQ's or AWQ's, such as
+`Intel/Qwen3.5-122B-A10B-int4-AutoRound`) and compressed-tensors
+(`pack-quantized`, such as `RedHatAI/Qwen3.8-27B-INT4` and
+`cyankiwi/Qwen3.8-27B-AWQ-INT4`) load as safetensors targets beside MLX's.
+Their weights are `s * (q - z)`: a b-bit code `q`, 4 or 8 bits, and its
+group's F16 or BF16 scale `s` and integer zero point `z`, in groups of a
+multiple of 32 columns or of a whole row. They load in the zero-point formats
+of `runtime/metal/abi/QuantFormat.h` (`zp<b>g<32, 64 or 128>`, the largest
+group that divides the checkpoint's: a row's scale repeats in each 128): the
+codes in the planes the MLX affine formats of their width use, and per group
+a meta unit of `s`'s FP32 value, which holds any F16 or BF16 scale exactly,
+with `z` in its low 9 bits, which are zero in it. The kernels compute `s * q
+- s * z` in FP32, exactly, so a weight is its method's own value but for the
+one rounding to half every format takes in the staged tiles; MLX's affine
+meta (bf16 `s` and bias `-s * z`) holds neither an F16 scale nor most such
+biases. Each layout as its method stores it (`IntegerLayout` in
+`runtime/model/GgufImage.hpp`): compressed-tensors' `.weight_packed` `[rows,
+columns b / 32]` (I32, codes along a row from the low bits, signed values
+stored `2^(b-1)` above), `.weight_scale` `[rows, groups]` and, unless
+symmetric (`z` then `2^(b-1)`), `.weight_zero_point` `[rows b / 32, groups]`;
+GPTQ's `.qweight` `[columns b / 32, rows]`, `.scales` `[groups, rows]` and
+`.qzeros` `[groups, rows b / 32]`, each zero stored 1 below (its v1
+`checkpoint_format`, `gptq`; `gptq_v2` is refused); AWQ's `.qweight`
+`[columns, rows b / 32]` and `.qzeros` in AWQ's order of a word's eight
+codes, beside GPTQ's `.scales`. A `g_idx` (GPTQ's, compressed-tensors'
+`.weight_g_idx`) whose groups each keep their columns together loads in the
+order it gives the groups; one of act-order groups, whose columns the
+weight's groups would need permuted (GPTQ's `desc_act` without
+`static_groups`, compressed-tensors' `actorder` `group`), is refused, by the
+config before any download and by the loader otherwise. A module's bits and
+group size are read from its tensors' shapes, so GPTQModel's `dynamic` and
+AutoRound's `extra_config` overrides load as they state, each checked for the
+bits and groups served; a module left unquantized loads as an MLX target's
+does ([16-bit weights](#16-bit-weights)). The codes stored along a weight's
+columns (GPTQ, AWQ) are read as whole rows of their tensor, every row of a
+repack chunk at once. Many of these checkpoints keep their unquantized
+tensors in F16 (AutoAWQ casts a model to F16; cyankiwi's
+Qwen3.6-35B-A3B-AWQ-4bit): a transformers checkpoint's F16 or F32 norms load
+as their F32 `1 + w` (its gated norm as the F32 value), its GDN convolution
+and time bias as the bf16 values the kernels read, which each F16 value must
+equal exactly (a cast of the release's bf16 does) or the load is refused, its
+router, gates, GDN alpha and beta and float segments as the F32 values they
+equal, its token table as stored, and its F16 projections and head as any
+16-bit projection does ([16-bit weights](#16-bit-weights)).
 
 ## Inkling 2's checkpoints
 
