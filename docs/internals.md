@@ -1650,9 +1650,9 @@ and the target runs the shared expert as a dense FFN of its own beside them
 reads. The shared expert of a layer the adapter leaves runs in the plain passes over its own
 segments.
 
-Without an adapter none of this runs: the LoRA kernels are instances of their own, the plain
-kernels compile as before (`kernel_identity` compares every one equal to a library without them),
-and a projection's shape, its plans and the arenas are those without updates.
+Without an adapter none of this runs: a plain kernel and its `_lora` instance share one body, the
+plain one given no update to add, so its sums take the arithmetic and order they took without the
+feature, and a projection's plans and the arenas are those without updates.
 
 The [Neural Engine split](#neural-engine-prefill) takes updates of one rank on every layer's gate,
 up and down, or none: the program adds gate's and up's `B t` over the ANE's channels as a small FP16

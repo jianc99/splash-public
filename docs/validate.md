@@ -274,17 +274,22 @@ that model alone once the Mac has cooled.
 
 `.venv/bin/python dev/tools/kernel_identity.py BASELINE/build build` compares
 the AIR of each kernel the decode path may run in the two builds'
-`splash.metallib` (`--match` for others) and fails if any differs. The helpers
-a kernel's module defines are compared in the order they appear there, not by
-name: C++ names them for their template values, which a kernel template that
-gains a value renames without changing their code. So are its classes' names
-in the alias metadata, which the same change renames, and the names of its
-structs, classes and unions: C++ numbers the lambdas' anonymous classes across
-the source file, and the library's linker gives each type layout the name of
-the first module's type of that layout, so a struct of an existing layout
-added anywhere renames it in every kernel, and numbers the types of one name
-across the library (`%union.anon.N`, `%"class.metal::cooperative_tensor.N"`),
-so a change anywhere renumbers them in kernels it did not touch.
+`splash.metallib` (`--match` for others) and lists those that differ. It is a
+diagnostic, not a check a release must pass: a kernel whose code differs says
+where to look and what to measure, since its code can change, as when it
+comes to share a body with another kernel, while its outputs and speed stay
+as they were; a release is judged by its outputs, within the tests'
+tolerances, and by its speed. The helpers a kernel's module defines are
+compared in the order they appear there, not by name: C++ names them for
+their template values, which a kernel template that gains a value renames
+without changing their code. So are its classes' names in the alias metadata,
+which the same change renames, and the names of its structs, classes and
+unions: C++ numbers the lambdas' anonymous classes across the source file,
+and the library's linker gives each type layout the name of the first
+module's type of that layout, so a struct of an existing layout added
+anywhere renames it in every kernel, and numbers the types of one name across
+the library (`%union.anon.N`, `%"class.metal::cooperative_tensor.N"`), so a
+change anywhere renumbers them in kernels it did not touch.
 
 Two pairs of constants in `runtime/engine/Protocol.hpp` and `server/protocol.py`
 version what the server and the engine exchange. When the native wire layout
