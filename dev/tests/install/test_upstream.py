@@ -62,6 +62,7 @@ from dev.tests.installer_fixtures import (
     pin_owners,
     pins,
     prepared_towers,
+    qwen_tower,
     safetensors_tensors,
     selection,
     tensor_table,
@@ -71,6 +72,7 @@ from dev.tests.installer_fixtures import (
 )
 from install import assembly, families, hub, models, paths, upstream
 
+CHECK_VISION = upstream.check_vision  # the engine's, which tests stand in for
 # The engine's refusal of a model of no family Splash serves, naming what
 # tells it apart.
 UNSUPPORTED = (
@@ -1714,63 +1716,84 @@ class UpstreamTest(unittest.TestCase):
         )
 
     def test_a_quantized_tower_is_refused_as_such_before_any_download(self):
-        # ukisai/Swift-1.5-4bit-MLX keeps its tower under MLX-LM's names,
-        # visual.*, its modules quantized, in a shard of its own; an MLX-VLM
-        # conversion may quantize one under vision_tower.*, and Model
-        # Optimizer under model.visual.*, as a fine-grained FP8 checkpoint
-        # with its block scales' inverses. Each is refused as quantized, not
-        # as missing, before any download, and serving text leaves the
-        # tower's shard out.
+        # The engine binds the tower from its shards' headers as every start
+        # binds it (check_vision). ukisai/Swift-1.5-4bit-MLX keeps its tower
+        # under MLX-LM's names, visual.*, its modules quantized, in a shard of
+        # its own; an MLX-VLM conversion may quantize one under
+        # vision_tower.*, and Model Optimizer under model.visual.*, as a
+        # fine-grained FP8 checkpoint with its block scales' inverses. Each is
+        # refused as quantized, naming its first quantized module's scales,
+        # not as missing, before any download, and serving text leaves the
+        # tower's shard out. The fixtures' files are headers alone, which the
+        # engine's check of the downloaded files would refuse.
+        def headers_checked(target, paths, scratch, *, headers=False):
+            if headers:
+                CHECK_VISION(target, paths, scratch, headers=True)
+
+        self.enterContext(mock.patch.object(upstream, "check_vision", headers_checked))
+
         def indexed(prefix, scales):
-            shards = {
-                f"{prefix}blocks.0.attn.qkv.weight": "model-00002-of-00002.safetensors",
-                f"{prefix}blocks.0.attn.qkv{scales}": "model-00002-of-00002.safetensors",
-            }
+            tower = qwen_tower(DENSE, prefix, scales)
+            shards = dict.fromkeys(tower, "model-00002-of-00002.safetensors")
 
             def build(root):
                 mlx_target(root, DENSE)
-                mlx_shards(root, DENSE, shards, "model-00001-of-00002.safetensors")
+                mlx_shards(
+                    root, DENSE, shards, "model-00001-of-00002.safetensors", tower
+                )
                 (root / "preprocessor_config.json").write_text(json.dumps(PROCESSOR))
 
             return build
 
         def single(root):
             mlx_target(root, DENSE)
-            tensors = safetensors_tensors(DENSE)
-            tensors["visual.blocks.0.attn.qkv.scales"] = ("BF16", [1])
+            tensors = safetensors_tensors(DENSE) | qwen_tower(
+                DENSE, "visual.", ".scales"
+            )
             fixture_files.write_safetensors_header(root / "model.safetensors", tensors)
             (root / "preprocessor_config.json").write_text(json.dumps(PROCESSOR))
 
         fake = fake_hub(self, self.cache)
-        for model, build, tensor in (
+        for model, build, tensor, shard in (
             (
                 "someone/mlx-lm",
                 indexed("visual.", ".scales"),
                 "visual.blocks.0.attn.qkv.scales",
+                "model-00002-of-00002.safetensors",
             ),
             (
                 "someone/mlx-vlm",
                 indexed("vision_tower.", ".scales"),
                 "vision_tower.blocks.0.attn.qkv.scales",
+                "model-00002-of-00002.safetensors",
             ),
             (
                 "someone/model-optimizer",
                 indexed("model.visual.", ".weight_scale"),
                 "model.visual.blocks.0.attn.qkv.weight_scale",
+                "model-00002-of-00002.safetensors",
             ),
             (
                 "someone/fine-grained-fp8",
                 indexed("model.visual.", ".weight_scale_inv"),
                 "model.visual.blocks.0.attn.qkv.weight_scale_inv",
+                "model-00002-of-00002.safetensors",
             ),
-            ("someone/single", single, "visual.blocks.0.attn.qkv.scales"),
+            (
+                "someone/single",
+                single,
+                "visual.blocks.0.attn.qkv.scales",
+                "model.safetensors",
+            ),
         ):
             with self.subTest(model=model):
                 fake.publish(model, "a" * 40, build)
                 with self.assertRaisesRegex(
                     models.VisionError,
-                    f"{model}'s vision tower is quantized \\({re.escape(tensor)}\\): "
-                    "quantized vision towers are not supported; use --language-only",
+                    f"^its vision tower: the vision tower is quantized "
+                    f"\\({re.escape(tensor)} in {re.escape(shard)}\\); preparation "
+                    "needs BF16, F16 or F32 vision weights; use --language-only "
+                    "to serve text only$",
                 ):
                     self.prepare(selection(self.root, model, language_only=False))
                 weights = [d for d in fake.downloads if d.endswith(".safetensors")]
@@ -1784,9 +1807,9 @@ class UpstreamTest(unittest.TestCase):
         self.assertNotIn(
             "someone/mlx-lm/model-00002-of-00002.safetensors", fake.downloads
         )
-        # Unquantized, a tower under visual.* is the engine's to prepare
+        # Unquantized, a tower under visual.* binds from its headers
         # (VisionLoader.cpp), and its shard is linked as the tower's.
-        fake.publish("someone/mlx-lm-bf16", "a" * 40, indexed("visual.", ".bias"))
+        fake.publish("someone/mlx-lm-bf16", "a" * 40, indexed("visual.", None))
         chosen = selection(self.root, "someone/mlx-lm-bf16", language_only=False)
         self.prepare(chosen)
         self.assertEqual(

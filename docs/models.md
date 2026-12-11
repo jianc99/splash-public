@@ -1279,12 +1279,17 @@ BF16. The processor configuration (MLX `preprocessor_config.json`, or the
 `image_processor` object of `processor_config.json`, where newer Transformers
 releases save it; the GGUF's `clip.vision` metadata) must describe the
 preprocessing Splash implements for the family's tower (`server/images.py`);
-it is checked before any weight download and not installed. The tower's
-precision is checked then too: a tower that keeps a quantized module's scales
-(MLX's `.scales`, Model Optimizer's `.weight_scale`), as MLX-LM's exports keep
-theirs under `visual.*` (`ukisai/Swift-1.5-4bit-MLX`), is refused, as
-preparation reads BF16, F16 or F32 vision weights, and `--language-only`
-installs the text without its shards. The models of a
+it is checked before any weight download and not installed. A checkpoint's
+tower is checked then too: the engine binds it to its shards' headers as
+every start binds it (its `vision-check` of headers alone), which refuses a
+tower of names, types or shapes it does not read, or one that keeps a
+quantized module's scales (MLX's `.scales`, Model Optimizer's
+`.weight_scale`, a fine-grained FP8 checkpoint's `.weight_scale_inv`), as
+MLX-LM's exports keep theirs under `visual.*` (`ukisai/Swift-1.5-4bit-MLX`),
+as preparation reads BF16, F16 or F32 vision weights; `--language-only`
+installs the text without its shards. The engine names the prefixes a tower's
+tensors take (its `model-check`'s `vision_prefixes`), by which the installer
+tells the tower's shards from the target's. The models of a
 family without a vision tower (Flint; `vision` in `install/families.py`) serve
 text only: their installation reads no projector, with or without
 `--language-only`.
@@ -1352,9 +1357,11 @@ F32, all of them BF16-exact, and loads byte-identical to the MLX tower.
 Quantized MLX towers, deepstack projectors and mmproj tensors the tower does not
 use are rejected. The installer has the engine prepare a tower once its files
 are downloaded, as every start prepares it (the engine's `vision-check`, under
-a second and the image's memory): a tower it refuses, of names it does not
-bind or of a weight that is not exactly a BF16, which headers do not show, is
-refused at installation, naming `--language-only`, not at every start.
+a second and the image's memory): a tower it refuses, a GGUF projector of
+names it does not bind, or either of a weight that is not exactly a BF16,
+which headers do not show, is refused at installation, naming
+`--language-only`, not at every start; a checkpoint's tower of names it does
+not bind is refused before its download.
 Inkling 2, which 1.7.2 served as text only, serves text instead, as from a
 source without a tower Splash serves (a GGUF repository without an `inkling2v`
 projector, a checkpoint without its tower): the installation records why
