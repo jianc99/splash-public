@@ -87,6 +87,15 @@ struct LoraTargetShapes final {
 // loaders build of `dimensions` (GgufImage's and SafetensorsImage's), the
 // shared expert's where `sharedExpert` (loraSharedExpert).
 [[nodiscard]] LoraTargetShapes loraTargetShapes(const QwenTargetDimensions &dimensions, bool sharedExpert);
+// A target's of `layout` so: of the layers its weights load as, which attach
+// updates (a looped Qwen4's weightLayout(), not its layer applications), the
+// shared expert's where loraSharedExpert(layout).
+template <class Layout> [[nodiscard]] LoraTargetShapes loraTargetShapes(const Layout &layout) {
+  if constexpr (requires { layout.weightLayout(); })
+    return loraTargetShapes(layout.weightLayout(), loraSharedExpert(layout));
+  else
+    return loraTargetShapes(layout, loraSharedExpert(layout));
+}
 // A target's, from the projections of its loaded layers and its head, the
 // shared expert's where `sharedExternal`, a GDN's b and a of `gdnHeads`.
 [[nodiscard]] LoraTargetShapes loraTargetShapes(std::span<const LoraLayerTargets> layers, const ops::Projection &head,

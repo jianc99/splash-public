@@ -166,9 +166,9 @@ LoadedModel loadModel(metal::MetalBackend &backend,
   const auto vision = planVisionLoader(root, result.descriptor);
   DraftCheckpointLoader draft(backend, images, root / "draft", result.descriptor.draft);
   if (result.descriptor.lora)
-    static_cast<void>(loraAdapterBytes(root / "lora", *result.descriptor.lora, std::visit([](const auto &layout) {
-                                         return loraTargetShapes(layout, loraSharedExpert(layout));
-                                       }, result.descriptor.target)));
+    static_cast<void>(loraAdapterBytes(root / "lora", *result.descriptor.lora,
+                                       std::visit([](const auto &layout) { return loraTargetShapes(layout); },
+                                                  result.descriptor.target)));
   result.target = loadTarget(backend, images, root, result.descriptor, options);
   result.draft = loadDFlashDraftWeights(backend, draft, result.descriptor.draft);
   result.vision = loadVisionWeights(backend, images, vision.get());
