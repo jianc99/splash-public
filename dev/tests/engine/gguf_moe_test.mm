@@ -1585,6 +1585,8 @@ int moe(MetalBackend &backend) {
 //   pass rounds it, and every row's output inside the fp64 weighted sum over the GPU's own expert outputs plus the
 //   shared route's weight times B_d (A_d h) of its intermediate h.
 // - With every B zero, every output bitwise the plain plan's over the block's shared planes.
+// - A block the adapter leaves (an adapter of some layers' shared experts), in the plan of a step that updates
+//   others: its plain passes over its own shared segments, every output bitwise the plain plan's.
 // - Decode steps of 1 to 16 rows (8-row tiles to 8 rows, in one K partition and in two, 16-row tiles past them),
 //   ragged steps of 20, 37, 64, 100 and 128 rows on 8- and 32-row tiles, verify steps of lanes around rows of no
 //   lane (which route to the shared expert alone), each chained and apart and both narrow (rows in place) and
@@ -1871,6 +1873,10 @@ int sharedUpdate(MetalBackend &backend) {
             printf("  %s: with B = 0 the output differs from the plain plan's FAIL\n", label.c_str());
             ++failures;
           }
+          if (!li && run(m, m.weights, plan, t, tValues, {}, nullptr, label + " left").output != plain.output) {
+            printf("  %s: a block the adapter leaves differs from the plain plan's FAIL\n", label.c_str());
+            ++failures;
+          }
           ++runs;
         }
       // Verify steps of lanes whose rows lie around rows of no lane: 37 rows gathered onto 8- and 32-row tiles, 16 rows
@@ -1895,14 +1901,18 @@ int sharedUpdate(MetalBackend &backend) {
               printf("  %s: with B = 0 the output differs from the plain plan's FAIL\n", label.c_str());
               ++failures;
             }
+            if (!li && run(m, m.weights, plan, t, tValues, {}, nullptr, label + " left").output != plain.output) {
+              printf("  %s: a block the adapter leaves differs from the plain plan's FAIL\n", label.c_str());
+              ++failures;
+            }
             ++runs;
           }
         lanes.clear();
       }
     }
     printf("%-36s shared-expert LoRA in the passes: %u plans (1-16, 20, 37, 64, 100, 128 rows, lanes of 37 and 16; "
-           "chained and apart; narrow and gathered), shared routes and outputs inside fp64, B = 0 bitwise the plain "
-           "passes %s\n",
+           "chained and apart; narrow and gathered), shared routes and outputs inside fp64, B = 0 and a block the "
+           "adapter leaves bitwise the plain passes %s\n",
            names.c_str(), runs, failures > before ? "FAIL" : "ok");
   }
   // A plan of the update is refused where no kernel runs it: prefill's 64-row tiles, the int8 passes, a shape no

@@ -442,10 +442,13 @@ struct MoeConfig final {
   // gate/up pass adds B t of the gate and up, t = A x the rows
   // MoeBuffers::sharedLora holds, to the shared tiles' bf16 values before
   // their activation, and the combine adds the shared route's weight times
-  // B (A h) of down, h its intermediate (moe_combine_lora); every other plan
-  // reads the zeroed shared segments beside the target's dense FFN. On the
-  // decode tiles (8 rows in one or two K partitions, 16 or 32 in one) of the
-  // routing of one gated shared slice and SiLU (selectMoe).
+  // B (A h) of down, h its intermediate (moe_combine_lora); a block the
+  // adapter leaves (BlockMoeWeights::sharedLora false: an adapter may update
+  // some layers' shared experts alone) runs as the plan without the update,
+  // on its own shared segments. Every other plan reads the zeroed shared
+  // segments beside the target's dense FFN. On the decode tiles (8 rows in
+  // one or two K partitions, 16 or 32 in one) of the routing of one gated
+  // shared slice and SiLU (selectMoe).
   bool sharedUpdate = false;
   bool operator==(const MoeConfig &) const = default;
 };

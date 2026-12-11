@@ -201,10 +201,11 @@ void addExperts(metal::CommandGraph &graph, const MoeBuffers &buffers, const Blo
   const uint32_t hidden = shape.hiddenSize;
   const uint32_t intermediate = shape.expertIntermediateSize;
   // A block without a shared expert binds its slot table in the shared
-  // planes' slots and decodes its routed formats alone; a plan that updates
-  // the shared expert (MoeConfig::sharedUpdate) reads its dense projections'
-  // planes.
-  const bool sharedUpdate = plan.configuration().sharedUpdate;
+  // planes' slots and decodes its routed formats alone; a block whose shared
+  // expert a runtime LoRA adapter updates, in a plan that runs the update
+  // (MoeConfig::sharedUpdate), reads its dense projections' planes, and a
+  // block of that plan the adapter leaves its own shared segments.
+  const bool sharedUpdate = plan.configuration().sharedUpdate && weights.sharedLora;
   const auto sharedOf = [&](const BlockExpertProjection &p, const Projection &dense, const char *name) {
     if (sharedUpdate) return BlockExpertProjection{p.routed, sharedSegment(dense, name)};
     if (shape.sharedSlices) return p;
@@ -464,8 +465,6 @@ void MoE::addRouting(metal::CommandGraph &graph, const MoeBuffers &buffers, cons
   const MoeScratch &scratch = buffers.scratch;
   for (const MoeScratchField &field : kMoeScratchFields)
     requireBytes(scratch.*field.buffer, required.*field.bytes, field.name);
-  if (plan.configuration().sharedUpdate && !weights.sharedLora)
-    throw std::invalid_argument("a MoE plan updates a shared expert no adapter updates");
   // A decode step's lanes' rows, which the selector writes on the device.
   MoeGroupParams group = groupParams(plan, weights);
   const uint32_t lanes = buffers.lanes;
