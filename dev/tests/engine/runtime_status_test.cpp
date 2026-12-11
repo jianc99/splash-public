@@ -107,6 +107,7 @@ StatusInputs representativeStatus() {
   engine.junctionMaterializations = 1;
   engine.checkpointPublications = 3;
   engine.checkpointPublicationFailures = 1;
+  engine.replyCaptureRefusals = 4;
   engine.resourceReplayTokens = 1234;
   engine.resourceSuspensions = 5;
   engine.prioritySuspensions = 2;

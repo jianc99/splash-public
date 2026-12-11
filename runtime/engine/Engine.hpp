@@ -235,6 +235,9 @@ struct EngineSnapshot final {
   uint64_t junctionMaterializationFailures = 0;
   uint64_t checkpointPublications = 0;
   uint64_t checkpointPublicationFailures = 0;
+  // Pages whose reply capture memory refused at its first claim, each once
+  // (Engine::reserveReplyCapture).
+  uint64_t replyCaptureRefusals = 0;
   uint64_t resourceSuspensions = 0;
   // Resident lanes suspended for a request of a strictly higher priority.
   uint64_t prioritySuspensions = 0;
@@ -566,6 +569,11 @@ private:
     StateCheckpoint latestCheckpoint;
     // The page its reply's capture claim was refused at (reserveReplyCapture).
     uint32_t captureRefusedAt = 0;
+    // The block of the state a start resumed from where it ends an earlier
+    // reply its prompt renders back, short of the prompt's replay point,
+    // which then supersedes it: the state the reply's first capture takes,
+    // short of the host's margin, until its chain has one (replyState).
+    uint64_t replySeed = 0;
     // Its prompt rendered an earlier reply back (CacheLookup::rendersReply):
     // its end keeps its own reply's last state ordinary (Engine::finish).
     bool rendersReplies = false;
@@ -887,6 +895,12 @@ private:
   // meanwhile.
   [[nodiscard]] bool checkpointPinned(const Request &request) const;
   [[nodiscard]] bool retireCheckpoint(Request &request);
+  // The block of the lane's reply state in RAM, which only its own capture,
+  // in-service work that can wait and critical pressure take
+  // (TakeRights::replyChains), or 0: while it decodes, its latest checkpoint,
+  // which its reply's next capture retires; else, or before that, its seed
+  // (Request::replySeed). A lane out of service holds none.
+  [[nodiscard]] uint64_t replyState(const Request &request) const;
   // Publishes the request's complete blocks up to committedTokens and keeps
   // the tokens of those found cached for its next command to read.
   void publishCommittedBlocks(Request &request, uint32_t committedTokens);
@@ -994,6 +1008,9 @@ private:
     // counts one: the free Index pages it moves them into and the runway
     // past them (Cache::inPlaceIndexPages), which the cache's reclaims keep.
     [[nodiscard]] std::array<uint32_t, kv::kPageForms> movesInto(const VictimQuery &query) const override;
+    // The lanes' reply states (replyState) a claim keeps: those of every lane
+    // in service but its own capture's, unless its rights take them.
+    [[nodiscard]] std::vector<uint64_t> statesKept(const VictimQuery &query) const override;
 
   private:
     // What the claim's releases may move: the pages of the Spill lanes its

@@ -19,6 +19,7 @@
 #include <array>
 #include <atomic>
 #include <cmath>
+#include <cstdio>
 #include <cstdint>
 #include <functional>
 #include <limits>
@@ -26,6 +27,7 @@
 #include <memory>
 #include <numeric>
 #include <optional>
+#include <random>
 #include <span>
 #include <string>
 #include <string_view>
@@ -734,6 +736,348 @@ void testAReleasedEngineGivesBackItsCache() {
             std::string(tiered ? "with" : "without") + " the SSD cache, the next turn started at " +
                 std::to_string(start) + ", restores " + std::to_string(harness.tier ? harness.tier->restores : 0));
   }
+}
+
+// A conversation's turns on the real governor over FakeMemory, the host's control pass before every tick a settled
+// second apart, so that each finds whatever it may take, and the host short of its margin by half of it at will
+// (#1155). Each next turn renders the reply before it back and 41 tokens of its own, as an agent client sends it.
+struct ReplyBand final {
+  explicit ReplyBand(bool tier = false) {
+    if (tier) {
+      h.model.offloadTier = std::make_shared<test::OffloadControl>();
+      h.model.offloadTier->ready = true;
+    }
+    h.model.restoreControl->ready = true;
+    h.model.decodeFinishes = false;
+  }
+  // Other applications leave the host half its margin short, or hold what they held at the start.
+  void shortHost(bool on) {
+    test::FakeMemory &memory = *h.memory;
+    memory.setHost(on ? memory.hostBytes() - memory.total() - test::GovernorLimits{}.hostSpareReserveBytes -
+                            kHostMarginBytes / 2
+                      : test::FakeMemory::Config{}.otherBytes,
+                   memory.pressure());
+  }
+  void setPressure(MemoryPressure pressure) {
+    h.memory->setHost(h.memory->otherBytes(), pressure);
+    h.governor->setPressure(pressure);
+  }
+  // The control pass at a command-free point, as the transport runs it.
+  void pass() {
+    if (h.engine.commandInFlight())
+      return;
+    h.engine.collectLandings(h.now());
+    static_cast<void>(h.governor->controlPass(h.now()));
+  }
+  // The control pass, a tick, then a settled second.
+  void step() {
+    pass();
+    static_cast<void>(h.tick());
+    h.advanceTo(h.now() + kHostSettleMilliseconds);
+  }
+  void runUntil(const std::function<bool()> &done, const std::string &what) {
+    for (uint32_t each = 0; each < 20'000 && !done(); ++each)
+      step();
+    require(done(), what);
+  }
+  void submit(uint64_t id, const std::vector<uint32_t> &prompt, uint32_t output) {
+    EngineRequest turn = request(id, prompt);
+    turn.generationPromptTokens = 7;
+    turn.maxNewTokens = output;
+    turn.deadlineMilliseconds = 1e12;
+    h.engine.submit(std::move(turn));
+  }
+  // Turn `id`'s reply of `output` tokens to `prompt`, decoded short of the host's margin from its first token on
+  // with `short_`; returns its prompt and its reply.
+  std::vector<uint32_t> converse(uint64_t id, std::vector<uint32_t> prompt, uint32_t output, bool short_ = false) {
+    submit(id, prompt, output);
+    if (short_) {
+      runUntil([&] { return h.events.outputs.contains(id); }, "the turn did not decode");
+      shortHost(true);
+    }
+    runUntil([&] { return h.events.usage.contains(id); }, "the turn did not complete");
+    shortHost(false);
+    prompt.resize(prompt.size() + output, 42);
+    return prompt;
+  }
+  // The tokens turn `id` resumed from.
+  [[nodiscard]] uint32_t start(uint64_t id) const {
+    const auto at = std::ranges::find(h.events.startIds, id);
+    require(at != h.events.startIds.end(), "the turn did not start");
+    return h.events.starts[static_cast<size_t>(at - h.events.startIds.begin())];
+  }
+  // The pages the decode of request `id`, of a 60-token prompt, captured, from its `from`th capture on.
+  [[nodiscard]] std::vector<uint32_t> captured(uint64_t id, size_t from = 0) const {
+    std::vector<uint32_t> pages;
+    for (const Executor::Capture &capture : h.model.captures)
+      if (capture.requestId == id && capture.end > 60)
+        pages.push_back(capture.tokens);
+    pages.erase(pages.begin(), pages.begin() + static_cast<std::ptrdiff_t>(std::min(from, pages.size())));
+    return pages;
+  }
+
+  test::EngineHarness h{{.pages = 1024, .pageBytes = 16, .extentPages = 4, .memory = test::FakeMemory::Config{}}};
+};
+
+// The prompt of the turn after `prompt` and its reply: the line feed after the reply and 40 tokens of its own.
+std::vector<uint32_t> renderedBack(std::vector<uint32_t> prompt) {
+  prompt.push_back(198);
+  prompt.resize(prompt.size() + 40, 500);
+  return prompt;
+}
+
+// `count` tokens from `first` on.
+std::vector<uint32_t> tokensFrom(uint32_t first, uint32_t count = 60) {
+  std::vector<uint32_t> tokens(count);
+  std::iota(tokens.begin(), tokens.end(), first);
+  return tokens;
+}
+
+// #1155: a decoding lane's reply state is its own. Short of the host's margin, the host's passes take every cached
+// state but a lane's latest reply state, and a capture, which the host refuses there as optional growth, takes that
+// state's buffers in the cycle sure to reach its page, one token short of it (each cycle keeps a row at least). With
+// a token a cycle the lane captures every page, with three each page such a cycle reaches; the states' buffers never
+// grow, and the next turn resumes at the reply's last page captured. Under 1.8.1 the host's passes gave back the
+// idle buffers a capture would take, and a capture, its lane's latest state pinned, found nothing in place: the
+// reply captured no page short of the margin.
+void testAReplyKeepsItsStateThroughTheHostsPasses() {
+  for (const uint32_t perCycle : {1U, 3U}) {
+    ReplyBand band;
+    test::EngineHarness &h = band.h;
+    h.model.decodeTokens = perCycle;
+    const std::string label = std::to_string(perCycle) + " tokens a cycle: ";
+    band.submit(1, tokensFrom(1), 300);
+    band.runUntil([&] { return band.captured(1).size() >= 2 && !h.engine.commandInFlight(); },
+                  label + "the reply captured no two states");
+    const uint32_t head = band.captured(1).back();
+    const size_t before = band.captured(1).size();
+    // The lane's position: the prompt and the tokens it decoded.
+    const uint32_t held = 60 + static_cast<uint32_t>(h.events.outputs[1].size());
+    const uint64_t refusedBefore = h.engine.snapshot().replyCaptureRefusals;
+    band.shortHost(true);
+    band.pass();
+    require(h.cache.stateResident(h.cache.blockAt(1, head)),
+            label + "the host's pass short of its margin took the decoding lane's latest reply state");
+    const uint64_t states = h.memory->held("states");
+    uint64_t most = states;
+    band.runUntil(
+        [&] {
+          most = std::max(most, h.memory->held("states"));
+          return h.events.usage.contains(1);
+        },
+        label + "the reply did not complete");
+    band.shortHost(false);
+    // The pages a cycle reached from one token short of them: its position is 60 and a multiple of perCycle on.
+    std::vector<uint32_t> sure;
+    for (uint32_t position = held; position < 360; position += perCycle)
+      if ((position + 1) % engine::KvCache::pageTokens == 0)
+        sure.push_back(position + 1);
+    const std::vector<uint32_t> pages = band.captured(1, before);
+    std::string seen;
+    for (const uint32_t page : pages)
+      seen += " " + std::to_string(page);
+    require(pages == sure, label + "short of the margin the reply captured pages" + seen + " where " +
+                               std::to_string(sure.size()) + " cycles were sure to reach theirs");
+    require(most <= states, label + "a capture short of the margin booked state buffers: " + std::to_string(most) +
+                                " bytes held, " + std::to_string(states) + " before");
+    // /status counts each page whose capture the host refused at its first claim once (cache.reply_capture_refusals):
+    // every page the lane claimed short of the margin, a page its sure cycle then captured among them.
+    std::vector<uint32_t> claimed;
+    for (uint32_t position = held; position < 360; position += perCycle)
+      if (const uint32_t page = (position / 32 + 1) * 32;
+          page - position <= 16 && std::ranges::find(claimed, page) == claimed.end())
+        claimed.push_back(page);
+    const uint64_t refused = h.engine.snapshot().replyCaptureRefusals - refusedBefore;
+    require(refused >= sure.size() && refused <= claimed.size(),
+            label + "/status counted " + std::to_string(refused) + " refused captures of " +
+                std::to_string(claimed.size()) + " pages claimed short of the margin");
+    std::vector<uint32_t> prompt = tokensFrom(1);
+    prompt.resize(360, 42);
+    static_cast<void>(band.converse(2, renderedBack(prompt), 1));
+    require(band.start(2) == sure.back(), label + "the next turn resumed at " + std::to_string(band.start(2)) +
+                                              ", not at the reply's last page captured, " +
+                                              std::to_string(sure.back()));
+  }
+}
+
+// #1155: a turn that renders its reply back starts its reply's chain short of the host's margin from the state its
+// prompt resumed from, its seed, which the host's passes leave to it: turn 1 ends with room to spare, turn 2 renders
+// it back and decodes short of the margin, its first capture in a cycle sure to reach its page takes the seed's
+// buffers, and its chain runs to its last page (672), where turn 3 resumes; turn 3's seed is turn 2's last state,
+// ordinary as its conversation renders replies back, and turn 4 resumes at 1024. With an SSD tier and without one.
+// Under 1.8.1 the host's first pass took the seed, and each next turn resumed at its prompt's replay point.
+void testATurnRenderingItsReplyBackStartsItsChainShortOfTheMargin() {
+  for (const bool tier : {false, true}) {
+    ReplyBand band(tier);
+    const std::string label = tier ? "with an SSD tier: " : "without one: ";
+    std::vector<uint32_t> prompt = band.converse(1, tokensFrom(1), 300);
+    for (const auto &[id, resumes] : {std::pair{2U, 352U}, {3U, 672U}, {4U, 1024U}}) {
+      prompt = band.converse(id, renderedBack(prompt), 300, id != 4);
+      require(band.start(id) == resumes, label + "turn " + std::to_string(id) + " resumed at " +
+                                             std::to_string(band.start(id)) + ", not at its last reply's last page, " +
+                                             std::to_string(resumes));
+    }
+  }
+}
+
+// #1155: two replies decoding side by side short of the host's margin each keep their own state: neither's capture
+// takes the other's, and each next turn resumes at its reply's last page (352).
+void testTwoRepliesKeepTheirStatesFromEachOtherShortOfTheMargin() {
+  ReplyBand band;
+  test::EngineHarness &h = band.h;
+  for (const uint32_t first : {1U, 701U})
+    band.submit(first, tokensFrom(first), 300);
+  band.runUntil([&] { return band.captured(1).size() >= 2 && band.captured(701).size() >= 2; },
+                "the replies captured no two states each");
+  band.shortHost(true);
+  band.runUntil([&] { return h.events.usage.contains(1) && h.events.usage.contains(701); },
+                "the replies did not complete");
+  band.shortHost(false);
+  for (const uint32_t first : {1U, 701U}) {
+    std::vector<uint32_t> prompt = tokensFrom(first);
+    prompt.resize(360, 42);
+    static_cast<void>(band.converse(first + 1, renderedBack(prompt), 1));
+    require(band.start(first + 1) == 352, "a reply's next turn resumed at " + std::to_string(band.start(first + 1)));
+  }
+}
+
+// #1155 over seeded agent conversations: two conversations side by side, five turns each of a 400- to 800-token reply
+// that the next turn renders back with a tool output, every turn after the first decoding short of the host's
+// margin, the tokens a cycle keeps drawn from 1 to 8 each cycle as DFlash2's vary. The two replies of a turn are as
+// long and keep as many tokens a cycle, so that both lanes stay in service while the host's passes run (an ended
+// one's cache, KV and all, would go to them before its next turn), at positions 10 tokens apart. Each next turn
+// resumes within a few pages of the reply before it, the pages after its last cycle one token short of a page, about
+// one cycle in the tokens a cycle keeps; 1.8.1 resumed at the turn's replay point, a whole reply short. Every count
+// that covered its claim freed what it counted.
+void testAgentTurnsShortOfTheMarginResumeNearTheirReplies() {
+  for (const uint64_t seed : {1U, 2U, 3U}) {
+    ReplyBand band;
+    test::EngineHarness &h = band.h;
+    std::mt19937_64 random(seed);
+    std::uniform_int_distribution<uint32_t> kept(1, 8), replies(400, 800);
+    std::array<std::vector<uint32_t>, 2> prompts{tokensFrom(1), tokensFrom(5001, 70)};
+    uint64_t recomputed = 0, resumes = 0, worst = 0;
+    for (uint32_t turn = 1; turn <= 6; ++turn) {
+      const uint32_t output = turn == 6 ? 1 : replies(random);
+      const auto id = [&](uint32_t each) { return uint64_t{each * 100 + turn}; };
+      for (uint32_t each = 0; each < 2; ++each)
+        band.submit(id(each), prompts[each], output);
+      const auto done = [&] { return h.events.usage.contains(id(0)) && h.events.usage.contains(id(1)); };
+      for (uint32_t step = 0; step < 20'000 && !done(); ++step) {
+        const auto out = h.events.outputs.find(id(0));
+        if (turn > 1 && turn < 6 && out != h.events.outputs.end() && h.events.outputs.contains(id(1)))
+          band.shortHost(true);
+        const uint32_t left =
+            output - (out == h.events.outputs.end() ? 0 : static_cast<uint32_t>(out->second.size()));
+        h.model.decodeTokens = std::min(kept(random), std::max(left, 1U));
+        band.step();
+      }
+      require(done(), "seed " + std::to_string(seed) + ": turn " + std::to_string(turn) + " did not complete");
+      band.shortHost(false);
+      for (uint32_t each = 0; each < 2; ++each) {
+        if (turn >= 3) {
+          // The tokens past the state it resumed from, the tool output's 41 aside.
+          const uint64_t end = prompts[each].size() - 41;
+          const uint64_t lost = end - std::min<uint64_t>(end, band.start(id(each)));
+          recomputed += lost;
+          worst = std::max(worst, lost);
+          ++resumes;
+        }
+        prompts[each].resize(prompts[each].size() + output, 42);
+        prompts[each] = renderedBack(prompts[each]);
+      }
+    }
+    const MemoryLedger::CountChecks checks = h.governor->snapshot().countChecks;
+    const std::string numbers = "seed " + std::to_string(seed) + ": " + std::to_string(recomputed / resumes) +
+                                " tokens a turn past its last state, at most " + std::to_string(worst) + ", over " +
+                                std::to_string(resumes) + " turns; counts covered " +
+                                std::to_string(checks.coveredRuns) + ", overcounted " +
+                                std::to_string(checks.overcountedRuns) + ", short releases " +
+                                std::to_string(checks.shortReleases);
+    std::printf("agent turns short of the margin, %s\n", numbers.c_str());
+    require(recomputed / resumes < 6 * 32 && worst < 24 * 32 && !checks.overcountedRuns && !checks.shortReleases,
+            numbers);
+  }
+}
+
+// #1155 on a windowed layout, whose states restore through their tails' window units (Qwen4's): short of the host's
+// margin a reply captures each page in its own latest state's buffers, each state it publishes holding its tail,
+// and the next turn resumes at the reply's last page.
+void testAWindowedReplyKeepsItsStateShortOfTheMargin() {
+  test::GovernedHost host;
+  test::TestKvStorage storage(1536, 4096, 4);
+  host.through(storage);
+  KvPool pool(storage, 0);
+  engine::Cache cache(pool, nullptr, nullptr, std::nullopt, CacheWindowPolicy{2, 2});
+  // The fake marks no decoded rows in its pages (Executor::kv), so it checks no window a next turn reads past
+  // its prompt; the cache checks its own between commands.
+  Executor model;
+  model.windowPages = 2;
+  model.unitPages = 2;
+  model.decodeFinishes = false;
+  host.bookStates(model);
+  Events events;
+  engine::Engine engine(host.connect({}), cache, model, events);
+  guardReleases(storage, engine);
+  double now = 1;
+  const auto run = [&](const std::function<bool()> &done, const char *what) {
+    for (uint32_t each = 0; each < 20'000 && !done(); ++each) {
+      if (!engine.commandInFlight()) {
+        engine.collectLandings(now);
+        static_cast<void>(host.governor.controlPass(now));
+      }
+      static_cast<void>(engine.tick(now));
+      if (!engine.commandInFlight())
+        cache.checkInvariants();
+      now += kHostSettleMilliseconds;
+    }
+    require(done(), what);
+  };
+  const auto submit = [&](uint64_t id, const std::vector<uint32_t> &prompt, uint32_t output) {
+    EngineRequest turn = request(id, prompt);
+    turn.generationPromptTokens = 7;
+    turn.maxNewTokens = output;
+    turn.deadlineMilliseconds = 1e12;
+    engine.submit(std::move(turn));
+  };
+  const auto captured = [&] {
+    return std::ranges::count_if(model.captures, [](const Executor::Capture &each) {
+      return each.requestId == 1 && each.end > 60;
+    });
+  };
+  std::vector<uint32_t> prompt = tokensFrom(1);
+  submit(1, prompt, 300);
+  run([&] { return captured() >= 2; }, "the reply captured no two states");
+  host.pause(true);
+  run([&] { return events.usage.contains(1); }, "the reply did not complete");
+  host.pause(false);
+  prompt.resize(360, 42);
+  submit(2, renderedBack(prompt), 1);
+  run([&] { return events.usage.contains(2); }, "the next turn did not complete");
+  require(events.starts.back() == 352,
+          "a windowed reply's next turn resumed at " + std::to_string(events.starts.back()));
+}
+
+// macOS's critical pressure takes a decoding lane's reply state as it did before #1155's change: its pass gives
+// the host the lane's latest reply state with the rest. With room again the chain starts over, and the next turn
+// resumes at the reply's last page.
+void testCriticalPressureTakesAReplysStateAsBefore() {
+  ReplyBand band;
+  test::EngineHarness &h = band.h;
+  band.submit(1, tokensFrom(1), 300);
+  band.runUntil([&] { return band.captured(1).size() >= 2 && !h.engine.commandInFlight(); },
+                "the reply captured no two states");
+  const uint32_t head = band.captured(1).back();
+  band.setPressure(MemoryPressure::Critical);
+  band.pass();
+  require(!h.cache.stateResident(h.cache.blockAt(1, head)),
+          "the host's pass under critical pressure kept the decoding lane's latest reply state");
+  band.setPressure(MemoryPressure::Normal);
+  band.runUntil([&] { return h.events.usage.contains(1); }, "the reply did not complete");
+  std::vector<uint32_t> prompt = tokensFrom(1);
+  prompt.resize(360, 42);
+  static_cast<void>(band.converse(2, renderedBack(prompt), 1));
+  require(band.start(2) == 352, "after critical pressure the next turn resumed at " + std::to_string(band.start(2)));
 }
 
 // A request that has not started ranks by the work its start restores: a cold start neither outranks a lane in
@@ -2052,6 +2396,14 @@ std::span<const test::TestCase> rulesTests() {
       {"testAHostRefusedStartBesideALaneTakesAQueuedChain", testAHostRefusedStartBesideALaneTakesAQueuedChain},
       {"testAHostPassForItsMarginAloneKeepsCertainReuse", testAHostPassForItsMarginAloneKeepsCertainReuse},
       {"testAReleasedEngineGivesBackItsCache", testAReleasedEngineGivesBackItsCache},
+      {"testAReplyKeepsItsStateThroughTheHostsPasses", testAReplyKeepsItsStateThroughTheHostsPasses},
+      {"testATurnRenderingItsReplyBackStartsItsChainShortOfTheMargin",
+       testATurnRenderingItsReplyBackStartsItsChainShortOfTheMargin},
+      {"testTwoRepliesKeepTheirStatesFromEachOtherShortOfTheMargin",
+       testTwoRepliesKeepTheirStatesFromEachOtherShortOfTheMargin},
+      {"testAgentTurnsShortOfTheMarginResumeNearTheirReplies", testAgentTurnsShortOfTheMarginResumeNearTheirReplies},
+      {"testAWindowedReplyKeepsItsStateShortOfTheMargin", testAWindowedReplyKeepsItsStateShortOfTheMargin},
+      {"testCriticalPressureTakesAReplysStateAsBefore", testCriticalPressureTakesAReplysStateAsBefore},
       {"testAStartRanksByTheWorkItHolds", testAStartRanksByTheWorkItHolds},
       {"testCopiesAheadForRegrowthStayWithinAUnit", testCopiesAheadForRegrowthStayWithinAUnit},
       {"testALaneAPlanLeavesOutWaitsForItsCommandNotOnItsClaim",

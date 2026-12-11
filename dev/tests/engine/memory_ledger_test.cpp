@@ -826,6 +826,8 @@ void testTakeRightsTable() {
   optional.cls = ClaimClass::Optional;
   ClaimSpec laneNeeds = optional;
   laneNeeds.laneNeeds = true;
+  ClaimSpec capture = optional;
+  capture.replyCapture = true;
   ClaimSpec below = everything;
   below.priority = RequestPriority::Background;
   struct Row final {
@@ -837,23 +839,23 @@ void testTakeRightsTable() {
       {"in service, can wait", rights(everything),
        {.units = true, .waitsForWrites = true, .waitsForLandings = true, .inUse = true, .certainReuse = Reuse::All,
         .reserves = Reserves::NextExtent, .rebuiltPools = true, .storeAboveFloor = true, .passCommand = true,
-        .convertLane = 7, .lanes = Lanes::AtOrBelow}},
+        .convertLane = 7, .lanes = Lanes::AtOrBelow, .replyChains = true}},
       {"in service, can wait, for KV", rights(everything, {.bytes = kMiB, .kv = true}),
        {.units = true, .waitsForWrites = true, .waitsForLandings = true, .inUse = true, .certainReuse = Reuse::All,
         .reserves = Reserves::NextExtent, .rebuiltPools = true, .storeAboveFloor = true, .passCommand = true,
-        .convertLane = 7, .lanes = Lanes::AtOrBelow, .laneStart = LaneStart::Last}},
+        .convertLane = 7, .lanes = Lanes::AtOrBelow, .laneStart = LaneStart::Last, .replyChains = true}},
       {"in service, can wait, for a state's buffers", rights(everything, {.bytes = kMiB, .stateBuffers = 1}),
        {.units = true, .waitsForWrites = true, .waitsForLandings = true, .inUse = true, .certainReuse = Reuse::All,
         .reserves = Reserves::NextExtent, .rebuiltPools = true, .storeAboveFloor = true, .passCommand = true,
-        .convertLane = 7, .lanes = Lanes::AtOrBelow}},
+        .convertLane = 7, .lanes = Lanes::AtOrBelow, .replyChains = true}},
       {"in service, can wait, ordinary reach", rights({.cls = ClaimClass::InService}),
        {.units = true, .waitsForWrites = true, .waitsForLandings = true, .inUse = false, .certainReuse = Reuse::All,
         .reserves = Reserves::NextExtent, .rebuiltPools = true, .storeAboveFloor = true, .passCommand = false,
-        .convertLane = 0, .lanes = Lanes::AtOrBelow}},
+        .convertLane = 0, .lanes = Lanes::AtOrBelow, .replyChains = true}},
       {"in service, can wait, ordinary reach, for KV", rights({.cls = ClaimClass::InService}, {.pages = 1, .kv = true}),
        {.units = true, .waitsForWrites = true, .waitsForLandings = true, .inUse = false, .certainReuse = Reuse::All,
         .reserves = Reserves::NextExtent, .rebuiltPools = true, .storeAboveFloor = true, .passCommand = false,
-        .convertLane = 0, .lanes = Lanes::AtOrBelow, .laneStart = LaneStart::Last}},
+        .convertLane = 0, .lanes = Lanes::AtOrBelow, .laneStart = LaneStart::Last, .replyChains = true}},
       {"in service, Immediate", rights(immediate, {.bytes = kMiB, .kv = true}),
        {.units = true, .waitsForWrites = false, .waitsForLandings = false, .inUse = false, .certainReuse = Reuse::All,
         .reserves = Reserves::NextExtent, .rebuiltPools = true, .storeAboveFloor = false, .passCommand = false,
@@ -888,7 +890,7 @@ void testTakeRightsTable() {
       {"the host at critical pressure", rights({.cls = ClaimClass::Host}, {.bytes = kMiB}, true),
        {.units = true, .waitsForWrites = false, .waitsForLandings = false, .inUse = true, .certainReuse = Reuse::All,
         .reserves = Reserves::NextExtent, .rebuiltPools = true, .storeAboveFloor = true, .passCommand = false,
-        .convertLane = 0, .lanes = Lanes::All, .laneStart = LaneStart::First}},
+        .convertLane = 0, .lanes = Lanes::All, .laneStart = LaneStart::First, .replyChains = true}},
       {"a need the host refused in service", rights(everything, {.bytes = kMiB, .hostRefused = true, .kv = true}),
        {.units = true, .waitsForWrites = false, .waitsForLandings = false, .inUse = false, .certainReuse = Reuse::All,
         .reserves = Reserves::NextExtent, .rebuiltPools = true, .storeAboveFloor = false, .passCommand = false,
@@ -900,14 +902,88 @@ void testTakeRightsTable() {
       {"in service below a lane", rights(below, {.bytes = kMiB, .kv = true}, false, RequestPriority::Foreground),
        {.units = true, .waitsForWrites = true, .waitsForLandings = true, .inUse = true, .certainReuse = Reuse::All,
         .reserves = Reserves::NextExtent, .rebuiltPools = false, .storeAboveFloor = false, .passCommand = true,
-        .convertLane = 7, .lanes = Lanes::AtOrBelow, .laneStart = LaneStart::Last}},
+        .convertLane = 7, .lanes = Lanes::AtOrBelow, .laneStart = LaneStart::Last, .replyChains = true}},
       {"in service at critical pressure", rights(everything, {.bytes = kMiB}, true),
        {.units = true, .waitsForWrites = true, .waitsForLandings = true, .inUse = true, .certainReuse = Reuse::All,
         .reserves = Reserves::NextExtent, .rebuiltPools = true, .storeAboveFloor = true, .passCommand = true,
-        .convertLane = 7, .lanes = Lanes::AtOrBelow, .laneStart = LaneStart::First}},
+        .convertLane = 7, .lanes = Lanes::AtOrBelow, .laneStart = LaneStart::First, .replyChains = true}},
+      {"a reply's capture in the cycle sure to reach its page", rights(capture, {.bytes = kMiB, .stateBuffers = 1}),
+       {.units = true, .waitsForWrites = false, .waitsForLandings = false, .inUse = false, .certainReuse = Reuse::ResumePoint,
+        .reserves = Reserves::None, .rebuiltPools = true, .storeAboveFloor = false, .passCommand = false,
+        .convertLane = 0, .ownReplyState = 7}},
+      {"a reply's capture the host refused", rights(capture, {.bytes = kMiB, .hostRefused = true, .stateBuffers = 1}),
+       {.units = true, .waitsForWrites = false, .waitsForLandings = false, .inUse = false, .certainReuse = Reuse::ResumePoint,
+        .reserves = Reserves::None, .rebuiltPools = true, .storeAboveFloor = false, .passCommand = false,
+        .convertLane = 0, .lanes = Lanes::Own, .ownReplyState = 7}},
+      {"a reply's capture at critical pressure", rights(capture, {.bytes = kMiB, .stateBuffers = 1}, true),
+       {.units = true, .waitsForWrites = false, .waitsForLandings = false, .inUse = false, .certainReuse = Reuse::ResumePoint,
+        .reserves = Reserves::NextExtent, .rebuiltPools = true, .storeAboveFloor = false, .passCommand = false,
+        .convertLane = 0, .laneStart = LaneStart::First, .replyChains = true, .ownReplyState = 7}},
   };
   for (const Row &row : rows)
     require(row.actual == row.expected, row.name + ": the take rights differ from the table");
+}
+
+// The states a source keeps (VictimSource::statesKept), as the engine keeps the lanes' reply states (#1155), reach
+// every query the ledger asks its sources with: a claim's free() and its count (available), the host's pass, and a
+// pool's growth, whose query 1.8.1 built apart. A claim whose rights take them keeps none.
+class Keeper final : public VictimSource {
+public:
+  [[nodiscard]] std::string_view name() const noexcept override { return "keeper"; }
+  [[nodiscard]] std::optional<Victim> peek(const VictimQuery &query, const Victim *) const override {
+    seen.push_back(query.keptStates);
+    return std::nullopt;
+  }
+  FreeResult take(const VictimQuery &, const Victim &) override { return {}; }
+  [[nodiscard]] std::vector<uint64_t> statesKept(const VictimQuery &query) const override {
+    return query.rights.replyChains ? std::vector<uint64_t>{} : std::vector<uint64_t>{42};
+  }
+  mutable std::vector<std::vector<uint64_t>> seen;
+};
+
+void testEverySourcesKeptStatesReachEveryQuery() {
+  const std::vector<uint64_t> kept{42};
+  {
+    MemoryLedger ledger;
+    Keeper keeper;
+    TestSource cache("cache");
+    cache.units = {unit(1, kMiB)};
+    ledger.addSource(cache);
+    ledger.addSource(keeper);
+    const ClaimSpec optional{.cls = ClaimClass::Optional, .requestId = 1, .timing = NeedTiming::Immediate};
+    static_cast<void>(ledger.available(optional, {.bytes = 2 * kMiB}, 0, MemoryPressure::Normal));
+    require(!keeper.seen.empty() && keeper.seen.back() == kept, "a count's query kept no state");
+    const ClaimId claim = ledger.open(optional);
+    static_cast<void>(ledger.free(claim, {.bytes = kMiB}, 0, MemoryPressure::Normal));
+    require(keeper.seen.back() == kept, "a free()'s query kept no state");
+    static_cast<void>(ledger.free(claim, {.bytes = kMiB}, 0, MemoryPressure::Critical));
+    require(keeper.seen.back().empty(), "a claim at critical pressure kept a state");
+    ledger.close(claim);
+  }
+  {
+    // The host short of its margin, and a store a unit below its cap with no room beside the limit.
+    Fixture fixture(host(kGiB / 2), 10 * kGiB);
+    FakeElasticPool experts("experts", fixture.memory, kGiB, 1, 4, 4, 3);
+    fixture.memory.hold("weights", 7 * kGiB - kMiB);
+    Keeper keeper;
+    TestSource cache("cache", &fixture.memory);
+    fixture.memory.hold("cache", 2 * kGiB);
+    cache.units = {unit(1, kGiB), unit(2, kGiB)};
+    fixture.ledger().addPool(experts);
+    fixture.ledger().addSource(cache);
+    fixture.ledger().addSource(keeper);
+    const auto keptByAll = [&] {
+      return !keeper.seen.empty() && std::ranges::all_of(keeper.seen, [&](const auto &each) { return each == kept; });
+    };
+    static_cast<void>(fixture.pass(1.0));
+    require(keptByAll() && !cache.taken.empty(), "a query of the host's pass kept no state");
+    fixture.memory.setHost(32 * kGiB, MemoryPressure::Normal);
+    keeper.seen.clear();
+    static_cast<void>(fixture.pass(kRegrowQuietSeconds + 2.0));
+    require(keptByAll(), "a query of a pool's growth kept no state");
+    fixture.ledger().removeSource(keeper);
+    fixture.ledger().removeSource(cache);
+  }
 }
 
 // A Floor claim is a host rule only: asking the ledger to take or count
@@ -2704,6 +2780,7 @@ std::span<const test::TestCase> ledgerTests() {
       {"testThePoolsAndWritesEachClaimTakes", testThePoolsAndWritesEachClaimTakes},
       {"testAFloorClaimTakesNothing", testAFloorClaimTakesNothing},
       {"testTakeRightsTable", testTakeRightsTable},
+      {"testEverySourcesKeptStatesReachEveryQuery", testEverySourcesKeptStatesReachEveryQuery},
       {"testAHostRefusedNeedTakesOnlyWhatFreesNow", testAHostRefusedNeedTakesOnlyWhatFreesNow},
       {"testRoomHeldForHigherRanksMakesAWait", testRoomHeldForHigherRanksMakesAWait},
       {"testUnitsHeldForHigherRanksMakeAWait", testUnitsHeldForHigherRanksMakeAWait},

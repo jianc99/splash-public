@@ -1696,11 +1696,14 @@ void testALongReplyRenderedOtherwiseLeavesItsReplayPoint() {
 // reply is 90 tokens, two blocks whole, but only its capture for 192, the end of the block it shares with the
 // prompt, finds room. Its last state is then the one at 192, which is no reply's end past the shared block however
 // long the reply was: it stays a checkpoint, and the same prompt asked again still resumes at its replay point.
+// Three tokens a cycle: no cycle is sure to reach 224 or 256, where a capture would take 192's buffers
+// (Engine::reserveReplyCapture).
 void testALongRepliesLastStateOnTheSharedBlockIsNoOrdinaryState() {
   test::EngineHarness h({.pages = 64});
   h.model.decodeFinishes = false;
   h.engine.submit(conversationTurn(1, tokensFrom(1), 90));
   h.runUntilIdle();
+  h.model.decodeTokens = 3;
   std::vector<uint32_t> tokens = nextTurn(tokensFrom(1), 90);
   const size_t prompt = tokens.size();
   h.model.reservationRoom = [&] {

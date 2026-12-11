@@ -616,6 +616,7 @@ void writeCache(json::Writer &w, const engine::EngineSnapshot &core) {
         .field("junction_materialization_failures", core.junctionMaterializationFailures)
         .field("checkpoint_publications", core.checkpointPublications)
         .field("checkpoint_publication_failures", core.checkpointPublicationFailures)
+        .field("reply_capture_refusals", core.replyCaptureRefusals)
         .field("resource_suspensions", core.resourceSuspensions)
         .field("priority_suspensions", core.prioritySuspensions)
         .field("resource_resumptions", core.resourceResumptions)
