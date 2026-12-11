@@ -11,6 +11,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from dev.benchmarks import speed
 
@@ -93,6 +94,21 @@ def arguments(**changes):
     for key, value in changes.items():
         setattr(args, key, value)
     return args
+
+
+class ArgumentTests(unittest.TestCase):
+    def test_a_concurrency_below_1_is_refused_before_any_request(self):
+        for concurrency in ("0", "1,0", "-2"):
+            with self.subTest(concurrency=concurrency):
+                argv = ["--engine", "e", "http://unused", "--concurrency", concurrency]
+                with (
+                    contextlib.redirect_stderr(io.StringIO()) as printed,
+                    self.assertRaises(SystemExit),
+                ):
+                    speed.parse_args(argv)
+                self.assertIn(
+                    "--concurrency takes counts of 1 or more", printed.getvalue()
+                )
 
 
 class StreamTests(unittest.TestCase):
@@ -261,6 +277,72 @@ class MainTests(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stderr)
         rows = json.loads(out.read_text())["requests"]
         self.assertEqual([row.get("error") for row in rows], [None] * len(rows))
+
+    def test_an_engine_that_fails_keeps_the_engines_measured_before_it(self):
+        # A second engine with no model to name (nothing listens on its port),
+        # whose warmup fails or that Ctrl-C stops ends the run, whose --out
+        # keeps the first engine's requests.
+        server = FakeServer([(0, chunk("a")), (0, USAGE)])
+        self.addCleanup(server.close)
+        refusing = FakeServer([], status=400)
+        self.addCleanup(refusing.close)
+        with socket.socket() as closed:  # a port nothing listens on
+            closed.bind(("127.0.0.1", 0))
+            gone = f"http://127.0.0.1:{closed.getsockname()[1]}/v1"
+        directory = self.directory()
+        prompts = directory / "prompts.json"
+        prompts.write_text(json.dumps({"prompts": [{"text": "one"}, {"text": "two"}]}))
+        measured = speed.run_engine
+
+        def interrupted(engine, *arguments):
+            if engine["label"] == "stopped":
+                raise KeyboardInterrupt
+            return measured(engine, *arguments)
+
+        for second, failure in (
+            (["gone", gone], "gone: no model from"),
+            (["refusing", refusing.url], "refusing: warmup failed: .*HTTP 400"),
+            (["stopped", server.url], "stopped: interrupted"),
+        ):
+            with self.subTest(second=second[0]):
+                out = directory / f"{second[0]}.json"
+                argv = ["--engine", "fake", server.url, "--engine", *second]
+                argv += ["--prompts", str(prompts), "--long-tokens", "0"]
+                argv += ["--warmup", "1", "--out", str(out)]
+                with (
+                    contextlib.redirect_stdout(io.StringIO()),
+                    mock.patch.object(speed, "run_engine", interrupted),
+                    self.assertRaisesRegex(SystemExit, failure),
+                ):
+                    speed.main(argv)
+                run = json.loads(out.read_text())
+                self.assertEqual([each["label"] for each in run["engines"]], ["fake"])
+                self.assertEqual({row["engine"] for row in run["requests"]}, {"fake"})
+                self.assertEqual([line["ok"] for line in run["summary"]], [2])
+
+    def test_a_long_prompt_the_server_counted_far_shorter_is_noted(self):
+        # A server that cuts a prompt to its context (Ollama's num_ctx) counts
+        # fewer prompt tokens than the run sent: its prefill rate is not the
+        # long prompt's. This one counts 100 of each prompt.
+        server = FakeServer([(0, chunk("a")), (0, USAGE)])
+        self.addCleanup(server.close)
+        directory = self.directory()
+        out = directory / "run.json"
+        argv = ["--engine", "fake", server.url, "--warmup", "0", "--long-repeats", "1"]
+        for tokens, noted in ((1000, True), (150, False)):
+            with self.subTest(long_tokens=tokens):
+                more = ["--long-tokens", str(tokens), "--out", str(out)]
+                with contextlib.redirect_stdout(io.StringIO()) as printed:
+                    self.assertEqual(speed.main(argv + more), 0)
+                with contextlib.redirect_stdout(io.StringIO()) as reported:
+                    self.assertEqual(speed.main(["--report", str(out)]), 0)
+                note = (
+                    f"fake long: the server counted 100 prompt tokens of about "
+                    f"{tokens:,} sent"
+                )
+                for output in (printed.getvalue(), reported.getvalue()):
+                    self.assertEqual(note in output, noted, output)
+                    self.assertNotIn("fake short: the server counted", output)
 
     def test_each_concurrency_sends_prompts_no_earlier_pass_sent(self):
         # Without --nonce, the run at 2 does not send the prompts the run at 1

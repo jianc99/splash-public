@@ -59,6 +59,10 @@ RULE = (
 DIRECT = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
+class EngineFailed(Exception):
+    """An engine the run cannot measure: why."""
+
+
 def headers(key: str | None) -> dict:
     found = {"Content-Type": "application/json"}
     if key:
@@ -200,7 +204,7 @@ def run_engine(engine: dict, prompts: list, args) -> list:
     warmup = [(i, 0, WARMUP_TEXT, 32) for i in range(args.warmup)]
     for row in run_case(engine, "warmup", warmup, 1, args):
         if "error" in row:
-            sys.exit(f"{engine['label']}: warmup failed: {row['error']}")
+            raise EngineFailed(f"{engine['label']}: warmup failed: {row['error']}")
     rows = []
     for concurrency in args.concurrency:
         jobs = [
@@ -295,9 +299,18 @@ def table(lines: list) -> str:
     return "\n".join(out)
 
 
-def notes(lines: list, thinking: str) -> list:
+def notes(lines: list, thinking: str, long_tokens: int = 0) -> list:
     found = []
     for line in lines:
+        # A server that cuts a prompt to its context counts far fewer tokens
+        # than the long prompt's.
+        counted = line["prompt_tokens"]
+        if line["case"] == "long" and counted and counted < long_tokens / 2:
+            found.append(
+                f"{line['engine']} long: the server counted {counted:,.0f} prompt "
+                f"tokens of about {long_tokens:,} sent: it may have cut the prompt "
+                "to its context, and its prefill rate is then the cut prompt's"
+            )
         if line["counted"]:
             found.append(
                 f"{line['engine']} sent no usage: ~ counts its streamed chunks, an "
@@ -336,7 +349,7 @@ def parse_args(argv=None):
         default=[],
         metavar="LABEL URL [MODEL [API_KEY]]",
         help="a server: a label, its base URL, its model (else the first of /v1/models) "
-        "and API key; repeat for more, measured one after another",
+        "and API key; repeat for servers on other Macs, measured one after another",
     )
     parser.add_argument(
         "--report",
@@ -404,7 +417,11 @@ def parse_args(argv=None):
         "SEED for the same text",
     )
     parser.add_argument(
-        "--timeout", type=float, default=900, help="a request's seconds (900)"
+        "--timeout",
+        type=float,
+        default=900,
+        help="the seconds a request waits to connect and for each next part of its "
+        "stream (900)",
     )
     parser.add_argument(
         "--out",
@@ -417,7 +434,24 @@ def parse_args(argv=None):
         parser.error("--engine takes LABEL URL [MODEL [API_KEY]]")
     if not args.engine and not args.report:
         parser.error("give --engine or --report")
+    if any(count < 1 for count in args.concurrency):
+        parser.error("--concurrency takes counts of 1 or more")
     return args
+
+
+def write(run: dict, rows: list, args) -> None:
+    run["summary"] = summarize(rows)
+    run["requests"] = rows
+    args.out.write_text(json.dumps(run, indent=1) + "\n")
+
+
+def stop(run: dict, rows: list, args, reason: str):
+    """Ends a run at an engine it cannot measure, its --out holding the
+    engines measured before it."""
+    if rows:
+        write(run, rows, args)
+        reason += f"; {args.out} holds the engines measured before it"
+    sys.exit(reason)
 
 
 def main(argv=None) -> int:
@@ -430,7 +464,10 @@ def main(argv=None) -> int:
             if len({json.dumps(run[key], sort_keys=True) for run in runs}) > 1:
                 print(f"- the runs differ in their {key}: see their JSON")
         for run in runs:
-            for note in notes(run["summary"], run["settings"]["thinking"]):
+            settings = run["settings"]
+            for note in notes(
+                run["summary"], settings["thinking"], settings.get("long_tokens", 0)
+            ):
                 print("- " + note)
         return 0
     prompts = [item["text"] for item in json.loads(args.prompts.read_text())["prompts"]]
@@ -450,17 +487,19 @@ def main(argv=None) -> int:
         try:
             engine["model"] = rest[0] if rest else first_model(url, engine["key"])
         except (OSError, LookupError, ValueError) as error:
-            sys.exit(
-                f"{label}: no model from {url}/models ({error}); give one after the URL"
-            )
+            reason = f"no model from {url}/models ({error}); give one after the URL"
+            stop(run, rows, args, f"{label}: {reason}")
         print(f"{label}: {url} model {engine['model']}", flush=True)
-        rows += run_engine(engine, prompts, args)
+        try:
+            rows += run_engine(engine, prompts, args)
+        except EngineFailed as error:
+            stop(run, rows, args, str(error))
+        except KeyboardInterrupt:
+            stop(run, rows, args, f"{label}: interrupted")
         run["engines"].append({key: engine[key] for key in ("label", "url", "model")})
-    run["summary"] = summarize(rows)
-    run["requests"] = rows
-    args.out.write_text(json.dumps(run, indent=1) + "\n")
+        write(run, rows, args)
     print(table(run["summary"]))
-    for note in notes(run["summary"], args.thinking):
+    for note in notes(run["summary"], args.thinking, args.long_tokens):
         print("- " + note)
     print(f"wrote {args.out}")
     return 0
