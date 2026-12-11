@@ -1486,10 +1486,12 @@ LoraAdapterLayout describeLoraAdapter(NSDictionary *config) {
   };
   // Every such key the adapter sets, named at once; PEFT's target_parameters
   // are the routed experts' fused weights (a MoE's mlp.experts), on which
-  // Splash runs no update.
+  // Splash runs no update. layers_to_transform and layers_pattern are none:
+  // they choose the layers PEFT trains, whose modules alone the adapter's
+  // file holds, and the file's modules are what Splash applies.
   std::string variants;
   for (NSString *key in @[@"use_dora", @"bias", @"lora_bias", @"fan_in_fan_out",
-                         @"modules_to_save", @"layers_pattern", @"use_qalora", @"trainable_token_indices",
+                         @"modules_to_save", @"use_qalora", @"trainable_token_indices",
                          @"layer_replication", @"alora_invocation_tokens", @"target_parameters", @"arrow_config",
                          @"use_bdlora", @"megatron_config"])
     if (set(key)) {
@@ -1582,9 +1584,15 @@ ModelDescriptor inspectModelRoot(const std::filesystem::path &root) {
       // The modules are the Qwen layers' (model/LoraAdapter.hpp).
       if (std::holds_alternative<Inkling2LoopLayout>(result.target))
         throw std::invalid_argument("Splash applies no LoRA adapter to " + std::string(result.family()));
-      result.lora = describeLoraAdapter(readObject(root / "lora" / "adapter_config.json", "LoRA adapter config"));
+      result.lora = loraAdapterLayout(root / "lora");
     }
     return result;
+  }
+}
+
+LoraAdapterLayout loraAdapterLayout(const std::filesystem::path &directory) {
+  @autoreleasepool {
+    return describeLoraAdapter(readObject(directory / "adapter_config.json", "LoRA adapter config"));
   }
 }
 

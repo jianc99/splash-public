@@ -134,6 +134,10 @@ struct ModelDescriptor final {
                                                   VisionSource visionSource);
 [[nodiscard]] ModelDescriptor
 inspectModelRoot(const std::filesystem::path &root);
+// The layout of the PEFT LoRA adapter in `directory` (a root's lora/, which
+// inspectModelRoot reads with it), from its adapter_config.json;
+// std::invalid_argument naming every key of a variant Splash does not apply.
+[[nodiscard]] LoraAdapterLayout loraAdapterLayout(const std::filesystem::path &directory);
 // `model` served for a context of `contextTokens`, zero for auto: as it is
 // within its native window, and past it with YaRN by the context over the
 // native window (RopeScaling), whose window is that context

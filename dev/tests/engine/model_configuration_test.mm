@@ -1730,6 +1730,13 @@ void testLoraAdapter(const std::filesystem::path &fixtures) {
                               R"("alpha_pattern":{"linear_attn.out_proj":16,"mlp.gate":32})"))
                   .lora == patterned,
           "an adapter's rank_pattern and alpha_pattern are not its layout's");
+  // layers_to_transform and layers_pattern choose the layers PEFT trains, whose
+  // modules alone its file holds: the plain adapter's layout.
+  for (const std::string_view layers : {R"("layers_to_transform":[0,2],"layers_pattern":"layers",)",
+                                        R"("layers_to_transform":3,"layers_pattern":["layers"],)"})
+    require(inspect(dense, with(R"("modules_to_save":null,)", std::string(layers) + R"("modules_to_save":null,)"))
+                    .lora == model::LoraAdapterLayout{32, 2.0f},
+            "an adapter of the layers " + std::string(layers) + " is not the plain adapter's layout");
   for (const auto &[from, to, what] : std::initializer_list<std::array<std::string_view, 3>>{
            {R"("rank_pattern":{})", R"("rank_pattern":{"q_proj":257})", "rank_pattern rank of q_proj is not in"},
            {R"("rank_pattern":{})", R"("rank_pattern":{"q_proj":0})", "rank_pattern rank of q_proj is not in"},
