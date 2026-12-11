@@ -303,23 +303,6 @@ struct ServeSettingsTests {
         #expect(["100", "60", "49", "40", "10"].allSatisfy { !option.accepts($0) })
     }
 
-    /// GPU use took a percent typed in, from 10 to 100, before it offered its three presets alone: one
-    /// kept reads as the preset at or above it, never below Quiet, and one above Balanced as Full.
-    @Test func aGpuShareKeptReadsAsThePresetAtOrAboveIt() throws {
-        let folder = FileManager.default.temporaryDirectory.appending(path: "splash-options-\(UUID().uuidString)")
-        defer { try? FileManager.default.removeItem(at: folder) }
-        let defaults = UserDefaults.kept(in: folder)
-        let read: [(kept: String, read: String?)] = [("10", "50"), ("40", "50"), ("49", "50"), ("50", "50"), ("51", "75"),
-                                                     ("60", "75"), ("75", "75"), ("76", nil), ("90", nil), ("100", nil),
-                                                     ("half", nil)]
-        for (kept, share) in read {
-            defaults.set(["--gpu-share": kept, "--port": "9000"], forKey: Preference.launchOptions)
-            var values = ["--port": "9000"]
-            values["--gpu-share"] = share
-            #expect(ServeSettings.current(defaults).values == values, "\(kept)")
-        }
-    }
-
     /// Restore Defaults acts on the options the card shows the model picked; the values kept for
     /// those it leaves out stay, and the API key; alone they don't offer it.
     @Test func defaultsAreRestoredForTheOptionsShown() {

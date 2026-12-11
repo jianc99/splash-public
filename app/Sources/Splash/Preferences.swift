@@ -62,12 +62,10 @@ struct ServeSettings: Equatable {
     var port: Int { values["--port"].flatMap(Int.init) ?? Self.defaultPort }
 
     /// The options UserDefaults keeps, of the flags the app offers and values they take; no key.
-    /// Finish thinking was a switch in earlier versions: one kept on is Always. GPU use took a
-    /// percent typed in before it offered its presets alone: one kept is the preset at or above it.
+    /// Finish thinking was a switch in earlier versions: one kept on is Always.
     static func current(_ defaults: UserDefaults) -> ServeSettings {
         var kept = defaults.dictionary(forKey: Preference.launchOptions) as? [String: String] ?? [:]
         if kept["--strict-thinking"] == "true" { kept["--strict-thinking"] = "on" }
-        if let share = kept["--gpu-share"] { kept["--gpu-share"] = GpuShare.preset(share) }
         return ServeSettings(values: kept.filter { flag, value in LaunchOption.all.contains { $0.flag == flag && $0.accepts(value) } })
     }
 
@@ -827,13 +825,6 @@ enum Sampling {
 enum GpuShare {
     static let least = 50
     static let presets = [(value: "75", title: "Balanced"), (value: String(least), title: "Quiet")]
-
-    /// The preset at or above `percent`, a share kept as a percent typed in, from 10 to 100: nil,
-    /// Full, above Balanced or for no whole percent.
-    static func preset(_ percent: String) -> String? {
-        guard let percent = Int(percent) else { return nil }
-        return presets.last { Int($0.value)! >= percent }?.value
-    }
 }
 
 /// How far apart, in tokens, the SSD cache writes a conversation's earlier turns
