@@ -1822,11 +1822,12 @@ be:
   of their ranks together);
 - a dense FFN's `mlp.gate_proj`, `up_proj` and `down_proj`;
 - on Qwen4-35B-A3B and Qwen3.8-Flash-Next, not looped, a MoE layer's shared
-  expert, `mlp.shared_expert.gate_proj`, `up_proj` and `down_proj`, which then
-  runs as an FFN of its own beside the routed experts: its extra BF16
-  roundings change the output even where B is zero, by about what
-  `--activations auto` changes (a KL of 0.0006-0.006 a token on
-  Qwen3.8-Flash-Next);
+  expert, `mlp.shared_expert.gate_proj`, `up_proj` and `down_proj`: a decode
+  step adds its update inside the MoE passes, and a prefill chunk runs it as
+  an FFN of its own beside the routed experts, whose extra BF16 roundings
+  change the output even where B is zero, by about what `--activations auto`
+  changes (a KL of 0.0006-0.006 a token on Qwen3.8-Flash-Next, measured when
+  a decode step ran it apart too);
 - the vocabulary head, `lm_head`.
 
 A MoE layer's routed experts take none (PEFT's `target_parameters`, which
