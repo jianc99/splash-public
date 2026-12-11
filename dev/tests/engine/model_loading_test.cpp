@@ -1670,7 +1670,7 @@ void testSyntheticFlashNext(MetalBackend &backend, const std::filesystem::path &
             "an MLX Flash-Next's PLE hash or table is not its checkpoint's");
 
     // Streamed, rows across the shards' boundaries, the same with
-    // --ple-file-cache off, the default, on and auto. Off, the reader never
+    // --ple-file-cache off, on and auto, the default. Off, the reader never
     // opens the shards again (nor samples the host, which only the files
     // opened again read by): the descriptors open on the file while the table
     // streams are the checkpoint's alone; on or auto, one more for each file
