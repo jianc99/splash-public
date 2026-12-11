@@ -216,7 +216,7 @@ paths for `--model-dir`, `--draft-model`, `--mmproj` and `--lora`.
 | `--state-format` | `fp32` | Recurrent state storage: `fp32` or `bf16`. See [state precision](#state-precision). |
 | `--cached-states` | `int8` | Cached recurrent state storage: `int8` codes, or `exact`, in `--state-format`'s precision. See [state precision](#state-precision). |
 | `--ple-memory` | Auto | Qwen3.8-Flash-Next and Qwen4-35B-A3B: read the PLE n-gram table from the SSD through a host row cache of this size, e.g. `2G`; `off` loads the whole table, 28.8 GB of Flash-Next's IQ4_NL GGUF and 11.5 GB of Qwen4-35B-A3B's. Auto streams it through a cache of at most the rows of a 128K-token prompt, less where memory is short. See [PLE table streaming](#ple-table-streaming). |
-| `--ple-file-cache` | `off` | A streamed PLE table (Qwen3.8-Flash-Next, Qwen4-35B-A3B), MLX or GGUF: `on` reads its rows through the macOS file cache while macOS reports normal memory pressure, `auto` only an MLX checkpoint's table on a Mac of 48 GB or more, while its file cache is also above its floor, and as `off` otherwise, so that a row read before, by this server or an earlier one, is a copy of its kept pages instead of SSD reads (three a row of an MLX checkpoint, one of a GGUF); the pages are outside `--max-memory`, macOS takes them back as other file pages, and they are dropped under memory pressure. `off` reads every row uncached. See [PLE table streaming](#ple-table-streaming). |
+| `--ple-file-cache` | `auto` | A streamed PLE table (Qwen3.8-Flash-Next, Qwen4-35B-A3B), MLX or GGUF: `on` reads its rows through the macOS file cache while macOS reports normal memory pressure, `auto` only an MLX checkpoint's table on a Mac of 48 GB or more, while its file cache is also above its floor, and as `off` otherwise, so that a row read before, by this server or an earlier one, is a copy of its kept pages instead of SSD reads (three a row of an MLX checkpoint, one of a GGUF); the pages are outside `--max-memory`, macOS takes them back as other file pages, and they are dropped under memory pressure. `off` reads every row uncached. See [PLE table streaming](#ple-table-streaming). |
 | `--expert-memory` | Auto | MoE targets: the memory routed experts keep, e.g. `16G`; they stream through a store of exactly this size, which neither grows nor gives memory back, and read the other experts from the SSD when a step routes them; a size that holds every expert, or `off`, loads them all. Auto loads them all where memory holds them, else gives them what the context leaves, given back down to their floor while requests need it. See [streamed experts](#streamed-experts). |
 | `--sparse-kv-memory` | Auto | Qwen3.8-Flash-Next and Qwen4-35B-A3B: memory for the KV blocks read back from the SSD for requests whose KV is there, e.g. `1200M`; never below its floor; auto takes the memory the history staging already sets aside. See [KV on the SSD](#kv-on-the-ssd). |
 | `--idle-release` | `10m` | Time without a request before the engine unwires its memory and frees the weights and the prefix cache's memory, writing the cache to the SSD cache first; the next request restores the weights and reads back what it reuses. Without the SSD cache, or where it takes no more writes, the cache is dropped and the next turn prefills it again. `off` keeps all of it, though `POST /v1/memory/release` still frees the weights and the cache. See [weight loading](internals.md#weight-loading). |
@@ -608,11 +608,13 @@ size with a warning.
   0.25-0.32 million uncached, with the floor test letting the reads through.
   On a 48 GB M5 Pro the same sessions compressed 0.23-0.71 million pages
   against 0.09-0.10 million uncached and took no clearly less time a step,
-  where a server started for each request took 2-3% less; so `off` stays
-  the default. Once macOS reports pressure (warning or critical) the table's
-  kept pages are dropped, once as it starts (`CachedSpans`,
-  `runtime/model/WeightSource.hpp`). Off, the default, rows read uncached and
-  nothing is dropped. Either way the bytes read are the same, and the gather
+  where a server started for each request took 2-3% less, and under macOS's
+  warning and critical memory pressure its outputs were those it gave at
+  normal pressure; so `auto` is the default. Once macOS reports pressure
+  (warning or critical) the table's kept pages are dropped, once as it starts
+  (`CachedSpans`, `runtime/model/WeightSource.hpp`), and rows read as before
+  once it reports normal pressure again. Off, rows read uncached and nothing
+  is dropped. Either way the bytes read are the same, and the gather
   then reads the rows with the table's own kernel, so a row's values are
   computed exactly as from the table.
 - A prefill knows its rows on the CPU and stages them before its command is

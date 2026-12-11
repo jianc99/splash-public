@@ -30,8 +30,8 @@ namespace {
 // read is then a copy of its kept pages. A row read so counts as read through
 // the file cache (SparseRowStats). A shard replaced at its path since the
 // checkpoint opened it reads uncached (reopenWeightSource), as before. Off,
-// the default, every piece reads uncached, and nothing is opened again or
-// sampled. Auto reads only an MLX checkpoint's table so (tableFileCacheOf),
+// every piece reads uncached, and nothing is opened again or sampled. Auto,
+// the default, reads only an MLX checkpoint's table so (tableFileCacheOf),
 // whose rows are built from the planes of its codes, scales and biases; a
 // table of a release's 16-bit or E4M3 rows, a read of its values a row as a
 // GGUF's is, reads as off (rowsFileCache).
