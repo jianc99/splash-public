@@ -157,7 +157,7 @@ extension ServerScreenTests {
 extension ServerScreenTests {
     /// GPU use reaches the model running at once, Full as 100: the server takes it, at once or once
     /// its engine's command ends (202), and it asks no restart; a busy server is asked again. A
-    /// server that refuses it, as one before 1.8.1 does, keeps the share it took last, however
+    /// server that refuses it, as an earlier version's does, keeps the share it took last, however
     /// many changes it refused, which a restart then applies.
     @Test func gpuUseReachesTheModelRunningAtOnce() async throws {
         let fake = try FakeRuntime("splash-gpu-use", launcher: "stepped_server")

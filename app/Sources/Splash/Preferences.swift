@@ -62,8 +62,8 @@ struct ServeSettings: Equatable {
     var port: Int { values["--port"].flatMap(Int.init) ?? Self.defaultPort }
 
     /// The options UserDefaults keeps, of the flags the app offers and values they take; no key.
-    /// Finish thinking was a switch before 1.8.1: one kept on is Always. GPU use took a percent
-    /// typed in before it offered its presets alone: one kept is the preset at or above it.
+    /// Finish thinking was a switch in earlier versions: one kept on is Always. GPU use took a
+    /// percent typed in before it offered its presets alone: one kept is the preset at or above it.
     static func current(_ defaults: UserDefaults) -> ServeSettings {
         var kept = defaults.dictionary(forKey: Preference.launchOptions) as? [String: String] ?? [:]
         if kept["--strict-thinking"] == "true" { kept["--strict-thinking"] = "on" }
