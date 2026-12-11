@@ -158,8 +158,6 @@ std::vector<metal::MetalBuffer> Qwen4ExpTarget::addPrefill(metal::CommandGraph &
     if (const QwenTargetDecodeBuffers *d = step.decode) {
       step.ffn.lanes = d->step.lanes;
       step.ffn.laneRows = step.buffers.laneRows;
-      // A shared-expert update's rows t (addPrefillLayer).
-      if (geometry_.sharedExpertLora) step.ffn.sharedLora = step.buffers.linearScratch.loraDown;
     }
   }
   if (begins && !chunks.front().decode) steps_.readAhead(chunks);
@@ -290,11 +288,12 @@ void Qwen4ExpTarget::addPrefillLayer(PrefillStep &step, uint32_t index) const {
   // them (the router is a float projection of its own, ops::MoE::addRoutes),
   // and no other step's layer, a decode step running alone.
   const ops::BlockMoeWeights &ffn = layer.ffn;
+  step.ffn.sharedLora = {};
   if (step.moe->configuration().sharedUpdate && (ffn.sharedGateProjection.lora || ffn.sharedUpProjection.lora)) {
     if (!step.singleStep) throw std::logic_error("a shared-expert update's rows t of a step beside others");
-    static_cast<void>(ops::lora::addDown(step.graph, linear(step), b.normalized, rows, &ffn.sharedGateProjection.lora,
-                                         &ffn.sharedUpProjection.lora, step.ffn.sharedLora,
-                                         rows <= ops::kMaximumStagedRows));
+    step.ffn.sharedLora = ops::lora::addDown(step.graph, linear(step), b.normalized, rows,
+                                             &ffn.sharedGateProjection.lora, &ffn.sharedUpProjection.lora,
+                                             step.buffers.linearScratch.loraDown, rows <= ops::kMaximumStagedRows);
   }
   ops::MoE::addRouting(step.graph, step.ffn, layer.ffn, *step.moe);
 }

@@ -1682,7 +1682,7 @@ int sharedUpdate(MetalBackend &backend) {
                        const std::string &label) {
     const uint32_t rows = plan.rows();
     allocate(backend, b, plan);
-    b.moe.sharedLora = t;
+    b.moe.sharedLora = {t, SharedLoraLayout{lora.gateRank, lora.upRank}.stride(), {0, lora.gateRank}};
     b.moe.lanes = uint32_t(lanes.size());
     b.moe.laneRows =
         lanes.empty() ? MetalBuffer{} : upload(backend, lanes.data(), lanes.size() * sizeof(SplashLaneRows), "lanes");

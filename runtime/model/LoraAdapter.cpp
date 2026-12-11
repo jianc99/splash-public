@@ -1,6 +1,7 @@
 #include "model/LoraAdapter.hpp"
 
 #include "metal/abi/Gguf.h"
+#include "metal/abi/MoE.h"
 #include "model/GgufImage.hpp"
 #include "model/SafetensorsCheckpoint.hpp"
 #include "model/WeightStore.hpp"
@@ -48,7 +49,14 @@ using Modules = std::map<std::pair<uint32_t, uint32_t>, ModuleTensors>;
 
 // The rank the updates run at: whole steps of the staged tile, the rows
 // past the adapter's own of zeros.
-uint32_t paddedRank(uint32_t rank) { return (rank + GGUF_STAGED_STEP - 1) / GGUF_STAGED_STEP * GGUF_STAGED_STEP; }
+constexpr uint32_t paddedRank(uint32_t rank) {
+  return (rank + GGUF_STAGED_STEP - 1) / GGUF_STAGED_STEP * GGUF_STAGED_STEP;
+}
+// A decode step's MoE passes take a shared expert's update of any rank an
+// adapter may give it (moe_combine_lora's at most MOE_COMBINE_LORA_MAX_RANK,
+// its passes' in steps of 4), which their encode checks again (ops::MoE).
+static_assert(paddedRank(LoraAdapterLayout::kMaximumRank) <= MOE_COMBINE_LORA_MAX_RANK && GGUF_STAGED_STEP % 4 == 0,
+              "the MoE passes take a shared expert's update of an adapter's most rank");
 uint64_t aligned(uint64_t bytes) { return (bytes + kAlignment - 1) / kAlignment * kAlignment; }
 
 std::string_view moduleName(Module module) {

@@ -509,7 +509,9 @@ kernel void moe_expert_gguf_chained(
 }
 // The chained passes with a decode step's shared-expert update (moe_expert_gguf_gate_up_lora), as
 // moe_expert_gguf_chained runs them: its buffers, then t and the gate's and up's B before the parameters. A kernel of
-// its own, as the gate/up pass's, so that the chained passes without the update keep their code.
+// its own, as the gate/up pass's, so that the chained passes without the update keep their code: their hand-off
+// below is moe_expert_gguf_chained's line for line, and a change to one is a change to both. (A body both kernels
+// inline changes the plain kernels' AIR: a call of the gate/up tile takes nounwind.)
 template <ushort Rows, ushort Tables, ushort Partitions>
 kernel void moe_expert_gguf_chained_lora(
     device bfloat *input [[buffer(0)]], device const MoeTileDescriptor *tiles [[buffer(1)]],

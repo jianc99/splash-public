@@ -133,12 +133,11 @@ metal::MetalBuffer sharedB(const Projection &projection) {
 }
 
 // The gate/up pass's update of the shared gate and up (MoeSharedLoraParams):
-// their rows t as lora::addDown of (gate, up) lays them out, the gate's first
-// where it has one.
-MoeSharedLoraParams sharedLoraParams(const BlockMoeWeights &weights) {
+// their rows t as lora::addDown of (gate, up) laid them out, the up's first
+// where the gate has no update.
+MoeSharedLoraParams sharedLoraParams(const BlockMoeWeights &weights, const LoraRows &t) {
   const ProjectionLora &gate = weights.sharedGateProjection.lora, &up = weights.sharedUpProjection.lora;
-  const uint32_t gateValues = gate ? gate.values() : 0, upValues = up ? up.values() : 0;
-  return {gateValues + upValues, 0, gateValues, gate ? gate.rank : 0, up ? up.rank : 0};
+  return {t.stride, t.offsets[0], t.offsets[gate ? 1 : 0], gate ? gate.rank : 0, up ? up.rank : 0};
 }
 
 // A routing kernel's instance for the shape's router width (past
@@ -220,9 +219,9 @@ void addExperts(metal::CommandGraph &graph, const MoeBuffers &buffers, const Blo
   const metal::MetalBuffer gateB = sharedUpdate ? sharedB(weights.sharedGateProjection) : metal::MetalBuffer{},
                            upB = sharedUpdate ? sharedB(weights.sharedUpProjection) : metal::MetalBuffer{};
   const bool gateUpLora = gateB || upB;
-  const MoeSharedLoraParams lora = gateUpLora ? sharedLoraParams(weights) : MoeSharedLoraParams{};
+  const MoeSharedLoraParams lora = gateUpLora ? sharedLoraParams(weights, buffers.sharedLora) : MoeSharedLoraParams{};
   if (gateUpLora)
-    requireBytes(buffers.sharedLora, lora::rowsBytes(plan.rows(), lora.t_stride), "MoE shared LoRA t");
+    requireBytes(buffers.sharedLora.t, lora::rowsBytes(plan.rows(), lora.t_stride), "MoE shared LoRA t");
   // One pair table where gate and up share their formats, one each otherwise.
   const bool mixed = gate.routed.formatId != up.routed.formatId || gate.shared.formatId != up.shared.formatId;
   const std::string activation(compiledRouting(shape).activationSuffix);
@@ -254,7 +253,7 @@ void addExperts(metal::CommandGraph &graph, const MoeBuffers &buffers, const Blo
     const metal::DispatchSize grid{(group.gate_up_columns + group.down_columns) * tiles, 1, 1};
     const metal::IndirectGrid live{scratch.tileCount, offsetof(MoeTileCount, chained_grid)};
     if (gateUpLora) {
-      for (const metal::MetalBuffer &buffer : {buffers.sharedLora, gateB ? gateB : upB, upB ? upB : gateB})
+      for (const metal::MetalBuffer &buffer : {buffers.sharedLora.t, gateB ? gateB : upB, upB ? upB : gateB})
         bindings.push_back(buffer);
       graph.add(name + "_lora", std::move(bindings), MoeGgufChainedLoraParams{chained, lora}, grid, live,
                 {GGUF_STAGED_THREADS * gateUpPartitions, 1, 1});
@@ -273,7 +272,7 @@ void addExperts(metal::CommandGraph &graph, const MoeBuffers &buffers, const Blo
                                                  scratch.expertIntermediate, slots, weights.expertScales,
                                                  scratch.groupedRoutes};
   if (gateUpLora) {
-    for (const metal::MetalBuffer &buffer : {buffers.sharedLora, gateB ? gateB : upB, upB ? upB : gateB})
+    for (const metal::MetalBuffer &buffer : {buffers.sharedLora.t, gateB ? gateB : upB, upB ? upB : gateB})
       gateUpBindings.push_back(buffer);
     graph.add(gateUpName + "_lora", std::move(gateUpBindings), MoeGgufGateUpLoraParams{gateUpParams, lora},
               {group.gate_up_columns, tiles, 1}, gateUpGrid, {GGUF_STAGED_THREADS * gateUpPartitions, 1, 1});

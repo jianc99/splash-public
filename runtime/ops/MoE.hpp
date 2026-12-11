@@ -5,6 +5,7 @@
 #include "metal/abi/MoE.h"
 #include "ops/LaneRows.hpp"
 #include "ops/Linear.hpp"
+#include "ops/Lora.hpp"
 #include "ops/ShortConvolution.hpp"
 
 #include <algorithm>
@@ -506,10 +507,11 @@ struct MoeBuffers final {
   // prompt chunk has no lanes: every row routes.
   uint32_t lanes = 0;
   metal::MetalBuffer laneRows;
-  // A plan with MoeConfig::sharedUpdate: the rows t = A x of the step's input
-  // rows of the shared expert's gate and up updates, as lora::addDown of
-  // (gate, up) writes them, before the routing.
-  metal::MetalBuffer sharedLora;
+  // A plan with MoeConfig::sharedUpdate, of a block whose shared gate or up
+  // an adapter updates: the rows t = A x of the step's input rows of their
+  // updates, as lora::addDown of (gate, up) wrote and laid them out before
+  // the routing.
+  LoraRows sharedLora;
 };
 
 // What a MoE block's combine reads (kernels/shared/moe.metal moe_combine):
