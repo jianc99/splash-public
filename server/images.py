@@ -39,6 +39,14 @@ MAX_ASPECT = 200
 # resized input budget, together with a JPEG's scans (MAX_JPEG_SCANS). Ordinary
 # screenshots and up to 32 MP photos fit here.
 MAX_SOURCE_PIXELS = 32 * 1024 * 1024
+# A JPEG of more pixels decodes at a half, a quarter or an eighth of its size
+# (libjpeg's scaled decode, Pillow's draft), the smallest still at least the
+# size it is resized to. Its own pixels are bounded apart, by this and by its
+# scans, as its decoder still passes over every block of a scan's components
+# at full size, and holds every block's coefficients, two bytes a sample,
+# where it has more than one scan: at twice MAX_SOURCE_PIXELS, about the
+# memory of a decode at MAX_SOURCE_PIXELS.
+MAX_JPEG_SOURCE_PIXELS = 2 * MAX_SOURCE_PIXELS
 # A JPEG decoder passes over every block of a scan's components for each of its
 # scans, however few bytes a scan holds: one that codes each block's band as
 # zeros in EOB runs takes about 50 bytes, so pixels alone let a file of a few
@@ -186,18 +194,47 @@ def _jpeg_scans(payload: bytes) -> int:
     return scans
 
 
-def _open(payload: bytes):
-    """A payload's image, opened from its header and not yet decoded, once
-    the work its decode asks for is bounded: by its scans if it is a JPEG,
-    and by its pixels."""
+def _open(payload: bytes, size: Callable[[int, int], tuple[int, int]]):
+    """A payload's image, opened from its header and not yet decoded, and
+    the height and width `size` gives its stored ones, once the work its
+    decode asks for is bounded: by its scans if it is a JPEG, and by its
+    pixels. A JPEG of more pixels than MAX_SOURCE_PIXELS decodes at the
+    smallest of a half, a quarter or an eighth of its size that is still at
+    least the one `size` gives (MAX_JPEG_SOURCE_PIXELS); that size is its
+    own's, as for any image, so its grid is the same."""
     from PIL import Image
 
-    if payload.startswith(b"\xff\xd8") and _jpeg_scans(payload) > MAX_JPEG_SCANS:
+    jpeg = payload.startswith(b"\xff\xd8")
+    scans = _jpeg_scans(payload) if jpeg else 0
+    if scans > MAX_JPEG_SCANS:
         raise ImageError(UNPROCESSABLE)
     decoded = Image.open(io.BytesIO(payload), formats=IMAGE_FORMATS)
+    pixels = decoded.height * decoded.width
+    if pixels <= MAX_SOURCE_PIXELS:
+        return decoded, size(decoded.height, decoded.width)
+    # A multi-picture JPEG (MPO) decodes its first picture as a JPEG.
+    if decoded.format not in ("JPEG", "MPO"):
+        raise ImageError(
+            f"source image exceeds the pixel limit: {pixels} pixels > "
+            f"{MAX_SOURCE_PIXELS} for a {decoded.format} image, "
+            f"{MAX_JPEG_SOURCE_PIXELS} for a JPEG"
+        )
+    if pixels > MAX_JPEG_SOURCE_PIXELS:
+        raise ImageError(
+            f"source image exceeds the pixel limit: {pixels} pixels > "
+            f"{MAX_JPEG_SOURCE_PIXELS} for a JPEG image"
+        )
+    # Its decoder passes over no more blocks than one's at MAX_SOURCE_PIXELS
+    # and MAX_JPEG_SCANS: 50 scans at MAX_JPEG_SOURCE_PIXELS, more than the 18
+    # of libjpeg's default progressive scripts.
+    if scans * pixels > MAX_JPEG_SCANS * MAX_SOURCE_PIXELS:
+        raise ImageError(UNPROCESSABLE)
+    height, width = size(decoded.height, decoded.width)
+    decoded.draft("RGB", (width, height))
+    # Pillow decodes a JPEG it cannot draft at its full size.
     if decoded.height * decoded.width > MAX_SOURCE_PIXELS:
-        raise ImageError("source image exceeds the pixel limit")
-    return decoded
+        raise ImageError(UNPROCESSABLE)
+    return decoded, (height, width)
 
 
 def _upright(decoded):
@@ -229,8 +266,10 @@ def prepare(payload: bytes, max_pixels: int = MAX_PIXELS) -> PreparedImage:
     from PIL import Image
 
     try:
-        with _open(payload) as decoded:
-            height, width = smart_resize(decoded.height, decoded.width, max_pixels)
+        decoded, (height, width) = _open(
+            payload, lambda height, width: smart_resize(height, width, max_pixels)
+        )
+        with decoded:
             if _upright(decoded):
                 height, width = width, height
             if decoded.has_transparency_data:
@@ -331,9 +370,14 @@ def prepare_inkling(payload: bytes, max_pixels: int = MAX_PIXELS) -> PreparedIma
     from PIL import Image
 
     try:
-        with _open(payload) as decoded:
-            _upright(decoded)
-            height, width = inkling_size(decoded.height, decoded.width, max_pixels)
+        # The size is its stored sides', swapped if it turns: inkling_size
+        # swaps with its sides.
+        decoded, (height, width) = _open(
+            payload, lambda height, width: inkling_size(height, width, max_pixels)
+        )
+        with decoded:
+            if _upright(decoded):
+                height, width = width, height
             # A transparent image is resized first, its alpha premultiplied,
             # so its checkerboard keeps 8-pixel squares at any size.
             transparent = decoded.has_transparency_data
