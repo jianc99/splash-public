@@ -428,12 +428,12 @@ public:
   // What admission decides which requests spill by (EngineSpillConfig).
   [[nodiscard]] SpillGeometry spillGeometry() const noexcept;
   // The tokens of context the budget holds one request with `besideBytes`
-  // more beside its lane's state, priced as its KV capacity is, less the
-  // speculative scratch: ContextBounds::resident, uncapped by the window,
-  // beside nothing. `lone`: what a lone request's claims take beside its
-  // images (Engine::imagesFit), which evict cached states and shrink a
-  // store of streamed experts to its floor: whole extents of the pool's
-  // size (kvExtentPages), with the store's bytes above it (hostHeldBackBytes).
+  // more beside its lane's state, in whole extents of the pool's size
+  // (kvExtentPages) as its KV capacity is, less the speculative scratch:
+  // ContextBounds::resident, uncapped by the window, beside nothing. `lone`:
+  // what a lone request's claims take beside its images (Engine::imagesFit),
+  // which evict cached states and shrink a store of streamed experts to its
+  // floor, with the store's bytes above it (hostHeldBackBytes).
   [[nodiscard]] uint64_t residentTokensBeside(uint64_t besideBytes, bool lone = false) const noexcept;
   // Takes the context a first start of `defaultLanes`, the plan of the
   // default's lanes, would serve, its most capped by `askedTokens`
