@@ -263,7 +263,7 @@ loadDFlashDraftWeights(metal::MetalBackend &backend, DraftCheckpointLoader &file
 
 // A draft decode step (DFlashDraft::step): each lane's cache length and its
 // tree, which grows from its anchor, and the one vocabulary the step proposes
-// from, whose columns its head writes (DFlashDraft::addDecode) and its
+// from, whose columns its head writes (DFlashDraft::addHead) and its
 // selection reads (addSelection).
 struct DFlashDraftStep final {
   std::span<const uint32_t> cacheLengths;
@@ -327,16 +327,13 @@ public:
                          std::span<const DFlashDraftRingLayer> ring,
                          uint32_t rows, uint32_t startPosition) const;
 
-  // A step's draft layers and its logits over its vocabulary, then its
-  // proposals from them: addLayers, then addHead.
-  void addDecode(metal::CommandGraph &graph, DFlashDecodeBuffers buffers, const DFlashDraftStep &step) const;
-  // The draft layers of a step of `lanes` lanes, over each lane's history up
-  // to its cache length, of `cacheLengths` or, where `lengths` is given, the
-  // one the GPU wrote there before the step runs (ops::DraftAttention::
-  // addAhead), which reads no lane's tokens or vocabulary: the layers' last
-  // hidden rows stay in buffers.hidden for addHead.
+  // A step's draft layers, of `lanes` lanes, over each lane's history up to
+  // its cache length in `lengths`, which the host (ops::DraftAttention::
+  // writeLengths) or the GPU (addAhead) writes before the step runs; they
+  // read no lane's tokens or vocabulary: the layers' last hidden rows stay in
+  // buffers.hidden for addHead.
   void addLayers(metal::CommandGraph &graph, const DFlashDecodeBuffers &buffers, uint32_t lanes,
-                 std::span<const uint32_t> cacheLengths, const metal::MetalBuffer *lengths = nullptr) const;
+                 const metal::MetalBuffer &lengths) const;
   // The step's logits over its vocabulary and its selector's rows, from the
   // layers' last hidden rows (addLayers).
   void addHead(metal::CommandGraph &graph, const DFlashDecodeBuffers &buffers, const DFlashDraftStep &step) const;
