@@ -932,6 +932,9 @@ struct CommandTicket::State {
     // Command buffers handed on before the last one, split at event signals
     // and host steps.
     std::vector<id<MTLCommandBuffer>> leadingCommands;
+    // The first of leadingCommands is the tail of the command before, which
+    // this one continued (CommandTail).
+    bool continuesTail = false;
     std::shared_ptr<HostSteps> hostSteps;
     std::string error;
     // The failure was a command buffer's want of GPU memory.
@@ -942,9 +945,16 @@ struct CommandTicket::State {
     void finishCommand(id<MTLCommandBuffer> command) {
         auto wallEnd = AwakeClock::now();
         CommandTiming timing;
-        const double gpuStart = leadingCommands.empty()
-            ? command.GPUStartTime : leadingCommands.front().GPUStartTime;
+        // A continued tail adds its run, not the GPU's idle time between it
+        // and the command's first buffer while the host planned the command.
+        const size_t own = continuesTail ? 1 : 0;
+        const double gpuStart = leadingCommands.size() > own
+            ? leadingCommands[own].GPUStartTime : command.GPUStartTime;
         timing.gpuSeconds = command.GPUEndTime - gpuStart;
+        if (continuesTail) {
+            id<MTLCommandBuffer> tail = leadingCommands.front();
+            timing.gpuSeconds += std::max(0.0, std::min(tail.GPUEndTime, gpuStart) - tail.GPUStartTime);
+        }
         if (!std::isfinite(timing.gpuSeconds) || timing.gpuSeconds < 0.0) {
             timing.gpuSeconds = 0.0;
         }
@@ -2270,8 +2280,10 @@ struct MetalBackend::Impl {
                     }
                 }
                 ticketState->leadingCommands = leading;
-                if (continued)
+                if (continued) {
                     ticketState->leadingCommands.insert(ticketState->leadingCommands.begin(), continued->buffer);
+                    ticketState->continuesTail = true;
+                }
 
                 // Driver callbacks only complete the ticket. Device-wide memory
                 // telemetry is sampled on the host when consuming the result. The
@@ -2419,8 +2431,9 @@ struct MetalBackend::Impl {
     bool tailLeftOut = false;
 
     // Waits for the tail in flight, if any, as long as the watchdog lets a
-    // command go without progress; a tail that failed or never ended leaves
-    // the backend unhealthy.
+    // command go without progress, and, as a command's wait does
+    // (CommandTicket::State::awaitCompletion), until the process shuts down;
+    // a tail that failed or never ended leaves the backend unhealthy.
     void settleTail() {
         const std::shared_ptr<CommandTail> pending = std::move(tail);
         if (!pending) return;
@@ -2430,13 +2443,24 @@ struct MetalBackend::Impl {
         {
             CommandTail::End &end = *pending->end;
             std::unique_lock lock(end.mutex);
-            while (!end.ended) {
+            while (!end.condition.wait_until(lock, std::min(deadline, AwakeClock::now() + kTicketWaitSlice),
+                                             [&] { return end.ended; })) {
                 if (AwakeClock::now() >= deadline) {
                     lock.unlock();
                     markUnhealthy("Metal command tail did not end within the command timeout");
                     asyncState->throwUnhealthy();
                 }
-                end.condition.wait_until(lock, std::min(deadline, AwakeClock::now() + kTicketWaitSlice));
+                // Between slices, outside the lock, which the tail's end
+                // takes; a tail that ended meanwhile leaves the backend
+                // healthy.
+                lock.unlock();
+                const bool interrupted = asyncState->waitInterrupted();
+                lock.lock();
+                if (interrupted && !end.ended) {
+                    lock.unlock();
+                    markUnhealthy("shutdown requested while waiting for a Metal command tail");
+                    asyncState->throwUnhealthy();
+                }
             }
         }
         if (pending->buffer.status != MTLCommandBufferStatusCompleted) {

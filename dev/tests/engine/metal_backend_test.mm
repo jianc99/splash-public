@@ -641,6 +641,60 @@ void shutdownInterruptsACommandWait(const std::string &metallibPath) {
     std::cout << "PASS shutdown interrupts a command wait\n";
 }
 
+// A shutdown gives up a wait for a command's tail (settleTail) as it gives up
+// a command's wait, long before the watchdog would: the wait throws and the
+// backend is unhealthy, and the tail keeps its allocations until the GPU ends
+// it.
+void shutdownInterruptsATailWait(const std::string &metallibPath) {
+    constexpr double kTimeoutSeconds = 30.0;
+    MetalBackend backend(metallibPath, kResidencyKeepAliveSeconds, kTimeoutSeconds);
+    std::atomic<bool> stop{false};
+    backend.setWaitInterrupt([&] { return stop.load(); });
+    MetalBuffer buffer = sharedBuffer(backend, sizeof(uint32_t));
+    const uint32_t count = 1, one = 1;
+    std::vector<ComputeDispatch> part(1, addition(buffer, count, one));
+    id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+    id<MTLCommandBuffer> command = [[device newCommandQueue] commandBuffer];
+    commandWatchdogGate = [device newSharedEvent];
+    // The command commits as usual; its tail, built after that, commits
+    // behind the gate.
+    std::optional<MethodReplacement> gated;
+    (void)backend
+        .submitCommandPartsAsync(Command{part, {}}, [&] { return Command{part, {}}; }, {},
+                                 [&] {
+                                     gated.emplace(command, @selector(commit),
+                                                   reinterpret_cast<IMP>(commitBehindWatchdogGate));
+                                     originalCommandCommit = gated->original;
+                                     return Command{part, {}};
+                                 })
+        .wait();
+    gated.reset();
+    require(backend.tailFollows() != 0, "the held tail was left out");
+    auto settled = std::async(std::launch::async, [&]() -> std::string {
+        try {
+            backend.settleTail();
+        } catch (const MetalBackendError &error) {
+            return error.what();
+        }
+        return "the tail ended";
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    stop = true;
+    const bool interrupted = settled.wait_for(std::chrono::seconds(3)) == std::future_status::ready;
+    part.clear();
+    buffer = {};
+    const bool kept = backend.memoryStats().allocatedBytes != 0;
+    commandWatchdogGate.signaledValue = 1;
+    const std::string failure = settled.get();
+    const bool released = awaitAllocationsReleased(backend);
+    commandWatchdogGate = nil;
+    require(interrupted && failure.find("shutdown") != std::string::npos && !backend.healthy(),
+            "a shutdown did not give up the wait for a tail: " + failure);
+    require(kept && released, "an interrupted wait for a tail released its allocations before the GPU ended it, "
+                              "or they stayed after");
+    std::cout << "PASS shutdown interrupts a tail wait\n";
+}
+
 // Destroying a ticket during a shutdown still waits for its command: only
 // wait() gives a command up for a shutdown, and only the watchdog judges the
 // backend's health meanwhile.
@@ -2538,9 +2592,9 @@ void commandInTwoParts(const std::string &metallibPath) {
 // A command's tail (submitCommandPartsAsync) runs after the command's last
 // buffer, also one a host step held, outside the command: its ticket
 // completes first, nothing of the tail in flight to the gate. The next
-// command continues it, its time from the tail's start, only where no other
-// command came between; any other command, or a release of memory, waits for
-// it first. A tail that cannot be built is left out.
+// command continues it, its time the tail's run and its own, only where no
+// other command came between; any other command, or a release of memory,
+// waits for it first. A tail that cannot be built is left out.
 void commandTails(const std::string &metallibPath) {
     constexpr auto kHeld = std::chrono::milliseconds(20);
     constexpr uint32_t kTailDispatches = 256;
@@ -2570,8 +2624,8 @@ void commandTails(const std::string &metallibPath) {
     require(*value == 2 + kTailDispatches && backend.tailFollows() == 0,
             "a settled tail did not run whole after its command");
 
-    // Continued: the next command's parts follow the tail, and its time runs
-    // from the tail's start; one submission each.
+    // Continued: the next command's parts follow the tail, and its time
+    // counts the tail's run; one submission each.
     uint32_t expected = 2 + kTailDispatches;
     const uint64_t submitted = BackendInstrumentation::submittedCommands(backend);
     (void)backend.submitCommandPartsAsync(Command{part, {}}, [&] { return Command{part, {}}; }, {}, tailPart).wait();
@@ -2589,6 +2643,18 @@ void commandTails(const std::string &metallibPath) {
         backend.submitCommandPartsAsync(Command{part, {}}, [&] { return Command{part, {}}; }).wait();
     expected += 2;
     require(continued.gpuSeconds > alone.gpuSeconds, "a command that continues a tail does not time from its start");
+    // The GPU's idle time between the tail and the command that continues
+    // it, while the host plans that command, is none of the command's.
+    constexpr auto kIdle = std::chrono::milliseconds(300);
+    (void)backend.submitCommandPartsAsync(Command{part, {}}, [&] { return Command{part, {}}; }, {}, tailPart).wait();
+    std::this_thread::sleep_for(kIdle);
+    const CommandTiming afterIdle =
+        backend.submitCommandPartsAsync(Command{part, {}}, [&] { return Command{part, {}}; }, {}, {}, true).wait();
+    expected += 2 + kTailDispatches + 2;
+    require(afterIdle.gpuSeconds > alone.gpuSeconds &&
+                afterIdle.gpuSeconds < std::chrono::duration<double>(kIdle).count() / 2,
+            "a command that continues a tail does not time the tail's run and its own, apart from the GPU's idle "
+            "time between them: " + std::to_string(afterIdle.gpuSeconds * 1000.0) + " ms");
 
     // A tail no command continues: the next command waits for it.
     (void)backend.submitCommandPartsAsync(Command{part, {}}, [&] { return Command{part, {}}; }, {}, tailPart).wait();
@@ -3750,6 +3816,7 @@ std::span<const splash::test::TestCase> behaviourTests() {
         {"abandonedTicketReturnsAfterTheWatchdog", [] { abandonedTicketReturnsAfterTheWatchdog(metallib); }},
         {"stopRefusesSubmission", [] { stopRefusesSubmission(metallib); }},
         {"shutdownInterruptsACommandWait", [] { shutdownInterruptsACommandWait(metallib); }},
+        {"shutdownInterruptsATailWait", [] { shutdownInterruptsATailWait(metallib); }},
         {"shutdownLeavesTicketTeardownToTheCommand", [] { shutdownLeavesTicketTeardownToTheCommand(metallib); }},
         {"shutdownSparesACommandThatCompletes", [] { shutdownSparesACommandThatCompletes(metallib); }},
         {"dispatchProfilingCoversEveryCommand", [] { dispatchProfilingCoversEveryCommand(metallib); }},
