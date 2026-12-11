@@ -483,15 +483,16 @@ float widenFloat8(uint8_t bits) {
 // tensor scale g, the F32 product rounded to the nearest bf16, as the gather
 // of FP8 rows rounds its decode (kernels/common/gguf_embedding_formats.h). A
 // NaN is refused. One read per run of rows when they are read whole, else
-// per row.
+// per row, the values and the scale each as `read` says (a streamed table's
+// row as the blocks it lies in).
 void scaleFloat8Rows(const gguf::TensorRows &rows, uint64_t start, uint64_t count, uint64_t column, uint64_t span,
-                     uint8_t *to) {
+                     uint8_t *to, SourceRead read) {
   if (column % 2 || span % 2) throw GgufError("bf16 rows are built by whole values: " + rows.name);
   const uint64_t values = span / 2, perRead = span == rows.rowBytes ? count : 1;
-  const std::vector<float> g = tensorScales(rows, start, count);
+  const std::vector<float> g = tensorScales(rows, start, count, read);
   std::vector<uint8_t> source(perRead * values);
   for (uint64_t row = 0; row < count; row += perRead) {
-    rows.file->readData(rows.offset + (start + row) * rows.float8RowBytes + column / 2, source);
+    rows.file->readData(rows.offset + (start + row) * rows.float8RowBytes + column / 2, source, read);
     for (uint64_t i = 0; i < source.size(); ++i) {
       const float value = widenFloat8(source[i]) * g[row + i / values];
       if (std::isnan(value)) throw GgufError(rows.name + " holds a NaN");
@@ -558,7 +559,7 @@ void readSourceRows(const gguf::TensorRows &rows, uint64_t start, uint64_t run, 
   case RowReader::GgufNvfp4: readGgufNvfp4Rows(rows, start, run, column, span, out); break;
   case RowReader::QuantizedBfloat16: quantizeRows(rows, start, run, column, span, out); break;
   case RowReader::QuantizedFloat16: quantizeFloat16Rows(rows, start, run, column, span, out); break;
-  case RowReader::ScaledFloat8: scaleFloat8Rows(rows, start, run, column, span, out); break;
+  case RowReader::ScaledFloat8: scaleFloat8Rows(rows, start, run, column, span, out, read); break;
   }
 }
 
@@ -1001,6 +1002,10 @@ void readRepackRows(const gguf::Repack &repack, uint64_t first, uint64_t count, 
       readRows(tensor, begin - start, end - begin, 0, rowBytes, to + (begin - first) * rowBytes, read);
     start += tensor.rows;
   }
+}
+
+bool readsWholeSources(const gguf::Repack &repack) {
+  return std::ranges::any_of(repack.sources, [](const gguf::TensorRows &rows) { return readsCodeColumns(rows); });
 }
 
 std::optional<FileRows> storedRepackRows(const gguf::Repack &repack, uint64_t first, uint64_t count) {

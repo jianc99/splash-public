@@ -709,8 +709,36 @@ void requireIntegerWeights(id bits, id groupSize, const std::string &label) {
 // stored column order (no actorder "group", or its alias "dynamic", whose
 // columns' groups are permuted); a projection no group quantizes loads as
 // Q8_0 or as stored, as --weights says (model/SafetensorsImage.hpp). Its activation and KV cache schemes play no
-// part.
+// part. Its transforms (transform_config: QuIP's and SpinQuant's rotations) are each at a weight's input or output,
+// which the values stored hold; one at a module's input or output, or at attention's queries or keys, runs at
+// inference, as vLLM applies it, and is refused.
 void requireCompressedTensorsQuantization(NSDictionary *quantization) {
+  if (id transform = stated(quantization, @"transform_config")) {
+    if (![transform isKindOfClass:[NSDictionary class]])
+      throw std::invalid_argument("quantization_config transform_config must be an object");
+    NSDictionary *schemes = stated(transform, @"config_groups");
+    if (schemes && ![schemes isKindOfClass:[NSDictionary class]])
+      throw std::invalid_argument("quantization_config transform_config config_groups must be an object");
+    for (NSString *name in schemes) {
+      const std::string label =
+          "quantization_config transform_config config_groups " + std::string(name.UTF8String ?: "");
+      NSDictionary *scheme = schemes[name];
+      NSArray *apply = [scheme isKindOfClass:[NSDictionary class]] ? stated(scheme, @"apply") : nil;
+      if (![apply isKindOfClass:[NSArray class]]) throw std::invalid_argument(label + " apply must be a list");
+      for (NSDictionary *entry in apply) {
+        if (![entry isKindOfClass:[NSDictionary class]])
+          throw std::invalid_argument(label + " apply must be a list of objects");
+        const std::string location = requireString(entry, @"location", label + " apply location");
+        if (location != "weight_input" && location != "weight_output")
+          throw std::invalid_argument(label + " is a " +
+                                      (stated(scheme, @"type") ? requireString(scheme, @"type", label + " type")
+                                                               : std::string("rotation")) +
+                                      " transform at " + location +
+                                      "; Splash loads transforms at a weight's input or output (weight_input, "
+                                      "weight_output), which its stored values hold");
+      }
+    }
+  }
   NSDictionary *groups = quantization[@"config_groups"];
   if (![groups isKindOfClass:[NSDictionary class]] || !groups.count)
     throw std::invalid_argument("quantization_config config_groups must be a non-empty object");
@@ -770,8 +798,9 @@ void requireCompressedTensorsQuantization(NSDictionary *quantization) {
 // IntegerLayout::Gptq), each group's columns consecutive: an act-order
 // checkpoint (desc_act) groups its columns by activation unless its groups
 // are static (static_groups) or whole rows. A dynamic entry (GPTQModel's
-// override of the modules its name matches) states its own bits and group
-// size, or leaves them unquantized ("-:" names).
+// override of the modules its name matches) states its own bits, group size
+// and act order, each the checkpoint's where it states none, or leaves them
+// unquantized ("-:" names).
 void requireGptqQuantization(NSDictionary *quantization) {
   for (NSString *key in @[ @"checkpoint_format", @"format" ])
     if (stated(quantization, key)) {
@@ -780,15 +809,23 @@ void requireGptqQuantization(NSDictionary *quantization) {
       if (format != "gptq")
         throw std::invalid_argument(label + " is " + format + "; GPTQ weights load in its v1 format (gptq)");
     }
-  requireIntegerWeights(quantization[@"bits"], quantization[@"group_size"], "quantization_config");
-  const auto flag = [&](NSString *key) {
-    return stated(quantization, key) && requireBoolean(quantization, key, "quantization_config " +
-                                                                              std::string(key.UTF8String));
+  // The bits, group size and act order of `entry`, the checkpoint's own or a
+  // dynamic entry's (`label`), its keys the checkpoint's where it states none.
+  const auto require = [&](NSDictionary *entry, const std::string &label) {
+    requireIntegerWeights(entry[@"bits"] ?: quantization[@"bits"], entry[@"group_size"] ?: quantization[@"group_size"],
+                          label);
+    const auto flag = [&](NSString *key) {
+      NSDictionary *from = stated(entry, key) ? entry : quantization;
+      return stated(from, key) &&
+             requireBoolean(from, key, (from == entry ? label : "quantization_config") + " " + key.UTF8String);
+    };
+    if (flag(@"desc_act") && !flag(@"static_groups") &&
+        requireNumber(entry[@"group_size"] ?: quantization[@"group_size"], "").intValue != -1)
+      throw std::invalid_argument(label + " desc_act: GPTQ ordered by activation groups its columns out of order; "
+                                          "Splash loads GPTQ whose groups' columns are consecutive (desc_act false, "
+                                          "or static_groups)");
   };
-  if (flag(@"desc_act") && !flag(@"static_groups") && requireNumber(quantization[@"group_size"], "").intValue != -1)
-    throw std::invalid_argument("quantization_config desc_act: GPTQ ordered by activation groups its columns out of "
-                                "order; Splash loads GPTQ whose groups' columns are consecutive (desc_act false, or "
-                                "static_groups)");
+  require(quantization, "quantization_config");
   NSDictionary *dynamic = stated(quantization, @"dynamic");
   if (dynamic && ![dynamic isKindOfClass:[NSDictionary class]])
     throw std::invalid_argument("quantization_config dynamic must be an object");
@@ -796,9 +833,7 @@ void requireGptqQuantization(NSDictionary *quantization) {
     NSDictionary *entry = dynamic[pattern];
     const std::string label = "quantization_config dynamic " + std::string(pattern.UTF8String ?: "");
     if (![entry isKindOfClass:[NSDictionary class]]) throw std::invalid_argument(label + " must be an object");
-    if (![pattern hasPrefix:@"-:"])
-      requireIntegerWeights(entry[@"bits"] ?: quantization[@"bits"], entry[@"group_size"] ?: quantization[@"group_size"],
-                            label);
+    if (![pattern hasPrefix:@"-:"]) require(entry, label);
   }
 }
 

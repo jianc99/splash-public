@@ -21,10 +21,12 @@
 #include "model/SafetensorsTarget.hpp"
 #include "model/WeightStore.hpp"
 
+#include <dlfcn.h>
 #include <fcntl.h>
 #include <unistd.h>
 
 #include <array>
+#include <atomic>
 #include <bit>
 #include <chrono>
 #include <cstring>
@@ -39,6 +41,21 @@
 #include <utility>
 
 using namespace gguf_fixtures;
+
+// The preads taken while gCountReads is set, and those of them that do not
+// start on a 4 KiB block: the engine's library, linked in, reads its sources
+// with pread, which this definition takes before the system's.
+static std::atomic<bool> gCountReads{false};
+static std::atomic<uint64_t> gReads{0}, gUnalignedReads{0};
+extern "C" ssize_t pread(int descriptor, void *buffer, size_t bytes, off_t offset) {
+  using Pread = ssize_t (*)(int, void *, size_t, off_t);
+  static const Pread system = reinterpret_cast<Pread>(dlsym(RTLD_NEXT, "pread"));
+  if (gCountReads.load(std::memory_order_relaxed)) {
+    ++gReads;
+    if (offset % 4096) ++gUnalignedReads;
+  }
+  return system(descriptor, buffer, bytes, offset);
+}
 
 namespace {
 
@@ -2059,7 +2076,7 @@ void checkSafetensorsIntegers(const std::filesystem::path &directory) {
   const auto methodValue = [&](const Case &c, const std::string &name, uint64_t rows, uint64_t columns, uint64_t row,
                                uint64_t column) {
     const uint32_t b = c.bits, perWord = 32 / b, mask = (1u << b) - 1;
-    const uint64_t group = c.group < 0 ? columns : uint64_t(c.group), groups = columns / group;
+    const uint64_t group = c.group < 0 ? columns : uint64_t(c.group), groups = (columns + group - 1) / group;
     uint64_t j = column / group;
     if (c.index != Case::None) j = word(stored.at(name + (c.method == Method::Gptq ? ".g_idx" : ".weight_g_idx")), column);
     switch (c.method) {
@@ -2103,7 +2120,8 @@ void checkSafetensorsIntegers(const std::filesystem::path &directory) {
     for (const auto &[name, shape] : modules) {
       const auto [rows, columns] = shape;
       const uint32_t perWord = 32 / c.bits;
-      const uint64_t group = c.group < 0 ? columns : uint64_t(c.group), groups = columns / group;
+      // A remainder of a row's columns is a group of its own, as compressed-tensors stores it (ceil).
+      const uint64_t group = c.group < 0 ? columns : uint64_t(c.group), groups = (columns + group - 1) / group;
       const auto add = [&](const std::string &suffix, const std::string &dtype, std::vector<uint64_t> dims) {
         uint64_t count = dtype == "I32" ? 4 : 2;
         for (uint64_t dim : dims) count *= dim;
@@ -2253,6 +2271,23 @@ void checkSafetensorsIntegers(const std::filesystem::path &directory) {
               error.find("activation order") != std::string::npos,
           "loader refuses GPTQ whose g_idx deals its columns out to act-order groups" +
               (error.empty() ? std::string() : ": " + error));
+  }
+  // Groups of 256 over the 384 columns of the first module, two of them: the shapes tell groups of 192, which
+  // would take columns 192-255 into the second group. Refused unless a g_idx gives each column's group, by which
+  // each weight is its method's value.
+  for (const Method method : {Method::CompressedTensors, Method::Gptq}) {
+    Case c{method, 4, 256};
+    const std::string label = std::string(methods[int(method)]) + " 4-bit in groups of 256 over 384 columns";
+    const Plan refused = planned(c, 1410 + int(method));
+    check(refused.error && refused.error->find(modules.front().first + " holds 2 groups of 384 columns") !=
+                               std::string::npos,
+          "planner refuses " + label + " without a g_idx" + (refused.error ? ": " + *refused.error : ""));
+    c.index = Case::Trivial;
+    const Plan result = planned(c, 1420 + int(method));
+    const model::gguf::Repack *repack = result.error ? nullptr : repackOf(result, modules.front().first);
+    check(repack && exact(c, *repack, modules.front().first, 256, 384),
+          "planner loads " + label + " by its g_idx, each weight its method's value" +
+              (result.error ? ": " + *result.error : ""));
   }
   for (const Case &c : {Case{Method::Gptq, 3, 128}, Case{Method::Awq, 8, 128}, Case{Method::CompressedTensors, 2, 32}}) {
     const Plan result = planned(c, 1400 + c.bits);
@@ -2811,6 +2846,18 @@ void checkQwen4Transformers(const std::filesystem::path &directory, uint32_t tab
     }
     check(differing == 0, "planner's Qwen4 FP8 table rows are each value g e4m3 rounded once to bf16 (" +
                               std::to_string(differing) + " differ)" + mode);
+    if (!stream) continue;
+    // A streamed table's row, its E4M3 values and its scale, reads as the
+    // 4 KiB blocks each lies in (SourceRead::Blocks), as a step reads it.
+    std::vector<uint8_t> row(columns * 2);
+    gReads = 0;
+    gUnalignedReads = 0;
+    gCountReads = true;
+    for (uint64_t r = 0; r < rows.rows; ++r) model::readRepackRows(rows, r, 1, row.data(), model::SourceRead::Blocks);
+    gCountReads = false;
+    check(gReads >= rows.rows && gUnalignedReads == 0,
+          "planner's streamed Qwen4 FP8 table reads a row's values and scale as the blocks they lie in (" +
+              std::to_string(gUnalignedReads.load()) + " of " + std::to_string(gReads.load()) + " reads not)" + mode);
   }
   // Its shards' headers alone plan the images its files plan, loaded or
   // streamed, without reading a value; and so do those of the table as MLX's

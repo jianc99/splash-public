@@ -266,7 +266,10 @@ MXFP8 releases) or integers (`pack-quantized`, [below](#integer-targets)),
 each the one its scheme names in a `mixed-precision` checkpoint whose groups
 name no format, and in their stored column order (no `actorder` `group`),
 floats symmetric; anything else is refused before any weight download, naming
-the group. A projection no
+the group. So is a `transform_config` rotation (QuIP's, SpinQuant's) applied at
+inference, at a module's `input` or `output` or attention's `q_attn` or
+`k_cache`; one at a weight's input or output (`weight_input`,
+`weight_output`) is in the values stored. A projection no
 group quantizes, or one an `ignore` entry names, such as the BF16 head of
 RedHatAI's checkpoints, loads as an MLX target's does ([16-bit
 weights](#16-bit-weights)). An
@@ -357,11 +360,16 @@ weight's groups would need permuted (GPTQ's `desc_act` without
 config before any download and by the loader otherwise. A module's bits and
 group size are read from its tensors' shapes, so GPTQModel's `dynamic` and
 AutoRound's `extra_config` overrides load as they state, each checked for the
-bits and groups served; a module left unquantized loads as an MLX target's
-does ([16-bit weights](#16-bit-weights)). The codes stored along a weight's
-columns (GPTQ, AWQ) are read as whole rows of their tensor, every row of a
-repack chunk at once. Many of these checkpoints keep their unquantized
-tensors in F16 (AutoAWQ casts a model to F16; cyankiwi's
+bits, groups and act order served. Those shapes tell a group of a power of two
+only when it divides the row: a remainder is a group of its own
+(compressed-tensors stores `ceil(columns / group_size)` groups), so 2 groups of
+128 over 192 columns read as groups of 96, and a group of the shapes that is
+not a power of two loads only by a `g_idx`. A module left unquantized loads as
+an MLX target's does ([16-bit weights](#16-bit-weights)). The codes stored
+along a weight's columns (GPTQ, AWQ) are read as whole rows of their tensor,
+every row of a repack chunk at once, and a streamed expert's a whole expert
+a read. Many of these checkpoints keep their
+unquantized tensors in F16 (AutoAWQ casts a model to F16; cyankiwi's
 Qwen3.6-35B-A3B-AWQ-4bit): a transformers checkpoint's F16 or F32 norms load
 as their F32 `1 + w` (its gated norm as the F32 value), its GDN convolution
 and time bias as the bf16 values the kernels read, which each F16 value must
