@@ -646,6 +646,32 @@ class SystemProxyTest(unittest.TestCase):
         with mock.patch.dict(os.environ, proxies, clear=True), httpx.Client():
             pass
 
+    def test_a_socks_proxy_that_cannot_reach_the_hub_leaves_the_installed_commit(
+        self,
+    ):
+        """ssh -D whose far end cannot reach the Hub closes the channel it was
+        asked for without a SOCKS reply, which httpx raises as it is, as
+        socksio's malformed reply: the Hub is unreachable, as through a proxy
+        that refuses the connection, and the installed commit stands in."""
+        from socksio.exceptions import ProtocolError
+
+        error = ProtocolError("Malformed reply")
+        with self.assertRaises(hub.models.ModelError) as refused:
+            with hub.as_model_errors(f"cannot install {REPO}"):
+                raise error
+        self.assertEqual(refused.exception.kind, "offline")
+        installed = "a" * 40
+        with (
+            mock.patch.object(hub, "take_system_proxy"),
+            mock.patch("huggingface_hub.constants.HF_HUB_OFFLINE", False),
+            mock.patch("huggingface_hub.HfApi.model_info", side_effect=error),
+        ):
+            repository = hub.Repository.resolve(REPO, installed=installed)
+        self.assertEqual(
+            (repository.revision, repository.unreachable_kind), (installed, "offline")
+        )
+        self.assertEqual(repository.unreachable_reason, "Malformed reply")
+
     def test_the_hub_s_clients_take_the_system_proxy_where_the_environment_names_none(
         self,
     ):
