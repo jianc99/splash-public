@@ -2144,7 +2144,9 @@ class CallbackStreamerTests(unittest.TestCase):
 
     def test_reasoning_tokens_end_where_the_splitter_ends_reasoning(self):
         # A call-open token ends the reasoning where a call may follow and its
-        # text opens one; a </think> ends it always.
+        # text opens one; a </think> ends it always. An output that meets
+        # neither ends inside its reasoning (reasoning_open); one cut inside a
+        # call that opened there does not.
         think_end = QWEN.think_end_id
         call = QWEN.call_open_id
         texts = {
@@ -2158,12 +2160,14 @@ class CallbackStreamerTests(unittest.TestCase):
             backend_tokenizer=None,
             decode=lambda ids: "".join(texts[token] for token in ids),
         )
-        for token_ids, tool_calls, expected in (
-            ([1, 2, think_end, 1], False, 2),
-            ([1, call, 3, think_end], False, 3),
-            ([1, call, 3, think_end], True, 1),
-            ([1, call, 2, think_end], True, 3),
-            ([1, 2], True, 2),
+        for token_ids, tool_calls, expected, inside in (
+            ([1, 2, think_end, 1], False, 2, False),
+            ([1, call, 3, think_end], False, 3, False),
+            ([1, call, 3, think_end], True, 1, False),
+            ([1, call, 2, think_end], True, 3, False),
+            ([1, call, 3], True, 1, False),
+            ([1, call, 3], False, 3, True),
+            ([1, 2], True, 2, True),
         ):
             with self.subTest(token_ids=token_ids, tool_calls=tool_calls):
                 streamer = backend_api.CallbackStreamer(tokenizer, lambda *_: None)
@@ -2171,7 +2175,11 @@ class CallbackStreamerTests(unittest.TestCase):
                 self.assertEqual(
                     streamer.count_reasoning_tokens(QWEN, True, tool_calls), expected
                 )
+                self.assertEqual(
+                    streamer.reasoning_open(QWEN, True, tool_calls), inside
+                )
                 self.assertEqual(streamer.count_reasoning_tokens(QWEN, False, True), 0)
+                self.assertFalse(streamer.reasoning_open(QWEN, False, True))
 
     def test_reasoning_tokens_count_what_the_splitter_reads(self):
         """The tokens count_reasoning_tokens counts decode to exactly the

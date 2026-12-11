@@ -252,7 +252,7 @@ class StrictThinkingTests(fixtures.HarnessTestCase):
 class ModelOpenedReasoningTests(unittest.TestCase):
     """Flint and Inkling 2, whose models open their own reasoning, which no
     prompt switches (prompt_switches_reasoning): the option acts on neither,
-    and auto, the default, serves them as before, tools or not."""
+    and auto serves them as before, tools or not."""
 
     def test_a_model_that_opens_its_own_reasoning_is_never_held(self):
         flint, inkling = flint_tokenizer(), inkling2_tokenizer()
