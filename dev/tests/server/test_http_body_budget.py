@@ -1,6 +1,7 @@
 import argparse
 import base64
 import concurrent.futures
+import functools
 import gc
 import http.client
 import io
@@ -338,6 +339,30 @@ class HttpBodyBudgetTests(unittest.TestCase):
         del job
         self.assertEqual(admission.active, 0)
 
+    def test_a_resend_s_image_sources_stay_charged_while_held(self):
+        # The sources of the images a request leaves the pixels of out stay
+        # charged while what sends it again with them holds them; input its
+        # API retains holds them already, and is charged once.
+        admission = api.HttpAdmission(4096)
+        job = SimpleJob()
+        job.resend_images = functools.partial(len, "x" * 300)
+        job.resend_bytes = 300
+        api.RequestBodyReservation(admission, 1000).retain_for(job)
+        self.assertEqual(admission.active, 300)
+        job.resend_images = None
+        self.assertEqual(admission.active, 0)
+        stored = SimpleJob()
+        stored.retained_input = ["x" * 300]
+        stored.resend_images = functools.partial(len, stored.retained_input[0])
+        stored.resend_bytes = 300
+        api.RequestBodyReservation(admission, 1000).retain_for(stored)
+        retained = json_codec.encoded_size([stored.retained_input])
+        self.assertEqual(admission.active, retained)
+        stored.resend_images = None
+        self.assertEqual(admission.active, retained)
+        del stored
+        self.assertEqual(admission.active, 0)
+
     def test_responses_input_is_charged_through_stream_and_cancel(self):
         plan = fixtures.Plan([[4]], block=True)
         harness = self.harness(runtime=fixtures.FakeRuntime(plan))
@@ -606,3 +631,5 @@ class SimpleJob:
     retained_input = None
     response_format = None
     stop_sequences = ()
+    resend_images = None
+    resend_bytes = 0

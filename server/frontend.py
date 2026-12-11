@@ -386,7 +386,9 @@ class Frontend:
             # The images the engine was sent, whose pixels requests leave
             # out, and the requests sent again with them as it no longer held
             # them.
-            "sent_images": len(self.backend.sent_images),
+            "sent_images": self.backend.sent_images.count(
+                self.backend.runtime.restart_count
+            ),
             "pixel_resends": self.backend.pixel_resends,
         }
         status["tokenizer_cache"] = self.prompt_tokenizer.stats()
@@ -462,29 +464,31 @@ class Frontend:
         left some out (pixels_omitted), and their charge against the in-flight
         image budget: what its one retry sends where the engine no longer held
         them (NativeBackend). From the image cache, which decodes again only
-        the images it let go of. Raises what the request would have met with
-        them all: FrameSizeError where they exceed the request frame."""
+        the images it let go of, under a preparation slot as a request
+        prepares. Raises what the request would have met with them all:
+        FrameSizeError where they exceed the request frame."""
         self._check_image_request_size(
             prompt_tokens,
             len(spans),
             sum(span.pixel_bytes for span in spans),
             check_context=False,
         )
-        prepared = self.images.request_batch()
-        for url in urls:
-            remaining_request_time(deadline)
-            try:
-                prepared.append(
-                    self.images.prepare(
-                        image_input.decode_data_url(url), self.max_image_pixels
+        with self.preparation(deadline):
+            prepared = self.images.request_batch()
+            for url in urls:
+                remaining_request_time(deadline)
+                try:
+                    prepared.append(
+                        self.images.prepare(
+                            image_input.decode_data_url(url), self.max_image_pixels
+                        )
                     )
-                )
-            except image_input.ImageCapacityError as error:
-                raise APIError(503, str(error), "frontend_overloaded") from error
-            except image_input.ImageError as error:
-                raise APIError(400, str(error)) from error
-        spans = tuple(replace(span, pixels_omitted=False) for span in spans)
-        return spans, b"".join(image.pixels for image in prepared), prepared
+                except image_input.ImageCapacityError as error:
+                    raise APIError(503, str(error), "frontend_overloaded") from error
+                except image_input.ImageError as error:
+                    raise APIError(400, str(error)) from error
+            spans = tuple(replace(span, pixels_omitted=False) for span in spans)
+            return spans, b"".join(image.pixels for image in prepared), prepared
 
     def _check_image_request_size(
         self,
@@ -1109,7 +1113,7 @@ class Frontend:
             ).hexdigest()[:8]
             tools_signature = (len(tools), digest)
         image_spans, image_pixels, resend_images = (), b"", None
-        resend_past_frame = False
+        resend_bytes, resend_past_frame = 0, False
         if prepared_images:
             prompt_tokens, image_spans, image_pixels = self._expand_image_pads(
                 prompt_tokens, prepared_images, image_positions
@@ -1122,6 +1126,7 @@ class Frontend:
                     len(prompt_tokens),
                     deadline,
                 )
+                resend_bytes = sum(map(len, rendered.image_urls))
                 try:
                     self._check_image_request_size(
                         len(prompt_tokens),
@@ -1183,6 +1188,7 @@ class Frontend:
             image_pixels=image_pixels,
             image_owner=prepared_images if prepared_images else None,
             resend_images=resend_images,
+            resend_bytes=resend_bytes,
             resend_past_frame=resend_past_frame,
             tools_signature=tools_signature,
             generation_prompt_tokens=rendered.generation_prompt_tokens,

@@ -27,7 +27,10 @@ def post_messages(exchange, body, deadline):
             stop_field="stop_sequences",
         )
     if job.resend_images is not None:
-        job.resend_images = partial(_resend_naming, job.resend_images, body["messages"])
+        # Where its oldest image lies, not its messages, which hold every
+        # image's base64 again beside the data URLs a resend takes.
+        oldest = _image_paths(body["messages"])[:1]
+        job.resend_images = partial(_resend_naming, job.resend_images, oldest)
     respond = stream if streamed else complete
     return job, partial(respond, exchange, omitted=omitted)
 
@@ -51,15 +54,24 @@ def _oldest_image_named(messages):
     try:
         yield
     except FrameSizeError as error:
-        if images := _image_paths(messages):
-            raise APIError(400, f"{images[0]}: {error.message}") from error
-        raise
+        _refuse_naming(error, _image_paths(messages)[:1])
 
 
-def _resend_naming(resend, messages):
-    """A job's resend_images, refused as the request would have been."""
-    with _oldest_image_named(messages):
+def _resend_naming(resend, oldest):
+    """A job's resend_images, refused as the request would have been: naming
+    `oldest`, the path of its oldest image block, if it has one."""
+    try:
         return resend()
+    except FrameSizeError as error:
+        _refuse_naming(error, oldest)
+
+
+def _refuse_naming(error, oldest):
+    """Raise FrameSizeError `error` as a 400 naming the image block at the
+    path `oldest` holds, or as itself where it holds none."""
+    if oldest:
+        raise APIError(400, f"{oldest[0]}: {error.message}") from error
+    raise error
 
 
 def _system_content(value, label):

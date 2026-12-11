@@ -11,6 +11,7 @@ import zlib
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from dataclasses import replace
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -379,6 +380,38 @@ class PrepareTest(unittest.TestCase):
         malformed = b"Exif\x00\x00not a tiff header"
         self.assertEqual(prepared(stored, malformed), prepared(stored))
 
+    def test_a_jpeg_decoded_reduced_to_a_square_turns_by_its_tag(self):
+        # A JPEG past the source limit decodes reduced: 512x511 at half its
+        # size is 256x256, square where its own sides are not. Turned a
+        # quarter by its tag, its grid turns with its sides, as the upright
+        # photo's does; the square decode hid the turn.
+        from PIL import Image, JpegImagePlugin
+
+        tag = Image.Exif()
+        tag[0x0112] = 6
+        stored = photo_bytes(512, 511, exif=tag.tobytes())
+        upright = photo_bytes(511, 512)
+        self.enterContext(mock.patch.object(images, "MAX_SOURCE_PIXELS", 256 * 256))
+        decoded = []
+        draft = JpegImagePlugin.JpegImageFile.draft
+
+        def drafted(image, *args):
+            result = draft(image, *args)
+            decoded.append(image.size)
+            return result
+
+        with mock.patch.object(JpegImagePlugin.JpegImageFile, "draft", drafted):
+            turned = images.prepare(stored, images.MIN_PIXELS)
+        self.assertEqual(decoded, [(256, 256)])
+        expected = images.prepare(upright, images.MIN_PIXELS)
+        self.assertEqual(
+            (turned.grid_height, turned.grid_width),
+            (expected.grid_height, expected.grid_width),
+        )
+        self.assertEqual(
+            (turned.grid_height, turned.grid_width), (256 // 16, 224 // 16)
+        )
+
     def test_transparent_pixels_are_composited_onto_white(self):
         from PIL import Image
 
@@ -557,7 +590,7 @@ class ImageCacheTest(unittest.TestCase):
         # engine before adds nothing.
         sent.add(1, 0, [green])
         sent.add(0, 0, [red])
-        self.assertEqual(len(sent), 1)
+        self.assertEqual((sent.count(0), sent.count(1)), (0, 1))
         self.assertTrue(sent.holds(1, 0, green))
         self.assertFalse(sent.holds(1, 0, blue))
 
@@ -938,6 +971,81 @@ class ImageRequestTest(HarnessTestCase):
         )
         self.assertEqual(harness.app.images.stats()["request_bytes"], 0)
 
+    def test_a_messages_turn_holds_its_data_urls_for_a_resend_not_its_messages(
+        self,
+    ):
+        # What sends a Messages turn again holds its images' data URLs, which
+        # it decodes, and where its oldest image lies, which a refusal past
+        # the frame names; not the turn's messages, whose image blocks hold
+        # every image's base64 again, until its output begins.
+        runtime = FakeRuntime()
+        harness, first, second = self.screenshot_turns(runtime)
+        self.enterContext(
+            mock.patch.object(native_wire, "MAX_FRAME_PAYLOAD_BYTES", 1 << 20)
+        )
+
+        def blocks(messages):
+            converted = []
+            for message in messages:
+                if isinstance(message["content"], str):
+                    converted.append(message)
+                    continue
+                content = []
+                for part in message["content"]:
+                    if part["type"] != "image_url":
+                        content.append(part)
+                        continue
+                    url = part["image_url"]["url"]
+                    media_type, _, data = url.partition(";base64,")
+                    source = {
+                        "type": "base64",
+                        "media_type": media_type.removeprefix("data:"),
+                        "data": data,
+                    }
+                    content.append({"type": "image", "source": source})
+                converted.append({"role": message["role"], "content": content})
+            return converted
+
+        status, _, payload = harness.request(
+            "POST", "/v1/messages", anthropic_body(messages=blocks(first))
+        )
+        self.assertEqual(status, 200, payload)
+        blocked = Plan([[4]], block=True)
+        runtime.plans[:] = [blocked]
+        answered = {}
+
+        def turn():
+            answered["status"] = harness.request(
+                "POST", "/v1/messages", anthropic_body(messages=blocks(second))
+            )[0]
+
+        sending = threading.Thread(target=turn)
+        sending.start()
+        self.assertTrue(blocked.started.wait(5))
+        (state,) = harness.backend.active.values()
+        held, pending, seen = set(), [state.job.resend_images], set()
+        while pending:
+            value = pending.pop()
+            if id(value) in seen:
+                continue
+            seen.add(id(value))
+            if isinstance(value, str):
+                held.add(value)
+            elif isinstance(value, partial):
+                pending += [*value.args, *value.keywords.values()]
+            elif isinstance(value, dict):
+                pending += [*value.keys(), *value.values()]
+            elif isinstance(value, (list, tuple)):
+                pending += value
+        blocked.release.set()
+        sending.join(5)
+        self.assertEqual(answered["status"], 200)
+        urls = [message["content"][-1]["image_url"]["url"] for message in second[::2]]
+        self.assertLessEqual(set(urls), held)
+        self.assertIn("messages.0.content.1.image", held)
+        for url in urls:
+            self.assertNotIn(url.partition(";base64,")[2], held)
+
     def test_a_turn_s_last_image_goes_again_with_the_next_turn(self):
         # The engine keeps a prompt's state at its last whole KV page before
         # the generation prompt: a turn's last screenshot, which ends past it,
@@ -1056,6 +1164,56 @@ class ImageRequestTest(HarnessTestCase):
             self.assertEqual(kinds[-1], "done")
             self.assertIsNone(job.resend_images)
 
+    def test_a_request_s_images_count_against_the_body_budget_while_held(self):
+        # The data URLs a request that leaves pixels out holds to send it
+        # again count against the request body budget for as long as it
+        # holds them: until its output begins, or until its resend has taken
+        # them.
+        needed = api.engine_runtime.RequestFailed(
+            2, b"image_pixels_needed", b"no pixels", retryable=True
+        )
+        runtime = FakeRuntime()
+        harness, first, second = self.screenshot_turns(runtime)
+        self.enterContext(
+            mock.patch.object(native_wire, "MAX_FRAME_PAYLOAD_BYTES", 1 << 20)
+        )
+        harness.request("POST", "/v1/chat/completions", chat_body(messages=first))
+        budget = harness.server.request_bodies
+        sources = sum(
+            len(message["content"][-1]["image_url"]["url"]) for message in second[::2]
+        )
+        held = Plan([[4]], block=True, after_terminal=True)
+        resent = Plan([[4]], block=True)
+        for plans in ([held], [Plan(exception=needed), resent]):
+            runtime.plans[:] = plans
+            answered = {}
+
+            def turn(answered=answered):
+                answered["status"] = harness.request(
+                    "POST", "/v1/chat/completions", chat_body(messages=second)
+                )[0]
+
+            sending = threading.Thread(target=turn)
+            sending.start()
+            self.assertTrue(plans[-1].started.wait(5))
+            if plans[-1] is held:
+                # Started, without output: its images may go again.
+                self.assertEqual(budget.stats()["active"], sources)
+                held.release.set()
+                self.assertTrue(held.terminal.wait(5))
+                held.terminal_release.set()
+            else:
+                # Sent again: its images go no more.
+                for _ in range(500):
+                    if not budget.stats()["active"]:
+                        break
+                    threading.Event().wait(0.01)
+                self.assertEqual(budget.stats()["active"], 0)
+                resent.release.set()
+            sending.join(5)
+            self.assertEqual(answered["status"], 200)
+            self.assertEqual(budget.stats()["active"], 0)
+
     def test_a_request_waiting_for_its_pixels_ends_with_what_ends_it(self):
         # A resend whose images fail ends the request with that error; one
         # its client cancels while it waits, and one the server closes over,
@@ -1124,6 +1282,86 @@ class ImageRequestTest(HarnessTestCase):
                 self.assertEqual(len(runtime.requests), sent + 1)
                 self.assertEqual(harness.backend.active, {})
 
+    def test_a_resend_that_cannot_start_ends_its_request_alone(self):
+        # The thread that would send a refused request again cannot start
+        # (the process is out of threads): the request ends with its refusal,
+        # which a retry with every image's pixels answers, and the thread
+        # that ends every request goes on ending the others.
+        needed = api.engine_runtime.RequestFailed(
+            2, b"image_pixels_needed", b"no pixels", retryable=True
+        )
+        runtime = FakeRuntime()
+        harness, first, second = self.screenshot_turns(runtime)
+        self.enterContext(
+            mock.patch.object(native_wire, "MAX_FRAME_PAYLOAD_BYTES", 1 << 20)
+        )
+        harness.request("POST", "/v1/chat/completions", chat_body(messages=first))
+        thread = threading.Thread
+
+        class Exhausted(thread):
+            def start(self):
+                if self.name == "splash-image-resend":
+                    raise RuntimeError("can't start new thread")
+                super().start()
+
+        runtime.plans[:] = [Plan(exception=needed)]
+        with mock.patch("server.backend.threading.Thread", Exhausted):
+            job = harness.app.prepare(chat_body(messages=second), deadline=FOREVER)
+            harness.backend.submit(job)
+            kind, error = job.events.get(timeout=5)
+            if kind == "start":
+                kind, error = job.events.get(timeout=5)
+        self.assertEqual(
+            (kind, error.status, error.code), ("error", 503, "image_pixels_needed")
+        )
+        self.assertEqual(len(runtime.requests), 2)
+        self.assertEqual(harness.backend.resending, {})
+        self.assertEqual(harness.backend.active, {})
+        self.assertIsNone(job.resend_images)
+        self.assertTrue(harness.backend.finalizer.is_alive())
+        status, _, payload = harness.request(
+            "POST", "/v1/chat/completions", chat_body()
+        )
+        self.assertEqual(status, 200, payload)
+
+    def test_a_resend_waits_for_a_preparation_slot(self):
+        # Sending a refused request again prepares its images, decoding those
+        # the image cache let go of, as a request does: under a preparation
+        # slot, which bounds how many prepare at once. It waits while every
+        # slot is held, and goes once one is free.
+        needed = api.engine_runtime.RequestFailed(
+            2, b"image_pixels_needed", b"no pixels", retryable=True
+        )
+        runtime = FakeRuntime()
+        harness, first, second = self.screenshot_turns(runtime)
+        self.enterContext(
+            mock.patch.object(native_wire, "MAX_FRAME_PAYLOAD_BYTES", 1 << 20)
+        )
+        harness.request("POST", "/v1/chat/completions", chat_body(messages=first))
+        app = harness.app
+        job = app.prepare(chat_body(messages=second), deadline=FOREVER)
+        held = 0
+        while app.preparation_slots.acquire(blocking=False):
+            held += 1
+        self.assertGreater(held, 0)
+        runtime.plans[:] = [Plan(exception=needed)]
+        harness.backend.submit(job)
+        for _ in range(500):
+            if app.preparation_waiting:
+                break
+            threading.Event().wait(0.01)
+        self.assertEqual(app.preparation_waiting, 1)
+        threading.Event().wait(0.2)
+        self.assertEqual(len(runtime.requests), 2)
+        for _ in range(held):
+            app.preparation_slots.release()
+        kinds = []
+        while not kinds or kinds[-1] not in ("done", "error"):
+            kinds.append(job.events.get(timeout=5)[0])
+        self.assertEqual(kinds[-1], "done")
+        self.assertEqual(len(runtime.requests), 3)
+        self.assertEqual(app.preparation_active, 0)
+
     def test_only_the_engine_running_now_under_the_salt_was_sent_an_image(self):
         # A request of another cache salt, one after the engine restarted and
         # one after a cancelled request carry the image's pixels.
@@ -1141,7 +1379,10 @@ class ImageRequestTest(HarnessTestCase):
         self.assertTrue(omitted())
         self.assertFalse(omitted(cache_salt="another"))
         self.assertTrue(omitted(cache_salt="another"))
+        self.assertEqual(self.image_status(harness), (2, 0))
         runtime.restart_count += 1
+        # /status counts the images the engine running now was sent: none.
+        self.assertEqual(self.image_status(harness), (0, 0))
         self.assertFalse(omitted())
         self.assertTrue(omitted())
         forget_sent_images(harness)

@@ -219,6 +219,9 @@ class Job:
     # its output begins, as it lets go of its pixels once the frame is
     # written.
     resend_images: Callable[[], tuple] | None = None
+    # The bytes of those sources, which the request body budget charges
+    # while it holds them (retain_for).
+    resend_bytes: int = 0
     # Whether that retry, of every image's pixels, exceeds the request frame
     # (FrameSizeError): a stream then opens only once the engine starts the
     # request, so that a refusal for pixels answers with its HTTP status.
@@ -1775,12 +1778,24 @@ class NativeBackend:
         if resend:
             # The refused run never started, and its images' pixels may take
             # decoding again: not on this thread, which ends every request.
-            threading.Thread(
-                target=self._resend_images,
-                args=(state,),
-                name="splash-image-resend",
-                daemon=True,
-            ).start()
+            # A thread that cannot start (the process is out of threads or
+            # memory) ends the request with its refusal, which a retry with
+            # every image's pixels answers, and this thread goes on.
+            try:
+                threading.Thread(
+                    target=self._resend_images,
+                    args=(state,),
+                    name="splash-image-resend",
+                    daemon=True,
+                ).start()
+            except Exception:
+                with self.lock:
+                    taken = self.resending.pop(job.request_id, None) is state
+                    if taken:
+                        self._detach_locked(state)
+                if taken:
+                    job.resend_images = None
+                    self._end_parked([state], error)
             return
         if result is not None and result.reason == "cancelled" and job.ended_by:
             result, error = None, job.ended_by
