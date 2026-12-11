@@ -17,12 +17,9 @@ namespace {
 
 constexpr uint32_t kMaximumSequences = SPLASH_MAXIMUM_BATCH_WIDTH;
 
-// The tiles of a verify lane, at most 16 rows, and the sparse split
-// threadgroups a verify step's tiles keep a GPU core busy with
-// (PagedAttention::plan).
+// The tiles of a verify lane, at most 16 rows (PagedAttention::plan).
 constexpr uint32_t kLaneTiles = SPLASH_TARGET_VERIFY_ROWS / kv::kAttentionTileRows;
 static_assert(SPLASH_TARGET_VERIFY_ROWS % kv::kAttentionTileRows == 0, "a verify lane is whole tiles");
-constexpr uint64_t kSparseThreadgroupsPerCore = 4;
 
 // Whether a layout's attention reads the blocks its index selects, through
 // the sparse kernels and block lists.
@@ -295,11 +292,9 @@ AttentionPlan PagedAttention::plan(std::span<const kv::ChunkedPrefillParams> seq
     plan.sequences_[plan.sequenceCount_++] = {chunk.chunk_tokens, chunk.committed_tokens, 0, splits};
   }
   // A sparse plan of verify lanes, each at most kLaneTiles tiles, runs its
-  // tiles in parts, its splits filling kSparseThreadgroupsPerCore
-  // threadgroups a GPU core where the device is known, no more: past them a
-  // step's splits only move more partials (verify steps of Qwen4-35B-A3B ran
-  // 11-17% faster at four a core than at eight on a 16-core M5 Pro, and 6-8%
-  // faster than at two on a 32-core M5 Max).
+  // tiles in parts, its splits filling the device's threadgroups a GPU core
+  // (AttentionCalibration::sparseVerifyThreadgroupsPerCore) where the device
+  // is known, no more.
   uint64_t tiles = 0;
   bool verify = sparse && !sequences.empty();
   for (const AttentionPlan::Sequence &sequence : plan.sequences()) {
@@ -308,8 +303,8 @@ AttentionPlan PagedAttention::plan(std::span<const kv::ChunkedPrefillParams> seq
   }
   if (verify) {
     plan.sparseParts_ = SPLASH_SPARSE_VERIFY_PARTS;
-    const uint64_t fill = calibration.cores ? uint64_t{kSparseThreadgroupsPerCore} * calibration.cores /
-                                                  (uint64_t{layout.kvHeads} * plan.sparseParts_ * tiles)
+    const uint64_t threadgroups = uint64_t{calibration.sparseVerifyThreadgroupsPerCore} * calibration.cores;
+    const uint64_t fill = calibration.cores ? threadgroups / (uint64_t{layout.kvHeads} * plan.sparseParts_ * tiles)
                                             : kv::kAttentionMaximumSplits;
     for (AttentionPlan::Sequence &sequence : std::span(plan.sequences_).first(plan.sequenceCount_))
       sequence.splits = static_cast<uint32_t>(std::clamp<uint64_t>(fill, 1, sequence.splits));
