@@ -1062,6 +1062,30 @@ void testATurnsReplyStateOutlivesTheHostsPassesOnceItsConversationRendersReplies
                                     ", not at turn 2's reply's last page, 672");
 }
 
+// #1155: a start that waits beside lanes in service, short of the host's margin, has the first lane that ends, before
+// the start sent after it and the other lane's end: the lanes keep their states from the host's passes for the start,
+// as SGLang admits a request only where its state fits and vLLM preempts no running request for a waiting one, so a
+// start waits at most for the first lane to end.
+void testAWaitingStartHasTheFirstLaneThatEnds() {
+  ReplyBand band(Tier::None, 2);
+  test::EngineHarness &h = band.h;
+  band.submit(1, tokensFrom(1), 200);
+  band.submit(2, tokensFrom(701), 900);
+  band.runUntil([&] { return h.events.outputs.contains(1) && h.events.outputs.contains(2); },
+                "the lanes did not decode");
+  band.shortHost(true);
+  band.submit(3, tokensFrom(1'401), 20);
+  band.submit(4, tokensFrom(2'101), 20);
+  const auto started = [&](uint64_t id) {
+    return std::ranges::find(h.events.startIds, id) != h.events.startIds.end();
+  };
+  band.runUntil([&] { return started(3) || h.events.usage.contains(2); }, "neither the start nor the lane went on");
+  band.shortHost(false);
+  require(started(3) && h.events.usage.contains(1) && !h.events.usage.contains(2) && !started(4),
+          "the waiting start did not have the first lane that ended");
+  band.runUntil([&] { return h.events.usage.size() == 4; }, "the requests did not all complete");
+}
+
 // #1155: a lane's state is the state it goes back to, ordinary or not. A chat whose client renders no reply back
 // starts its turn 2 from turn 1's replay point (32), an ordinary state, and prefills 3,000 tokens of its own short of
 // the host's margin: the host's passes leave that point, the lane's to resume from should it be suspended, as they
@@ -2914,6 +2938,7 @@ std::span<const test::TestCase> rulesTests() {
        testATurnsReplyStateOutlivesTheHostsPassesOnceItsConversationRendersRepliesBack},
       {"testAnIdleConversationsKvGoesOnceItsStatesLeft", testAnIdleConversationsKvGoesOnceItsStatesLeft},
       {"testAChatsTurnKeepsTheOrdinaryStateItResumedFrom", testAChatsTurnKeepsTheOrdinaryStateItResumedFrom},
+      {"testAWaitingStartHasTheFirstLaneThatEnds", testAWaitingStartHasTheFirstLaneThatEnds},
       {"testASeedThatIsACheckpointOutlivesItsPrefillShortOfTheMargin",
        testASeedThatIsACheckpointOutlivesItsPrefillShortOfTheMargin},
       {"testAResumedReplyKeepsItsStateThroughItsReplayShortOfTheMargin",
