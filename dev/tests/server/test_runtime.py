@@ -191,6 +191,29 @@ class RuntimeTests(unittest.TestCase):
         self.assertTrue(runtime.wait_ready(timeout=5))
         self.assertEqual(len(factory.processes), 2)
 
+    def test_serving_held_fences_no_failure_until_its_caller_is_done(self):
+        """serving_held answers whether the engine serves with the state lock
+        held while its caller acts on the answer: an engine whose output ends
+        then is fenced only once the caller is done, and one that failed
+        answers that it does not serve."""
+        factory = FakeFactory()
+        runtime = engine_runtime.MultiplexedRuntime(process_factory=factory)
+        self.addCleanup(runtime.close)
+        self.assertTrue(runtime.wait_ready(timeout=5))
+        with runtime.serving_held() as serving:
+            self.assertTrue(serving)
+            # The reader finds the output's end and fails the engine, under
+            # the lock this caller holds.
+            factory.processes[0].close_stdout()
+            time.sleep(0.3)
+            self.assertTrue(runtime.ready)
+        deadline = time.monotonic() + 2
+        while runtime.ready:
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(0.005)
+        with runtime.serving_held() as serving:
+            self.assertFalse(serving)
+
     def test_direct_admission_and_out_of_order_demultiplexing(self):
         factory = FakeFactory()
         runtime = engine_runtime.MultiplexedRuntime(
