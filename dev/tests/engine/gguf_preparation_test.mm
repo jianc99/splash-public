@@ -1385,6 +1385,56 @@ void checkBlockFp8Sources(MetalBackend &backend, const std::filesystem::path &di
   }
 }
 
+// An FP8 PLE table as Model Optimizer and fine-grained FP8 store it: E4M3
+// values [rows, width] under one per-tensor weight_scale g, of 128 and of 160
+// values a row (Qwen3.8-Flash-Next-FP8's), as bf16 rows as stored, each value
+// g e4m3 rounded once (TensorRows::float8RowBytes), which a load
+// (--ple-memory off) writes and a stream reads (readRepackRows) alike. A load
+// refused such rows ("not a format the loader builds").
+void checkFloat8Table(MetalBackend &backend, const std::filesystem::path &directory) {
+  std::mt19937 rng(13);
+  constexpr uint32_t kRows = 6;
+  constexpr float kScale = 0.005126953125F;
+  for (const uint32_t width : {128u, 160u}) {
+    std::vector<uint8_t> codes(size_t(kRows) * width), scale(4), expected(codes.size() * 2);
+    for (uint8_t &code : codes)
+      do code = uint8_t(rng());
+      while ((code & 0x7F) == 0x7F);
+    std::memcpy(scale.data(), &kScale, 4);
+    for (size_t i = 0; i < codes.size(); ++i) {
+      const uint16_t bits = splash::test::floatToBf16(e4m3(codes[i]) * kScale);
+      std::memcpy(expected.data() + 2 * i, &bits, 2);
+    }
+    const std::string name = "an FP8 table of " + std::to_string(width) + " values a row";
+    const auto root = directory / ("fp8-table-" + std::to_string(width));
+    splash::test::writeSyntheticShard(root / "model.safetensors", {{"t.weight", "F8_E4M3", {kRows, width}, codes},
+                                                                   {"t.weight_scale", "F32", {1}, scale}});
+    const model::SafetensorsCheckpoint checkpoint(root);
+    const model::SourceTensor &values = checkpoint.require("t.weight"), &g = checkpoint.require("t.weight_scale");
+    model::gguf::TensorRows source{"t", model::ggml::kBF16, values.offset, kRows, uint64_t{width} * 2, {},
+                                   values.file};
+    source.float8RowBytes = width;
+    source.scale = {g.file, g.offset, g.bytes, kRows, false, false};
+    model::gguf::ImageBuilder builder("ple.bin", 0, 0);
+    const uint64_t at = builder.section(expected.size());
+    builder.copyAt(at, source, model::gguf::Conversion::None);
+    const model::gguf::Image plan = builder.finish();
+    const auto image = backend.allocateBuffer(plan.bytes, splash::metal::BufferStorage::Shared, "fp8-table");
+    model::writeGgufImage(backend, image, plan);
+    const auto actual = model::contentsOf(image);
+    check(at + expected.size() <= actual.size() && std::equal(expected.begin(), expected.end(), actual.begin() + at),
+          name + " loads as the bf16 rows of g e4m3, each rounded once");
+    model::gguf::Repack rows;
+    rows.format = GGUF_FMT_BF16;
+    rows.rows = kRows;
+    rows.columns = width;
+    rows.sources = {source};
+    std::vector<uint8_t> streamed(expected.size());
+    model::readRepackRows(rows, 0, kRows, streamed.data());
+    check(streamed == expected, name + " streams the rows it loads");
+  }
+}
+
 // The tensors of a reference NVFP4 or FP8 tensor (makeNative) as Model
 // Optimizer and compressed-tensors store them, read back into the reference's
 // native rows, its planes and its F32 values. NVFP4: U8 codes [rows, K / 2]
@@ -2359,6 +2409,7 @@ int main(int argc, char **argv) {
     guarded("MLX sources", [&] { checkMlxSources(backend, directory.path(), argv[3]); });
     guarded("NVFP4 and FP8 sources", [&] { checkFloatSources(backend, directory.path()); });
     guarded("block-scaled FP8 sources", [&] { checkBlockFp8Sources(backend, directory.path()); });
+    guarded("an FP8 PLE table", [&] { checkFloat8Table(backend, directory.path()); });
     guarded("integer sources", [&] { checkIntegerSources(backend, directory.path()); });
     guarded("Inkling-2-Mini's checkpoints", [&] { checkInkling2Checkpoints(backend, directory.path()); });
     std::printf("%s (%d failures)\n", failures ? "GGUF preparation tests FAILED" : "GGUF preparation tests passed",

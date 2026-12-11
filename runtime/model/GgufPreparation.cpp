@@ -668,10 +668,11 @@ uint64_t copyBytes(const gguf::Copy &copy) {
 
 // The tasks that write a copy into image, each of whole rows within
 // kLoadStepBytes or, for a wider row, a piece of whole values (whole native
-// blocks of rows a reader builds) of one row: a copy as stored reads in
-// place, a converted one through a staging vector of the task's own. A
-// transposed copy writes every row's values into each of its rows, so it is
-// one task of all its rows, within kLoadStepBytes.
+// blocks of the native rows a reader builds; an FP8 table's bf16 rows are
+// rows as stored) of one row: a copy as stored reads in place, a converted
+// one through a staging vector of the task's own. A transposed copy writes
+// every row's values into each of its rows, so it is one task of all its
+// rows, within kLoadStepBytes.
 void addCopyTasks(uint8_t *image, const gguf::Copy &copy, std::vector<std::function<void()>> &tasks) {
   const gguf::TensorRows &rows = copy.source;
   if (copy.conversion == gguf::Conversion::TransposeToFloat32) {
@@ -687,7 +688,9 @@ void addCopyTasks(uint8_t *image, const gguf::Copy &copy, std::vector<std::funct
     });
     return;
   }
-  const uint64_t unit = rowReader(rows) == RowReader::Stored ? 4 : nativeFormat(rows).block_bytes;
+  const RowReader reader = rowReader(rows);
+  const uint64_t unit =
+      reader == RowReader::Stored || reader == RowReader::ScaledFloat8 ? 4 : nativeFormat(rows).block_bytes;
   const uint64_t span = std::min<uint64_t>(rows.rowBytes, kLoadStepBytes / unit * unit);
   const uint64_t batch = span == rows.rowBytes ? kLoadStepBytes / rows.rowBytes : 1;
   for (uint64_t first = 0; first < rows.rows; first += batch) {
