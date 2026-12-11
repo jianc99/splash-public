@@ -1850,8 +1850,11 @@ checked by the adapted target as always, so the output is the adapted
 model's; where the adapter moves the target's choices, fewer of them are
 accepted. With the `lm_head` adapter of
 `LPFchan/Qwen4-35B-A3B-Multilingual-Fix-LoRA` (rank 37, which moved the
-top token at 2% of the positions tested), Qwen4-35B-A3B's draft took as many
-as without it, the paired differences 1.5 points or less, within their noise.
+top token at 2% of the positions tested), Qwen4-35B-A3B's draft had as large a
+share of its proposals accepted as without it, the paired differences 1.5
+points or less, within their noise, but proposed 10% fewer a cycle: the verify
+planner, which fits each row's chance of acceptance to recent cycles, ran
+fewer rows, and a cycle gave 5.4% fewer tokens.
 
 An adapter costs its own size in memory at BF16 with its rank rounded up to
 a multiple of 32 (a rank-8 adapter takes four times its own BF16 size), about
@@ -1860,13 +1863,18 @@ scratch and of the Neural Engine split's own rows, and some speed: with a
 rank-16 adapter on every module and `lm_head`, a decode step of Qwen3.6-35B-A3B
 or Qwen3.8-27B GGUF takes 5-7% longer on an M6 and 5-10% longer on an M5
 Max at 1 to 16 rows, up to 12% at four lanes of Qwen3.8-27B
-([how it runs](internals.md#lora-updates)). That `lm_head` adapter alone took
-30.6 MiB (its rank rounded up to 64) and a decode of Qwen4-35B-A3B
-UD-Q4_K_M 3-4% longer on a 48 GB M5 Pro, one request at a time, against
-the 1% that reading its B and the logits' F32 rows once more takes by
-bandwidth; what the rest goes to is not measured. The adapter's memory stays
-while the model idles: `--idle-release` and `POST /v1/memory/release` give
-back the weights, not the adapter.
+([how it runs](internals.md#lora-updates)). On Qwen4-35B-A3B UD-Q4_K_M a
+rank-16 adapter on its 250 attention, GDN and shared-expert modules makes a
+decode cycle 7-19% longer on an M5 Pro (17-19% at one or two rows), most of it
+the fixed cost of the 400 to 650 small dispatches it adds rather than its
+bytes; the shared expert, which then runs as an FFN of its own beside the MoE
+pass, takes 60-70% of it. The `lm_head` adapter above took 30.6 MiB (its rank
+rounded up to 64) and a decode of Qwen4-35B-A3B UD-Q4_K_M 3-4% longer on a
+48 GB M5 Pro, one request at a time: its kernels add the 1% that reading its B
+and the logits' F32 rows once more takes by bandwidth, and the rest is its
+cycles' fewer tokens. The adapter's memory stays while the model idles:
+`--idle-release` and `POST /v1/memory/release` give back the weights, not the
+adapter.
 
 ## Splash packages
 
