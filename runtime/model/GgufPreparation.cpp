@@ -93,12 +93,13 @@ const QuantFormat &nativeFormat(const gguf::TensorRows &rows) {
 
 // The tensor scale g of source rows [start, start + count), each finite
 // (gguf::TensorScale), row by row: a row's one, or its native blocks' with
-// scale.blocks (scaleValues per row); 1 for rows without one.
+// scale.blocks (scaleValues per row); the one the scale holds, read by the
+// plan, and 1 for rows without one.
 uint64_t scaleValues(const gguf::TensorScale &scale) { return std::max<uint64_t>(scale.blocks, 1); }
 std::vector<float> tensorScales(const gguf::TensorRows &rows, uint64_t start, uint64_t count,
                                 SourceRead read = SourceRead::Plain) {
   const gguf::TensorScale &scale = rows.scale;
-  if (!scale.rowsPerValue) return std::vector<float>(count, 1.0F);
+  if (scale.value || !scale.rowsPerValue) return std::vector<float>(count, scale.value.value_or(1.0F));
   const uint64_t perRow = scaleValues(scale), valueBytes = scale.bfloat16 ? 2 : 4,
                  first = start / scale.rowsPerValue, at = first * perRow * valueBytes;
   std::vector<uint8_t> bytes(((start + count - 1) / scale.rowsPerValue - first + 1) * perRow * valueBytes);
@@ -112,8 +113,7 @@ std::vector<float> tensorScales(const gguf::TensorRows &rows, uint64_t start, ui
       std::memcpy(&bits,
                   bytes.data() + (((start + row) / scale.rowsPerValue - first) * perRow + value) * valueBytes,
                   valueBytes);
-      float g = (scale.bfloat16 ? widenBfloat16(uint16_t(bits)) : std::bit_cast<float>(bits)) / scale.divisor;
-      if (scale.reciprocal) g = 1.0F / g;
+      const float g = scale.g(bits);
       if (!std::isfinite(g)) throw GgufError("non-finite tensor scale of " + rows.name);
       result[row * perRow + value] = g;
     }
@@ -483,8 +483,8 @@ float widenFloat8(uint8_t bits) {
 // tensor scale g, the F32 product rounded to the nearest bf16, as the gather
 // of FP8 rows rounds its decode (kernels/common/gguf_embedding_formats.h). A
 // NaN is refused. One read per run of rows when they are read whole, else
-// per row, the values and the scale each as `read` says (a streamed table's
-// row as the blocks it lies in).
+// per row, the values and a scale the plan does not hold each as `read`
+// says (a streamed table's row as the blocks it lies in).
 void scaleFloat8Rows(const gguf::TensorRows &rows, uint64_t start, uint64_t count, uint64_t column, uint64_t span,
                      uint8_t *to, SourceRead read) {
   if (column % 2 || span % 2) throw GgufError("bf16 rows are built by whole values: " + rows.name);

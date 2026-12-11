@@ -19,8 +19,9 @@ namespace {
 // rows in order (the copies of its image), as one file of rows back to back
 // that SparseRowStore reads: each read builds whole rows (readRepackRows)
 // from their codes, scales and biases, or from E4M3 values and the table's
-// scale, or reads BF16 or F16 rows as stored, each piece read as the aligned
-// blocks it lies in (SourceRead).
+// scale, which the plan holds (gguf::TensorScale::value), or reads BF16 or
+// F16 rows as stored, each piece read as the aligned blocks it lies in
+// (SourceRead).
 //
 // With --ple-file-cache on or auto (SparseRowStoreOptions::fileCache), every
 // piece of a row reads through the file cache (WeightReads::Cached) as the
@@ -119,7 +120,8 @@ std::vector<CachedSpans::Span> TableReader::Planes::reopen() {
       if (!rows.safetensors.codes && !rows.safetensors.bfloat16)
         span(rows.file, rows.offset + rows.first * bytes, rows.rows * bytes);
     }
-    if (rows.scale.file && cached(rows.scale.file) != rows.scale.file) {
+    // A scale the plan holds is not read.
+    if (rows.scale.file && !rows.scale.value && cached(rows.scale.file) != rows.scale.file) {
       rows.scale.file = cached(rows.scale.file);
       span(rows.scale.file, rows.scale.offset, rows.scale.bytes);
     }

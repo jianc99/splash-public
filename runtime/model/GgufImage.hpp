@@ -8,6 +8,7 @@
 // is one quantized tensor of experts * N rows.
 
 #include <array>
+#include <bit>
 #include <cstdint>
 #include <functional>
 #include <optional>
@@ -17,6 +18,7 @@
 #include <variant>
 #include <vector>
 
+#include "model/Bfloat16.hpp"
 #include "model/GgufFile.hpp"
 #include "model/GgufImageLayout.hpp"
 #include "model/QwenHybridLayout.hpp"
@@ -102,7 +104,9 @@ struct SafetensorsSource {
 // `blocks` columns, the g of each native block of rowsPerValue rows: a
 // block-scaled fp8 tensor's weight_scale_inv (or weight_scale) [ceil(rows /
 // 128), columns / 128], which scales row r's block b by its value (r / 128,
-// b), for rows of `blocks` FP8_128 blocks.
+// b), for rows of `blocks` FP8_128 blocks. A table's scale of one value
+// holds its g, which its plan reads once (`value`), so that a streamed
+// table's row reads its values alone.
 struct TensorScale {
   const WeightSource *file = nullptr;
   uint64_t offset = 0, bytes = 0;
@@ -110,6 +114,13 @@ struct TensorScale {
   bool bfloat16 = false, reciprocal = false;
   float divisor = 1.0F;
   uint64_t blocks = 0;
+  std::optional<float> value{};
+
+  // The g of a stored value's bits: an F32's, or a BF16's in the low 16.
+  [[nodiscard]] float g(uint32_t bits) const noexcept {
+    const float quotient = (bfloat16 ? widenBfloat16(uint16_t(bits)) : std::bit_cast<float>(bits)) / divisor;
+    return reciprocal ? 1.0F / quotient : quotient;
+  }
 };
 
 // Rows [first, first + rows) of one source tensor in image order, read from

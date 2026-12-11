@@ -543,8 +543,9 @@ an MLX checkpoint's is its shards `ple.ple_embedding.ngram_embedding.shards.N`
 of quantized rows, each row read as its codes, scales and biases; a Model
 Optimizer checkpoint's, such as RadixArk's, its shards
 `ple.ple_embedding.ngram_embedding.shard_N` of E4M3 values, each row built
-as it is read into the bf16 of its values times the table's `weight_scale`,
-256 bytes a row, as Qwen4-35B-A3B's FP8 release's is; Qwen3.8-Flash-Next-FP8's,
+as it is read into the bf16 of its values times the table's `weight_scale`
+(read once at start, so a row is one read), 256 bytes a row, as
+Qwen4-35B-A3B's FP8 release's is; Qwen3.8-Flash-Next-FP8's,
 of rows of 160 values, BF16 rows as stored)
 is read by a handful of rows per token: 16 per position, eight heads each of
 the 2- and 3-gram hashes of the token and the tokens before it. With

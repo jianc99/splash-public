@@ -351,6 +351,7 @@ public:
       }
       if (parts.back().type != parts.front().type)
         throw WeightStoreError(module + " is in another format than the table's first module");
+      holdScale(parts.back());
     }
     if (!parts.front().float8RowBytes) unitScale(scale);
     uint64_t rows = 0;
@@ -381,6 +382,20 @@ public:
       result.scale = {g.file, g.offset, g.bytes, rows, g.dtype == "BF16", false};
     }
     return result;
+  }
+
+  // A table module's rows with the tensor scale they share held when it is
+  // one value (an FP8 table's g, an MLX nvfp4 table's global scale): read
+  // once here from a checkpoint that holds values (TensorScale::value), so
+  // that a streamed table's row reads its values alone, not the scale too.
+  void holdScale(TensorRows &rows) const {
+    gguf::TensorScale &scale = rows.scale;
+    const uint64_t valueBytes = scale.bfloat16 ? 2 : 4;
+    if (!scale.rowsPerValue || scale.bytes != valueBytes || !checkpoint_.holdsValues()) return;
+    uint32_t bits = 0;
+    scale.file->readData(scale.offset, {reinterpret_cast<uint8_t *>(&bits), valueBytes});
+    scale.value = scale.g(bits);
+    if (!std::isfinite(*scale.value)) throw WeightStoreError("non-finite tensor scale of " + rows.name);
   }
 
   // A scale a checkpoint states for every value of a table of quantized
