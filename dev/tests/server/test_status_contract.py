@@ -36,7 +36,7 @@ REQUIRED_EXPORTS = (
     ("scheduler", "index_page_conflicts"),
     ("scheduler", "replans"),
     ("requests", "timed_out"),
-    ("requests", "pixels_needed"),
+    ("images", "pixels_requested"),
     ("memory_governor", "owed", "bytes"),
     ("memory_governor", "claims", "waiting"),
     ("streamed_experts", "shrinks"),

@@ -18,13 +18,13 @@
 // pins the bytes both sides agree on.
 namespace splash::protocol {
 
-inline constexpr uint16_t kProtocolVersion = 19;
+inline constexpr uint16_t kProtocolVersion = 20;
 // A frame is its header, the magic "SPLH", the u16 protocol version, the
 // u16 FrameType and the u64 payload length, then the payload.
 inline constexpr size_t kFrameHeaderBytes = 16;
 inline constexpr uint32_t kStatusSchemaVersion = 8;
-// Image pixels travel inside the request frame; a multi-image agent turn can
-// carry well over 64 MiB of resized RGB bytes.
+// A frame carries at most one image's pixels (ImagePixelsFrame), which the
+// protocol's patch limit bounds far below this.
 inline constexpr uint64_t kAbsoluteMaxFramePayloadBytes =
     256ULL * 1024 * 1024;
 
@@ -38,6 +38,7 @@ enum class FrameType : uint16_t {
   ReleaseRequest = 0x0005,
   Stop = 0x0006,
   GpuShare = 0x0007,
+  ImagePixels = 0x0008,
 
   Ready = 0x0100,
   Start = 0x0101,
@@ -49,6 +50,7 @@ enum class FrameType : uint16_t {
   PromptProgress = 0x0108,
   StartFailed = 0x0109,
   Warming = 0x010A,
+  PixelsRequest = 0x010B,
 };
 
 // Request errors reject one request while preserving the stream.  An
@@ -142,14 +144,13 @@ validateLimits(const ProtocolLimits &limits);
 //      without a budget
 //  114 u32 headTokens
 //  118 u32 thinking start token count, zero without a self-opening budget
-// then the prompt tokens, the 44-byte image spans (u32 offset, tokens, grid
+// then the prompt tokens, the 40-byte image spans (u32 offset, tokens, grid
 // height and width in patches, content height and width in pixels, u64 digest
-// low and high halves, u32 flags), the pixels of the images that carry them,
-// the score tokens, the thinking end tokens and the thinking start tokens.
+// low and high halves), the score tokens, the thinking end tokens and the
+// thinking start tokens. A request carries no pixels: the engine asks for the
+// pixels of the images its start encodes (PixelsRequestEvent), which the
+// client sends one image a frame (ImagePixelsFrame).
 inline constexpr uint64_t kRequestFixedBytes = 122;
-// The only image span flag: the request carries none of the image's pixels
-// (ImageSpan::pixelsOmitted).
-inline constexpr uint32_t kImagePixelsOmittedFlag = 1U << 0;
 inline constexpr uint32_t kNoThinkingBudget = 0xFFFFFFFFU;
 // A thinking budget's end holds 1 to kMaximumThinkingEndTokens tokens, and
 // its start, where the model opens its thinking itself, at most
@@ -174,11 +175,9 @@ struct RequestFrame {
 
   uint32_t logicalMaxOutputTokens = 0;
   std::vector<uint32_t> promptTokens;
-  // Sorted, non-overlapping image spans and the prepared uint8 RGB pixels of
-  // those that carry them, concatenated in span order (each its grid's
-  // patches, imagePatchPixels). Both are empty for text-only requests.
+  // Sorted, non-overlapping image spans, empty for text-only requests; their
+  // pixels follow as the engine asks for them (ImagePixelsFrame).
   std::vector<ImageSpan> imageSpans;
-  std::vector<uint8_t> imagePixels;
   // The defaults are greedy selection with nothing changing the logits,
   // which score requests require (seed aside).
   SamplingParameters sampling;
@@ -214,6 +213,7 @@ struct RequestFrame {
 //   ReleaseRequest u64 correlationId
 //   Stop           u64 requestId
 //   GpuShare       u64 correlationId, u32 percent
+//   ImagePixels    u64 requestId, u32 span index, the image's pixels
 //   Ready          u32 maxConcurrentRequests, u32 maxContextTokens, u8 vision,
 //                  u32 vocabularySize, u32 maskRows, u32 stop token count,
 //                  u32 stop tokens
@@ -224,6 +224,7 @@ struct RequestFrame {
 //   Tokens         u64 requestId, u32 sequenceOffset, u32 count, u32 tokens
 //   MaskRequest    u64 requestId, u64 maskRequestId, u32 wordsPerMask,
 //                  u32 count, u32 simulation tokens, u32 their parents
+//   PixelsRequest  u64 requestId, u32 count, u32 span indices
 //   Done           u64 requestId, u8 reason, u8 bounded, u32 promptTokens,
 //                  u32 completionTokens, u64 prefillMicros, u64 decodeMicros,
 //                  u64 wallMicros, u32 deduplicatedTokens, u32 draftedTokens,
@@ -287,6 +288,17 @@ struct GpuShareFrame {
   uint32_t percent = 100;
 
   bool operator==(const GpuShareFrame &) const = default;
+};
+
+// The prepared uint8 RGB pixels of the image of a request's span, its grid's
+// patches of imagePatchPixels a side (ImageSpan::pixelBytes), which the engine
+// asked for (PixelsRequestEvent).
+struct ImagePixelsFrame {
+  uint64_t requestId = 0;
+  uint32_t span = 0;
+  std::vector<uint8_t> pixels;
+
+  bool operator==(const ImagePixelsFrame &) const = default;
 };
 
 // Sent before Ready once the engine holds its weights, as its warm-up begins and
@@ -362,6 +374,17 @@ struct MaskRequestEvent {
   // after each token's path. Empty input is the initial-anchor request (one
   // row); verification passes its block's tree and requires len + 1 rows.
   bool operator==(const MaskRequestEvent &) const = default;
+};
+
+// The engine asks for the pixels of a request's images, by their spans' index
+// in its request, ascending: those its start or resume encodes, past the
+// prefix it restores, which it does not hold. It starts once each is there
+// (ImagePixelsFrame).
+struct PixelsRequestEvent {
+  uint64_t requestId = 0;
+  std::vector<uint32_t> spans;
+
+  bool operator==(const PixelsRequestEvent &) const = default;
 };
 
 struct DoneEvent {
@@ -475,11 +498,11 @@ struct StartFailedEvent {
 
 using ClientMessage = std::variant<RequestFrame, CancelFrame, MaskResponseFrame,
                                    StatusRequestFrame, ReleaseRequestFrame,
-                                   StopFrame, GpuShareFrame>;
+                                   StopFrame, GpuShareFrame, ImagePixelsFrame>;
 using EngineEvent =
     std::variant<ReadyEvent, StartEvent, PromptProgressEvent, TokensEvent,
                  MaskRequestEvent, DoneEvent, ErrorEvent, StatusJsonEvent,
-                 StartFailedEvent, WarmingEvent>;
+                 StartFailedEvent, WarmingEvent, PixelsRequestEvent>;
 
 struct Frame {
   FrameType type = FrameType::Request;
@@ -488,7 +511,7 @@ struct Frame {
   bool operator==(const Frame &) const = default;
 };
 
-// Takes the frame: a request's image pixels stay in its payload's buffer.
+// Takes the frame: an image's pixels stay in its payload's buffer.
 [[nodiscard]] ProtocolResult<ClientMessage>
 decodeFrame(Frame &&frame, const ProtocolLimits &limits);
 // The whole frame, header included. An event that breaks its rules is the

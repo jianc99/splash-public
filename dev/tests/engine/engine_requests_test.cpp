@@ -1974,79 +1974,126 @@ void testImageSpansKeyPrefixIdentity() {
           "image request lifecycle did not complete cleanly");
 }
 
-// A request may leave out the pixels of an image the prefix it restores
-// holds: it starts from that prefix and reads none of them. Where the cache
-// holds no such prefix, under another salt, after another prompt or once the
-// prefix is gone, the engine refuses it with image_pixels_needed, retryable,
-// before it takes a lane or a page; sent again with its pixels it runs.
-void testOmittedImagePixelsNeedTheirCachedPrefix() {
+// A request holds none of an image's pixels until the engine asks for them:
+// one whose restored prefix holds the image reads none and starts from it.
+// Where the cache holds no such prefix, under another salt or after another
+// prompt, the engine asks once for the pixels of the images past what it
+// restores, before it takes a lane or a page, and starts once they are there;
+// those that come before it asks spare it the ask. Pixels of another size, or
+// of a span the request does not have, fail it (invalid_image_pixels); those
+// of a request that ended are let go.
+void testTheEngineAsksForTheImagePixelsItsStartNeeds() {
   test::EngineHarness h({.pages = 32});
   Events &events = h.events;
   Executor &model = h.model;
   engine::Engine &engine = h.engine;
   const std::vector<uint32_t> prompt(65, 248056);
-  auto withImage = [&](uint64_t id, bool omitted, const std::vector<uint32_t> &tokens) {
-    EngineRequest result = request(id, tokens);
-    result.images = {{8, 16, 8, 8, 0x1111, 0x2222}};
-    result.images[0].pixelsOmitted = omitted;
-    if (!omitted)
-      result.imagePixels.assign(result.images[0].pixelBytes(splash::ops::kImagePatchPixels), 1);
+  const ImageSpan image{8, 16, 8, 8, 0x1111, 0x2222};
+  const std::vector<uint8_t> pixels(image.pixelBytes(splash::ops::kImagePatchPixels), 1);
+  auto withImage = [&](uint64_t id, bool held, const std::vector<uint32_t> &tokens) {
+    EngineRequest result = h.request(id, tokens);
+    result.images = {image};
+    result.images[0].pixelsOmitted = !held;
+    if (held)
+      result.imagePixels = pixels;
     return result;
   };
-  const auto refused = [&](const char *what) {
-    require(events.failures.size() == 1 && events.failures.back() == "image_pixels_needed" &&
-                events.failureDetails.back().second && events.startIds.size() == 2 &&
-                model.requests.empty() && engine.snapshot().resources.pool.pagesActive == 0 && idle(engine),
+  // The engine asks for request `id`'s image, once, and waits holding nothing.
+  const auto asks = [&](uint64_t id, const char *what) {
+    for (uint32_t tick = 0; tick < 4; ++tick)
+      static_cast<void>(h.tick());
+    require(events.pixelRequests == std::vector<std::pair<uint64_t, std::vector<uint32_t>>>{{id, {0}}} &&
+                model.requests.empty() && engine.snapshot().resources.pool.pagesActive == 0 &&
+                !engine.commandInFlight() && events.failures.empty(),
             what);
-    events.failures.clear();
-    events.failureDetails.clear();
+    events.pixelRequests.clear();
   };
 
-  engine.submit(withImage(1, false, prompt));
+  engine.submit(withImage(1, true, prompt));
   h.runUntilIdle();
-  require(events.completedCount == 1 && events.starts[0] == 0, "the image's first request did not run cold");
-  // It never had them, and needs none.
-  engine.submit(withImage(2, true, prompt));
+  require(events.completedCount == 1 && events.starts[0] == 0 && events.pixelRequests.empty(),
+          "the image's first request did not run cold on the pixels it held");
+  // It needs none.
+  engine.submit(withImage(2, false, prompt));
   h.runUntilIdle();
-  require(events.completedCount == 2 && events.failedCount == 0 && events.starts[1] == 64 &&
-              model.lastRestoredTokens == 64,
+  require(events.completedCount == 2 && events.starts[1] == 64 && model.lastRestoredTokens == 64 &&
+              events.pixelRequests.empty(),
           "a request without the pixels of a cached image did not start from its prefix");
 
-  EngineRequest salted = withImage(3, true, prompt);
+  EngineRequest salted = withImage(3, false, prompt);
   salted.cacheSalt = {7, 0};
   engine.submit(std::move(salted));
+  asks(3, "another salt's request did not ask for the image's pixels before it started");
+  engine.providePixels(3, 0, pixels);
   h.runUntilIdle();
-  refused("another salt's request without the image's pixels was not refused before it started");
+  require(events.completedCount == 3 && events.starts[2] == 0 && events.failures.empty(),
+          "the request did not start once its image's pixels were there");
+
   std::vector<uint32_t> other = prompt;
   other[0] = 7;
-  engine.submit(withImage(4, true, other));
+  engine.submit(withImage(4, false, other));
+  asks(4, "another prompt's request did not ask for the image's pixels before it started");
+  engine.providePixels(4, 0, std::vector<uint8_t>(pixels.size() - 1, 1));
   h.runUntilIdle();
-  refused("another prompt's request without the image's pixels was not refused before it started");
-
+  require(events.failures == std::vector<std::string>{"invalid_image_pixels"} && model.requests.empty() && idle(engine),
+          "pixels not of the image's size did not fail the request");
+  events.failures.clear();
+  engine.providePixels(4, 0, pixels);
   engine.submit(withImage(5, false, other));
+  asks(5, "a request did not ask for the image's pixels again");
+  engine.providePixels(5, 1, pixels);
   h.runUntilIdle();
-  require(events.completedCount == 3 && events.failures.empty(),
-          "the request sent again with its image's pixels did not run");
-  // The refusals count as such, not as failures: the server sends them again.
+  require(events.failures == std::vector<std::string>{"invalid_image_pixels"} && events.completedCount == 3,
+          "pixels of a span the request does not have did not fail it");
+  engine.submit(withImage(6, false, other));
+  engine.providePixels(6, 0, pixels);
+  h.runUntilIdle();
+  require(events.completedCount == 4 && events.pixelRequests.empty(),
+          "pixels that came before the engine asked for them did not spare it the ask");
   const engine::EngineSnapshot counted = engine.snapshot();
-  require(counted.submitted == 5 && counted.completed == 3 && counted.pixelsNeeded == 2 && counted.failed == 0,
-          "the refusals for an image's pixels did not count as pixels_needed alone");
+  require(counted.submitted == 6 && counted.completed == 4 && counted.failed == 2 && counted.pixelsRequested == 3,
+          "the engine did not count the images whose pixels it asked for");
+}
+
+// Pixels that come in any order take their images' places: the start holds each image's in span order.
+void testAskedPixelsTakeTheirImagesPlaces() {
+  test::EngineHarness h({.pages = 32});
+  EngineRequest value = h.request(1, std::vector<uint32_t>(65, 248056));
+  value.images = {{8, 16, 8, 8, 0x1111, 0x2222}, {40, 16, 8, 8, 0x3333, 0x4444}};
+  for (ImageSpan &span : value.images)
+    span.pixelsOmitted = true;
+  const uint64_t bytes = value.images[0].pixelBytes(splash::ops::kImagePatchPixels);
+  h.engine.submit(std::move(value));
+  for (uint32_t tick = 0; tick < 4; ++tick)
+    static_cast<void>(h.tick());
+  require(h.events.pixelRequests == std::vector<std::pair<uint64_t, std::vector<uint32_t>>>{{1, {0, 1}}},
+          "the start did not ask for both images' pixels at once");
+  h.engine.providePixels(1, 1, std::vector<uint8_t>(bytes, 2));
+  for (uint32_t tick = 0; tick < 4; ++tick)
+    static_cast<void>(h.tick());
+  require(h.model.beginAttempts == 0, "the start began with one of the two images it asked for");
+  h.engine.providePixels(1, 0, std::vector<uint8_t>(bytes, 1));
+  h.runUntilIdle();
+  std::vector<uint8_t> expected(bytes, 1);
+  expected.resize(2 * bytes, 2);
+  require(h.events.completedCount == 1 && h.model.lastImagePixels == expected,
+          "the start did not hold its images' pixels in span order");
 }
 
 // A prompt's state its capture never got, refused for memory, leaves a request without the pixels of an image in
-// that prompt no prefix to restore: it is refused before it claims anything, the memory ledger holds no claim of it
-// and the memory, the pages and the lane it never took stay as they were.
-void testACutCaptureLeavesAnOmittedImageItsPixelsToSend() {
+// that prompt no prefix to restore: it asks for them before it claims anything, the memory ledger holds no claim of
+// it and the memory, the pages and the lane it never took stay as they were until they are there.
+void testACutCaptureLeavesAnOmittedImageItsPixelsToAskFor() {
   test::EngineHarness h({.pages = 64, .pageBytes = 16, .memory = test::FakeMemory::Config{},
                          .limits = {.limitBytes = 1 << 20}});
   h.model.reservationRoom = [] { return false; };
-  EngineRequest first = request(1, std::vector<uint32_t>(65, 248056));
+  EngineRequest first = h.request(1, std::vector<uint32_t>(65, 248056));
   first.images = {{8, 16, 8, 8, 0x1111, 0x2222}};
   first.imagePixels.assign(first.images[0].pixelBytes(splash::ops::kImagePatchPixels), 1);
   EngineRequest second = first;
   second.id = 2;
   second.images[0].pixelsOmitted = true;
-  second.imagePixels.clear();
+  const std::vector<uint8_t> pixels = std::exchange(second.imagePixels, {});
   h.engine.submit(std::move(first));
   h.runUntilIdle();
   require(h.events.completedCount == 1 && h.engine.snapshot().resources.stateCache.entries == 0,
@@ -2054,12 +2101,17 @@ void testACutCaptureLeavesAnOmittedImageItsPixelsToSend() {
   const uint64_t held = h.memory->total();
   const uint32_t pages = h.engine.snapshot().resources.pool.pagesAllocated;
   h.engine.submit(std::move(second));
-  h.runUntilIdle();
-  require(h.events.failures == std::vector<std::string>{"image_pixels_needed"} && h.model.requests.empty() &&
-              h.governor->ledger().claims().empty() && h.memory->total() == held &&
+  for (uint32_t tick = 0; tick < 4; ++tick)
+    static_cast<void>(h.tick());
+  require(h.events.pixelRequests == std::vector<std::pair<uint64_t, std::vector<uint32_t>>>{{2, {0}}} &&
+              h.model.requests.empty() && h.governor->ledger().claims().empty() && h.memory->total() == held &&
               h.engine.snapshot().resources.pool.pagesAllocated == pages &&
-              h.engine.snapshot().resources.pool.pagesActive == 0 && idle(h.engine),
+              h.engine.snapshot().resources.pool.pagesActive == 0,
           "a request without its image's pixels took memory where no prefix held the image");
+  h.engine.providePixels(2, 0, pixels);
+  h.runUntilIdle();
+  require(h.events.completedCount == 2 && h.events.failures.empty() && h.events.starts.back() == 0,
+          "the request did not run once its image's pixels were there");
 }
 
 // A request without an image's pixels that comes while another prefills the
@@ -3626,8 +3678,9 @@ std::span<const test::TestCase> requestsTests() {
       {"testRetryPublishesNoStateInsideTheGenerationPrompt", testRetryPublishesNoStateInsideTheGenerationPrompt},
       {"testSharedJunctionEndsBeforeTheGenerationPrompt", testSharedJunctionEndsBeforeTheGenerationPrompt},
       {"testImageSpansKeyPrefixIdentity", testImageSpansKeyPrefixIdentity},
-      {"testOmittedImagePixelsNeedTheirCachedPrefix", testOmittedImagePixelsNeedTheirCachedPrefix},
-      {"testACutCaptureLeavesAnOmittedImageItsPixelsToSend", testACutCaptureLeavesAnOmittedImageItsPixelsToSend},
+      {"testTheEngineAsksForTheImagePixelsItsStartNeeds", testTheEngineAsksForTheImagePixelsItsStartNeeds},
+      {"testAskedPixelsTakeTheirImagesPlaces", testAskedPixelsTakeTheirImagesPlaces},
+      {"testACutCaptureLeavesAnOmittedImageItsPixelsToAskFor", testACutCaptureLeavesAnOmittedImageItsPixelsToAskFor},
       {"testAWaiterWithoutAnImagesPixelsStartsFromTheSharedPrefix",
        testAWaiterWithoutAnImagesPixelsStartsFromTheSharedPrefix},
       {"testSharedPrefillBoundaryStopsAtTheFirstDifferentImage",

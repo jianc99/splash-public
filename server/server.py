@@ -906,18 +906,10 @@ class FrontendHandler(BaseHTTPRequestHandler):
                 (reasoning if field == "reasoning_content" else content).append(text)
                 publish([(field, text)])
 
-        # A request whose retry with every image's pixels would exceed the
-        # frame (Job.resend_past_frame) keeps its stream closed until the
-        # engine starts it: a refusal for its pixels before then answers with
-        # the HTTP 400 a request of them all meets, which a client takes
-        # images out on, not with an error event in an open stream.
-        idle = None if job.resend_past_frame else on_idle
         while result is None:
-            kind, value = self.next_event(job, idle)
-            if kind == "start":
-                idle = on_idle
-                if on_start is not None:
-                    on_start()
+            kind, value = self.next_event(job, on_idle)
+            if kind == "start" and on_start is not None:
+                on_start()
             elif kind == "text":
                 for field, text in splitter.put(value):
                     append(field, text)

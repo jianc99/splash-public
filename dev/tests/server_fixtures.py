@@ -854,6 +854,8 @@ def request(
     return_progress=False,
     score_tokens=(),
     generation_prompt_tokens=0,
+    image_spans=(),
+    pixel_provider=None,
 ):
     """A request whose deadline is `deadline` seconds from now."""
     frame = native_peer.request_frame(
@@ -871,12 +873,14 @@ def request(
         if return_progress
         else wire.RequestFlag(0),
         generation_prompt_tokens=generation_prompt_tokens,
+        image_spans=image_spans,
     )
     return engine_runtime.GenerationRequest(
         frame,
         time.monotonic() + deadline,
         mask_provider,
         wire.request_fingerprint(frame),
+        pixel_provider,
     )
 
 
@@ -1065,11 +1069,6 @@ def make_frontend(
     capabilities = engine_ready(max_context, vision=vision, concurrency=capacity)
     backend = backend or SimpleNamespace()
     runtime = getattr(backend, "runtime", None)
-    if not hasattr(backend, "sent_images"):
-        # A stand-in backend notes the images it was sent as the native one
-        # does.
-        backend.sent_images = images.SentImages()
-        backend.pixel_resends = 0
     if runtime is None:
         backend.runtime = SimpleNamespace(capabilities=capabilities, restart_count=0)
     elif not isinstance(runtime, engine_runtime.MultiplexedRuntime):

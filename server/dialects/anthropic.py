@@ -1,13 +1,12 @@
 """Anthropic's Messages API: its routes, how its requests convert to Chat,
 its answers, a message or its server-sent events, and its error shape."""
 
-from contextlib import contextmanager
 from functools import partial
 
 from .. import json_codec, request_fields
 from ..chat_messages import field_value, image_part, media_content
 from ..documents import document_parts
-from ..errors import APIError, ContextLengthError, ErrorDialect, FrameSizeError
+from ..errors import APIError, ContextLengthError, ErrorDialect
 from ..metrics import timings_dict
 from ..output import BlockSequencer
 from ..protocol import MAX_IMAGE_SPANS
@@ -18,19 +17,13 @@ def post_messages(exchange, body, deadline):
     app = exchange.app
     streamed, flags = request_fields.generation(body)
     chat, omitted = to_chat_body(body, thinking_resolver=app.thinking_codec.decode)
-    with _oldest_image_named(body["messages"]):
-        job = app.prepare(
-            chat,
-            deadline=deadline,
-            flags=flags,
-            output_field="max_tokens",
-            stop_field="stop_sequences",
-        )
-    if job.resend_images is not None:
-        # Where its oldest image lies, not its messages, which hold every
-        # image's base64 again beside the data URLs a resend takes.
-        oldest = _image_paths(body["messages"])[:1]
-        job.resend_images = partial(_resend_naming, job.resend_images, oldest)
+    job = app.prepare(
+        chat,
+        deadline=deadline,
+        flags=flags,
+        output_field="max_tokens",
+        stop_field="stop_sequences",
+    )
     respond = stream if streamed else complete
     return job, partial(respond, exchange, omitted=omitted)
 
@@ -38,40 +31,8 @@ def post_messages(exchange, body, deadline):
 def post_count_tokens(exchange, body, deadline):
     app = exchange.app
     prompt = to_chat_prompt(body, thinking_resolver=app.thinking_codec.decode)
-    with _oldest_image_named(body["messages"]):
-        tokens = app.count_tokens(prompt, deadline=deadline)
+    tokens = app.count_tokens(prompt, deadline=deadline)
     exchange.send_json(200, {"input_tokens": tokens})
-
-
-@contextmanager
-def _oldest_image_named(messages):
-    """A refusal of images whose pixels exceed the request frame
-    (FrameSizeError) that names the oldest image block of messages, as
-    _chat's refusal of more images than a request holds does and for its
-    reason: Claude Code takes the block named out and sends the request
-    again. A request whose images are all PDF pages, 64 of which can exceed
-    the frame on Inkling 2, has no image block to name."""
-    try:
-        yield
-    except FrameSizeError as error:
-        _refuse_naming(error, _image_paths(messages)[:1])
-
-
-def _resend_naming(resend, oldest):
-    """A job's resend_images, refused as the request would have been: naming
-    `oldest`, the path of its oldest image block, if it has one."""
-    try:
-        return resend()
-    except FrameSizeError as error:
-        _refuse_naming(error, oldest)
-
-
-def _refuse_naming(error, oldest):
-    """Raise FrameSizeError `error` as a 400 naming the image block at the
-    path `oldest` holds, or as itself where it holds none."""
-    if oldest:
-        raise APIError(400, f"{oldest[0]}: {error.message}") from error
-    raise error
 
 
 def _system_content(value, label):

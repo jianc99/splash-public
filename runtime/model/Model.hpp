@@ -212,10 +212,9 @@ struct ImageSpan final {
   uint64_t digestHi = 0;
   uint32_t contentHeight = 0;
   uint32_t contentWidth = 0;
-  // The request carries none of the image's pixels: the server sent them
-  // with an earlier request, so the prefix the engine restores must hold the
-  // image's rows, or the request fails with image_pixels_needed and the
-  // server sends them (Engine::admit).
+  // The request holds none of the image's pixels: the prefix the model
+  // restores must hold the image's rows. The engine asks for the pixels of
+  // such an image past it before the request starts (Engine::awaitsPixels).
   bool pixelsOmitted = false;
 
   [[nodiscard]] uint32_t end() const noexcept { return offset + tokens; }

@@ -1911,15 +1911,24 @@ class NativeBackendRetryTests(unittest.TestCase):
         self.relaunch()
         self.assertEqual(len(self.native.calls), 1)
 
-    def test_request_that_carried_image_pixels_is_not_rerun(self):
+    def test_an_image_request_is_rerun_with_what_gives_its_pixels(self):
+        # A request holds its images' sources until it ends, so the
+        # restarted engine asks for their pixels as the failed one did.
         job = make_job()
-        job.image_spans = (wire.ImageSpan(0, 1, 1, 1, 1, 2),)
-        job.image_pixels = bytes(job.image_spans[0].pixel_bytes)
-        self.transport.submit(job)
-        self.fail_call(self.native.calls[0])
-        self.assert_error(job, 503, "runtime_unavailable")
+        job.image_spans = (wire.ImageSpan(0, 1, 2, 2, 1, 2),)
+        job.pixel_provider = lambda _span: bytes(job.image_spans[0].pixel_bytes)
+        self.failed_before_its_first_token(job)
         self.relaunch()
-        self.assertEqual(len(self.native.calls), 1)
+        self.assertEqual(len(self.native.calls), 2)
+        first, second = self.native.requests
+        self.assertEqual(second.frame, first.frame)
+        self.assertIs(second.pixel_provider, first.pixel_provider)
+        call = self.native.calls[1]
+        call.emit(wire.StartEvent(call.request_id, 0, 0))
+        call.emit(wire.TokensEvent(call.request_id, 0, (7,)))
+        call.complete(result=success_result(call, tokens=(7,)))
+        self.assertEqual(self.events_to_terminal(job)[-1][0], "done")
+        self.assertIsNone(job.pixel_provider)
 
     def test_rerun_that_fails_again_is_not_rerun_twice(self):
         job = make_job()

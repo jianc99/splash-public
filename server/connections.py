@@ -521,10 +521,9 @@ class RequestBodyReservation:
     def retain_for(self, job):
         # Generation retains schemas and the input its API keeps for its
         # answer (Job.retained_input). Text/image prompts have otherwise
-        # become tokens and prepared pixels, but for the sources of images
-        # whose pixels the request leaves out, which what sends it again with
-        # them holds until the job lets go of it (Job.resend_images); input
-        # the API keeps holds them already.
+        # become tokens, but for the sources of images, which what gives the
+        # pixels the engine asks for holds until the request ends
+        # (Job.pixel_provider); input the API keeps holds them already.
         policy = job.tool_policy
         retained = (
             job.retained_input,
@@ -536,14 +535,14 @@ class RequestBodyReservation:
         retained = [value for value in retained if value]
         size = json_codec.encoded_size(retained) if retained else 0
         sources = 0
-        if job.resend_images is not None and not job.retained_input:
-            sources = job.resend_bytes
+        if job.pixel_provider is not None and not job.retained_input:
+            sources = job.image_source_bytes
         if size + sources > self.size:
             self.grow(size + sources - self.size)
         else:
             self.admission.release(self.size - size - sources)
         self.size = size
         if sources:
-            weakref.finalize(job.resend_images, self.admission.release, sources)
+            weakref.finalize(job.pixel_provider, self.admission.release, sources)
         if size:
             weakref.finalize(job, self.release)

@@ -4422,8 +4422,8 @@ Request logs omit bodies; full crash traces require explicit
 last frames of an engine that fails after Ready, at most 512 and 16 MiB, are
 written to `~/Library/Logs/Splash/crash/`, which keeps the newest four traces
 within 64 MiB; a start that fails was sent nothing to replay, and writes none.
-A frame over 16 MiB, such as a request with large images, is kept only as a
-marker with its size and SHA-256 (`omitted_frames` counts them), and a trace
+A frame over 16 MiB, such as an image's pixels at Inkling 2's largest size, is
+kept only as a marker with its size and SHA-256 (`omitted_frames` counts them), and a trace
 missing engine input that way cannot be replayed.
 `python -m server.crash_trace <trace>`, run from the checkout root, replays a
 trace.

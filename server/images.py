@@ -4,7 +4,7 @@ resized into its grid, Inkling's padded to it.
 
 The engine handles normalization and vision inference. Grid geometry and a
 content digest identify image prefixes; a byte-budgeted cache reuses images
-resent in chat history.
+resent in chat history, and gives the pixels the engine asks for.
 """
 
 import base64
@@ -14,7 +14,6 @@ import math
 import re
 import struct
 import threading
-from collections import OrderedDict
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 
@@ -67,10 +66,6 @@ class ImageError(ValueError):
 # the words: Claude Code replaces that image in the conversation with a note
 # and goes on, where any other 400 fails every later request that resends it.
 UNPROCESSABLE = "Could not process image"
-
-
-class ImageCapacityError(ImageError):
-    pass
 
 
 @dataclass(frozen=True, slots=True)
@@ -436,63 +431,22 @@ QWEN_IMAGES = ImageFormat("qwen", PATCH, prepare)
 INKLING_IMAGES = ImageFormat("inkling", INKLING_PATCH, prepare_inkling, defaulted=True)
 
 
-class PreparedImages(list):
-    """Append-only request batch, charged against the in-flight image budget
-    until it is released or dropped. The request releases it once its frame
-    is written, the last copy of its pixels in the server, or once its
-    template fails to render: a reference cycle through the request's frames
-    can hold the batch long after.
-
-    Charge each occurrence, even cache hits: concatenation and the frame
-    repeat those pixels.
-    """
-
-    def __init__(self, cache):
-        super().__init__()
-        self._cache = cache
-        self._bytes = 0
-
-    def append(self, image):
-        size = len(image.pixels)
-        with self._cache._lock:
-            if size > self._cache.REQUEST_BUDGET_BYTES - self._cache._request_bytes:
-                raise ImageCapacityError("in-flight image memory budget is full")
-            self._cache._request_bytes += size
-            self._bytes += size
-        super().append(image)
-
-    def release(self):
-        with self._cache._lock:
-            self._cache._request_bytes -= self._bytes
-            self._bytes = 0
-
-    def __del__(self):
-        self.release()
-
-
 class ImageCache:
     """Byte-budgeted LRU of prepared images keyed by the raw image bytes, and
     the descriptions of more of them: an image as prepared but without its
-    pixels, which a request that leaves them out takes (described)."""
+    pixels, which a request takes (describe)."""
 
-    # Cached prepared images, and the images of requests in flight.
+    # Cached prepared images.
     BUDGET_BYTES = 256 * 1024 * 1024
-    REQUEST_BUDGET_BYTES = 256 * 1024 * 1024
     # The images it describes without their pixels, a few hundred bytes each.
     DESCRIPTIONS = 4096
 
     def __init__(self, preparation=prepare):
         # The served family's preparation (ImageFormat.prepare).
         self._prepare = preparation
-        # GC may finalize a cancelled batch during a cache insertion on this
-        # same thread; returning its byte charge must not deadlock the cache.
-        self._lock = threading.RLock()
+        self._lock = threading.Lock()
         self._entries = LRUCache(self.BUDGET_BYTES)
         self._descriptions = LRUCache(self.DESCRIPTIONS, self.DESCRIPTIONS)
-        self._request_bytes = 0
-
-    def request_batch(self):
-        return PreparedImages(self)
 
     @staticmethod
     def key(payload: bytes, max_pixels: int) -> bytes:
@@ -515,12 +469,14 @@ class ImageCache:
                 self._descriptions.put(key, replace(prepared, pixels=b""), 1)
         return prepared
 
-    def described(self, key) -> PreparedImage | None:
-        """The image of `key` as the cache prepared it, without its pixels
-        (empty), while the cache remembers it, which outlasts its pixels; None
-        for one it does not."""
+    def describe(self, payload: bytes, max_pixels: int) -> PreparedImage:
+        """The image of `payload` prepared within `max_pixels`, without its
+        pixels (empty): prepared only where the cache does not remember it,
+        which it does longer than its pixels."""
+        key = self.key(payload, max_pixels)
         with self._lock:
-            return self._descriptions.get(key)
+            described = self._descriptions.get(key)
+        return described or replace(self.prepare(payload, max_pixels, key), pixels=b"")
 
     def stats(self) -> dict:
         with self._lock:
@@ -528,77 +484,4 @@ class ImageCache:
                 "entries": len(self._entries),
                 "bytes": self._entries.bytes,
                 "budget_bytes": self._entries.budget_bytes,
-                "request_bytes": self._request_bytes,
-                "request_budget_bytes": self.REQUEST_BUDGET_BYTES,
             }
-
-
-class SentImages:
-    """The images the engine was sent the pixels of, in requests it answered,
-    by cache salt: the CAPACITY most recently used, of the engine of the
-    latest restart count (generation), as a restarted engine was sent none of
-    them. A request leaves their pixels out (wire.ImageSpan.pixels_omitted),
-    as the prefix the engine restores for it holds them while the engine
-    caches that conversation; where it does not, the engine refuses the
-    request with image_pixels_needed before it takes anything, and the server
-    forgets the request's images and sends it again with their pixels
-    (NativeBackend)."""
-
-    CAPACITY = 4096
-
-    def __init__(self):
-        self._lock = threading.Lock()
-        self._generation = 0
-        self._images = OrderedDict()
-
-    @staticmethod
-    def _key(salt, image):
-        # As the engine keys an image's rows (Runtime.cpp's imageKey).
-        return (
-            salt,
-            image.digest_lo,
-            image.digest_hi,
-            image.grid_height,
-            image.grid_width,
-            image.content_height,
-            image.content_width,
-        )
-
-    def holds(self, generation, salt, image) -> bool:
-        """Whether the engine of restart count `generation` was sent the
-        pixels of `image` (a prepared image or a span) under `salt`."""
-        key = self._key(salt, image)
-        with self._lock:
-            if generation != self._generation or key not in self._images:
-                return False
-            self._images.move_to_end(key)
-            return True
-
-    def add(self, generation, salt, images):
-        """Note that the engine of restart count `generation` answered a
-        request of `images` under `salt`: an engine started since forgets
-        them, and one started later than the last forgets those before."""
-        with self._lock:
-            if generation < self._generation:
-                return
-            if generation > self._generation:
-                self._generation = generation
-                self._images.clear()
-            for image in images:
-                key = self._key(salt, image)
-                self._images[key] = None
-                self._images.move_to_end(key)
-            while len(self._images) > self.CAPACITY:
-                self._images.popitem(last=False)
-
-    def forget(self, salt, images):
-        """Forget `images` under `salt`: the engine no longer holds them."""
-        with self._lock:
-            for image in images:
-                self._images.pop(self._key(salt, image), None)
-
-    def count(self, generation) -> int:
-        """How many images the engine of restart count `generation` was
-        sent: none where it started after the last answer added any."""
-        with self._lock:
-            return len(self._images) if generation == self._generation else 0

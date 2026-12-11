@@ -97,7 +97,7 @@ StatusInputs representativeStatus() {
   engine.submitted = 4;
   engine.completed = 2;
   engine.timedOut = 1;
-  engine.pixelsNeeded = 1;
+  engine.pixelsRequested = 1;
   engine.cacheHits = 1;
   engine.coldMisses = 2;
   engine.reusedTokens = 64;

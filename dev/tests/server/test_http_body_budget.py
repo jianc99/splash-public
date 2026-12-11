@@ -339,26 +339,26 @@ class HttpBodyBudgetTests(unittest.TestCase):
         del job
         self.assertEqual(admission.active, 0)
 
-    def test_a_resend_s_image_sources_stay_charged_while_held(self):
-        # The sources of the images a request leaves the pixels of out stay
-        # charged while what sends it again with them holds them; input its
-        # API retains holds them already, and is charged once.
+    def test_image_sources_stay_charged_while_held(self):
+        # The sources of a request's images stay charged while what gives the
+        # pixels the engine asks for holds them, until the request ends;
+        # input its API retains holds them already, and is charged once.
         admission = api.HttpAdmission(4096)
         job = SimpleJob()
-        job.resend_images = functools.partial(len, "x" * 300)
-        job.resend_bytes = 300
+        job.pixel_provider = functools.partial(len, "x" * 300)
+        job.image_source_bytes = 300
         api.RequestBodyReservation(admission, 1000).retain_for(job)
         self.assertEqual(admission.active, 300)
-        job.resend_images = None
+        job.pixel_provider = None
         self.assertEqual(admission.active, 0)
         stored = SimpleJob()
         stored.retained_input = ["x" * 300]
-        stored.resend_images = functools.partial(len, stored.retained_input[0])
-        stored.resend_bytes = 300
+        stored.pixel_provider = functools.partial(len, stored.retained_input[0])
+        stored.image_source_bytes = 300
         api.RequestBodyReservation(admission, 1000).retain_for(stored)
         retained = json_codec.encoded_size([stored.retained_input])
         self.assertEqual(admission.active, retained)
-        stored.resend_images = None
+        stored.pixel_provider = None
         self.assertEqual(admission.active, retained)
         del stored
         self.assertEqual(admission.active, 0)
@@ -621,8 +621,21 @@ class HttpBodyBudgetTests(unittest.TestCase):
         self.assertGreater(len(json.dumps(body)), 16 * 1024**2)
         status, _, payload = harness.request("POST", "/v1/chat/completions", body)
         self.assertEqual(status, 200, payload)
-        request = harness.backend.runtime.requests[-1].frame
-        self.assertEqual(len(request.image_spans), 5)
+        request = harness.backend.runtime.requests[-1]
+        self.assertEqual(len(request.frame.image_spans), 5)
+        self.assertEqual(
+            len(request.pixel_provider(4)), request.frame.image_spans[4].pixel_bytes
+        )
+        del request
+        # What gives the pixels the engine asks for holds the images' sources
+        # until the request ends; this fixture archives its requests and
+        # calls, which hold it, where the real transport drops it at their
+        # end.
+        self.assertGreater(
+            harness.server.request_bodies.stats()["active"], 16 * 1024**2
+        )
+        harness.backend.runtime.requests.clear()
+        harness.backend.runtime.calls.clear()
         self.wait_bytes(harness, 0)
 
 
@@ -631,5 +644,5 @@ class SimpleJob:
     retained_input = None
     response_format = None
     stop_sequences = ()
-    resend_images = None
-    resend_bytes = 0
+    pixel_provider = None
+    image_source_bytes = 0

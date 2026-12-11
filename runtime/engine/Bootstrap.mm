@@ -460,6 +460,7 @@ std::unique_ptr<ServingRuntime> ServingRuntime::start(
   config.nativeLoop.engine.maxImagePatches =
       config.resources.model.hasVision() ? config.resources.maximumImagePatches
                                          : 0;
+  config.nativeLoop.engine.imagePatchPixels = config.resources.model.capabilities.imagePatchPixels;
   // An image start whose vision memory and prompt cannot fit together spills,
   // or else is refused before it takes any (Engine::imagesFit).
   if (config.nativeLoop.engine.maxImagePatches)

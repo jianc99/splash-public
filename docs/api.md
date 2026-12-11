@@ -799,36 +799,20 @@ PDFs at most 64 pages together (`limits.pdf_pages`). A Messages request of
 more image blocks is refused naming the oldest, as Anthropic's API names a
 block (`messages.2.content.0.image: requests support at most 1024 images`), on
 which Claude Code takes an image out and sends the request again.
-The images' pixels travel to the engine with the request, three bytes a pixel
-at the size the model takes them (Inkling 2's padding included), and a request
-holds at most 256 MiB: at the default `--max-image-pixels`, 21 images of the
-largest size (13 on Inkling 2, whose largest takes 19.7 MB), 22 of 2000x2000
-and 55 to 57 of 1568x980. A request of more returns 400 `images exceed
-the request size limit: N bytes > 268435456 bytes a request to the engine
-holds, mostly the images' pixels; compact the conversation or remove older
-images`; a Messages request's refusal names its oldest image block, as past
-1,024 images, and Claude Code takes that image out and sends the request
-again.
-An image whose pixels the engine running now was sent with an earlier request
-it answered, under the same `cache_salt`, travels without them where the state
-the engine kept for the next turn holds it (it ends at or before the last
-32-token page boundary ahead of that request's generation prompt); a copy of
-it later in the same request travels with them. The cached prefix of a
-conversation holds its earlier images, so the limit counts only a turn's new
-screenshots and the one that ended the turn before. Where the engine no longer
-holds that prefix (evicted, another conversation's image, a restore cut
-short), or would let it go for the memory the request needs, it refuses the
-request before it takes any memory, and Splash sends
-it once more with every image's pixels, from its image cache; past 256 MiB
-that request returns the 400 above, a stream too: a stream that would pass
-256 MiB with every image's pixels sends nothing, not even a ping, until the
-engine starts its request, so that this refusal can still answer with its
-status. A suspended request that finds its prefix
-gone, or would let it go for memory, after its output began returns 503
-`image_pixels_needed`, which a retry
-answers. `/status.image_cache` reports `sent_images`, the images whose pixels
-requests leave out (the 4,096 most recently used), and `pixel_resends`, the
-requests sent again with them.
+A request reaches the engine with its images' sizes and content digests and
+none of their pixels. The engine asks for the pixels of the images it encodes,
+those past the cached prefix it restores, as a request starts or resumes,
+before it takes any memory, and Splash sends them one image at a time, three
+bytes a pixel at the size the model takes them (Inkling 2's padding included),
+from its image cache, which decodes again only an image it let go of. The
+cached prefix of a conversation holds its earlier images, so a turn's pixels
+are mostly its new screenshots, however many the conversation holds; the
+engine lets go of the pixels once the start that asked for them staged them.
+A request holds its images' data URLs, which the request body budget charges,
+until it ends: a suspended request whose output began asks for the pixels it
+needs again as it resumes, and so does a re-run after an engine restart.
+`/status.images.pixels_requested` counts the images whose pixels the engine
+asked for.
 
 PDFs arrive inline too: Chat `file` parts with `file_data`, Responses
 `input_file` items and Messages `document` blocks with a base64
@@ -972,7 +956,7 @@ fields; additional fields may be added:
 
 | Field | Meaning |
 | --- | --- |
-| `requests.submitted`, `completed`, `cancelled`, `timed_out`, `failed`, `pixels_needed` | Native request counters since engine start; a request a stop sequence ended counts as `completed`, not `cancelled`, and one that reached its deadline (the request's `timeout` or `--request-timeout`) as `timed_out`, not `failed`, which counts the engine's own failures. `pixels_needed` counts its refusals of requests that leave out pixels it no longer holds (`image_pixels_needed`), which Splash sends again with them before their output began (`image_cache.pixel_resends`; each send counts in `submitted`) |
+| `requests.submitted`, `completed`, `cancelled`, `timed_out`, `failed` | Native request counters since engine start; a request a stop sequence ended counts as `completed`, not `cancelled`, and one that reached its deadline (the request's `timeout` or `--request-timeout`) as `timed_out`, not `failed`, which counts the engine's own failures |
 | `active_requests` | Each request the engine holds, ordered by `id`: its `id`, `phase` (`queued`, `waiting_resources`, `waiting_prefix`, `prefill`, `decode` or `waiting_mask`), `priority`, `prompt_tokens` and how many of them are encoded (`prompt_processed`, cached ones included), `generated_tokens` of `max_new_tokens`, where a block-sparse target keeps its KV (`kv_mode`: `resident` or `spill`, only while its KV can go to the SSD), and `age_ms` since it arrived |
 | `memory_actual.current_bytes`, `peak_bytes` | Metal allocations, not process RSS |
 | `weights.idle_release_seconds`, `released`, `restoring`, `restores`, `restore_failures` | `--idle-release` in seconds (`null` for `off`), whether the weights' memory is released now, whether a request's restore of it is under way (it stays `released` until the last image is back), the times it was restored for a request since engine start, and the restores that gave up for want of memory |
@@ -1139,13 +1123,12 @@ its path, `/v1/systemone`'s included: OpenAI's `server_error` with code
 | 500 | `model_result_invalid` | The model produced a non-finite result for this request; others continue ([failures](internals.md#failures-and-crash-traces)). |
 | 500 | `internal_server_error` | A fault in the server, not in the request; the console names the error's type and the server line it arose at. |
 | 501 | `not_implemented` | The request's method is not one the server has. |
-| 503 | `engine_recovering`, `runtime_unavailable` | The engine is restarting; retry. A request with no output yet (and no image) is re-run once instead ([engine restarts](server.md#engine-restarts-and-sleep)). |
+| 503 | `engine_recovering`, `runtime_unavailable` | The engine is restarting; retry. A request with no output yet is re-run once instead ([engine restarts](server.md#engine-restarts-and-sleep)). |
 | 503 | `server_shutdown` | The server is stopping: requests that arrive or are still running get it. |
 | 503 | `frontend_overloaded` | The server holds `--queue-size` requests, every connection slot holds a request ([request limits](#request-limits-and-timeouts)), or a shared input budget or request preparation is full; retry. |
 | 503 | `resource_timeout` | The request waited for memory, or for the SSD cache's room for its KV, and got none in time; retry, or free memory. |
 | 503 | `mask_timeout` | The server left the request's token mask unanswered for 5 s; retry. |
 | 503 | `kv_unreadable` | KV of an earlier part of the request could not be read back from the SSD cache, which gave the copy up; a retry recomputes it. |
-| 503 | `image_pixels_needed` | A suspended request that left out the pixels of images the engine was sent found them gone from its cache, or would let them go for memory, after its output began ([images and PDFs](#images-and-pdfs)); its retry carries them. |
 | 503 | `kv_write_budget` | The request's KV does not fit in memory and would go to the SSD cache, whose `--max-cache-disk-writes` budget is spent until it refills; `Retry-After` says when it covers what spilling requests were promised again. |
 | 503 | `runtime_busy` | The server could not hand the request's token mask to the engine: its mask queue was full or the engine connection failed; retry. |
 | 504 | `request_timeout` | The request's `timeout`, or `--request-timeout`, ran out. |
