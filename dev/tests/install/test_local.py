@@ -79,6 +79,21 @@ class LocalModelTest(unittest.TestCase):
             patch = mock.patch(name, replacement)
             patch.start()
             self.addCleanup(patch.stop)
+        # The engine's model check reports the budget of the Mac it runs on,
+        # against which the installer tells a 16-bit target's weights
+        # (upstream.weights_note): these consoles are a 64 GB Mac's, whose GPU
+        # holds 49.5 GiB of a start, on any Mac and CI runner.
+        checked = upstream._model_check
+
+        def on_64_gb(*arguments):
+            result = checked(*arguments)
+            if "memory_budget_bytes" in result:
+                result["memory_budget_bytes"] = int(49.5 * 2**30)
+            return result
+
+        patch = mock.patch.object(upstream, "_model_check", on_64_gb)
+        patch.start()
+        self.addCleanup(patch.stop)
 
     def prepare(self, target, draft=None, **options):
         with (
