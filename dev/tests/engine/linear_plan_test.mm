@@ -315,6 +315,21 @@ void loraTiles() {
   require(!Linear(simulatedDevice(10, 16), Int8Activations::On, StepKind::Decode)
                .takesLora(Linear::plan(staged, LinearConfig{.tile = LinearTile::GgufStaged}, FloatOutput::Float32)),
           "the staged tile has no fp32 instance that adds an update");
+  // The sums of a plan whose tile leaves the update to a kernel after it (Linear::add) are the plan's own
+  // configuration at its rows without its epilogue, whatever tile the rows select: the register tile's up to its 32
+  // rows, the staged and matrix tiles', the prefill tiles' past them.
+  for (const uint32_t family : {9U, 10U, 11U})
+    for (const StepKind step : {StepKind::Decode, StepKind::Prefill}) {
+      const Linear linear = gpu(family, 16, step);
+      for (const uint32_t rows : {1U, 8U, 24U, 32U, 33U, 64U, 65U, 128U, 200U, 2048U}) {
+        if (step == StepKind::Decode && rows > kMaximumStagedRows) continue;
+        const LinearPlan plan = linear.plan(one, rows, LinearEpilogue::Residual), sums = plan.sums();
+        require(sums.configuration() == plan.configuration() && sums.destination() == plan.destination() &&
+                    sums.workload() == LinearWorkload{plan.workload().matrix, rows, LinearEpilogue::None},
+                "a residual plan's sums are its configuration at its rows, family " + std::to_string(family) + ", " +
+                    std::to_string(rows) + " rows");
+      }
+    }
 }
 
 void sideBySidePlans() {

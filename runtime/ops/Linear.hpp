@@ -342,6 +342,10 @@ public:
   [[nodiscard]] LinearInput input() const noexcept;
   [[nodiscard]] LinearScratchSize scratchSize() const noexcept;
   [[nodiscard]] uint64_t gateScratchBytes() const noexcept;
+  // The plan's tile and configuration over its rows without its epilogue:
+  // the sums a kernel after it adds a LoRA update to (Linear::add). A tile
+  // takes the same rows whatever its epilogue.
+  [[nodiscard]] LinearPlan sums() const;
 
 private:
   friend class Linear;

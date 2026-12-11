@@ -201,6 +201,12 @@ LinearPlan::LinearPlan(LinearWorkload w, LinearConfig config, FloatOutput destin
   requireConfiguration();
 }
 
+LinearPlan LinearPlan::sums() const {
+  LinearPlan plan({workload_.matrix, workload_.rows, LinearEpilogue::None}, config_, destination_);
+  plan.rotated_ = rotated_;
+  return plan;
+}
+
 Linear::Linear(const DeviceCapabilities &device, Int8Activations int8Activations, StepKind step,
                std::shared_ptr<Int8PathsTaken> taken) noexcept
     : calibration_(KernelCalibration::of(device)), int8Activations_(int8Activations), step_(step),
@@ -408,21 +414,11 @@ PreparedInput Linear::add(metal::CommandGraph &graph, LinearBuffers b, const Pro
   }
   if (w.epilogue != LinearEpilogue::Residual)
     throw std::logic_error("a gate/up pair's LoRA updates on plans that do not add them are addSwiGlu's");
-  // The plan's configuration without its residual, into the scratch's rows.
-  // A passes plan's configuration is its first pass's, whose tile may not
-  // hold the whole workload's rows (a register tile past its rows): there
-  // the sums plan re-selects for the whole workload.
-  LinearConfig config = selected.configuration();
-  if (config.tile == LinearTile::GgufRegister && w.rows > kMaximumRegisterRows)
-    config = selectProjection(calibration_, int8Activations_, step_, {w.matrix, w.rows, LinearEpilogue::None},
-                              unitFormats(p.shape()));
-  LinearPlan sums({w.matrix, w.rows, LinearEpilogue::None}, config, selected.destination());
-  sums.rotated_ = selected.rotated_;
-  sums.requireConfiguration();
+  // The plan without its residual, into the scratch's rows.
   LinearBuffers plain = b;
   plain.output = b.scratch.loraRows;
   plain.residual = {};
-  const PreparedInput prepared = addPlan(graph, std::move(plain), p, sums, nullptr);
+  const PreparedInput prepared = addPlan(graph, std::move(plain), p, selected.sums(), nullptr);
   const LoraRows down = lora::addDown(graph, *this, b.input, w.rows, first, nullptr, b.scratch.loraDown, decodeDown);
   lora::addTile(graph, p, down, b.scratch.loraRows, b.residual, b.output, w.rows, selected.destination());
   return prepared;
