@@ -377,7 +377,12 @@ and time bias as the bf16 values the kernels read, which each F16 value must
 equal exactly (a cast of the release's bf16 does) or the load is refused, its
 router, gates, GDN alpha and beta and float segments as the F32 values they
 equal, its token table as stored, and its F16 projections and head as any
-16-bit projection does ([16-bit weights](#16-bit-weights)).
+16-bit projection does ([16-bit weights](#16-bit-weights)). Loading never
+rounds a weight, and a header names a tensor's type but not its values: the
+installer's check of the headers takes such a checkpoint, and one whose F16
+convolution or time bias holds a value bf16 does not (cast from F32, or
+trained in F16) is refused by the start that loads it, once downloaded,
+naming the tensor (`NAME is not bf16-exact`).
 
 ## Inkling 2's checkpoints
 
