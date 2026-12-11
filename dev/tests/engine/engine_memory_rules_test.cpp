@@ -600,6 +600,74 @@ void testAHostRefusedStartBesideALaneTakesAQueuedChain() {
   }
 }
 
+// A start the host refused beside a lane in service, whose conversation's chain is all the host could take, keeps it:
+// the host's passes make room for the start, not of what it restores (vLLM's and SGLang's admissions keep a request's
+// own hits). Before, they took it, so the start prefilled its chain again, or with the SSD cache read it back, in
+// memory its replay point then took past the host (#1155's band: 20.6K tokens a run). It waits for the lane instead.
+void testAHostPassForAWaitingStartKeepsItsChain() {
+  for (const bool tiered : {true, false}) {
+    HarnessOptions options{.pages = 256, .memory = test::FakeMemory::Config{}};
+    if (tiered)
+      options.tier = test::TierOptions{.capacity = 256, .transferLimit = 8};
+    test::EngineHarness harness(std::move(options));
+    harness.model.laneFootprintBytes = 64 * 1024;
+    if (tiered) {
+      harness.model.keptTier = std::make_shared<test::OffloadControl>();
+      harness.model.keptTier->ready = true;
+    }
+    double pass = harness.now();
+    const auto step = [&] {
+      if (!harness.engine.commandInFlight())
+        harness.engine.collectLandings(harness.now());
+      if (harness.now() >= pass) {
+        static_cast<void>(harness.governor->controlPass(harness.now()));
+        pass = harness.now() + 500.0;
+      }
+      if (!harness.tick())
+        harness.advanceTo(harness.now() + 1.0);
+      if (harness.tier)
+        harness.tier->complete();
+      harness.model.restoreControl->ready = true;
+    };
+    // The conversation's first turn, its replay point at 1,024, and the lane in service, resident while it waits for
+    // its mask.
+    const std::vector<uint32_t> chain(1025, 5);
+    harness.engine.submit(harness.request(10, chain));
+    harness.runUntilIdle();
+    harness.engine.submit(maskedForeground(1, std::vector<uint32_t>(64, 1)));
+    harness.runUntil([&] { return harness.events.maskRequests.size() == 1; }, "the lane did not wait for its mask");
+    // The host's other memory leaves it 48 KiB past its margin: the conversation's next turn it refuses.
+    test::FakeMemory &memory = *harness.memory;
+    const uint64_t other = memory.hostBytes() - memory.total() - test::GovernorLimits{}.hostSpareReserveBytes;
+    memory.setHost(other - kHostMarginBytes - 48 * 1024, MemoryPressure::Normal);
+    std::vector<uint32_t> next = chain;
+    next.push_back(6);
+    EngineRequest start = harness.request(2, next);
+    start.deadlineMilliseconds = 1e9;
+    harness.engine.submit(std::move(start));
+    bool refused = false;
+    for (const double end = harness.now() + 3000.0; harness.now() < end && !harness.events.outputs.contains(2);) {
+      step();
+      refused = refused || harness.governor->ledger().hostRefusedWaitingBytes() != 0;
+    }
+    require(refused, "the host did not refuse the start");
+    // The lane ends and the host's other memory leaves: the start begins.
+    memory.setHost(other - 4 * kHostMarginBytes, MemoryPressure::Normal);
+    harness.engine.cancel(1, 0.0);
+    for (int each = 0; each < 20'000 && !idle(harness.engine); ++each)
+      step();
+    require(idle(harness.engine), "the requests did not finish");
+    const auto at = std::ranges::find(harness.events.startIds, 2);
+    const uint32_t from =
+        at == harness.events.startIds.end() ? 0 : harness.events.starts[static_cast<size_t>(at - harness.events.startIds.begin())];
+    require(from == 1024 && (!tiered || (harness.tier->writes.empty() && harness.tier->restores == 0)),
+            std::string(tiered ? "with" : "without") +
+                " the SSD cache, the host's passes for a start took its own chain: it started at " +
+                std::to_string(from) + ", writes " + std::to_string(harness.tier ? harness.tier->writes.size() : 0) +
+                ", restores " + std::to_string(harness.tier ? harness.tier->restores : 0));
+  }
+}
+
 // The host's pass for its margin alone, as other applications grow, with no start it refused waiting, keeps certain
 // reuse, here a queued request's chain, with the SSD cache or without: the queued request finds it in RAM. Only a
 // waiting start the host refused, or critical pressure, lets the pass take it.
@@ -1371,10 +1439,12 @@ void testATurnHoldsASeedOnlyWhereItRendersItsReplyBack() {
     band.submit(2, prompt, 300);
     band.runUntil([&] { return h.events.outputs.contains(2); }, label + "turn 2 did not decode");
     require(band.start(2) == resumes, label + "fixture: turn 2 resumed at " + std::to_string(band.start(2)));
-    require(h.cache.stateResident(resumed) == (turn == Turn::RendersBack),
-            label + (turn == Turn::RendersBack ? "the seed went before its reply's decode"
-                                               : "the state it resumed from stayed through its prefill"));
+    require(turn != Turn::RendersBack || h.cache.stateResident(resumed), label + "the seed went before its reply's decode");
     band.runUntil([&] { return h.events.usage.contains(2); }, label + "turn 2 did not complete");
+    // A model that captures no state in decode has no claim of its decode take it; until the next control pass
+    // the state is a queued chain's, which a need the host refused leaves.
+    require(turn != Turn::RendersOtherwise || !h.cache.stateResident(resumed),
+            label + "the state it resumed from stayed through its turn");
     band.shortHost(false);
     h.model.beginObserver = nullptr;
   }
@@ -2695,6 +2765,7 @@ std::span<const test::TestCase> rulesTests() {
       {"testAStartTakesAQueuedChainItsRequestRestoresLater", testAStartTakesAQueuedChainItsRequestRestoresLater},
       {"testAHostRefusedStartBesideALaneTakesAQueuedChain", testAHostRefusedStartBesideALaneTakesAQueuedChain},
       {"testAHostPassForItsMarginAloneKeepsCertainReuse", testAHostPassForItsMarginAloneKeepsCertainReuse},
+      {"testAHostPassForAWaitingStartKeepsItsChain", testAHostPassForAWaitingStartKeepsItsChain},
       {"testAReleasedEngineGivesBackItsCache", testAReleasedEngineGivesBackItsCache},
       {"testAReplyKeepsItsStateThroughTheHostsPasses", testAReplyKeepsItsStateThroughTheHostsPasses},
       {"testATurnRenderingItsReplyBackStartsItsChainShortOfTheMargin",

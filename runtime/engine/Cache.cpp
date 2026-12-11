@@ -896,8 +896,10 @@ Cache::Walk Cache::walkFor(const VictimQuery &query) const {
   // allocation (moveLandedPages), a lane's release among them.
   walk.scope.upTo = rights.inUse ? ReclaimClass::InUse : ReclaimClass::Ordinary;
   walk.keepResumePoint = rights.certainReuse == Reuse::None;
-  walk.restored = rights.certainReuse == Reuse::All ? nullptr : &wanted_;
-  walk.reused = query.kept;
+  walk.restored = rights.certainReuse == Reuse::All || rights.certainReuse == Reuse::ForStarts ? nullptr : &wanted_;
+  // The host's pass for the starts it refused keeps their chains, as each
+  // start's claim keeps its own.
+  walk.reused = rights.certainReuse == Reuse::ForStarts ? &refusedStarts_ : query.kept;
   walk.laneStates = &query.keptStates;
   walk.timing = rights.waitsForWrites ? ReclaimTiming::CanWait : ReclaimTiming::Immediate;
   walk.keepRunway = rights.reserves == Reserves::None;
@@ -2729,10 +2731,14 @@ void Cache::demoteChainsAbove(const Walk &walk, size_t firstWrite, const std::fu
   }
 }
 
-void Cache::setWantedChains(std::vector<std::span<const uint64_t>> chains) {
+void Cache::setWantedChains(std::vector<std::span<const uint64_t>> chains,
+                            std::vector<std::span<const uint64_t>> hostRefused) {
   RestoredChains wanted;
   for (const std::span<const uint64_t> chain : chains)
     wanted.add(chain);
+  refusedStarts_ = {};
+  for (const std::span<const uint64_t> chain : hostRefused)
+    refusedStarts_.add(chain);
   // The KV cache counts the pages the chains keep: the chains that begin,
   // then those that end, so that a chain that stays changes nothing. A
   // block that left took its count with it.

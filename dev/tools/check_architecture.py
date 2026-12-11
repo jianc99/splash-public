@@ -492,7 +492,11 @@ NOTE_ALLOWANCE: dict[str, int] = {
 # place of the pin a capture's claim held on the running lanes' checkpoints;
 # and /status's count of the reply pages no state was published at
 # (cache.reply_pages_uncaptured).
-ENGINE_LINE_BUDGET = 35_942
+# 35,960 adds 18 so that the room the host makes for the starts it refused
+# keeps the chains those starts restore, and a need the host refused keeps the
+# chains queued requests restore (TakeRights::CertainReuse::ForStarts,
+# Cache::setWantedChains).
+ENGINE_LINE_BUDGET = 35_960
 C_LIKE_SUFFIXES = SOURCE_SUFFIXES | {".swift"}
 HASH_COMMENT_SUFFIXES = {"", ".sh", ".bash", ".fish", ".mk", ".yml", ".yaml", ".toml"}
 C_LIKE_COMMENT = re.compile(

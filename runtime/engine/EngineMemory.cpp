@@ -1379,19 +1379,22 @@ void Engine::collectLandings(double now) {
   // this pass alone.
   std::vector<CacheProbe> probes;
   std::vector<std::span<const uint64_t>> chains;
+  std::vector<std::span<const uint64_t>> hostRefused;
   for (auto &[_, active] : requests_) {
     if (active.lane || active.finalized)
       continue;
     if (active.admissionProbe) {
       cache_.refresh(*active.admissionProbe, active.exactTokens, promptIdentity(active.request));
       chains.push_back(active.admissionProbe->restoredChain());
+      if (active.resourceWait.allocationFailure == metal::AllocationFailure::HostPressure)
+        hostRefused.push_back(chains.back());
     } else {
       probes.push_back(cache_.probe(active.exactTokens, promptIdentity(active.request)));
     }
   }
   for (const CacheProbe &probe : probes)
     chains.push_back(probe.restoredChain());
-  cache_.setWantedChains(std::move(chains));
+  cache_.setWantedChains(std::move(chains), std::move(hostRefused));
 }
 
 } // namespace splash::engine

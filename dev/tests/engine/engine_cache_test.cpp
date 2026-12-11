@@ -1473,18 +1473,23 @@ void testAWaitingClaimDemotesAWholeChainRunAtOnce() {
 }
 
 // Certain reuse per claim class: Optional takes the resume point but never a queued chain;
-// Growth takes neither; Start and InService take them oldest first.
+// Growth takes neither; Start and InService take them oldest first. A need the host refused takes the resume point
+// alone: in place, a queued request's chain cost that request its prefill (#1155), and the need is met past the
+// host where it lacks more.
 void testCertainReuseByClass() {
   struct Case final {
     ClaimSpec spec;
     bool met;
     bool keepsQueued;
     bool keepsResumePoint;
+    Need need{.pages = 3};
   };
   for (const Case &each : {Case{{.cls = ClaimClass::Start}, true, false, true},
                           Case{{.cls = ClaimClass::Optional, .requestId = 1, .timing = NeedTiming::Immediate}, true, true, false},
                           Case{{.cls = ClaimClass::Growth, .timing = NeedTiming::Immediate}, false, true, true},
                           Case{{.cls = ClaimClass::InService}, true, false, true},
+                          Case{{.cls = ClaimClass::InService, .requestId = 1}, true, true, false,
+                               {.hostRefused = true, .pages = 3}},
                           Case{{.cls = ClaimClass::Host}, false, true, true},
                           Case{{.cls = ClaimClass::Host, .takesReuse = true}, true, false, true}}) {
     Prefixes prefixes;
@@ -1492,13 +1497,13 @@ void testCertainReuseByClass() {
       prefixes.cache.publishCompositeState(block, std::make_shared<TestState>(100), false);
     const CacheProbe queued = prefixes.cache.probe(prefixes.prompts[0], {});
     prefixes.cache.setWantedChains({queued.restoredChain()});
-    const FreeResult freed = test::freeFromCache(prefixes.cache, each.spec, {.pages = 3});
+    const FreeResult freed = test::freeFromCache(prefixes.cache, each.spec, each.need);
     const bool keptQueued = prefixes.cache.stateResident(prefixes.blocks[0]);
     const bool keptResumePoint = prefixes.cache.stateResident(prefixes.blocks[3]);
     prefixes.cache.setWantedChains({});
     require((freed.outcome == FreeOutcome::Met) == each.met && keptQueued == each.keepsQueued &&
                 keptResumePoint == each.keepsResumePoint,
-            "a " + std::to_string(static_cast<int>(each.spec.cls)) +
+            "a " + std::to_string(static_cast<int>(each.spec.cls)) + (each.need.hostRefused ? " host-refused" : "") +
                 " claim took the wrong certain reuse: met " + std::to_string(freed.outcome == FreeOutcome::Met) +
                 ", queued chain kept " + std::to_string(keptQueued) + ", resume point kept " +
                 std::to_string(keptResumePoint));
