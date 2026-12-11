@@ -769,15 +769,18 @@ void testDense35BKeepsMainsPlan() {
   }
 }
 
-// What a lone request's claims take beside its images is counted in the
-// extents the pool allocates, the most whole ones the room holds: the 35B's
-// pool on the M6 takes extents of 512 pages, of the 256 and 512 its layout
-// allows, and an extent size of the smaller room's own, 256 pages beside
-// 56 MiB of images, counted 221,169 tokens where the pool holds 212,977, so
-// an image prompt between the two took its images' memory, made the
-// governor reclaim every cached prefix and failed for its KV. A store of
-// streamed experts gives those claims what it holds above its floor.
-void testALoneImageStartIsCountedInThePoolsExtents() {
+// What one request holds beside more than its lane's state, a lone one's
+// claims beside its images (Engine::imagesFit) and one beside the states of
+// the requests the plan runs at once (noteConcurrentRequests), is counted in
+// the extents the pool allocates, the most whole ones the room holds: the
+// 35B's pool on the M6 takes extents of 512 pages, of the 256 and 512 its
+// layout allows, and an extent size of the smaller room's own, 256 pages
+// beside 56 MiB of images, counted 221,169 tokens where the pool holds
+// 212,977, so an image prompt between the two took its images' memory, made
+// the governor reclaim every cached prefix and failed for its KV. A store of
+// streamed experts gives a lone request's claims what it holds above its
+// floor.
+void testWhatARequestHoldsBesideMoreIsCountedInThePoolsExtents() {
   const EngineMemoryPlan plan = test::requireMemoryPlan(deviceOf(kM6), k35BQ2.profile());
   const EngineMemoryBreakdown &budget = plan.breakdown();
   require(budget.kvExtentPages == 512 && budget.kvSmallestExtentPages == 256 && !budget.hostHeldBackBytes,
@@ -794,10 +797,11 @@ void testALoneImageStartIsCountedInThePoolsExtents() {
           "beside 56 MiB of images a lone request holds " + std::to_string(plan.residentTokensBeside(56 * kMiB, true)) +
               " tokens, not the 212,977 the pool's extents hold");
   for (uint64_t beside = 0; beside <= room; beside += kMiB)
-    require(plan.residentTokensBeside(beside, true) == held(beside),
-            "beside " + std::to_string(beside / kMiB) + " MiB more a lone request holds " +
-                std::to_string(plan.residentTokensBeside(beside, true)) + " tokens, not the " +
-                std::to_string(held(beside)) + " the pool's extents hold");
+    for (const bool lone : {false, true})
+      require(plan.residentTokensBeside(beside, lone) == held(beside),
+              "beside " + std::to_string(beside / kMiB) + " MiB more " + (lone ? "a lone" : "one") +
+                  " request holds " + std::to_string(plan.residentTokensBeside(beside, lone)) + " tokens, not the " +
+                  std::to_string(held(beside)) + " the pool's extents hold");
   // With 2 GiB of a store above the floor it starts at, the plan's context
   // is less, and a lone request holds its pool's extents of the room with
   // those 2 GiB beside its images.
@@ -807,11 +811,15 @@ void testALoneImageStartIsCountedInThePoolsExtents() {
   const EngineMemoryBreakdown &shrinks = store.breakdown();
   const uint64_t storeExtent =
       uint64_t{shrinks.kvExtentPages} * (shrinks.kvPageBytes + 32 * model::kLookupIndexTokenBytes);
-  const uint64_t lone = (shrinks.dynamicBudgetBytes + 2 * kGiB - shrinks.laneStateBytes - 56 * kMiB) / storeExtent *
-                            shrinks.kvExtentPages * 32 -
-                        model::ExecutionLimits::speculativeScratchTokens;
+  const auto inExtents = [&](uint64_t bytes) {
+    return bytes / storeExtent * shrinks.kvExtentPages * 32 - model::ExecutionLimits::speculativeScratchTokens;
+  };
+  const uint64_t lone = inExtents(shrinks.dynamicBudgetBytes + 2 * kGiB - shrinks.laneStateBytes - 56 * kMiB);
   require(store.maximumContextTokens() < plan.maximumContextTokens() &&
-              store.residentTokensBeside(56 * kMiB, true) == lone && lone > store.residentTokensBeside(56 * kMiB),
+              store.residentTokensBeside(56 * kMiB, true) == lone &&
+              store.residentTokensBeside(56 * kMiB) ==
+                  inExtents(shrinks.dynamicBudgetBytes - shrinks.laneStateBytes - 56 * kMiB) &&
+              lone > store.residentTokensBeside(56 * kMiB),
           "beside 56 MiB of images and a store 2 GiB above its floor, which its claims shrink it to, a lone "
           "request holds " + std::to_string(store.residentTokensBeside(56 * kMiB, true)) + " tokens, not " +
               std::to_string(lone));
@@ -1660,7 +1668,7 @@ int main() {
     testAutoStreamsTheTableWhereMemoryHoldsIt();
     testSpillAllowanceFollowsASmallerRequestedContext();
     testDense35BKeepsMainsPlan();
-    testALoneImageStartIsCountedInThePoolsExtents();
+    testWhatARequestHoldsBesideMoreIsCountedInThePoolsExtents();
     testEightLanesArePlannedAsEight();
     testDenseExplicitContextKeepsMainsExperts();
     testDenseExplicitContextStreamsExperts();
