@@ -831,8 +831,8 @@ records it asks for no draft. An installation of a former draft moves to the
 family's own at a start that asks the Hub for its draft, fetching it, as from
 any other draft; one started without the Hub, or at a target commit
 (`--revision`), keeps the draft it has. The app, whose starts ask the Hub
-nothing, offers Update, its check for updates, where the installation a start
-serves by Text only as set has a former draft.
+nothing about the model, offers Update, its check for updates, where the
+installation a start serves by Text only as set has a former draft.
 
 A draft's `config.json` states its layers, intermediate size, rotary base and
 the target layers whose rows it reads (`dflash_config.target_layer_ids`,

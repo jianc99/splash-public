@@ -126,9 +126,21 @@ def _base_url(port):
 _LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "0.0.0.0")
 
 
+class _RefuseRedirects(urllib.request.HTTPRedirectHandler):
+    """A redirect is the error it reports, not followed: the server never
+    redirects, and a request that followed one would take the server's key
+    to wherever it pointed."""
+
+    def redirect_request(self, request, response, code, message, headers, url):
+        return None
+
+
 # The server is on this Mac's loopback: requests to it connect directly, so
-# no proxy, the environment's or the system's, receives the server's key.
-_DIRECT = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+# no proxy, the environment's or the system's, receives the server's key, nor
+# any address a redirect names.
+_DIRECT = urllib.request.build_opener(
+    urllib.request.ProxyHandler({}), _RefuseRedirects()
+)
 
 
 def _request_json(path, timeout=2, *, port=serve_options.DEFAULT_PORT):
@@ -459,8 +471,11 @@ def serve(args):
     # the installer takes them.
     model_artifacts.take_stop_signals()
     if args.offline:
-        # The installer and the server both read it.
+        # The installer and the server both read it; and pip, as make brings
+        # a source checkout's environment up to date, installs from no
+        # package index: a package it lacks fails the build, unfetched.
         os.environ["HF_HUB_OFFLINE"] = "1"
+        os.environ["PIP_NO_INDEX"] = "1"
     if sys.dont_write_bytecode:
         # A child inherits the environment, not -B: every Python program
         # serve starts writes no bytecode either (the server's PDF workers,
