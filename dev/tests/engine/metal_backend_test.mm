@@ -2715,6 +2715,30 @@ void commandTails(const std::string &metallibPath) {
     const size_t logged = leftOut.find("Metal left a command's tail out (no tail)");
     require(logged != std::string::npos && leftOut.find("Metal left a command's tail", logged + 1) == std::string::npos,
             "a tail left out was not logged once, with why: " + leftOut);
+    // A tail built wrong (a std::logic_error), or with event steps, is a
+    // mistake, not left out: the submission throws it once the command,
+    // which went whole, ended, leaving no tail, nothing in flight and the
+    // backend healthy; the next command runs.
+    for (const bool withSteps : {false, true}) {
+        const uint32_t beforeMistake = *value;
+        const auto wrongTail = [&]() -> Command {
+            if (!withSteps) throw std::invalid_argument("a tail built wrong");
+            return Command{tail, check};
+        };
+        rejects(
+            [&] {
+                (void)backend.submitCommandPartsAsync(Command{part, {}}, [&] { return Command{part, {}}; }, {},
+                                                      wrongTail);
+            },
+            withSteps ? "a command's tail has no event steps" : "a tail built wrong",
+            "a tail built wrong was left out in silence");
+        require(*value == beforeMistake + 2 && backend.tailFollows() == 0 && backend.healthy() &&
+                    !backend.commandInFlight(),
+                "a tail built wrong left its command unfinished, a tail, or the backend unhealthy: " +
+                    backend.unhealthyReason());
+        (void)backend.submitCommandAsync(part).wait();
+        require(*value == beforeMistake + 3, "the command after a tail built wrong did not run");
+    }
     std::cout << "PASS a command's tail runs after it, continued or waited for\n";
 }
 

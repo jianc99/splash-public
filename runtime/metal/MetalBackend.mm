@@ -29,6 +29,7 @@
 #include <new>
 #include <optional>
 #include <sstream>
+#include <stdexcept>
 #include <string_view>
 #include <thread>
 #include <unordered_map>
@@ -2076,7 +2077,8 @@ struct MetalBackend::Impl {
         if (continuesTail) continued = std::move(tail);
 
         auto failEncoding = [](std::string message) { throw MetalBackendError(std::move(message)); };
-        // Why a second part was not built (below), if it was not.
+        // Why a second part, or the tail, was not built (below), if it was
+        // not and the submission throws it.
         std::exception_ptr unbuilt;
 
         auto wallStart = AwakeClock::now();
@@ -2301,12 +2303,15 @@ struct MetalBackend::Impl {
                     }, commitEncoded);
                 // The tail, if any, after the command's last buffer, which
                 // the GPU then runs while the host takes the command's
-                // results. A tail that cannot be built or encoded is left
-                // out: the next command finds none to continue.
+                // results. A tail that fails at run time (a backend short of
+                // memory or of a buffer) is left out: the next command finds
+                // none to continue. One built wrong (a std::logic_error) is
+                // a mistake, which the submission throws once the command,
+                // which went whole, ended.
                 if (tailPart && !unbuilt) {
                     try {
                         const Command built = tailPart();
-                        if (!built.events.empty()) throw MetalBackendError("a command's tail has no event steps");
+                        if (!built.events.empty()) throw std::invalid_argument("a command's tail has no event steps");
                         PreparedCommand prepared = prepare(built.dispatches);
                         command = [queue commandBuffer];
                         if (!command) failEncoding("unable to create Metal command buffer");
@@ -2322,8 +2327,9 @@ struct MetalBackend::Impl {
                         }];
                         commitEncoded(command);
                         tail = std::move(made);
+                    } catch (const std::logic_error &) {
+                        unbuilt = std::current_exception();
                     } catch (...) {
-                        tail.reset();
                         if (!tailLeftOut) {
                             tailLeftOut = true;
                             constexpr std::string_view kLeftOut =
@@ -2360,8 +2366,9 @@ struct MetalBackend::Impl {
             }
         }
         CommandTicket ticket(std::move(ticketState));
-        // The first part runs alone: the ticket, let go, waits for it, and
-        // the submission throws why the second was not built.
+        // The first part runs alone, or the command without its tail: the
+        // ticket, let go, waits for it, and the submission throws why the
+        // part was not built.
         if (unbuilt) std::rethrow_exception(unbuilt);
         return ticket;
     }

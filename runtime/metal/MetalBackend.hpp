@@ -531,7 +531,10 @@ public:
   // memory (settleTail). So the tail may read and write what the command
   // after it would, but nothing the host writes or reads between the two:
   // whoever writes a buffer the tail uses between them settles it first. A
-  // tail that cannot be built or encoded is left out (tailFollows).
+  // tail that fails at run time as it is built or encoded (a backend short
+  // of memory or of a buffer) is left out (tailFollows); one built wrong (a
+  // std::logic_error) is a mistake, which this throws once the command,
+  // which went whole, ended.
   [[nodiscard]] CommandTicket
   submitCommandPartsAsync(const Command &first, const std::function<Command()> &rest,
                           CommandCompletion completion = {}, const std::function<Command()> &tail = {},
