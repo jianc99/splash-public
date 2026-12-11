@@ -35,6 +35,7 @@ PROMETHEUS_SERIES = {
     "splash_requests_cancelled_total": ("requests", "cancelled"),
     "splash_requests_timed_out_total": ("requests", "timed_out"),
     "splash_requests_failed_total": ("requests", "failed"),
+    "splash_requests_pixels_needed_total": ("requests", "pixels_needed"),
     "splash_scheduler_queued": ("scheduler", "queued"),
     "splash_scheduler_waiting_resources": ("scheduler", "waiting_resources"),
     "splash_scheduler_waiting_prefix": ("scheduler", "waiting_prefix"),

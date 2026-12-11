@@ -200,6 +200,9 @@ struct EngineSnapshot final {
   // Ended by their deadlines, counted neither cancelled nor failed (Engine::settle).
   uint64_t timedOut = 0;
   uint64_t failed = 0;
+  // Refused for the pixels of images they left out (image_pixels_needed), which
+  // the server sends again with them: not failed.
+  uint64_t pixelsNeeded = 0;
   uint64_t cacheHits = 0;
   uint64_t coldMisses = 0;
   uint64_t reusedTokens = 0;

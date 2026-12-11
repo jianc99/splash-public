@@ -94,9 +94,10 @@ StatusInputs representativeStatus() {
   engine.maximumContextTokens = 102400;
   require(memoryPlan.maximumContextTokens() > engine.maximumContextTokens,
           "context regression needs a model capacity larger than the limit");
-  engine.submitted = 3;
+  engine.submitted = 4;
   engine.completed = 2;
   engine.timedOut = 1;
+  engine.pixelsNeeded = 1;
   engine.cacheHits = 1;
   engine.coldMisses = 2;
   engine.reusedTokens = 64;
