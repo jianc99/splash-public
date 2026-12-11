@@ -220,6 +220,10 @@ struct AttentionCalibration final {
   // alone.
   uint32_t decodeThreadgroupsPerFourCores;
   uint32_t decodeWideThreadgroupsPerFourCores;
+  // A sparse plan of verify lanes (PagedAttention::plan) runs its tiles in
+  // parts, its splits filling this many threadgroups a GPU core where the
+  // device is known (`cores`), no more.
+  uint32_t sparseVerifyThreadgroupsPerCore;
   // The device's GPU cores (KernelCalibration::cores), which a decode step's
   // relative attention fills (RelativeAttention::decodeSplits); 0 in a row
   // no device made.
@@ -254,11 +258,6 @@ struct MoeCalibration final {
   // MOE_NARROW_ROWS, the rows the in-place matmul is compiled for, which is
   // also the default, as MoeConfig's.
   uint32_t narrowRows = MOE_NARROW_ROWS;
-  // A decode step of at most this many rows chains its expert passes in one
-  // dispatch where a kernel runs its tiles (MoeConfig::chainedPasses,
-  // selectMoe), by default up to the decode tiles' GGUF_ROW_GROUP_ROWS; 0
-  // chains none.
-  uint32_t chainedRows = GGUF_ROW_GROUP_ROWS;
   // A prefill chunk on the staged expert passes whose routes average at least
   // this many an expert runs 64-row expert tiles (MoeExpertTile::M64); kNever
   // never.
@@ -655,12 +654,17 @@ inline constexpr DenseTileCalibration kApple9DenseTile{0, kNever, 0};
 // 79 threadgroups on both M5 Pros, 16 and 20 cores (80 took one lane 30-46%
 // longer). One lane keeps its own most (RelativeAttention::decodeMostSplits),
 // under its share from 16 cores.
+// A sparse verify step's splits fill four threadgroups a core: past them a
+// step's splits only move more partials (verify steps of Qwen4-35B-A3B ran
+// 11-17% faster at four a core than at eight on a 16-core M5 Pro, and 6-8%
+// faster than at two on a 32-core M5 Max).
 inline constexpr AttentionCalibration kApple10Attention{.pagesPerSplit = 32,
                                                         .int8QueriesFromPages = 8,
                                                         .directRows = 21,
                                                         .boundedRescaleRows = 48,
                                                         .decodeThreadgroupsPerFourCores = 19,
-                                                        .decodeWideThreadgroupsPerFourCores = 14};
+                                                        .decodeWideThreadgroupsPerFourCores = 14,
+                                                        .sparseVerifyThreadgroupsPerCore = 4};
 
 // No Apple9 GPU scores INT8 queries: on a 10-core M4 they took 8-12% longer,
 // its matrix operations sharing the FP32 pipe. Its relative attention runs

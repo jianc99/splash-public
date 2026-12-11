@@ -508,7 +508,7 @@ bool moeInt8Experts(const MoeShape &shape, std::span<const BlockMoeWeights *cons
 // of 256) take them from 192 rows, Flint (6 of 256) from 256 and Flash-Next
 // (10 of 512) from 308.
 MoeConfig selectMoe(const KernelCalibration &calibration, Int8Activations int8Activations, StepKind step,
-                    const MoeShape &shape, uint32_t routerFormat, uint32_t rows) noexcept {
+                    const MoeShape &shape, uint32_t routerFormat, uint32_t rows, MoeChaining chaining) noexcept {
   const uint64_t routes = uint64_t{rows} * shape.expertsPerToken;
   MoeConfig config;
   config.ggufRouterTile = selectFloatTile(calibration, rows, shape.experts, routerFormat);
@@ -550,8 +550,8 @@ MoeConfig selectMoe(const KernelCalibration &calibration, Int8Activations int8Ac
     config.gateUpPartitions = partitions(shape.expertIntermediateSize / GGUF_STAGED_COLUMNS);
     config.downPartitions = partitions(shape.hiddenSize / GGUF_TILE_COLUMNS);
   }
-  // A decode step of at most the device's chained rows (MoeCalibration, the
-  // decode tiles' 64) chains its passes in one dispatch where a kernel runs
+  // A decode step of at most the decode tiles' rows (kMaximumDecodeTileRows,
+  // 64) chains its passes in one dispatch where a kernel runs
   // its tiles: 8 rows in one or two K partitions, both passes alike, or 16 or
   // 32 in one (MoeConfig::chainedPasses). The down pass's threadgroups then
   // start beside the gate/up pass's tail. On the 35B
@@ -587,7 +587,8 @@ MoeConfig selectMoe(const KernelCalibration &calibration, Int8Activations int8Ac
   // in one, 0.08 less (0.10 in two). gguf-moe-benchmark chained, the passes
   // chained against the law's apart, Flash-Next's 8-row step on a 16-core M5
   // Pro: 0.67 and 0.80 ms less (pooled and random routes).
-  const bool chainable = step == StepKind::Decode && rows <= calibration.moe.chainedRows && !config.int8Passes &&
+  const bool chainable = chaining == MoeChaining::On && step == StepKind::Decode && rows <= kMaximumDecodeTileRows &&
+                         !config.int8Passes &&
                          (config.expertTile == MoeExpertTile::M16 || config.expertTile == MoeExpertTile::M32 ||
                           (config.expertTile == MoeExpertTile::M8 && rows <= uint32_t(MoeExpertTile::M32))) &&
                          shape.hiddenSize / GGUF_TILE_COLUMNS <= MOE_CHAINED_MAX_DOWN_COLUMNS;
