@@ -294,6 +294,8 @@ public:
     outputLimits[request.id] = request.maxNewTokens;
     if (resumeDenied)
       return {{}, StateFailure::MemoryPressure, metal::AllocationFailure::HostPressure};
+    if (resumeGrowthBlocked && resumeGrowthBlocked())
+      return {{}, StateFailure::MemoryPressure, metal::AllocationFailure::EngineBudget};
     const uint64_t id = request.id;
     Request &entry = requests.at(id);
     for (uint32_t lane = 0; lane < maximumLanes; ++lane) {
@@ -926,6 +928,9 @@ public:
   std::function<bool()> reservationRoom;
   metal::AllocationFailure reservationFailure = metal::AllocationFailure::EngineBudget;
   std::function<bool()> beginGrowthBlocked;
+  // While this says so, a resume is refused memory for the engine's budget,
+  // not by the host.
+  std::function<bool()> resumeGrowthBlocked;
   std::vector<std::vector<uint32_t>> resumedPrompts;
   std::vector<uint32_t> prefillWidths;
   bool restoredDraft = false;

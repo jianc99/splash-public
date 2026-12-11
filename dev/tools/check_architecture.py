@@ -478,7 +478,13 @@ NOTE_ALLOWANCE: dict[str, int] = {
 # NativeRuntime::handleGpuShare). 35,851 adds 10 for the lanes a pause holds,
 # which work for the resource waits behind them until it ends, so that a wait
 # does not reach its limit through the pauses alone (Engine::Pause::lanes).
-ENGINE_LINE_BUDGET = 35_851
+# 35,856 adds 5 for the refusal of a start or resume without an image's
+# pixels that lets the cached prefix holding them go for memory, which names
+# that prefix instead of a restored prefix of 0 tokens (Engine::pixelsNeeded).
+# 35,857 adds 1, a comment's, for the KV beside a start's images that
+# placement counts as imagesFit does: its prompt's through the command that
+# writes the images' last rows, not its whole prompt's (Engine::placement).
+ENGINE_LINE_BUDGET = 35_857
 C_LIKE_SUFFIXES = SOURCE_SUFFIXES | {".swift"}
 HASH_COMMENT_SUFFIXES = {"", ".sh", ".bash", ".fish", ".mk", ".yml", ".yaml", ".toml"}
 C_LIKE_COMMENT = re.compile(

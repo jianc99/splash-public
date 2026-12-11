@@ -667,9 +667,10 @@ private:
   // spill, Spill only when its projection's Resident KV is more than its
   // Spill peak (its floor, and the larger of the staging its prompt's
   // history takes and its lane's hot block floor, priced as laneDemand
-  // prices it), and either its images do not fit beside its prompt's
-  // Resident KV in what a lone request may take (imagesFit, its probe's
-  // cached tokens restored) or memory for the Resident KV, less the pages in
+  // prices it), and either its images do not fit beside the Resident KV of
+  // its prompt through the command that writes their last rows in what a
+  // lone request may take (imagesFit, its probe's cached tokens restored) or
+  // memory for the Resident KV, less the pages in
   // memory of the chain it restores (Cache::residentChainPages), beside
   // every lane's projected growth (laneDemand) is not there for its start
   // without the expert store, as the governor finds it keeping that chain,
@@ -1357,8 +1358,10 @@ private:
   // (placement).
   [[nodiscard]] std::optional<LaneEnd> imagesFit(const Request &request, uint32_t restoredTokens) const;
   // The refusal, before it takes anything, of a start or resume without the
-  // pixels of an image past the prefix it restores (ImageSpan::pixelsOmitted).
-  [[nodiscard]] static std::optional<LaneEnd> pixelsNeeded(const Request &request, uint32_t restoredTokens);
+  // pixels of an image past the prefix it restores (ImageSpan::pixelsOmitted),
+  // naming the prefix of `letGo` tokens holding them where it lets that go.
+  [[nodiscard]] static std::optional<LaneEnd> pixelsNeeded(const Request &request, uint32_t restoredTokens,
+                                                           uint32_t letGo = 0);
   // The end of a request that cannot fit even alone: what it could not
   // allocate and why, and its memoryShortfall; for a Resident lane, the
   // prompt tokens its KV and the free blocks beside hold it.
