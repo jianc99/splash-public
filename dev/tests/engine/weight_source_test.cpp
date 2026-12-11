@@ -208,8 +208,9 @@ void judgesTheFileCacheRoom() {
 }
 
 // Spans read through the file cache while the host has room, uncached once it
-// has not, with the pages they kept dropped and no other page; the host is
-// sampled once an interval, by one reader at a time.
+// has not, with the pages they kept dropped and no other page, and count the
+// samples and the drops; the host is sampled once an interval, by one reader
+// at a time.
 void fallsBackWhenTheHostHasNoRoom(const std::filesystem::path &path) {
   constexpr uint64_t kPage = 16384;
   std::vector<uint8_t> bytes(8 * kPage);
@@ -251,6 +252,9 @@ void fallsBackWhenTheHostHasNoRoom(const std::filesystem::path &path) {
   host.normalPressure = false;
   require(!spans.cached(), "spans read cached under pressure");
   require(!cachedPages(path, false)[5], "the spans' pages stayed in the file cache under pressure");
+  const CachedSpansStats stats = spans.stats();
+  require(stats.bytes == 2 * kPage && !stats.cached && stats.samples == 6 && stats.drops == 2,
+          "the spans' samples and drops are miscounted");
   host.normalPressure = true;
   CachedSpans unsampled({{cached.get(), 0, kPage}}, [] { return std::optional<FileCacheSample>{}; },
                         std::chrono::nanoseconds(0));

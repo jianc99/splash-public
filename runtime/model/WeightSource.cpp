@@ -187,11 +187,20 @@ bool CachedSpans::cached() {
       const std::optional<FileCacheSample> sample = sampler_();
       const bool room = sample && fileCacheRoom(*sample, bytes_);
       cached_.store(room, std::memory_order_relaxed);
-      if (kept && !room) drop();
+      samples_.fetch_add(1, std::memory_order_relaxed);
+      if (kept && !room) {
+        drop();
+        drops_.fetch_add(1, std::memory_order_relaxed);
+      }
       nextSample_.store((AwakeClock::now() + interval_).time_since_epoch().count(), std::memory_order_relaxed);
     }
   }
   return cached_.load(std::memory_order_relaxed);
+}
+
+CachedSpansStats CachedSpans::stats() const noexcept {
+  return {bytes_, cached_.load(std::memory_order_relaxed), samples_.load(std::memory_order_relaxed),
+          drops_.load(std::memory_order_relaxed)};
 }
 
 void CachedSpans::drop() const noexcept {

@@ -33,9 +33,10 @@ namespace {
 // kept only while macOS reports normal pressure and the file cache holds them
 // above its floor (vm.vm_page_filecache_min), below which macOS would
 // compress the engine's memory to keep them; otherwise the row reads uncached
-// and they are dropped. A shard replaced at its path since the checkpoint
-// opened it reads uncached (reopenWeightSource), as before. Off, the default,
-// every piece reads uncached, and nothing is opened again or sampled.
+// and they are dropped. A row read so counts as read through the file cache
+// (SparseRowStats). A shard replaced at its path since the checkpoint opened
+// it reads uncached (reopenWeightSource), as before. Off, the default, every
+// piece reads uncached, and nothing is opened again or sampled.
 class TableReader final : public RowReader {
 public:
   TableReader(gguf::Repack table, std::shared_ptr<const void> planned, const SafetensorsCheckpoint &checkpoint,
@@ -43,14 +44,19 @@ public:
       : table_(std::move(table)), planned_(std::move(planned)), checkpoint_(checkpoint),
         rowBytes_(ggufRowBytes(kQuantFormats[table_.format], table_.columns)),
         planes_(fileCache ? std::make_unique<Planes>(table_) : nullptr) {}
-  void read(uint64_t offset, std::span<uint8_t> bytes) override {
+  WeightReads read(uint64_t offset, std::span<uint8_t> bytes) override {
     if (offset % rowBytes_ || bytes.size() % rowBytes_)
       throw SparseRowError("a streamed table is read by whole rows");
-    readRepackRows(planes_ && planes_->cached() ? planes_->table : table_, offset / rowBytes_,
-                   bytes.size() / rowBytes_, bytes.data(), SourceRead::Blocks);
+    const bool cached = planes_ && planes_->cached();
+    readRepackRows(cached ? planes_->table : table_, offset / rowBytes_, bytes.size() / rowBytes_, bytes.data(),
+                   SourceRead::Blocks);
+    return cached ? WeightReads::Cached : WeightReads::Uncached;
   }
   void checkUnchanged() override { checkpoint_.checkUnchanged(); }
   [[nodiscard]] uint64_t size() const override { return table_.rows * rowBytes_; }
+  [[nodiscard]] CachedSpans *cachedSpans() noexcept override {
+    return planes_ && planes_->spans.bytes() ? &planes_->spans : nullptr;
+  }
 
 private:
   // The table with its scales, biases and tensor scales on its shards opened

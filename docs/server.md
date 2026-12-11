@@ -620,9 +620,14 @@ size with a warning.
   working memory as they run.
 - `/status` reports it under `streamed_table`: the table and its bytes, the
   cache's size, capacity, rows and evictions; per use (`prefill`, `decode`)
-  its stages, requested and distinct rows, hits, reads, hit rate and stage
-  latency (`stage_ms`); the reads' bytes, retries, errors and latency
-  (`read_ms`); the prefetches; and `poisoned` with the `failure`. A latency is
+  its stages, requested and distinct rows, hits, reads, hit rate, the stages
+  that read rows (`read_stages`), those of them that read any through the
+  file cache (`cached_stages`) and the rows read so (`cached_read_rows`), and
+  stage latency (`stage_ms`); the reads' bytes, retries, errors and latency
+  (`read_ms`); the prefetches; with `--ple-file-cache on`, `file_cache`: the
+  bytes of the scales and biases, whether they read through the file cache as
+  last sampled, the samples of the host and the drops of their pages they led
+  to (`null` otherwise); and `poisoned` with the `failure`. A latency is
   a histogram in milliseconds: `p50`, `p95` and `p99` (within a factor of
   two), `max`, `total` and `samples`.
 
