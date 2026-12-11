@@ -438,6 +438,46 @@ void testAHostRefusedStartIsFreedForByThePass() {
               std::to_string(harness.governor->ledger().hostRefusedWaitingBytes()));
 }
 
+// A lane's end leaves a start the host refused to retry before its refusal counts again: a control pass meanwhile
+// takes nothing for a start the lane's memory may serve, and so not the chain of the conversation just ended, whose
+// next turn comes a moment later (#1155: on the 24 GB M6's replay under pressure such a pass took that chain in 6 of
+// 13 runs, 1.8.0's 3 of 3 among them, its next turn prefilling from the head). The start then runs.
+void testALaneEndingBesideARefusedStartKeepsItsConversation() {
+  test::EngineHarness harness({.pages = 64, .memory = test::FakeMemory::Config{}});
+  harness.model.laneFootprintBytes = 64 * 1024;
+  harness.model.decodeFinishes = false;
+  std::vector<uint32_t> first(640);
+  std::iota(first.begin(), first.end(), 1000);
+  EngineRequest turn = harness.request(1, first);
+  turn.maxNewTokens = 40;
+  harness.engine.submit(std::move(turn));
+  harness.runUntil([&] { return !harness.events.tokenTimes[1].empty(); }, "the turn did not decode");
+  test::FakeMemory &memory = *harness.memory;
+  memory.setHost(memory.hostBytes() - memory.total() - test::GovernorLimits{}.hostSpareReserveBytes -
+                     kHostMarginBytes - 48 * 1024,
+                 MemoryPressure::Normal);
+  std::vector<uint32_t> other(64);
+  std::iota(other.begin(), other.end(), 5000);
+  harness.engine.submit(harness.request(3, other));
+  MemoryLedger &ledger = harness.governor->ledger();
+  harness.runUntil([&] { return ledger.hostRefusedWaitingBytes() != 0; }, "the host did not refuse the start");
+  harness.runUntil([&] { return harness.events.usage.contains(1); }, "the turn did not end");
+  // The native loop's control pass at the command-free point before its next tick, short of the host's margin.
+  static_cast<void>(harness.governor->controlPass(harness.now()));
+  std::vector<uint32_t> next = first;
+  next.insert(next.end(), harness.events.outputs[1].begin(), harness.events.outputs[1].end());
+  next.insert(next.end(), 20, 7);
+  harness.engine.submit(harness.request(2, next));
+  harness.runUntil([&] { return std::ranges::find(harness.events.startIds, 2) != harness.events.startIds.end(); },
+                   "the next turn did not start");
+  const size_t at = std::ranges::find(harness.events.startIds, 2) - harness.events.startIds.begin();
+  require(harness.events.starts[at] >= first.size(),
+          "the conversation's next turn found " + std::to_string(harness.events.starts[at]) + " of its " +
+              std::to_string(first.size() + harness.events.outputs[1].size()) + " tokens cached");
+  harness.runUntilIdle();
+  require(harness.events.completedCount == 3 && harness.events.failedCount == 0, "the start did not run");
+}
+
 // A start the pool's limit leaves no page beside a lane in service takes a queued request's chain: written to the
 // SSD cache first, from which that request later restores it without its prefill, or, with no tier, dropped and
 // prefilled again. The lane in service keeps its KV.
@@ -2918,6 +2958,7 @@ std::span<const test::TestCase> rulesTests() {
       {"testACancelBetweenPassesBesideItsOwnPrioritysDecodeKeepsThePasses",
        testACancelBetweenPassesBesideItsOwnPrioritysDecodeKeepsThePasses},
       {"testAHostRefusedStartIsFreedForByThePass", testAHostRefusedStartIsFreedForByThePass},
+      {"testALaneEndingBesideARefusedStartKeepsItsConversation", testALaneEndingBesideARefusedStartKeepsItsConversation},
       {"testAStartTakesAQueuedChainItsRequestRestoresLater", testAStartTakesAQueuedChainItsRequestRestoresLater},
       {"testAHostRefusedStartBesideALaneTakesAQueuedChain", testAHostRefusedStartBesideALaneTakesAQueuedChain},
       {"testAHostPassForItsMarginAloneKeepsCertainReuse", testAHostPassForItsMarginAloneKeepsCertainReuse},

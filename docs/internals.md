@@ -2839,6 +2839,10 @@ the 1 GiB margin plus what host-refused requests wait to retry, less what
 transfers return (`HostRule::deficitBytes`), the host takes up to the smaller
 of the margin and the deficit, by the `Host` with a deficit row, which
 leaves each lane in service its own state ([below](#replay-points-and-checkpoints)).
+A lane's end leaves those requests to retry before what they wait for counts
+again (`Engine::release`): a pass before that retry took, for a start the
+lane's memory would serve, the chain of the conversation just ended, whose
+next turn came a moment later (#1155).
 Without a deficit it takes nothing, under macOS's warning too; the warning still holds
 back elective admission and growth into free room. Under critical pressure
 one immediate host claim each settle second takes up to the margin plus what

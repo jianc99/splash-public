@@ -2521,10 +2521,18 @@ void Engine::release(Request &active) {
   if (active.lane || scheduler_.suspended(active.request.id)) {
     // A resident lane gives its memory back: what failed for want of it may
     // fit now, so the recovery drain ends and the next attempt finds out.
+    // Till then no refusal of the host's counts in its deficit or the rights
+    // of its pass (syncClaims counts it again): a pass between the two took
+    // for a start the lane's memory would serve the chain of the
+    // conversation just ended, whose next turn came a moment later (#1155:
+    // in 6 of 13 runs of the 24 GB M6's replay under pressure).
     if (active.lane)
       allocationFailed_ = false;
     vacateLane(active, false);
     signalResourceProgress();
+    for (const auto &[_, waiting] : requests_)
+      if (waiting.claim.id)
+        governor().ledger().setHostRefusedWaiting(waiting.claim.id, false);
   }
   // Every end comes here; this request's use of its replay point ends,
   // after endRequest, so that the point is stamped newer than its KV tail.

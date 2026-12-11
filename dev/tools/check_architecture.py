@@ -515,7 +515,10 @@ NOTE_ALLOWANCE: dict[str, int] = {
 # only where the lane keeps it after the command, in its checkpoint's buffers
 # or on the disk tier, and a command goes on past one nothing keeps
 # (LaneCapture::refused).
-ENGINE_LINE_BUDGET = 36_096
+# 36,104 adds 8 so that a lane's end leaves the starts the host refused to
+# retry before their refusals count in its deficit and the rights of its pass
+# again (Engine::release).
+ENGINE_LINE_BUDGET = 36_104
 C_LIKE_SUFFIXES = SOURCE_SUFFIXES | {".swift"}
 HASH_COMMENT_SUFFIXES = {"", ".sh", ".bash", ".fish", ".mk", ".yml", ".yaml", ".toml"}
 C_LIKE_COMMENT = re.compile(
