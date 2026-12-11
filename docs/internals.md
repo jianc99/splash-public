@@ -3190,9 +3190,12 @@ a headroom between the 1 GiB margin and the margin plus one state would
 otherwise refuse every replay point once no cached state is left to recycle.
 A junction's or a checkpoint's buffers are an optional allocation: neither
 waits for a write, and the host's margin refuses both. A state whose lane
-holds no such checkpoint makes that room before its command, and still refused ends its command at its boundary. With the SSD
-cache, a state its command could not capture and memory still refuses is
-written from the lane unless another write is in flight. A disk copy in use may
+holds no such checkpoint makes that room before its command. Still refused, it
+ends its command at its boundary only with the SSD cache, which writes it from
+the lane unless another write is in flight; without the SSD cache nothing
+would keep it after the command, so the command goes on past it rather than
+end there for a command more (#1155: 0.9 s on a 24 GB Mac whose experts
+stream). A disk copy in use may
 displace the oldest copy in use, and ordinary or optional work never displaces anything in use. Nothing
 in use is pinned, so running work that needs the memory still takes it once
 nothing else is left. A resumed lane that lost its prompt's replay point

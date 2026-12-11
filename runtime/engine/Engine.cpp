@@ -1538,26 +1538,23 @@ void Engine::publishReachedStateBoundaries(
   // The lane's draft state is complete at its progress when the command
   // ended at a boundary.
   bool endedAtBoundary = false;
-  size_t captured = 0;
+  size_t captured = 0, taken = 0;
   while (active.stateBoundaryCursor < active.stateBoundaries.size() &&
          active.stateBoundaries[active.stateBoundaryCursor].tokens <=
              promptProcessed) {
     const Request::StateBoundary objective =
         active.stateBoundaries[active.stateBoundaryCursor++];
     // The command captured the state of every boundary it reached, but some
-    // checkpoints inside it (below) and one at its end whose buffers were
-    // refused (reserveCaptures): refused while the lane held a checkpoint,
-    // that state is taken from the lane now (fromLane).
+    // checkpoints inside it (below), those it passed refused, and one at its
+    // end whose buffers were refused (reserveCaptures): refused while the
+    // lane held a checkpoint, it is taken from the lane now (fromLane).
     std::shared_ptr<const CompositeState> state;
-    bool recycled = false;
-    bool fromLane = false;
+    LaneCapture capture{};
     if (captured < captures.size() && captures[captured].tokens == objective.tokens) {
-      recycled = captures[captured].recycled;
-      fromLane = captures[captured].fromLane;
-      if (!fromLane)
-        state = states[captured];
-      ++captured;
-      if (objective.tokens != promptProcessed)
+      capture = captures[captured++];
+      if (!capture.fromLane && !capture.refused)
+        state = states[taken++];
+      if (objective.tokens != promptProcessed && state)
         ++counters_.stateCaptures;
     } else if (objective.tokens != promptProcessed) {
       // A checkpoint the command did not capture: a later state of it
@@ -1569,7 +1566,10 @@ void Engine::publishReachedStateBoundaries(
     }
     materialized = true;
     endedAtBoundary = objective.tokens == promptProcessed;
-    publishStateBoundary(active, objective, std::move(state), recycled, fromLane, now);
+    if (capture.refused)
+      ++publicationFailures(active, objective);
+    else
+      publishStateBoundary(active, objective, std::move(state), capture.recycled, capture.fromLane, now);
   }
   if (captured != captures.size())
     throw std::logic_error("prefill captured a state boundary it did not reach");
@@ -1586,6 +1586,12 @@ void Engine::publishReachedStateBoundaries(
   }
 }
 
+uint64_t &Engine::publicationFailures(const Request &active, Request::StateBoundary objective) noexcept {
+  return objective.disposable ? counters_.checkpointPublicationFailures
+         : objective.tokens == promptReplayBoundary(active) ? counters_.replayStatePublicationFailures
+                                                             : counters_.junctionMaterializationFailures;
+}
+
 bool Engine::publishStateBoundary(Request &active, Request::StateBoundary objective,
                                   std::shared_ptr<const CompositeState> state, bool recycled,
                                   bool fromLane, double now) {
@@ -1596,9 +1602,7 @@ bool Engine::publishStateBoundary(Request &active, Request::StateBoundary object
   const bool replay = !checkpoint && objective.tokens == promptReplayBoundary(active);
   // It and the head's state keep the lane's checkpoint cached.
   const bool keeps = keepsCheckpoint(active, objective);
-  uint64_t &failures = checkpoint ? counters_.checkpointPublicationFailures
-                       : replay   ? counters_.replayStatePublicationFailures
-                                  : counters_.junctionMaterializationFailures;
+  uint64_t &failures = publicationFailures(active, objective);
   uint64_t &publications = checkpoint ? counters_.checkpointPublications
                            : replay   ? counters_.replayStatePublications
                                       : counters_.junctionMaterializations;
@@ -2065,10 +2069,12 @@ void Engine::apply(const Pending &command, std::span<const ModelStepResult> resu
         counters_.resourceReplayTokens += std::min(promptProcessed, active.replayCountEnd) - item.promptOffset;
       if (promptProcessed == active.replayTokens)
         active.replaying = false;
-      // The model captured every state but one taken from the lane, last.
+      // The model captured every state but one taken from the lane, last,
+      // and those refused.
       const std::vector<LaneCapture> &reached = captures[index];
-      const bool fromLane = !reached.empty() && reached.back().fromLane;
-      if (result.capturedStates.size() + fromLane != reached.size())
+      const auto uncaptured =
+          std::ranges::count_if(reached, [](const LaneCapture &each) { return each.fromLane || each.refused; });
+      if (result.capturedStates.size() + uncaptured != reached.size())
         throw std::logic_error("model returned mismatched captured states");
       publishCommittedBlocks(active, promptProcessed);
       publishReachedStateBoundaries(active, promptProcessed, captures[index],

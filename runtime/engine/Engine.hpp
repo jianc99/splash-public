@@ -918,10 +918,12 @@ private:
   // Publishes the states of the boundaries the lane's command reached: the
   // states it captured (`captures`, `states`), and at its end one without
   // buffers, taken from the lane now that the command has completed or
-  // through the disk tier.
+  // through the disk tier; those it passed refused count as failed.
   void publishReachedStateBoundaries(
       Request &request, uint32_t promptProcessed, std::span<const LaneCapture> captures,
       std::span<const std::shared_ptr<const CompositeState>> states, double nowMilliseconds);
+  // The failures counter of the boundary's kind of state.
+  [[nodiscard]] uint64_t &publicationFailures(const Request &request, Request::StateBoundary objective) noexcept;
   // Publishes the state of a boundary the lane reached, or reuses the one
   // cached there: `state`, captured, or without one taken from the lane
   // (fromLane) or written from it to the disk tier; `recycled` when its
@@ -944,8 +946,9 @@ private:
   // Reserves the buffers of the states a prefill lane's command reaches,
   // boundary by boundary, and the KV up to the next one; returns the rows
   // the command keeps. It ends at the first boundary whose buffers or
-  // following KV are refused, and at one a request waiting for a prefix
-  // starts from. A checkpoint the command passes on its way to a state that
+  // following KV are refused, but goes on past a refused state nothing
+  // keeps after it, and ends at one a request waiting for a prefix starts
+  // from. A checkpoint the command passes on its way to a state that
   // retires it once published is not captured, and that state takes
   // buffers of its own class; refused the KV up to that state, the command
   // ends at the checkpoint and captures it. A state that keeps the

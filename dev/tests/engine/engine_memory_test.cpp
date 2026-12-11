@@ -86,8 +86,8 @@ void testPublicationInvariantFailureIsFatal() {
           "a broken publication invariant was counted as a failed publication");
 }
 
-// A boundary whose buffers the model refuses costs one attempt: the command ends there, the failure is counted and
-// the request is served.
+// A boundary whose buffers the model refuses costs one attempt: with nothing to keep its state after the command, the
+// command goes on past it, the failure is counted and the request is served.
 void testRefusedBuffersCostOnlyThatAttempt() {
   test::TestKvStorage storage(16, 4096, 4);
   KvPool pool(storage, 0);
@@ -107,7 +107,7 @@ void testRefusedBuffersCostOnlyThatAttempt() {
               draftContextRows(plan) == prompt.size(),
           "the replay boundary left the plan");
   require(executor.reservationAttempts == 1 && executor.reservations == 0 &&
-              engine.snapshot().captureCuts == 1 &&
+              engine.snapshot().captureCuts == 0 &&
               engine.snapshot().replayStatePublicationFailures == 1 &&
               engine.snapshot().junctionMaterializationFailures == 0 &&
               engine.snapshot().recycledStatePublications == 0 &&
@@ -6579,7 +6579,8 @@ void testReplayPointCopiesCacheBeforeTheExpertStore() {
 
 // A lone lane's replay point that no take can meet takes nothing: refused, it goes on without buffers of its own
 // (Refusal::Settled), so its claim is not lone (ClaimSpec::lone) and takes only what meets its need. Refused twice the
-// bytes of the expert store's unit above its floor, until its command is cut there, the store keeps that unit.
+// bytes of the expert store's unit above its floor, its command going on past it with nothing to keep it after the
+// command, the store keeps that unit.
 void testALoneReplayPointThatCannotBeMetTakesNothing() {
   test::TestKvStorage storage(16, 4096, 4);
   KvPool pool(storage, 0);
@@ -6592,7 +6593,7 @@ void testALoneReplayPointThatCannotBeMetTakesNothing() {
   Store store(host, executor, 1);
   reachTheLimit(host);
   executor.reservationRoom = [&] {
-    if (engine.snapshot().captureCuts)
+    if (engine.snapshot().replayStatePublicationFailures)
       return true;
     executor.reservationFailure = refusedAtTheLimit(host, 2 * 4 * 4096);
     return false;
@@ -6600,7 +6601,8 @@ void testALoneReplayPointThatCannotBeMetTakesNothing() {
   engine.submit(request(3, std::vector<uint32_t>(65, 3)));
   double now = 1;
   tickUntil(engine, now, [&] { return idle(engine); }, "the request did not finish");
-  require(events.completedCount == 1 && engine.snapshot().captureCuts == 1 && store.experts.shrinks == 0,
+  require(events.completedCount == 1 && engine.snapshot().replayStatePublicationFailures == 1 &&
+              engine.snapshot().captureCuts == 0 && store.experts.shrinks == 0,
           "a lone replay point no take could meet took a unit of the expert store: " +
               std::to_string(store.experts.shrinks) + " shrinks, " +
               std::to_string(engine.snapshot().captureCuts) + " capture cuts");

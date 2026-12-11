@@ -511,7 +511,11 @@ NOTE_ALLOWANCE: dict[str, int] = {
 # where its turn keeps it ordinary, its states' leaving ends its chains
 # (Engine::idleStateLeft), and a lane's state is its newest of either kind,
 # which no peer's rolling retirement takes (Engine::heldByPeer).
-ENGINE_LINE_BUDGET = 36_074
+# 36,096 adds 22 so that a state whose buffers are refused ends its command
+# only where the lane keeps it after the command, in its checkpoint's buffers
+# or on the disk tier, and a command goes on past one nothing keeps
+# (LaneCapture::refused).
+ENGINE_LINE_BUDGET = 36_096
 C_LIKE_SUFFIXES = SOURCE_SUFFIXES | {".swift"}
 HASH_COMMENT_SUFFIXES = {"", ".sh", ".bash", ".fish", ".mk", ".yml", ".yaml", ".toml"}
 C_LIKE_COMMENT = re.compile(

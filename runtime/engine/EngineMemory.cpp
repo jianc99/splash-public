@@ -725,9 +725,11 @@ uint32_t Engine::reserveCaptures(Request &active, const BatchItem &item,
   const auto reserve = [&](size_t index) {
     const uint32_t tokens = boundaries[index].tokens;
     const StateClass kind = stateClass(index);
-    if (keepsCheckpoint(active, boundaries[index]) && !states.empty() && boundaries[index - 1].disposable) {
+    if (keepsCheckpoint(active, boundaries[index]) && !states.empty() && boundaries[index - 1].disposable &&
+        states.back().tokens == boundaries[index - 1].tokens) {
       // The prompt's replay point and the head's state keep the checkpoint
-      // captured before them beside buffers of their own, in their claim.
+      // captured just before them beside buffers of their own, in their
+      // claim.
       // Refused the pool and the admission, each takes that checkpoint's
       // buffers, as it takes its lane's after a command: nothing is freed
       // for it.
@@ -752,6 +754,14 @@ uint32_t Engine::reserveCaptures(Request &active, const BatchItem &item,
     if (!reservation.buffers) {
       if (reservation.fromLane)
         captures.push_back({tokens, false, true});
+      // Refused, a state is kept by a command ending at it only from the lane
+      // after it: in its checkpoint's buffers (fromLane) or on the disk tier.
+      // With neither, one short of the command's end does not end it: a cut
+      // there kept nothing for a command more (#1155: 0.9 s on the 24 GB M6).
+      else if (tokens != end && !model_.canSnapshotToDisk()) {
+        captures.push_back({.tokens = tokens, .refused = true});
+        return true;
+      }
       return false;
     }
     states.push_back({tokens, std::move(reservation.buffers)});

@@ -1093,9 +1093,17 @@ void recordPrefills(Executor &model, RanRows &commands) {
   };
 }
 
+// Writes the states whose buffers are refused from the lane to the disk tier,
+// which keeps a state a command ends at (Engine::reserveCaptures).
+void keepRefusedStatesOnDisk(Executor &model) {
+  model.stateTier = std::make_shared<test::OffloadControl>();
+  model.stateTier->ready = true;
+}
+
 // A capture refused at a boundary inside a lane's command cuts the command there
-// (LaneShape::rowCap), and the next command goes on from the boundary: a group of
-// 7000 rows crosses its checkpoint at 4096, which the model refuses.
+// (LaneShape::rowCap) where the disk tier keeps its state, and the next command
+// goes on from the boundary: a group of 7000 rows crosses its checkpoint at 4096,
+// which the model refuses.
 void testACaptureCutReplansWithARowCap() {
   test::TestKvStorage storage(512, 4096, 4);
   KvPool pool(storage, 0);
@@ -1105,6 +1113,7 @@ void testACaptureCutReplansWithARowCap() {
   RanRows commands;
   recordPrefills(model, commands);
   model.denyReservationAt = engine::kPrefillCheckpointTokens;
+  keepRefusedStatesOnDisk(model);
   Events events;
   engine::Engine engine(test::engineConfig({.maxContext = 102400}), cache, model, events);
   guardReleases(storage, engine);
@@ -1115,10 +1124,49 @@ void testACaptureCutReplansWithARowCap() {
   require(events.completedCount == 1 && !commands.empty() &&
               commands.front() == std::vector<std::pair<uint64_t, uint32_t>>{{1, engine::kPrefillCheckpointTokens}},
           "the command did not end at the boundary whose capture was refused");
-  require(counts.captureCuts == 1 && counts.replans >= 1,
+  require(counts.captureCuts == 1 && counts.replans >= 1 && model.diskSnapshots == 1,
           "the capture cut was not planned again with the lane's rows capped");
   require(commands.size() >= 2 && commands[1].front() == std::pair<uint64_t, uint32_t>{1, 7000 - 4096},
           "the next command did not go on from the boundary");
+}
+
+// A state whose buffers are refused ends its command only where the lane keeps it
+// after the command: written from it to the disk tier, the command ends at the
+// state and the next goes on from it; with nothing to keep it, no disk tier and
+// no checkpoint of the lane's to take (fromLane), the command goes on past it and
+// its publication fails. A first turn's head state refused in the host's margin
+// cut its prompt in two for nothing (#1155: a command more of streamed experts,
+// 0.9 s on the 24 GB M6).
+void testARefusedStateNothingKeepsCutsNoCommand() {
+  for (const bool disk : {false, true}) {
+    test::TestKvStorage storage(512, 4096, 4);
+    KvPool pool(storage, 0);
+    engine::Cache cache(pool, nullptr, nullptr);
+    Executor model;
+    test::commandShape(4 * model::ExecutionLimits::prefillTokenBudget, 1, true)(model);
+    RanRows commands;
+    recordPrefills(model, commands);
+    model.denyReservationAt = 64;
+    if (disk)
+      keepRefusedStatesOnDisk(model);
+    Events events;
+    engine::Engine engine(test::engineConfig({.maxContext = 102400}), cache, model, events);
+    guardReleases(storage, engine);
+    model.time(test::passingTarget());
+    EngineRequest first = request(1, std::vector<uint32_t>(3000, 7));
+    first.headTokens = 64;
+    engine.submit(std::move(first));
+    runUntilIdle(engine);
+    const EngineSnapshot counts = engine.snapshot();
+    const RanRows ran = disk ? RanRows{{{1, 64}}, {{1, 3000 - 64}}} : RanRows{{{1, 3000}}};
+    require(events.completedCount == 1 && commands == ran && counts.captureCuts == (disk ? 1U : 0U),
+            std::string(disk ? "with" : "without") + " a disk tier, the refused head state cut " +
+                std::to_string(counts.captureCuts) + " commands in " + std::to_string(commands.size()));
+    require(disk ? counts.junctionMaterializations == 1 && counts.diskStatePublications == 1
+                 : counts.junctionMaterializationFailures == 1 && counts.junctionMaterializations == 0,
+            std::string(disk ? "with" : "without") + " a disk tier, the refused head state was counted wrong");
+    require(counts.replayStatePublications == 1, "the replay point past the head was not published");
+  }
 }
 
 // A capture cut's row cap holds for its tick only: the next tick plans the lane's
@@ -1133,6 +1181,7 @@ void testARowCapEndsWithItsTick() {
   RanRows commands;
   recordPrefills(model, commands);
   model.denyReservationAt = engine::kPrefillCheckpointTokens;
+  keepRefusedStatesOnDisk(model);
   Events events;
   engine::Engine engine(test::engineConfig({.maxContext = 102400}), cache, model, events);
   guardReleases(storage, engine);
@@ -1596,6 +1645,7 @@ std::span<const test::TestCase> commandsTests() {
       {"testALaneJoinsWithTheRowsThatSpareItACommand", testALaneJoinsWithTheRowsThatSpareItACommand},
       {"testACaptureCutReplansWithARowCap", testACaptureCutReplansWithARowCap},
       {"testARowCapEndsWithItsTick", testARowCapEndsWithItsTick},
+      {"testARefusedStateNothingKeepsCutsNoCommand", testARefusedStateNothingKeepsCutsNoCommand},
       {"testAPartialAdmissionReplansWithoutTheDeniedLane", testAPartialAdmissionReplansWithoutTheDeniedLane},
       {"testReplansPerTickAreBounded", testReplansPerTickAreBounded},
       {"testAPreemptingStartWaitsUntilItLeads", testAPreemptingStartWaitsUntilItLeads},
