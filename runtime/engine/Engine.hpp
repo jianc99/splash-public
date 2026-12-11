@@ -569,10 +569,11 @@ private:
     StateCheckpoint latestCheckpoint;
     // The page its reply's capture claim was refused at (reserveReplyCapture).
     uint32_t captureRefusedAt = 0;
-    // The state a start resumed from short of its replay point where its
-    // prompt renders an earlier reply back: its lane's state (laneState)
-    // until its reply publishes one. Never its latestCheckpoint, which its
-    // prefill retires.
+    // The state its reply's chain starts from, its lane's state
+    // (Cache::laneState) until the reply publishes one: the state a start
+    // resumed from short of its replay point where its prompt renders an
+    // earlier reply back, else the checkpoint its replay point kept. Never its
+    // latestCheckpoint, which its prefill retires.
     uint64_t replySeed = 0;
     // Its prompt rendered an earlier reply back (CacheLookup::rendersReply):
     // its end keeps its own reply's last state ordinary (Engine::finish).
@@ -895,11 +896,14 @@ private:
   // meanwhile.
   [[nodiscard]] bool checkpointPinned(const Request &request) const;
   [[nodiscard]] bool retireCheckpoint(Request &request);
-  // The block of a lane's one state in RAM, the one it goes back to or
-  // retires next, where its model captures states in decode, or 0: its seed
-  // (Request::replySeed), else its latest checkpoint. Only the claims
-  // TakeRights::laneStates names and its own reply capture take it.
-  [[nodiscard]] uint64_t laneState(const Request &request) const;
+  // Names the lane's seed and latest checkpoint to the cache, whose first in
+  // RAM is its one state (Cache::laneState), as either changes.
+  void noteLaneStates(const Request &request);
+  // Gives up the lane's state at `block`, its latest checkpoint or its seed,
+  // to a state sure to be published that retires it, which takes its
+  // buffers: it goes now, unwritten. False for one another lane holds or a
+  // reader pins.
+  [[nodiscard]] bool yieldState(Request &request, uint64_t block);
   // Publishes the request's complete blocks up to committedTokens and keeps
   // the tokens of those found cached for its next command to read.
   void publishCommittedBlocks(Request &request, uint32_t committedTokens);
@@ -1007,9 +1011,6 @@ private:
     // counts one: the free Index pages it moves them into and the runway
     // past them (Cache::inPlaceIndexPages), which the cache's reclaims keep.
     [[nodiscard]] std::array<uint32_t, kv::kPageForms> movesInto(const VictimQuery &query) const override;
-    // The lanes' states (laneState) a claim keeps: those of every lane in
-    // service but its own reply capture's, unless its rights take them.
-    [[nodiscard]] std::vector<uint64_t> statesKept(const VictimQuery &query) const override;
 
   private:
     // What the claim's releases may move: the pages of the Spill lanes its

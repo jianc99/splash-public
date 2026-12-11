@@ -777,9 +777,9 @@ std::vector<std::pair<uint32_t, uint64_t>> decodeCaptures(const Executor &execut
 }
 
 // The states a claim takes up to what is in use, writing what needs a write:
-// a Start's, which takes the resume point too.
+// in-service work's, which takes the resume point and the lanes' states too.
 void reclaimUpToInUse(engine::Cache &cache) {
-  static_cast<void>(test::takeStates(cache, {.cls = ClaimClass::Start}));
+  static_cast<void>(test::takeStates(cache, {.cls = ClaimClass::InService}));
 }
 
 // A request keeps its reply's state at the last whole page of the tokens its
@@ -1556,14 +1556,15 @@ void testAStartAtTheWallLeavesADecodingLanesState() {
   }
 }
 
-// #1155 at the memory wall with no SSD tier: a capture in the cycle sure to reach its page takes its own lane's latest
-// reply state, which the state it captures retires, before an idle conversation's newest state, as the cache's order
-// gives up a running lane's recovery point first there. A lane of a 47-token prompt decoding 16 tokens a cycle
-// reaches each page from 17 tokens short of it, in one cycle sure to reach it, whose capture is the page's first
-// claim: its walk takes no idle conversation's state, which only the lane's KV takes, as many as with no capture at
-// all. Stopped in such a cycle, its capture having taken the chain head, the turn ends with no reply state, and the
-// next turn resumes at its prompt's replay point (32). Under 1.8.1 each such walk passed over its lane's pinned state
-// and took an idle conversation's, and the stopped turn ended at its last capture.
+// #1155 at the memory wall with no SSD tier: a capture in the cycle sure to reach its page, refused room, takes the
+// buffers of its own lane's latest reply state, which the state it captures retires (Engine::yieldState), and walks
+// for no other. A lane of a 47-token prompt decoding 16 tokens a cycle reaches each page from 17 tokens short of it,
+// in one cycle sure to reach it, whose capture is the page's first claim: past its chain's first state, which a lane
+// with no seed takes in place, it takes no idle conversation's state, which only the lane's KV takes, as many as with
+// no capture at all. Stopped in such a cycle, its capture having taken the
+// chain head, the turn ends with no reply state, and the next turn resumes at its prompt's replay point (32). Under
+// 1.8.1 each such walk passed over its lane's pinned state and took an idle conversation's, and the stopped turn ended
+// at its last capture.
 void testASureCaptureAtTheWallTakesItsOwnStateFirst() {
   const auto run = [](bool captures) {
     AtTheWall wall(false);

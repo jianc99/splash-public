@@ -123,8 +123,7 @@ TakeRights takeRights(const ClaimSpec &spec, const Need &need, MemoryPressure pr
           .laneStart = critical                         ? LaneStart::First
                        : inService && waits && need.kv ? LaneStart::Last
                                                        : LaneStart::Kept,
-          .laneStates = (critical && spec.cls != ClaimClass::Optional) || (inService && waits),
-          .ownReplyState = spec.replyCapture ? spec.requestId : 0};
+          .laneStates = (critical && spec.cls != ClaimClass::Optional) || (inService && waits)};
 }
 
 bool VictimQuery::reaches(uint64_t lane, RequestPriority lanePriority) const noexcept {
@@ -668,8 +667,6 @@ VictimQuery MemoryLedger::claimQuery(const ClaimSpec &spec, const Need &need, Me
     const std::array<uint32_t, kv::kPageForms> into = source->movesInto(query);
     for (size_t form = 0; form < into.size(); ++form)
       query.movedInto[form] += into[form];
-    const std::vector<uint64_t> kept = source->statesKept(query);
-    query.keptStates.insert(query.keptStates.end(), kept.begin(), kept.end());
   }
   return query;
 }

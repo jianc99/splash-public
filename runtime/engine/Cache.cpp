@@ -247,6 +247,29 @@ void Cache::beginRequest(uint64_t requestId, KvMode mode) {
     entry->second.spillOrder = ++spillSequence_;
 }
 
+void Cache::setLaneStates(uint64_t requestId, uint64_t seed, uint64_t latest) {
+  request(requestId).laneStates = {seed, latest};
+}
+
+uint64_t Cache::laneState(uint64_t requestId) const {
+  const auto found = requests_.find(requestId);
+  return found == requests_.end() ? 0 : laneState(found->second);
+}
+
+uint64_t Cache::laneState(const Request &active) const {
+  for (const uint64_t state : active.laneStates)
+    if (state && states_.stateResident(state))
+      return state;
+  return 0;
+}
+
+bool Cache::retireState(uint64_t block) {
+  if (!states_.reclaimable(block) || states_.inUse(block) || states_.writing(block))
+    return false;
+  static_cast<void>(releaseState(block, !states_.onDisk(block), false));
+  return !states_.stateResident(block);
+}
+
 void Cache::endRequest(uint64_t requestId) {
   auto found = requests_.find(requestId);
   if (found == requests_.end())
@@ -891,8 +914,8 @@ Cache::Walk Cache::walkFor(const VictimQuery &query) const {
   // The walk leaves out what the claim may not take (takeRights): a device
   // or a page need's reclaims take many victims, so nothing is marked. Every
   // walk keeps the chain a start's placement reuses (VictimQuery::kept), the
-  // lanes' states its claim does not take (VictimQuery::keptStates), and
-  // the Index runway (Walk::keeps), where landed pages move without an
+  // lanes' states but where its claim takes them (setLaneStates), and the
+  // Index runway (Walk::keeps), where landed pages move without an
   // allocation (moveLandedPages), a lane's release among them.
   walk.scope.upTo = rights.inUse ? ReclaimClass::InUse : ReclaimClass::Ordinary;
   walk.keepResumePoint = rights.certainReuse == Reuse::None;
@@ -900,7 +923,10 @@ Cache::Walk Cache::walkFor(const VictimQuery &query) const {
   // The host's pass for the starts it refused keeps their chains, as each
   // start's claim keeps its own.
   walk.reused = rights.certainReuse == Reuse::ForStarts ? &refusedStarts_ : query.kept;
-  walk.laneStates = &query.keptStates;
+  for (const auto &[_, active] : requests_)
+    if (const uint64_t state = laneState(active))
+      walk.laneStates.push_back(state);
+  walk.takesLanes = rights.laneStates;
   walk.timing = rights.waitsForWrites ? ReclaimTiming::CanWait : ReclaimTiming::Immediate;
   walk.keepRunway = rights.reserves == Reserves::None;
   walk.hostRefused = need.hostRefused;
@@ -966,8 +992,8 @@ std::optional<Cache::WalkUnit> Cache::nextUnit(const Walk &walk, WalkCursor &cur
     const std::optional<Unit> last = std::exchange(cursor.last, std::nullopt);
     switch (cursor.phase) {
     case Phase::Checkpoints: {
-      // The checkpoints no running lane recovers from, oldest first: they
-      // save the least. A lane's recovery point leaves by use.
+      // The checkpoints no lane holds, oldest first: they save the least. A
+      // lane's state leaves by use.
       if (scope.pagesOnly) {
         moveOn(phaseAfter(walk, Phase::Checkpoints));
         continue;
@@ -978,7 +1004,7 @@ std::optional<Cache::WalkUnit> Cache::nextUnit(const Walk &walk, WalkCursor &cur
       } else if (last == Unit::Checkpoint) {
         cursor.state = states_.checkpointCandidate(cursor.lastCandidate);
       }
-      while (cursor.state && recoveryPoint(cursor.state->id))
+      while (cursor.state && lastByUse(walk, cursor.state->id))
         cursor.state = states_.checkpointCandidate(cursor.state);
       if (cursor.state)
         return give(Unit::Checkpoint, *cursor.state);
@@ -1060,17 +1086,13 @@ std::optional<Cache::WalkUnit> Cache::nextUnit(const Walk &walk, WalkCursor &cur
       const bool split = !history;
       const Pass pass = cursor.pass;
       const auto stateAfter = [&](std::optional<CacheEvictionCandidate> after) {
-        if (pass == Pass::Recovery) {
-          auto checkpoint = states_.checkpointCandidate(after);
-          while (checkpoint && !recoveryPoint(checkpoint->id))
-            checkpoint = states_.checkpointCandidate(checkpoint);
-          return checkpoint;
-        }
+        if (pass == Pass::Lanes)
+          return laneStateAfter(walk, after);
         const auto next = [&](std::optional<CacheEvictionCandidate> each) {
           return inUse ? states_.inUseCandidate(each) : states_.ordinaryCandidate(each);
         };
         auto state = next(after);
-        while (state && ((!inUse && !ordinaryTakes(walk, state->id, history)) ||
+        while (state && ((!inUse && (!ordinaryTakes(walk, state->id, history) || lastByUse(walk, state->id))) ||
                          (split && lostOnLeaving(state->id) != (pass == Pass::Lost))))
           state = next(state);
         return state;
@@ -1085,14 +1107,17 @@ std::optional<Cache::WalkUnit> Cache::nextUnit(const Walk &walk, WalkCursor &cur
       const KvCache::LeafWalk leaves{
           .inUse = inUse, .withStateInRam = scope.pagesOnly, .copiedOnly = pass == Pass::NoLoss && !demotes};
       const auto leafFrom = [&](uint64_t after) -> std::optional<CacheEvictionCandidate> {
-        if (pass == Pass::Recovery || (pass == Pass::Lost && takesCacheWrites()))
+        if (pass == Pass::Lanes || (pass == Pass::Lost && takesCacheWrites()))
           return std::nullopt;
         std::optional<CacheEvictionCandidate> each = kv_.leafCandidate(leaves, after);
         while (each && pass == Pass::Lost && kv_.copyHoldsPages(each->id))
           each = kv_.leafCandidate(leaves, each->id);
         return each;
       };
-      const Unit stateUnit = pass == Pass::Recovery ? Unit::Checkpoint : state;
+      // A lane's state goes as a checkpoint or an ordinary state.
+      const auto unitOf = [&](uint64_t block) {
+        return pass == Pass::Lanes && !states_.ordinary(block) ? Unit::Checkpoint : state;
+      };
       if (!cursor.started) {
         // A page scan takes a state only where it sits on the leaf that goes
         // next.
@@ -1101,7 +1126,7 @@ std::optional<Cache::WalkUnit> Cache::nextUnit(const Walk &walk, WalkCursor &cur
         if (!scope.statesOnly && !history)
           cursor.leaf = leafFrom(0);
         cursor.started = true;
-      } else if (last == stateUnit) {
+      } else if (last == state || (pass == Pass::Lanes && last == Unit::Checkpoint)) {
         cursor.state = stateAfter(cursor.lastCandidate);
       } else if (last == leaf || last == leafState) {
         cursor.leaf = leafFrom(cursor.lastCandidate.id);
@@ -1113,13 +1138,13 @@ std::optional<Cache::WalkUnit> Cache::nextUnit(const Walk &walk, WalkCursor &cur
       if (cursor.statesHeld)
         cursor.state.reset();
       if (cursor.state && (!cursor.leaf || cursor.state->lastUsed <= cursor.leaf->lastUsed))
-        return give(stateUnit, *cursor.state);
+        return give(unitOf(cursor.state->id), *cursor.state);
       if (cursor.leaf)
         return give(scope.pagesOnly && states_.stateResident(cursor.leaf->id) ? leafState : leaf, *cursor.leaf);
       // What a unit of the phase waits for holds back the rest of it.
-      if (split && pass != Pass::Lost)
+      if (split && pass != (inUse || !walk.takesLanes ? Pass::Lost : Pass::Lanes))
         cursor = WalkCursor{.phase = cursor.phase,
-                            .pass = pass == Pass::NoLoss && !inUse ? Pass::Recovery : Pass::Lost,
+                            .pass = pass == Pass::NoLoss ? Pass::Lost : Pass::Lanes,
                             .statesHeld = cursor.statesHeld,
                             .demotionsHeld = cursor.demotionsHeld};
       else
@@ -1144,19 +1169,21 @@ std::optional<Cache::WalkUnit> Cache::nextStepUnit(const Walk &walk, WalkCursor 
   return std::nullopt;
 }
 
-Cache::WalkCursor Cache::cursorAfter(Unit unit, uint64_t block) const {
+Cache::WalkCursor Cache::cursorAfter(const Walk &walk, Unit unit, uint64_t block) const {
   using Phase = WalkCursor::Phase;
   const bool known = unit == Unit::Checkpoint || unit == Unit::State || unit == Unit::UsedState;
   if (!known || !states_.contains(block))
     return WalkCursor{.phase = Phase::Done};
-  const Phase phase = unit == Unit::State       ? (freeHistory(block) ? Phase::History : Phase::ByUse)
-                      : unit == Unit::UsedState ? Phase::InUse
-                      : recoveryPoint(block)    ? Phase::ByUse
-                                                : Phase::Checkpoints;
+  const bool lane = unit != Unit::UsedState && lastByUse(walk, block);
+  const Phase phase = unit == Unit::UsedState              ? Phase::InUse
+                      : lane                               ? Phase::ByUse
+                      : unit == Unit::Checkpoint           ? Phase::Checkpoints
+                      : freeHistory(block)                 ? Phase::History
+                                                           : Phase::ByUse;
   using Pass = WalkCursor::Pass;
   return WalkCursor{.phase = phase,
                     .pass = phase != Phase::ByUse && phase != Phase::InUse ? Pass::NoLoss
-                            : unit == Unit::Checkpoint                     ? Pass::Recovery
+                            : lane                                         ? Pass::Lanes
                             : lostOnLeaving(block)                         ? Pass::Lost
                                                                            : Pass::NoLoss,
                     .started = true,
@@ -1190,7 +1217,9 @@ void Cache::holdAfter(const Walk &walk, WalkCursor &cursor, uint64_t staged) con
   const bool atState = cursor.last == Unit::State || cursor.last == Unit::UsedState;
   for (std::optional<CacheEvictionCandidate> state = inUse ? states_.inUseCandidate() : states_.ordinaryCandidate();
        state; state = inUse ? states_.inUseCandidate(state) : states_.ordinaryCandidate(state)) {
-    const Pass pass = lostOnLeaving(state->id) ? Pass::Lost : Pass::NoLoss;
+    const Pass pass = !inUse && lastByUse(walk, state->id) ? Pass::Lanes
+                      : lostOnLeaving(state->id)            ? Pass::Lost
+                                                            : Pass::NoLoss;
     const bool before =
         pass < cursor.pass ||
         (pass == cursor.pass &&
@@ -1267,9 +1296,20 @@ bool Cache::freeHistory(uint64_t block, const std::unordered_set<uint64_t> &gone
   return superseded(block, gone) && !releaseMode(block, gone).writes;
 }
 
-bool Cache::recoveryPoint(uint64_t block) const {
-  return pool_.pageActive(kv_.page(block)) && !states_.onDisk(block) && !states_.reclaimWrites(block) &&
-         !superseded(block);
+std::optional<CacheEvictionCandidate> Cache::laneStateAfter(const Walk &walk,
+                                                            std::optional<CacheEvictionCandidate> after) const {
+  // A few, one a lane: the oldest after `after`, by recency as the orders go.
+  const auto before = [](const CacheEvictionCandidate &a, const CacheEvictionCandidate &b) {
+    return a.lastUsed < b.lastUsed || (a.lastUsed == b.lastUsed && a.id < b.id);
+  };
+  std::optional<CacheEvictionCandidate> next;
+  for (const uint64_t block : walk.laneStates) {
+    const CacheEvictionCandidate each{block, states_.lastUsed(block)};
+    if (states_.orderOf(block) == StateCache::Order::Ram && !states_.inUse(block) && lastByUse(walk, block) &&
+        (!after || before(*after, each)) && (!next || before(each, *next)))
+      next = each;
+  }
+  return next;
 }
 
 Cache::WalkCursor::Phase Cache::phaseAfter(const Walk &walk, WalkCursor::Phase phase) const {
@@ -1324,8 +1364,8 @@ std::vector<uint64_t> Cache::keptStates(const Walk &walk) const {
   for (const RestoredChains *chains : {walk.restored, walk.reused})
     if (chains)
       kept.insert(kept.end(), chains->states().begin(), chains->states().end());
-  if (walk.laneStates)
-    kept.insert(kept.end(), walk.laneStates->begin(), walk.laneStates->end());
+  if (!walk.takesLanes)
+    kept.insert(kept.end(), walk.laneStates.begin(), walk.laneStates.end());
   return kept;
 }
 
@@ -1531,20 +1571,6 @@ std::optional<CacheEvictionCandidate> Cache::nextTailRelease(const Walk &walk, T
   const bool writes = walk.writes && walk.timing == ReclaimTiming::CanWait;
   // Of the releases a count made before (`released`), those that evicted
   // their states (`evicted`): a demoted point stays a state, on the SSD.
-  // Behind the lanes, of each running lane's chain its newest state, of
-  // those the releases before it leave, which the lane resumes from should
-  // it be preempted.
-  std::unordered_set<uint64_t> laneKept;
-  if (stage == TailRelease::BehindLanes)
-    for (const auto &[_, active] : requests_) {
-      const std::vector<uint64_t> &chain = active.cachedBlocks;
-      const auto holds = [&](uint64_t block) {
-        ++searchVisits_;
-        return states_.contains(block) && !evicted.contains(block);
-      };
-      if (const auto newest = std::find_if(chain.rbegin(), chain.rend(), holds); newest != chain.rend())
-        laneKept.insert(*newest);
-    }
   // The resume point once the releases before have gone: the newest
   // ordinary state in RAM left, else the newest checkpoint
   // (StateCache::resumePoint), found from the newest down.
@@ -1561,11 +1587,11 @@ std::optional<CacheEvictionCandidate> Cache::nextTailRelease(const Walk &walk, T
   // points the count's releases left on the SSD alone are offered as such.
   const bool countDemotes = supersededMemo_ && supersededMemo_->gone == &evicted;
   // Whether a state is a candidate of the stage: of the checkpoints, the
-  // ordinary states and the only copies on the SSD, none in use, pinned,
-  // kept by the walk (the certain reuse its claim may not take) or
-  // `released` already; at History the superseded ones, behind the lanes
-  // all but those the stage keeps of each running lane's chain; and how its
-  // release takes it, which writes only for a walk that writes and waits.
+  // ordinary states and the only copies on the SSD, none in use, pinned, a
+  // lane's (which it resumes from should it be preempted), kept by the walk
+  // (the certain reuse its claim may not take) or `released` already; at
+  // History the superseded ones; and how its release takes it, which writes
+  // only for a walk that writes and waits.
   // Each judged once a call: nothing changes within it.
   std::unordered_map<uint64_t, std::optional<ReleaseMode>> judged;
   const auto candidate = [&](uint64_t id) -> std::optional<ReleaseMode> {
@@ -1583,7 +1609,7 @@ std::optional<CacheEvictionCandidate> Cache::nextTailRelease(const Walk &walk, T
     } else if (countDemotes && supersededMemo_->demoted.contains(id) && !evicted.contains(id)) {
       onlyOnDisk = !copyStays(id, evicted);
     }
-    if ((released.contains(id) && !onlyOnDisk) || laneKept.contains(id) || walk.keepsState(id) ||
+    if ((released.contains(id) && !onlyOnDisk) || walk.lane(id) || walk.keepsState(id) ||
         (walk.keepResumePoint && id == resumePoint) || (stage == TailRelease::History && !superseded(id, evicted)))
       return std::nullopt;
     const ReleaseMode mode = releaseMode(id, evicted);
@@ -1834,18 +1860,18 @@ Cache::ReleasedUnits Cache::releasedUnits(const Walk &walk, ReclaimClass upTo, u
     return releaseMode(block, evicted).evict || !states_.onDisk(block);
   };
   const auto leftOver = [&](uint64_t block) { return !released.contains(block); };
-  // The checkpoints no lane recovers from.
+  // The checkpoints no lane holds.
   const auto checkpoints = [&] {
     for (auto state = states_.checkpointCandidate(); state && !stop;
          state = states_.checkpointCandidate(state), ++searchVisits_)
       if (leftOver(state->id) && drops(state->id) && !kept({Unit::Checkpoint, *state}, now) &&
-          !recoveryPoint(state->id))
+          !lastByUse(now, state->id))
         release(state->id, evicts(state->id));
   };
   // A phase of states by use, as the walk goes over it (ordinaryTakes): the
   // history that serves the need; the states by use, those whose leaving
-  // loses nothing first (WalkCursor::lost), the running lanes' recovery
-  // points among the lost; and what is in use.
+  // loses nothing first (WalkCursor::lost), then the lost, then the lanes'
+  // lost states; and what is in use.
   const auto byUse = [&](bool inUse, bool history) {
     const auto next = [&](std::optional<CacheEvictionCandidate> each) {
       return inUse ? states_.inUseCandidate(each) : states_.ordinaryCandidate(each);
@@ -1853,18 +1879,16 @@ Cache::ReleasedUnits Cache::releasedUnits(const Walk &walk, ReclaimClass upTo, u
     for (const bool lost : {false, true}) {
       if (lost && history)
         return;
-      if (lost && !inUse)
-        for (auto state = states_.checkpointCandidate(); state && !stop;
-             state = states_.checkpointCandidate(state), ++searchVisits_)
-          if (leftOver(state->id) && recoveryPoint(state->id) && drops(state->id) &&
-              !kept({Unit::Checkpoint, *state}, now))
-            release(state->id, evicts(state->id));
       for (auto state = next(std::nullopt); state && !stop; state = next(state), ++searchVisits_)
         if (leftOver(state->id) && (history || lostOnLeaving(state->id) == lost) && drops(state->id) &&
             !kept({inUse ? Unit::UsedState : Unit::State, *state}, now) &&
-            (inUse || ordinaryTakes(now, state->id, history, released, gone, evicted)))
+            (inUse || (ordinaryTakes(now, state->id, history, released, gone, evicted) && !lastByUse(now, state->id))))
           release(state->id, evicts(state->id));
     }
+    for (auto state = inUse || !now.takesLanes ? std::nullopt : laneStateAfter(now, std::nullopt); state && !stop;
+         state = laneStateAfter(now, state), ++searchVisits_)
+      if (leftOver(state->id) && drops(state->id))
+        release(state->id, evicts(state->id));
   };
   // The tails' releases a stage at a time, each past the one before in the
   // stage's order, judged on those before: one can make the next no
@@ -2476,7 +2500,7 @@ std::optional<engine::Victim> Cache::peek(const VictimQuery &query, const engine
   const uint64_t staged = stagedState(walk);
   WalkCursor cursor;
   if (after) {
-    cursor = cursorAfter(afterUnit, blockOfKey(after->key));
+    cursor = cursorAfter(walk, afterUnit, blockOfKey(after->key));
     holdAfter(walk, cursor, staged);
   }
   for (std::optional<WalkUnit> unit; (unit = nextStepUnit(walk, cursor));)
