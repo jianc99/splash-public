@@ -775,6 +775,10 @@ struct Runtime::Impl {
     bool derived = false;
   };
   std::optional<DraftAhead> draftAhead;
+  // Whether a decode cycle runs its draft layers and writes their inputs
+  // itself, or continues the last cycle's tail, which ran them and wrote
+  // what they read (continuesDraftAhead).
+  enum class DraftLayers : uint8_t { Run, RanAhead };
 #ifdef SPLASH_RUNTIME_INSTRUMENTATION
   // Whether a streamed-expert target's cycles plan a draft's block a lane
   // (RuntimeInstrumentation::planBlocks).
@@ -2311,7 +2315,7 @@ struct Runtime::Impl {
     std::array<LaneProposals, kLaneCount> proposals{};
     for (uint32_t lane = 0; lane < width; ++lane) {
       Request &entry = *entries[lane];
-      prepareDecodeLane(entry, items[lane], lane, {});
+      prepareDecodeLane(entry, items[lane], lane, {}, DraftLayers::Run);
       depths[lane] = kDecodeRows - 1;
       proposals[lane] = proposeChain(entry, lane, samplingPolicy(entry), depths[lane]);
       positions[lane] = items[lane].logicalPosition;
@@ -2327,14 +2331,8 @@ struct Runtime::Impl {
       CommandGraph draft, target;
       draft.prepareAlternates();
       target.prepareAlternates();
-      addRopeTables(draft, {}, 0, decodeArena->batchSlice(DecodeTensor::DraftPositions, width), width * kDecodeRows,
-                    {}, {}, decodeArena->batchSlice(DecodeTensor::DraftRopeCos, width),
-                    decodeArena->batchSlice(DecodeTensor::DraftRopeSin, width));
-      targetModel->addDraftEmbedding(draft, decodeArena->batchSlice(DecodeTensor::DraftInputTokens, width),
-                                     decodeArena->batchSlice(DecodeTensor::DraftHidden0, width), width * kDraftRows);
-      draftModel.addMaskRows(draft, decodeArena->batchSlice(DecodeTensor::DraftHidden0, width), width);
       encodeDraftBatchGraph(draft, entries, std::span(positions).first(width), std::span(depths).first(width),
-                            std::span(proposals).first(width), step, 0.0F);
+                            std::span(proposals).first(width), step, 0.0F, DraftLayers::Run);
       backend.preparePipelines(draft.dispatches());
       for (uint32_t lane = 0; lane < width; ++lane)
         retained[lane] = std::min({entries[lane]->maxNewTokens - entries[lane]->generatedTokens, step.laneCap,
@@ -2642,7 +2640,7 @@ struct Runtime::Impl {
   // RoPE rows follow the layout the cycle's selector writes
   // (encodeBatchVerifyInput).
   void prepareDecodeLane(Request &entry, const ModelBatchItem &item,
-                         uint32_t lane, std::span<const uint32_t> path, bool draftInputs = true) {
+                         uint32_t lane, std::span<const uint32_t> path, DraftLayers layers) {
     if (!entry.resident || !entry.promptComplete || !entry.pendingToken) {
       throw std::logic_error("decode request is not ready");
     }
@@ -2660,7 +2658,7 @@ struct Runtime::Impl {
     targetModel->prepareVerifyLane(lane, item.logicalPosition, targetRequest(entry), path);
     // A cycle whose draft layers ran ahead (Runtime::decodeAsync) has its
     // draft's inputs from that tail, which may still read them.
-    if (!draftInputs)
+    if (layers == DraftLayers::RanAhead)
       return;
     auto *draftInput = contents<uint32_t>(
         decodeArena->get(lane, DecodeTensor::DraftInputTokens),
@@ -2819,15 +2817,30 @@ struct Runtime::Impl {
     return buffers;
   }
 
-  // The draft step of a decode cycle: its layers, over the cache lengths it
-  // writes for their attention, unless they ran ahead in the last cycle's
-  // tail (`layers` false: encodeDraftAhead), its head and its proposals.
+  // The draft's inputs of `lanes` lanes from the rows the host
+  // (prepareDecodeLane) or a tail (ops::DraftAttention::addAhead) wrote: the
+  // RoPE tables of its positions, the draft's rows alone (the target's follow
+  // the layout the cycle's selector writes: encodeBatchVerifyInput), the
+  // embedding of its input tokens and the mask rows its block fills.
+  void encodeDraftInputs(CommandGraph &graph, uint32_t lanes) const {
+    addRopeTables(graph, {}, 0, decodeArena->batchSlice(DecodeTensor::DraftPositions, lanes), lanes * kDecodeRows, {},
+                  {}, decodeArena->batchSlice(DecodeTensor::DraftRopeCos, lanes),
+                  decodeArena->batchSlice(DecodeTensor::DraftRopeSin, lanes));
+    targetModel->addDraftEmbedding(graph, decodeArena->batchSlice(DecodeTensor::DraftInputTokens, lanes),
+                                   decodeArena->batchSlice(DecodeTensor::DraftHidden0, lanes), lanes * kDraftRows);
+    draftModel.addMaskRows(graph, decodeArena->batchSlice(DecodeTensor::DraftHidden0, lanes), lanes);
+  }
+
+  // The draft step of a decode cycle: its inputs and its layers, over the
+  // cache lengths it writes for their attention, unless they ran ahead in
+  // the last cycle's tail (encodeDraftAhead), then its head and its
+  // proposals.
   void encodeDraftBatchGraph(CommandGraph &graph,
                              std::span<Request *const> entries,
                              std::span<const uint64_t> logicalPositions,
                              std::span<const uint32_t> depths,
                              std::span<const LaneProposals> proposals,
-                             const ops::StepRows &step, float floor, bool layers = true) {
+                             const ops::StepRows &step, float floor, DraftLayers layers) {
     if (entries.empty() || entries.size() > kLaneCount ||
         entries.size() != logicalPositions.size() ||
         entries.size() != depths.size() || entries.size() != proposals.size()) {
@@ -2881,7 +2894,8 @@ struct Runtime::Impl {
     }
     const DFlashDraftStep draft = draftModel.step(std::span(cacheLengths).first(lanes),
                                                   std::span(tokens).first(lanes), std::span(trees).first(lanes));
-    if (layers) {
+    if (layers == DraftLayers::Run) {
+      encodeDraftInputs(graph, lanes);
       const MetalBuffer lengths = decodeArena->get(0, DecodeTensor::DraftAttentionLengths);
       ops::DraftAttention::writeLengths(lengths, draft.cacheLengths,
                                         operators.draftAttention(geometry.draft.attentionShape(), lanes));
@@ -2922,12 +2936,7 @@ struct Runtime::Impl {
         decodeArena->batchSlice(DecodeTensor::DraftInputTokens, lanes),
         decodeArena->batchSlice(DecodeTensor::DraftPositions, lanes), lengths, std::span(starts).first(lanes),
         geometry.target.maskToken, operators.draftAttention(geometry.draft.attentionShape(), lanes));
-    addRopeTables(graph, {}, 0, decodeArena->batchSlice(DecodeTensor::DraftPositions, lanes), lanes * kDecodeRows, {},
-                  {}, decodeArena->batchSlice(DecodeTensor::DraftRopeCos, lanes),
-                  decodeArena->batchSlice(DecodeTensor::DraftRopeSin, lanes));
-    targetModel->addDraftEmbedding(graph, decodeArena->batchSlice(DecodeTensor::DraftInputTokens, lanes),
-                                   decodeArena->batchSlice(DecodeTensor::DraftHidden0, lanes), lanes * kDraftRows);
-    draftModel.addMaskRows(graph, decodeArena->batchSlice(DecodeTensor::DraftHidden0, lanes), lanes);
+    encodeDraftInputs(graph, lanes);
     draftModel.addLayers(graph, draftDecodeBuffers(entries), lanes, lengths);
   }
 
@@ -4388,8 +4397,9 @@ Runtime::decodeAsync(const BatchPlan &plan,
   // A cycle that continues the last one's tail finds its draft layers run
   // (encodeDraftAhead); any other waits for that tail before it writes what
   // the tail reads.
-  const bool ahead = impl_->continuesDraftAhead(items);
-  if (!ahead)
+  const Impl::DraftLayers layers =
+      impl_->continuesDraftAhead(items) ? Impl::DraftLayers::RanAhead : Impl::DraftLayers::Run;
+  if (layers == Impl::DraftLayers::Run)
     impl_->backend.settleTail();
 
   const uint32_t width = static_cast<uint32_t>(items.size());
@@ -4490,7 +4500,7 @@ Runtime::decodeAsync(const BatchPlan &plan,
     const uint32_t chain = std::min({proposals[lane].chain, depths[lane], step.laneCap - 1});
     std::copy_n(contents<uint32_t>(impl_->decodeArena->get(lane, DecodeTensor::ChainTokens), "chain tokens"), chain,
                 path.begin() + 1);
-    impl_->prepareDecodeLane(entry, item, lane, std::span(path).first(1 + chain), !ahead);
+    impl_->prepareDecodeLane(entry, item, lane, std::span(path).first(1 + chain), layers);
 #ifdef SPLASH_RUNTIME_INSTRUMENTATION
     if (!impl_->plainRows)
 #endif
@@ -4509,21 +4519,8 @@ Runtime::decodeAsync(const BatchPlan &plan,
   } else
 #endif
   {
-    // The draft's RoPE rows alone: the target's follow the layout the cycle's
-    // selector writes (encodeBatchVerifyInput). The last cycle's tail ran
-    // them, and the draft's layers, for a cycle that continues it.
-    if (!ahead) {
-      impl_->addRopeTables(draft, {}, 0, impl_->decodeArena->batchSlice(DecodeTensor::DraftPositions, width),
-                           width * kDecodeRows, {}, {},
-                           impl_->decodeArena->batchSlice(DecodeTensor::DraftRopeCos, width),
-                           impl_->decodeArena->batchSlice(DecodeTensor::DraftRopeSin, width));
-      impl_->targetModel->addDraftEmbedding(
-          draft, impl_->decodeArena->batchSlice(DecodeTensor::DraftInputTokens, width),
-          impl_->decodeArena->batchSlice(DecodeTensor::DraftHidden0, width), width * kDraftRows);
-      impl_->draftModel.addMaskRows(draft, impl_->decodeArena->batchSlice(DecodeTensor::DraftHidden0, width), width);
-    }
     impl_->encodeDraftBatchGraph(draft, entries, {logicalPositions.data(), width}, {depths.data(), width},
-                                 std::span(proposals).first(width), step, choice.floor, !ahead);
+                                 std::span(proposals).first(width), step, choice.floor, layers);
     impl_->recordGraph(Impl::GraphSite::DecodeDraft, draft);
   }
   std::shared_ptr<SpilledKvReads> reads = impl_->decodeReads(items);
@@ -4590,7 +4587,8 @@ Runtime::decodeAsync(const BatchPlan &plan,
     return tail.command();
   };
   CommandTicket command =
-      impl_->backend.submitCommandPartsAsync(draft.command(), targetPart, std::move(completion), tailPart, ahead);
+      impl_->backend.submitCommandPartsAsync(draft.command(), targetPart, std::move(completion), tailPart,
+                                             layers == Impl::DraftLayers::RanAhead);
   if (const uint64_t follows = impl_->backend.tailFollows()) {
     Impl::DraftAhead next{.follows = follows, .width = width};
     for (uint32_t lane = 0; lane < width; ++lane) {
