@@ -706,6 +706,36 @@ void tileCase(MetalBackend &backend, const Linear &linear, const LinearPlan &pla
     }
 }
 
+// A plan of `bare` into fp32 whose tile leaves the update to lora_tile_f32 (the vocabulary head on the matrix tile):
+// the plan's own kernels plain, lora_tile_f32 after them, and each output the plain plan's plus the fp64 correction
+// within t's rounding (float32Head's bound).
+void tileAfterCase(MetalBackend &backend, const Linear &linear, const LinearPlan &plan, const Projection &bare,
+                   uint32_t rank, uint32_t live, const std::string &label) {
+  const LinearWorkload w = plan.workload();
+  Projection p = bare;
+  const Update update = attach(backend, p, rank, {true}, live ? 0.5f * float(std::max(1u, 32u / live)) : 0.5f, live);
+  const std::vector<float> x = activations(w.rows, p.inputSize);
+  const Ran plain = runKernels(backend, linear, plan, bare, nullptr, x, {}, label);
+  const Ran ran = runKernels(backend, linear, plan, p, nullptr, x, {}, label);
+  bool after = false;
+  for (const std::string &kernel : ran.kernels) {
+    if (kernel.find("_lora") != std::string::npos && kernel.rfind("gguf_float", 0) != 0)
+      fail(label + ": " + kernel + " adds the update in the plan");
+    after |= kernel == "lora_tile_f32";
+  }
+  if (!after) fail(label + ": no lora_tile_f32 adds the update after the plan");
+  const Corrections want = corrections(p, update, x, w.rows);
+  for (size_t i = 0; i < plain.values.size(); ++i) {
+    const double value = double(plain.values[i]) + want.value[i];
+    const double tol = want.bound[i] + ulpBf16(float(value)) + 1e-3 * std::fabs(value) + 1e-4;
+    if (!std::isfinite(ran.values[i]) || !(std::fabs(double(ran.values[i]) - value) <= tol)) {
+      fail(label + ": output " + std::to_string(i) + " is " + std::to_string(ran.values[i]) + ", not " +
+           std::to_string(value) + " within " + std::to_string(tol));
+      break;
+    }
+  }
+}
+
 // A one-pass gate/up of `rows` rows on the column tile: h = bf16(up + B t) silu(bf16(gate + B t)) of the plain gate's
 // and up's sums, the updates added in the pass's kernel, and with B zero every bit the plain pass's.
 void gateUpCase(MetalBackend &backend, const Linear &linear, uint32_t rows, uint32_t splits, bool gateUpdated,
@@ -795,8 +825,8 @@ void tilesAddUpdate(MetalBackend &backend) {
                        std::to_string(rows) + " splits " + std::to_string(splits));
   section("column: a one-pass gate/up, both updated and the up alone, at 1 and 2 rows and 1 and 4 splits");
 
-  // The vocabulary head's fp32 logits: the column tile at one and two rows, the matrix tile at 3 to 128 rows in one
-  // row group and two, where the family has it.
+  // The vocabulary head's fp32 logits: the column tile at one and two rows adds the update; the matrix tile at 3 to
+  // 128 rows in one row group and two, where the family has it, leaves it to lora_tile_f32.
   for (const uint32_t rows : {1u, 2u})
     for (const uint32_t splits : {1u, 8u}) {
       Projection head = projection({tensor(backend, affine, N, K)});
@@ -811,11 +841,10 @@ void tilesAddUpdate(MetalBackend &backend) {
       for (const uint32_t splits : {1u, 4u}) {
         Projection head = projection({tensor(backend, Q4K, N, K)});
         head.destination = FloatOutput::Float32;
-        tileCase(backend, linear,
-                 Linear::plan({{N, K}, rows, LinearEpilogue::None}, config(LinearTile::GgufMatrix, splits),
-                              FloatOutput::Float32),
-                 head, {true}, 32, 16,
-                 "fp32 matrix rows " + std::to_string(rows) + " splits " + std::to_string(splits));
+        tileAfterCase(backend, linear,
+                      Linear::plan({{N, K}, rows, LinearEpilogue::None}, config(LinearTile::GgufMatrix, splits),
+                                   FloatOutput::Float32),
+                      head, 32, 16, "fp32 matrix rows " + std::to_string(rows) + " splits " + std::to_string(splits));
       }
   // The device's own plans of a decode step's head.
   for (const uint32_t rows : {1u, 2u, 16u}) {
@@ -824,10 +853,12 @@ void tilesAddUpdate(MetalBackend &backend) {
     const LinearPlan plan = linear.plan(head, rows);
     if (linear.takesLora(plan))
       tileCase(backend, linear, plan, head, {true}, 32, 0, "fp32 device plan rows " + std::to_string(rows));
+    else
+      tileAfterCase(backend, linear, plan, head, 32, 0, "fp32 device plan rows " + std::to_string(rows));
   }
   section(linear.calibration().projection.matrixSplits
-              ? "fp32 head: the column tile at 1 and 2 rows and the matrix tile at 3-128 rows add the update to the "
-                "logits"
+              ? "fp32 head: the column tile at 1 and 2 rows adds the update to the logits, and lora_tile_f32 after "
+                "the matrix tile at 3-128 rows"
               : "fp32 head: the column tile at 1 and 2 rows adds the update to the logits");
 }
 

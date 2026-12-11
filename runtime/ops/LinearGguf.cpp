@@ -801,11 +801,8 @@ void Linear::addGgufMatrix(metal::CommandGraph &graph, const LinearBuffers &b, c
     if (const LinearLora::Term *term =
             lora && tensorTerm < lora->terms.size() ? tileTerm(*lora, tensorTerm++, s) : nullptr) {
       bindings.insert(bindings.end(), {lora->t, term->b});
-      // An fp32 destination's plain tensor: gguf_matrix_lora_a_f32_m<rows>.
-      graph.add((epilogue == 'a' ? kernelInstance("gguf_matrix_lora_a", plan.destination())
-                                 : std::string("gguf_matrix_lora_") + epilogue) +
-                    rows,
-                std::move(bindings), GgufMatrixLoraParams{base, tileLora(*lora, 1, term->tOffset)},
+      graph.add(std::string("gguf_matrix_lora_") + epilogue + rows, std::move(bindings),
+                GgufMatrixLoraParams{base, tileLora(*lora, 1, term->tOffset)},
                 {s.outputSize / GGUF_COLUMN_COLUMNS, splits, groups.groups}, {GGUF_COLUMN_THREADS, 1, 1});
       specializeFormats(graph, std::array{&s});
       return;

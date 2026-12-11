@@ -1630,11 +1630,14 @@ one unit, since on the grid they were rounded to a correction below half a unit 
 The rows `t` and those sums are linear scratch of the arenas, sized from the projections' shapes
 (`ProjectionShape::loraValues`).
 
-The vocabulary head's update is added to its fp32 logits by the column and matrix tiles that run
-it (their fp32 instances, `gguf_column_lora_a_f32` and `gguf_matrix_lora_a_f32_m*`), on any other
-tile in place after it (`lora_tile_f32`), and the draft's head is the target's without it, as the
-draft runs without the adapter. A GDN layer's modules update its packed input's q|k|v and z segments
-and its output projection, whose A takes a GGUF's tiled value-head order
+The vocabulary head's update is added to its fp32 logits by the column tile at a decode step's one
+or two rows (its fp32 instance, `gguf_column_lora_a_f32`), on any other tile in place after it
+(`lora_tile_f32`), and the draft's head is the target's without it, as the draft runs without the
+adapter. The matrix tile leaves it to `lora_tile_f32` too: after its K loop it would stage B's rows a
+step at a time behind barriers, which took longer than that kernel's pass over the logits (a head of
+8 rows 2.07 ms against 1.84 + 0.15 ms with Qwen4-35B-A3B's rank-37 `lm_head` adapter on an M5 Pro).
+A GDN layer's modules update its packed input's q|k|v and z segments and its output projection,
+whose A takes a GGUF's tiled value-head order
 (`QwenGdnWeights::outputHeadOrder`). A Qwen4 MoE's shared expert runs inside
 the MoE passes. Where an adapter names it, a decode step's passes run its update themselves
 (`MoeConfig::sharedUpdate`), reading the planes the adapter's dense projections keep: one `A x` of

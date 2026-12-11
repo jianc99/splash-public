@@ -429,9 +429,9 @@ public:
 
   // Whether the plan's tile adds a LoRA update to its sums: the staged,
   // matrix and column decode tiles in bf16 activations over plain rows, into
-  // bf16 or, the matrix and column tiles' plain projection, fp32. Any other
-  // plan of an updated projection writes its sums, and a kernel after it adds
-  // the update (add()).
+  // bf16 or, the column tile's plain projection, fp32. Any other plan of an
+  // updated projection writes its sums, and a kernel after it adds the update
+  // (add()).
   [[nodiscard]] bool takesLora(const LinearPlan &plan) const noexcept;
   [[nodiscard]] LinearPlan plan(LinearWorkload workload) const;
   // The plan of `workload` for the projection, into its destination type; a gate/up plan also runs `gate`. A
