@@ -14,6 +14,7 @@
 #import <Foundation/Foundation.h>
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdint>
 #include <initializer_list>
@@ -1466,10 +1467,11 @@ std::optional<std::string> kvFormatRefusal(const ModelDescriptor &model, kv::For
 
 namespace {
 
-// A PEFT LoRA adapter's configuration, of the plain kind Splash applies: one
-// rank and alpha for every module, B (A x) alone. A variant that changes
-// what a module computes (DoRA, a bias, per-module ranks) is refused rather
-// than applied as if it were plain.
+// A PEFT LoRA adapter's configuration, of the plain kind Splash applies: a
+// rank and alpha for every module, or a module's own from rank_pattern and
+// alpha_pattern, B (A x) alone. A variant that changes what a module
+// computes (DoRA, a bias) or what the adapter holds beside its modules is
+// refused rather than applied as if it were plain.
 LoraAdapterLayout describeLoraAdapter(NSDictionary *config) {
   const std::string label = "LoRA adapter config";
   if (requireString(config, @"peft_type", label + " peft_type") != "LORA")
@@ -1482,13 +1484,31 @@ LoraAdapterLayout describeLoraAdapter(NSDictionary *config) {
     if ([value respondsToSelector:@selector(count)]) return [value count] != 0;
     return true;
   };
-  for (NSString *key in @[@"use_dora", @"rank_pattern", @"alpha_pattern", @"bias", @"lora_bias", @"fan_in_fan_out",
+  // Every such key the adapter sets, named at once; PEFT's target_parameters
+  // are the routed experts' fused weights (a MoE's mlp.experts), on which
+  // Splash runs no update.
+  std::string variants;
+  for (NSString *key in @[@"use_dora", @"bias", @"lora_bias", @"fan_in_fan_out",
                          @"modules_to_save", @"layers_pattern", @"use_qalora", @"trainable_token_indices",
                          @"layer_replication", @"alora_invocation_tokens", @"target_parameters", @"arrow_config",
                          @"use_bdlora", @"megatron_config"])
-    if (set(key))
-      throw std::invalid_argument("the LoRA adapter sets " + std::string(key.UTF8String) +
-                                  ", which Splash does not apply");
+    if (set(key)) {
+      std::string named = key.UTF8String;
+      if ([key isEqualToString:@"target_parameters"]) {
+        id parameters = config[key];
+        std::string list;
+        if ([parameters isKindOfClass:[NSArray class]])
+          for (id parameter in (NSArray *)parameters)
+            if ([parameter isKindOfClass:[NSString class]]) list += (list.empty() ? "" : ", ") + std::string([parameter UTF8String]);
+        named += " (" + (list.empty() ? std::string("parameters") : list) +
+                 ": LoRA of routed experts, which Splash runs none of; it applies lm_head and the decoder layers' "
+                 "self_attn q_proj, k_proj, v_proj and o_proj, linear_attn in_proj_qkv, in_proj_z, in_proj_b, "
+                 "in_proj_a and out_proj, mlp gate_proj, up_proj and down_proj, and mlp.shared_expert's)";
+      }
+      variants += (variants.empty() ? "" : ", ") + named;
+    }
+  if (!variants.empty())
+    throw std::invalid_argument("the LoRA adapter sets " + variants + ", which Splash does not apply");
   const double rank = requireNumber(config[@"r"], label + " r").doubleValue;
   const double alpha = requireNumber(config[@"lora_alpha"], label + " lora_alpha").doubleValue;
   if (rank < 1 || rank > LoraAdapterLayout::kMaximumRank || rank != std::floor(rank) || !std::isfinite(alpha) ||
@@ -1504,7 +1524,40 @@ LoraAdapterLayout describeLoraAdapter(NSDictionary *config) {
   const float scaleFloat = static_cast<float>(scale);
   if (!std::isfinite(scaleFloat) || scaleFloat <= 0.0f)
     throw std::invalid_argument("the LoRA adapter's scale is not a positive finite float");
-  return {static_cast<uint32_t>(rank), scaleFloat};
+  LoraAdapterLayout layout;
+  layout.rank = static_cast<uint32_t>(rank);
+  layout.scale = scaleFloat;
+  layout.alpha = alpha;
+  layout.rsLora = useRslora;
+  // Each pattern's keys: module names or their trailing parts, of the
+  // characters PEFT's re and std::regex read alike, as PEFT matches them.
+  const auto pattern = [&](NSString *key, const auto &take) {
+    id value = config[key];
+    if (!value || value == [NSNull null]) return;
+    if (![value isKindOfClass:[NSDictionary class]])
+      throw std::invalid_argument("the LoRA adapter's " + std::string(key.UTF8String) + " is not an object");
+    for (id name in (NSDictionary *)value) {
+      const std::string text = [name isKindOfClass:[NSString class]] ? std::string([name UTF8String]) : "";
+      if (text.empty() || !std::all_of(text.begin(), text.end(), [](char c) {
+            return std::isalnum(static_cast<unsigned char>(c)) || c == '_' || c == '.';
+          }))
+        throw std::invalid_argument("the LoRA adapter's " + std::string(key.UTF8String) + " key \"" + text +
+                                    "\" is not a module name Splash matches");
+      take(text, requireNumber(((NSDictionary *)value)[name], label + " " + key.UTF8String + " " + text).doubleValue);
+    }
+  };
+  pattern(@"rank_pattern", [&](const std::string &name, double value) {
+    if (value < 1 || value > LoraAdapterLayout::kMaximumRank || value != std::floor(value))
+      throw std::invalid_argument("the LoRA adapter's rank_pattern rank of " + name + " is not in [1, " +
+                                  std::to_string(LoraAdapterLayout::kMaximumRank) + "]");
+    layout.rankPattern[name] = static_cast<uint32_t>(value);
+  });
+  pattern(@"alpha_pattern", [&](const std::string &name, double value) {
+    if (!std::isfinite(value) || value <= 0)
+      throw std::invalid_argument("the LoRA adapter's alpha_pattern alpha of " + name + " is not positive");
+    layout.alphaPattern[name] = value;
+  });
+  return layout;
 }
 
 } // namespace
