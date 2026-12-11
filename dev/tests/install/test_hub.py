@@ -257,12 +257,17 @@ class DownloadTest(unittest.TestCase):
     def test_the_console_counts_a_download_in_bytes(self):
         """Not huggingface_hub's bar, which counts files (0/2 for a minute
         of an 8 GB download): a log gets a line at each tenth of the bytes,
-        a terminal one line rewritten."""
+        a terminal one line rewritten. The 8 GB are the listing's alone, so
+        the room check is given a volume with room for them, whatever the
+        disk the test runs on has free."""
         listed = {name: 4 * 10**9 for name in WEIGHTS}
         for terminal in (False, True):
             self.stdout = Stdout()
             self.stdout.isatty = lambda terminal=terminal: terminal
-            with self.subTest(terminal=terminal):
+            with (
+                self.subTest(terminal=terminal),
+                mock.patch.object(hub, "_available_bytes", lambda path: 10**12),
+            ):
                 shutil.rmtree(self.snapshot, ignore_errors=True)
                 for name in WEIGHTS:
                     self.blobs.joinpath(blob(name)).unlink(missing_ok=True)
