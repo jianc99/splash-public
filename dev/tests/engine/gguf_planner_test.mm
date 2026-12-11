@@ -32,6 +32,7 @@
 #include <memory>
 #include <numeric>
 #include <optional>
+#include <set>
 #include <span>
 #include <sstream>
 #include <tuple>
@@ -2962,6 +2963,55 @@ void checkSafetensorsHeaders(const std::filesystem::path &directory) {
   planned(model::Qwen3_6MoeLayout{}, "moe-nvfp4-experts", withNvfp4Experts);
 }
 
+// A checkpoint of transformers' fine-grained FP8, as Qwen's FP8 releases store
+// it (F8_E4M3 values beside a BF16 weight_scale_inv per 128 x 128 block, and
+// no weight_scale), plans each module it quantizes and the projections read
+// as FP8_128, the routed and shared experts' too, from its files and from its
+// shards' headers alone, as the model check plans it before any download: no
+// weight_scale is the MX exponents' absence, not a missing tensor.
+void checkFineGrainedFp8(const std::filesystem::path &directory) {
+  const auto fp8128 = [](const std::string &) -> uint32_t { return GGUF_FMT_FP8128; };
+  const auto planned = [&](const auto &layout, const std::string &name) {
+    const std::vector<splash::test::SyntheticTensor> tensors =
+        splash::test::floatTargetTensors(layout, fp8128, splash::test::FloatCheckpoint::FineGrainedFp8);
+    const std::filesystem::path files = directory / ("fine-grained-fp8-files-" + name),
+                                headers = directory / ("fine-grained-fp8-headers-" + name);
+    splash::test::writeSyntheticShard(files / "model.safetensors", tensors);
+    splash::test::writeSyntheticHeader(headers / "model.safetensors", tensors);
+    std::set<std::string> quantized, read;
+    for (const splash::test::SyntheticTensor &tensor : tensors)
+      if (tensor.name.ends_with(".weight_scale_inv"))
+        quantized.insert(tensor.name.substr(0, tensor.name.size() - std::string_view(".weight_scale_inv").size()));
+    bool fp8 = true;
+    std::vector<std::string> fromFiles, fromHeaders;
+    std::string refused;
+    try {
+      const model::SafetensorsCheckpoint whole(files), header(headers, model::SourceContents::Headers);
+      const model::safetensors::NormStorage norms = model::safetensors::normStorage(whole, layout);
+      for (const model::gguf::Image &image : model::safetensors::planImages(whole, layout, norms)) {
+        fromFiles.push_back(image.name + " " + std::to_string(image.bytes) + " " + model::gguf::imageFormats(image));
+        const auto readBy = [&](const model::gguf::Repack &repack) {
+          for (const model::gguf::TensorRows &rows : repack.sources)
+            if (quantized.contains(rows.name)) read.insert(rows.name), fp8 &= repack.format == GGUF_FMT_FP8128;
+        };
+        for (const model::gguf::Repack &repack : image.repacks) readBy(repack);
+        if (image.experts)
+          for (const model::gguf::Repack &repack : image.experts->projections) readBy(repack);
+      }
+      for (const model::gguf::Image &image : model::safetensors::planImages(header, layout, norms))
+        fromHeaders.push_back(image.name + " " + std::to_string(image.bytes) + " " + model::gguf::imageFormats(image));
+    } catch (const std::exception &error) {
+      refused = error.what();
+    }
+    check(refused.empty() && fp8 && read == quantized &&
+              fromHeaders == fromFiles,
+          "a fine-grained FP8 checkpoint plans its projections as FP8_128 from its files and its headers: " + name +
+              (refused.empty() ? "" : ": " + refused));
+  };
+  planned(model::Qwen3_8Layout{}, "dense");
+  planned(model::Qwen3_6MoeLayout{}, "moe");
+}
+
 // What an image's plan writes, short of the GPU's repacks: its bytes with its
 // fills and every copy written as stored in place, each converted copy's
 // destination, conversion and rows as stored after them, then each repack's
@@ -3408,6 +3458,7 @@ int main() {
       checkQwen4Transformers(directory.path(), qwen4TransformersGeometry().pleHeadDimension, true);
     });
     guarded("planner on a safetensors checkpoint's headers", [&] { checkSafetensorsHeaders(directory.path()); });
+    guarded("planner on a fine-grained FP8 checkpoint", [&] { checkFineGrainedFp8(directory.path()); });
     guarded("planner on a checkpoint's expert layouts", [&] { checkSafetensorsExpertLayouts(directory.path()); });
     guarded("planner on a checkpoint's 16-bit tables", [&] { checkSafetensorsFloat16Tables(directory.path()); });
     guarded("planner on a checkpoint's F32 norms", [&] { checkSafetensorsFloat32Norms(directory.path()); });
