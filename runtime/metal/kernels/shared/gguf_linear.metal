@@ -924,7 +924,8 @@ inline float lora_dither(float base, float delta, uint column, uint seed) {
 // alone take them. `sums` may be `y`: each thread reads a value before it writes it. Sums that take no residual were
 // rounded to the grid y is rounded to, on which a correction below half a unit would be lost whole and one above it
 // rounded up whole: LORA_TILE_DITHER rounds with a uniform dither of one unit, which keeps the correction in
-// expectation, as rounding the unrounded sum would.
+// expectation, as rounding the unrounded sum would. A correction of 0 has nothing to keep and takes none: such a sum
+// is on y's grid already, where a dither would move a quarter of the values at a power of two a unit down.
 // The fp32 instance below (lora_tile_f32) adds the same correction to a vocabulary head's unrounded fp32 sums.
 kernel void lora_tile(device const bfloat *sums [[buffer(0)]], device const bfloat *t [[buffer(1)]],
                       device const bfloat4 *b [[buffer(2)]], device const bfloat *residual [[buffer(3)]],

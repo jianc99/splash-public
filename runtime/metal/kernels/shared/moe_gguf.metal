@@ -142,8 +142,7 @@ __attribute__((noinline)) void moe_gate_up_staged(device bfloat *x, MoeGgufSegme
 }
 // A decode step's LoRA update of its shared expert's gate and up (ops::MoeConfig::sharedUpdate, MoeSharedLoraParams),
 // which a shared tile's up simdgroup adds to the bf16 up and gate values it activates (moe_gguf_gate_up_tile), as
-// lora_swiglu_tile adds it to a dense FFN's: the _lora instances pass one MoeSharedUpdate, the others none, so that
-// their code is what it was without it.
+// lora_swiglu_tile adds it to a dense FFN's: the _lora instances pass one MoeSharedUpdate, the others none.
 struct MoeSharedUpdate {
   device const bfloat *t;
   device const bfloat *gate_b;
@@ -159,8 +158,6 @@ __attribute__((noinline)) float moe_shared_lora_delta(device const bfloat *t, de
                float4(*reinterpret_cast<device const bfloat4 *>(t + j)));
   return sum;
 }
-// `value` plus an update `delta`, `value` itself where it is 0, so that a B of zeros leaves every bit.
-inline float moe_lora_add(float value, float delta) { return delta != 0.0f ? value + delta : value; }
 // Activation::value of a tile's bf16 up and gate values at `column` of live row `row`, a shared tile's (tile.expert
 // from p.experts on) with `update` added to each: B of the column times t of the row its route routes
 // (grouped_routes, as the narrow step's input rows).
@@ -170,11 +167,10 @@ inline float moe_shared_activation(float up, float gate, MoeTileDescriptor tile,
   if (tile.expert >= p.experts) {
     device const bfloat *t =
         update.t + ulong(grouped_routes[tile.first_row + row] / p.routes_per_row) * update.p.t_stride;
-    up = moe_lora_add(up, moe_shared_lora_delta(t + update.p.up_offset, update.up_b + ulong(column) * update.p.up_rank,
-                                                update.p.up_rank));
-    gate = moe_lora_add(gate, moe_shared_lora_delta(t + update.p.gate_offset,
-                                                    update.gate_b + ulong(column) * update.p.gate_rank,
-                                                    update.p.gate_rank));
+    up += moe_shared_lora_delta(t + update.p.up_offset, update.up_b + ulong(column) * update.p.up_rank,
+                                update.p.up_rank);
+    gate += moe_shared_lora_delta(t + update.p.gate_offset, update.gate_b + ulong(column) * update.p.gate_rank,
+                                  update.p.gate_rank);
   }
   return Activation::value(up, gate);
 }

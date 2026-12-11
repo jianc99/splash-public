@@ -34,23 +34,21 @@ struct Shared {
   float parts[GGUF_COLUMN_SPLITS][kMatrixFragmentRows][GGUF_COLUMN_COLUMNS];
   uint arrival;
 };
-// The memory of a tile that adds a LoRA correction (gguf_matrix_lora_*): Shared's, and a step of B's rows of the
-// tile's columns and of a fragment's rows t, which matrix_lora_add stages. Apart from the sums, so that the
-// kernels without a correction keep Shared as it is.
-struct SharedLora {
-  half2 table[kQuantPairTableEntries];
-  float parts[GGUF_COLUMN_SPLITS][kMatrixFragmentRows][GGUF_COLUMN_COLUMNS];
-  uint arrival;
-  bfloat4 lora_b[GGUF_COLUMN_COLUMNS * (GGUF_STAGED_STEP / 4)];
-  bfloat4 lora_t[kMatrixFragmentRows * (GGUF_STAGED_STEP / 4)];
+// The memory a tile that adds a LoRA correction (gguf_matrix_lora_*) holds beside Shared: a step of B's rows of the
+// tile's columns and of a fragment's rows t, which matrix_lora_add stages, 3 KB the tiles without a correction do
+// not hold.
+struct LoraStage {
+  bfloat4 b[GGUF_COLUMN_COLUMNS * (GGUF_STAGED_STEP / 4)];
+  bfloat4 t[kMatrixFragmentRows * (GGUF_STAGED_STEP / 4)];
 };
 // A tile's LoRA correction (metal/abi/Lora.h): its rows t, the B rows of its tensor, the parameters and the term of
-// them it adds.
+// them it adds, and its stage.
 struct MatrixLora {
   device const bfloat *t;
   device const bfloat4 *b;
   GgufLora lora;
   uint term;
+  threadgroup LoraStage *stage;
 };
 
 // The outputs a thread folds of a fi: elements t and t + 256 of its 16 x 32.
@@ -59,7 +57,8 @@ constant constexpr uint kOutputs = kMatrixFragmentRows * GGUF_COLUMN_COLUMNS / G
 // Adds a fragment's LoRA correction B t, `rows` rows from row_first, to each thread's reduced outputs `own`, a
 // step of the rank at a time, after the K loop: no matmul2d register pressure in it.
 inline void matrix_lora_add(MatrixLora m, uint row_first, uint rows, uint column0, uint tid,
-                            threadgroup SharedLora &shared, thread float (&own)[kOutputs]) {
+                            thread float (&own)[kOutputs]) {
+  threadgroup LoraStage &stage = *m.stage;
   device const bfloat *t = m.t;
   device const bfloat4 *lb = m.b;
   const GgufLora l = m.lora;
@@ -71,14 +70,14 @@ inline void matrix_lora_add(MatrixLora m, uint row_first, uint rows, uint column
   const ulong t_off = l.t_offset[term_index];
   for (uint step = 0; step < l.rank; step += GGUF_STAGED_STEP) {
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    shared.lora_b[tid] = lb[ulong(column0 + b_row) * rank4 + (step >> 2) + b_q];
+    stage.b[tid] = lb[ulong(column0 + b_row) * rank4 + (step >> 2) + b_q];
     if (tid < kMatrixFragmentRows * (GGUF_STAGED_STEP / 4)) {
       bfloat4 tv(0.0bf);
       if (t_row < rows) {
         device const bfloat *tp = t + ulong(row_first + t_row) * l.t_stride + t_off + step + t_q * 4;
         tv = bfloat4(tp[0], tp[1], tp[2], tp[3]);
       }
-      shared.lora_t[tid] = tv;
+      stage.t[tid] = tv;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 #pragma unroll
@@ -88,8 +87,8 @@ inline void matrix_lora_add(MatrixLora m, uint row_first, uint rows, uint column
       float delta = 0.0f;
 #pragma unroll
       for (uint q = 0; q < GGUF_STAGED_STEP / 4; ++q) {
-        const float4 tv = float4(shared.lora_t[row * (GGUF_STAGED_STEP / 4) + q]);
-        const float4 bv = float4(shared.lora_b[col * (GGUF_STAGED_STEP / 4) + q]);
+        const float4 tv = float4(stage.t[row * (GGUF_STAGED_STEP / 4) + q]);
+        const float4 bv = float4(stage.b[col * (GGUF_STAGED_STEP / 4) + q]);
         delta = fma(tv.x, bv.x, fma(tv.y, bv.y, fma(tv.z, bv.z, fma(tv.w, bv.w, delta))));
       }
       own[o] += delta;
@@ -99,10 +98,10 @@ inline void matrix_lora_add(MatrixLora m, uint row_first, uint rows, uint column
 
 // With a MatrixLora (Lora, one or none) the tile adds its correction to the reduced sums of K partition 0 before it
 // stores them (matrix_lora_add); without, it stores each fragment's sums as they meet.
-template <GgufEpilogue Ep, ushort Fragments, class Out, class Memory, class... Lora>
+template <GgufEpilogue Ep, ushort Fragments, class Out, class... Lora>
 inline void project(device const bfloat *input, Planes planes, device const bfloat *aux, device Out *output,
                     device coherent(device) float *partials, device atomic_uint *counters, const GgufColumnParams p,
-                    uint tile, uint split, uint rows_group, uint sg, uint lane, threadgroup Memory &shared,
+                    uint tile, uint split, uint rows_group, uint sg, uint lane, threadgroup Shared &shared,
                     Lora... lora) {
   static_assert(sizeof...(Lora) <= 1, "a matrix tile adds one LoRA correction or none");
   const uint tid = sg * 32 + lane, K = p.input_size, groups = K / 32;
@@ -155,7 +154,7 @@ inline void project(device const bfloat *input, Planes planes, device const bflo
       const uint first = uint(fi) * kMatrixFragmentRows,
                  rows = live > first ? min(live - first, uint(kMatrixFragmentRows)) : 0;
       if (split == 0 && rows > 0 && ((m.lora.flags >> m.term) & 1u))
-        matrix_lora_add(m, row0 + first, rows, column0, tid, shared, own[fi]);
+        matrix_lora_add(m, row0 + first, rows, column0, tid, own[fi]);
 #pragma unroll
       for (uint o = 0; o < kOutputs; ++o) {
         const uint index = tid + o * GGUF_COLUMN_THREADS, row = index / GGUF_COLUMN_COLUMNS,
@@ -291,20 +290,22 @@ kernel void gguf_matrix_u_m16(GGUF_MATRIX_ARGS, device bfloat *output [[buffer(4
   kernel void Name(GGUF_MATRIX_ARGS, device bfloat *output [[buffer(4)]], GGUF_MATRIX_SPLIT_ARGS(5),           \
                    device const bfloat *t [[buffer(7)]], device const bfloat4 *lb [[buffer(8)]],               \
                    constant GgufMatrixLoraParams &q [[buffer(9)]], GGUF_MATRIX_THREAD_ARGS) {                  \
-    threadgroup gguf_matrix::SharedLora shared;                                                                \
+    threadgroup gguf_matrix::Shared shared;                                                                    \
+    threadgroup gguf_matrix::LoraStage stage;                                                                  \
     gguf_matrix::project<EpNone, F, bfloat>(input, {w0, w1, meta}, input, output, partials, counters, q.base,  \
                                             group.x, group.y, group.z, sg, lane, shared,                       \
-                                            gguf_matrix::MatrixLora{t, lb, q.lora, 0});                        \
+                                            gguf_matrix::MatrixLora{t, lb, q.lora, 0, &stage});                \
   }
 #define GGUF_MATRIX_LORA_AUX(Name, Ep, F)                                                                      \
   kernel void Name(GGUF_MATRIX_ARGS, device bfloat *output [[buffer(4)]], device const bfloat *aux [[buffer(5)]], \
                    GGUF_MATRIX_SPLIT_ARGS(6), device const bfloat *t [[buffer(8)]],                            \
                    device const bfloat4 *lb [[buffer(9)]], constant GgufMatrixLoraParams &q [[buffer(10)]],    \
                    GGUF_MATRIX_THREAD_ARGS) {                                                                  \
-    threadgroup gguf_matrix::SharedLora shared;                                                                \
+    threadgroup gguf_matrix::Shared shared;                                                                    \
+    threadgroup gguf_matrix::LoraStage stage;                                                                  \
     gguf_matrix::project<Ep, F, bfloat>(input, {w0, w1, meta}, aux, output, partials, counters, q.base,        \
                                         group.x, group.y, group.z, sg, lane, shared,                           \
-                                        gguf_matrix::MatrixLora{t, lb, q.lora, 0});                            \
+                                        gguf_matrix::MatrixLora{t, lb, q.lora, 0, &stage});                    \
   }
 #define GGUF_MATRIX_FUSED_LORA(Name, F)                                                                        \
   kernel void Name(device const bfloat *input [[buffer(0)]], GGUF_SEGMENTS, device bfloat *output [[buffer(10)]], \
@@ -312,14 +313,15 @@ kernel void gguf_matrix_u_m16(GGUF_MATRIX_ARGS, device bfloat *output [[buffer(4
                    device const bfloat4 *lba [[buffer(14)]], device const bfloat4 *lbb [[buffer(15)]],         \
                    device const bfloat4 *lbc [[buffer(16)]], constant GgufMatrixFusedLoraParams &q [[buffer(17)]], \
                    GGUF_MATRIX_THREAD_ARGS) {                                                                  \
-    threadgroup gguf_matrix::SharedLora shared;                                                                \
+    threadgroup gguf_matrix::Shared shared;                                                                    \
+    threadgroup gguf_matrix::LoraStage stage;                                                                  \
     const GgufColumnFusedParams p = q.base;                                                                    \
     GGUF_SEGMENT_OF(group.x, p.cols, GGUF_COLUMN_COLUMNS);                                                     \
     device const bfloat4 *lb = s == 0 ? lba : s == 1 ? lbb : lbc;                                              \
     const GgufColumnParams segment{p.rows, p.input_size, p.out_stride, p.offset[s], p.fmt[s], p.splits};      \
     gguf_matrix::project<EpNone, F, bfloat>(input, {w0, w1, meta}, input, output, partials, counters, segment, \
                                             local, group.y, group.z, sg, lane, shared,                         \
-                                            gguf_matrix::MatrixLora{t, lb, q.lora, s});                        \
+                                            gguf_matrix::MatrixLora{t, lb, q.lora, s, &stage});                \
   }
 #define GGUF_MATRIX_ROWS(F, R)                                                                                 \
   GGUF_MATRIX_PLAIN(gguf_matrix_a_m##R, EpNone, bfloat, F)                                                     \

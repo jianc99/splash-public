@@ -516,8 +516,7 @@ kernel void moe_combine_lora(
       for (uint j = 0; j < params.rank; j += 4)
         delta += dot(float4(weights[j / 4]), float4(t[j], t[j + 1], t[j + 2], t[j + 3]));
       delta *= weight;
-      // A B of zeros leaves every bit of moe_combine's value.
-      if (delta != 0.0f) value += delta;
+      value += delta;
     }
     output[ulong(row) * c.hidden_size + dimension] = bfloat(value);
   }
