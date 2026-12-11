@@ -1112,11 +1112,17 @@ struct CommandTail {
             if (buffer.status == MTLCommandBufferStatusError)
                 backend->markUnhealthy("Metal command tail failed" +
                                        (buffer.error ? ": " + errorDescription(buffer.error) : std::string()));
+            // What it binds goes before it counts as ended, so that whoever
+            // waits for it (Impl::settleTail) finds that memory released.
             std::vector<std::shared_ptr<MetalAllocation>> released;
             {
                 std::lock_guard lock(mutex);
-                ended = true;
                 released.swap(retainedAllocations);
+            }
+            released.clear();
+            {
+                std::lock_guard lock(mutex);
+                ended = true;
             }
             condition.notify_all();
         }
