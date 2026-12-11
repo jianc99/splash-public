@@ -68,18 +68,21 @@ LoraRows addDown(metal::CommandGraph &graph, const Linear &linear, metal::MetalB
 }
 
 void addTile(metal::CommandGraph &graph, const Projection &p, const LoraRows &down, metal::MetalBuffer sums,
-             metal::MetalBuffer residual, metal::MetalBuffer y, uint32_t rows) {
+             metal::MetalBuffer residual, metal::MetalBuffer y, uint32_t rows, FloatOutput destination) {
   const ProjectionLora &update = p.lora;
-  const std::vector<QuantizedSegment> &segments = p.blocks().segments;
+  const auto &segments = p.blocks().segments;
   if (!update || update.segments.size() != segments.size() || !rows)
     throw std::invalid_argument("a LoRA update holds one segment per segment of its projection");
-  const uint64_t bytes = uint64_t{rows} * p.outputSize * sizeof(uint16_t);
+  const bool float32 = destination == FloatOutput::Float32;
+  const uint64_t bytes = uint64_t{rows} * p.outputSize * elementBytes(destination);
   requireBytes(sums, bytes, "LoRA sums");
   requireBytes(y, bytes, "LoRA output");
   requireBytes(down.t, rowsBytes(rows, down.stride), "LoRA t");
-  const bool adds = static_cast<bool>(residual);
+  const bool adds = residual.sizeBytes() != 0;
+  if (adds && float32)
+    throw std::invalid_argument("an fp32 LoRA tile takes no residual rows");
   if (adds) requireBytes(residual, bytes, "LoRA residual");
-  for (size_t index = 0; index < segments.size(); ++index) {
+  for (size_t index = 0; segments.size() > index; ++index) {
     const QuantizedSegment &s = segments[index];
     const ProjectionLora::Segment &segment = update.segments[index];
     // Rows that take no residual are their plan's as they are without an update.
@@ -87,9 +90,11 @@ void addTile(metal::CommandGraph &graph, const Projection &p, const LoraRows &do
     if (segment.b) requireB(segment.b, s.outputSize, update.rank);
     const GgufLora tile{update.rank, down.stride, segment.b ? 1u : 0u,
                         {down.offsets[0] + segment.slot * update.rank, 0, 0}};
-    graph.add("lora_tile", {sums, down.t, segment.b ? segment.b : down.t, adds ? residual : sums, y},
-              LoraTileParams{rows, p.outputSize, s.columnOffset, adds ? LORA_TILE_RESIDUAL : LORA_TILE_DITHER,
-                             update.seed + static_cast<uint32_t>(index), tile},
+    graph.add(float32 ? "lora_tile_f32" : "lora_tile",
+              {sums, down.t, segment.b ? segment.b : down.t, adds ? residual : sums, y},
+              LoraTileParams{rows, p.outputSize, s.columnOffset,
+                             adds ? LORA_TILE_RESIDUAL : float32 ? 0u : LORA_TILE_DITHER,
+                             update.seed + uint32_t(index), tile},
               tiles(s.outputSize, rows), {32, 1, 1});
   }
 }
@@ -120,6 +125,26 @@ void addSwiGluTile(metal::CommandGraph &graph, const Projection &gate, const Pro
   graph.add("lora_swiglu_tile",
             {std::move(gateRows), std::move(upRows), down.t, g ? g->b : spare, u ? u->b : spare, std::move(h)},
             LoraTileParams{rows, width, 0, 0, 0, tile}, tiles(width, rows), {32, 1, 1});
+}
+
+void addSharedSwigluScale(metal::CommandGraph &graph, metal::MetalBuffer gate, metal::MetalBuffer inter,
+                          metal::MetalBuffer scalars, uint32_t rows, uint32_t width, bool gated) {
+  if (!rows || !width) throw std::invalid_argument("invalid shared swiglu rows");
+  requireBytes(gate, uint64_t{rows} * width * sizeof(uint16_t), "shared swiglu gate");
+  requireBytes(inter, uint64_t{rows} * width * sizeof(uint16_t), "shared swiglu intermediate");
+  if (gated) requireBytes(scalars, uint64_t{rows} * sizeof(float), "shared swiglu scalar gate");
+  graph.add("shared_swiglu_scale", {std::move(gate), std::move(inter), std::move(scalars)},
+            SharedSwigluParams{rows, width, gated ? 1u : 0u}, {(width + 255) / 256, rows, 1}, {256, 1, 1});
+}
+
+void addSharedScalarGate(metal::CommandGraph &graph, metal::MetalBuffer x, metal::MetalBuffer w,
+                         metal::MetalBuffer scalars, uint32_t rows, uint32_t hidden) {
+  if (!rows || !hidden) throw std::invalid_argument("invalid shared scalar gate rows");
+  requireBytes(x, uint64_t{rows} * hidden * sizeof(uint16_t), "shared scalar gate input");
+  requireBytes(w, uint64_t{hidden} * sizeof(float), "shared scalar gate weight");
+  requireBytes(scalars, uint64_t{rows} * sizeof(float), "shared scalar gate output");
+  graph.add("shared_scalar_gate", {std::move(x), std::move(w), std::move(scalars)}, SharedScalarParams{rows, hidden},
+            {rows, 1, 1}, {256, 1, 1});
 }
 
 } // namespace splash::ops::lora

@@ -43,17 +43,27 @@ inline constexpr uint32_t kTileRows = 32;
 [[nodiscard]] LoraRows addDown(metal::CommandGraph &graph, const Linear &linear, metal::MetalBuffer x, uint32_t rows,
                                const ProjectionLora *first, const ProjectionLora *second, metal::MetalBuffer t,
                                bool decode);
-// y = bf16(sums + B t) over the segments of `p`, `down` holding the rows t of
-// its update (lora_tile): with `residual`, every segment's rows take it;
-// without, the updated segments' rows are rounded with a dither, in place
-// where `sums` is `y`. Rows of p.outputSize values.
+// y = sums + B t over the segments of `p`, `down` holding the rows t of
+// its update (lora_tile, or lora_tile_f32 at a FloatOutput::Float32
+// destination): with `residual`, every segment's rows take it; without, the
+// bf16 segments' rows are rounded with a dither, in place where `sums` is
+// `y`. Rows of p.outputSize values of the destination's element type.
 void addTile(metal::CommandGraph &graph, const Projection &p, const LoraRows &down, metal::MetalBuffer sums,
-             metal::MetalBuffer residual, metal::MetalBuffer y, uint32_t rows);
+             metal::MetalBuffer residual, metal::MetalBuffer y, uint32_t rows, FloatOutput destination);
 // h = bf16((up + B t) * silu(gate + B t)) of a pair of one tensor each, `down`
 // holding the gate's rows t and the up's (lora_swiglu_tile); `upRows` may be
 // `h`.
 void addSwiGluTile(metal::CommandGraph &graph, const Projection &gate, const Projection &up, const LoraRows &down,
                    metal::MetalBuffer gateRows, metal::MetalBuffer upRows, metal::MetalBuffer h, uint32_t rows);
+// inter = bf16(inter * silu(gate)) (shared_swiglu_scale), each row also by
+// sigmoid(scalars[row]) where `gated` (a block's scalar-shared gate); gate
+// and inter hold `rows` bf16 rows of `width` values, inter in place.
+void addSharedSwigluScale(metal::CommandGraph &graph, metal::MetalBuffer gate, metal::MetalBuffer inter,
+                          metal::MetalBuffer scalars, uint32_t rows, uint32_t width, bool gated);
+// scalars[row] = x[row] . w (shared_scalar_gate): x bf16 rows of `hidden`
+// values, w the scalar gate's F32 row.
+void addSharedScalarGate(metal::CommandGraph &graph, metal::MetalBuffer x, metal::MetalBuffer w,
+                         metal::MetalBuffer scalars, uint32_t rows, uint32_t hidden);
 
 } // namespace lora
 } // namespace splash::ops

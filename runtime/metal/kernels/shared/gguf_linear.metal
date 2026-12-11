@@ -511,6 +511,7 @@ inline float lora_dither(float base, ulong at, uint seed) {
 // rounded to the grid y is rounded to, on which a correction below half a unit would be lost whole and one above it
 // rounded up whole: LORA_TILE_DITHER rounds with a uniform dither of one unit, which keeps the correction in
 // expectation, as rounding the unrounded sum would.
+// The fp32 instance below (lora_tile_f32) adds the same correction to a vocabulary head's unrounded fp32 sums.
 kernel void lora_tile(device const bfloat *sums [[buffer(0)]], device const bfloat *t [[buffer(1)]],
                       device const bfloat4 *b [[buffer(2)]], device const bfloat *residual [[buffer(3)]],
                       device bfloat *y [[buffer(4)]], constant LoraTileParams &p [[buffer(5)]],
@@ -535,6 +536,33 @@ kernel void lora_tile(device const bfloat *sums [[buffer(0)]], device const bflo
     if (p.flags & LORA_TILE_RESIDUAL) sum += float(residual[at]);
     if ((p.flags & LORA_TILE_DITHER) && delta != 0.0f) sum += lora_dither(base, at, p.seed);
     y[at] = bfloat(sum);
+  }
+}
+// y = float(sums + B t), with the residual rows under LORA_TILE_RESIDUAL: lora_tile over fp32 rows (a
+// FloatOutput::Float32 destination), whose sums were never rounded, so no dither is taken.
+kernel void lora_tile_f32(device const float *sums [[buffer(0)]], device const bfloat *t [[buffer(1)]],
+                      device const bfloat4 *b [[buffer(2)]], device const float *residual [[buffer(3)]],
+                      device float *y [[buffer(4)]], constant LoraTileParams &p [[buffer(5)]],
+                      uint2 tile [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+  threadgroup half stage[GGUF_STAGED_COLUMNS * GGUF_STAGED_STEP];
+  const uint origin = tile.x * GGUF_STAGED_COLUMNS, row0 = tile.y * kLoraTileRows;
+  auto acc = staged_accumulator<kLoraTileRows, GGUF_STAGED_COLUMNS, GGUF_STAGED_STEP>(
+      const_cast<device bfloat *>(t), p.lora.t_stride, stage);
+  gguf_zero(acc);
+  if (p.lora.flags & 1u)
+    gguf_lora_steps<kLoraTileRows>(t + ulong(row0) * p.lora.t_stride, b, p.lora, 0, origin, lane, stage, acc);
+#pragma unroll
+  for (ushort i = 0; i < acc.get_capacity(); ++i) {
+    if (!acc.is_valid_element(i)) continue;
+    const auto index = acc.get_multidimensional_index(i);
+    const uint row = row0 + index[1];
+    if (row >= p.rows) continue;
+    const ulong at = ulong(row) * p.row_stride + p.column + origin + index[0];
+    const float base = float(sums[at]);
+    const float delta = float(acc[i]);
+    float sum = base + delta;
+    if (p.flags & LORA_TILE_RESIDUAL) sum += float(residual[at]);
+    y[at] = sum;
   }
 }
 // The FFN's intermediate rows: h = bf16((up + B t) * silu(gate + B t)), gate and up the rows their plans wrote; `up`
@@ -992,3 +1020,39 @@ GGUF_DECODE_INT8_FORMAT(FmtPQ20, pq20)
 #undef GGUF_SEGMENT_INDEX
 #undef GGUF_SEGMENTS
 #undef GGUF_SEGMENT
+
+// The shared expert's activation rows of a dense FFN a LoRA adapter runs
+// outside the MoE passes (model/LoraAdapter): inter = bf16(float(inter) *
+// silu(float(gate)) * (gated ? sigmoid(scalars[row]) : 1)), the scalar gate
+// product a block's routing weights the shared slices by (ops::MoeShape).
+kernel void shared_swiglu_scale(device const bfloat *gate [[buffer(0)]], device bfloat *inter [[buffer(1)]],
+                                device const float *scalars [[buffer(2)]],
+                                constant SharedSwigluParams &p [[buffer(3)]],
+                                uint2 position [[thread_position_in_grid]]) {
+  const uint column = position.x, row = position.y;
+  if (row >= p.rows || column >= p.width) return;
+  const ulong index = ulong(row) * p.width + column;
+  float value = float(inter[index]) * splash_silu(float(gate[index]));
+  if (p.gated) value *= splash_sigmoid(scalars[row]);
+  inter[index] = bfloat(value);
+}
+
+// The shared expert scalar gate's product per row: y[row] = sum over hidden
+// of x[row] * w, x bf16 rows, w the block's F32 scalar gate row. One
+// threadgroup of 256 per row, partials across its 8 simdgroups.
+kernel void shared_scalar_gate(device const bfloat *x [[buffer(0)]], device const float *w [[buffer(1)]],
+                               device float *y [[buffer(2)]], constant SharedScalarParams &p [[buffer(3)]],
+                               uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]],
+                               uint row [[threadgroup_position_in_grid]]) {
+  threadgroup float partials[8];
+  float sum = 0.0f;
+  for (uint d = sg * 32 + lane; p.hidden > d; d += 256) sum += float(x[ulong(row) * p.hidden + d]) * w[d];
+  sum = simd_sum(sum);
+  if (lane == 0) partials[sg] = sum;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (sg == 0) {
+    float total = lane < 8 ? partials[lane] : 0.0f;
+    total = simd_sum(total);
+    if (lane == 0) y[row] = total;
+  }
+}
