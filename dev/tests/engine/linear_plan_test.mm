@@ -250,17 +250,17 @@ void chunkRowPlans() {
 // one tensor's; tensors of two formats or shapes, or of several segments,
 // stand side by side in no projection, and one tensor or four are refused.
 // gguf-projection checks that each tensor's columns are its own plan's bits.
-// A projection's LoRA update in its shape and scratch (ProjectionLora): without one its shape and scratch are those
-// of a projection before updates, at a bf16 destination and at an fp32 one (the vocabulary head); with one its rows t
-// take loraDown, and a bf16 destination's sums loraRows, which an fp32 destination's in-place update takes none of.
+// A projection's LoRA update in its shape and scratch (ProjectionLora): without one its shape holds no update and its
+// scratch none of LoRA's, at a bf16 destination and at an fp32 one (the vocabulary head); with one its rows t take
+// loraDown, and a bf16 destination's sums loraRows, which an fp32 destination's in-place update takes none of.
 void loraShapes() {
   const Linear linear = gpu(10, 20);
   for (const FloatOutput destination : {FloatOutput::BFloat16, FloatOutput::Float32}) {
     Projection p = blockProjection(248320, 2048, 1);
     p.destination = destination;
     const ProjectionShape plain = p.shape();
-    if (plain.loraValues || plain.float32Output)
-      throw std::runtime_error("a projection without a LoRA update has a shape of one");
+    if (plain.loraValues || plain.float32Output != (destination == FloatOutput::Float32))
+      throw std::runtime_error("a projection without a LoRA update has a shape of one, or not its destination");
     for (const uint32_t rows : {1U, 16U, 512U}) {
       const LinearScratchSize size = linear.scratchSize(plain, rows);
       if (size.loraDown || size.loraRows) throw std::runtime_error("a projection without an update holds LoRA scratch");
