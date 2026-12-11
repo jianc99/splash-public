@@ -1011,9 +1011,6 @@ class NativeBackend:
                 ),
             )
             return
-        # The parked requests were fitted to the context of the engine
-        # before, and a relaunch whose plan holds less serves less, refusing
-        # a request past it: each is fitted to this engine's.
         with self.lock, self.runtime.serving_held() as serving:
             # Only an engine that serves claims them: alive and unfenced, read
             # with the runtime's state lock held until every fit is decided, so
@@ -1023,25 +1020,38 @@ class NativeBackend:
             # them parked, neither fitted to its context nor sent to it, for
             # the relaunch its failure owes. A failure after Ready may already
             # owe the next relaunch, which then resubmits them.
-            reruns = []
-            unfit = []
             claim = self.restart_due == due and serving
             if self.restart_due == due:
                 self.restart_due = None
-            if claim:
-                context = self.runtime.capabilities.max_context_tokens
-                for state in self.parked.values():
-                    state.retried = True
-                    error = _fit_to_context(state.job, context)
-                    if error is None:
-                        reruns.append(state)
-                    else:
-                        self._detach_locked(state)
-                        unfit.append((state, error))
-                self.parked.clear()
+            reruns, unfit = self._claim_parked_locked() if claim else ([], [])
             self.refresh_due = True
         # Told before the re-runs are written: a write may wait on the engine.
         self._tell()
+        self._rerun(reruns, unfit)
+
+    def _claim_parked_locked(self):
+        """Take the parked requests for their re-runs on the engine that
+        serves: returns the re-runs, and those past its context, detached,
+        with their errors. They were fitted to the context of the engine
+        before, and a relaunch whose plan holds less serves less, refusing a
+        request past it: each is fitted to this engine's."""
+        context = self.runtime.capabilities.max_context_tokens
+        reruns = []
+        unfit = []
+        for state in self.parked.values():
+            state.retried = True
+            error = _fit_to_context(state.job, context)
+            if error is None:
+                reruns.append(state)
+            else:
+                self._detach_locked(state)
+                unfit.append((state, error))
+        self.parked.clear()
+        return reruns, unfit
+
+    def _rerun(self, reruns, unfit):
+        """End the claimed requests past the context and write the re-runs,
+        outside the lock: a write may wait on the engine."""
         for state, error in unfit:
             self._end_parked([state], error)
         for state in reruns:
@@ -1667,6 +1677,7 @@ class NativeBackend:
         error = None
         result = None
         parked = resend = False
+        reruns, unfit = [], []
         try:
             done = call.result(0)
             if call.callback_error is not None:
@@ -1736,6 +1747,14 @@ class NativeBackend:
                     # Retry line names it, should its re-run never run
                     # (_end_parked).
                     job.engine_request_id = call.request_id
+                if parked and self.restart_due is None:
+                    # Parked once the relaunch its failure owed had taken the
+                    # parked requests: re-run on that engine while it serves,
+                    # as the relaunch would have; else by the relaunch the
+                    # failure of that engine owes.
+                    with self.runtime.serving_held() as serving:
+                        if serving:
+                            reruns, unfit = self._claim_parked_locked()
                 if self.stop_reason is not None:
                     error = APIError(500, self.stop_reason, "engine_failed")
                 elif not parked:
@@ -1774,6 +1793,7 @@ class NativeBackend:
             # The failed run's end, named by the engine's id its Started line
             # named; the re-run starts under an id of its own.
             self._log({"outcome": "retry", "request_id": call.request_id})
+            self._rerun(reruns, unfit)
             return
         if resend:
             # The refused run never started, and its images' pixels may take
@@ -1881,16 +1901,22 @@ class NativeBackend:
         whether it was.
 
         Only while a relaunch is owed, so the relaunch that clears it takes
-        the request; a server closing or draining, a cancelled request, a
-        re-run, a job that carried image pixels and one whose output began
-        end instead. A job carried pixels where it has image spans, which the
-        protocol has its pixels match: submit drops the pixels once the frame
-        is written, and keeps the spans.
+        the request, or once the engine the request was written to has been
+        relaunched: that relaunch may have taken the parked requests before
+        the finalizer came to this one, which _finalize then re-runs itself.
+        A server closing or draining, a cancelled request, a re-run, a job
+        that carried image pixels and one whose output began end instead. A
+        job carried pixels where it has image spans, which the protocol has
+        its pixels match: submit drops the pixels once the frame is written,
+        and keeps the spans.
         """
         if (
             self.closing
             or self.draining
-            or self.restart_due is None
+            or (
+                self.restart_due is None
+                and self.runtime.restart_count == state.generation
+            )
             or state.retried
             or state.job.image_spans
             or state.output_began
