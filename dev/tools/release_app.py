@@ -17,6 +17,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 from contextlib import contextmanager
 from pathlib import Path
@@ -270,9 +271,13 @@ def command_line(version, macos_min):
     """The command line's files of release version, as make package and make
     package-bottle leave them in dist/: the runtime archive, its checksum file
     and the bottles, which the release carries, and the formula, which goes to
-    the tap; and why they are not ready, or None."""
+    the tap; and why they are not ready, or None. The archive must be built
+    from a clean checkout of HEAD, the commit the release makes the app of, as
+    its release.json records (package.main), and the formula must name it and
+    the bottles, which Homebrew builds from it."""
     dist = ROOT / "dist"
-    archive = dist / f"{package.archive_name(version, macos_min)}.tar.gz"
+    name = package.archive_name(version, macos_min)
+    archive = dist / f"{name}.tar.gz"
     bottles = sorted(dist.glob(f"splash-{version}.*.bottle.tar.gz"))
     files = [archive, archive.with_name(f"{archive.name}.sha256"), *bottles]
     formula = dist / "splash.rb"
@@ -282,6 +287,17 @@ def command_line(version, macos_min):
     if missing:
         problem = (
             f"dist/ has no {', '.join(missing)}: make package and make package-bottle"
+        )
+        return files, formula, problem
+    with tarfile.open(archive) as opened:
+        built = json.load(opened.extractfile(f"{name}/release.json"))
+    head = subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=ROOT, capture_output=True, text=True
+    ).stdout.strip()
+    if (built.get("commit"), built.get("clean")) != (head, True):
+        problem = (
+            f"{archive.name} is not built from a clean checkout of HEAD: remove "
+            f"dist/'s files of {version}, then make package and make package-bottle"
         )
         return files, formula, problem
     text = formula.read_text() if formula.is_file() else ""
@@ -494,11 +510,12 @@ end
 """
 
 
-def make(args, folder, identity, team, carried, run):
+def make(args, folder, identity, team, carried, release_key, run):
     """Make release args.version in folder: build, sign, notarize and check
     the app and its disk image, then add the command line's files and
     formula, carried, unless that is None, the checksums, the notes, the
-    appcast and, unless it is a release candidate, the cask."""
+    appcast, unless there is no release_key to sign it with, and, unless it
+    is a release candidate, the cask."""
     app = package_app.build_app(
         ROOT / "dist", args.version, args.macos_min, "-" if run.dry_run else identity
     )
@@ -536,7 +553,7 @@ def make(args, folder, identity, team, carried, run):
         )
     )
     shutil.copyfile(args.notes, folder / "notes.md")
-    if package_app.SPARKLE_PUBLIC_KEY:
+    if package_app.SPARKLE_PUBLIC_KEY and release_key:
         feed = appcast.generate(image, args.notes, args.version, args.sparkle_key_file)
         appcast.check(
             feed,
@@ -547,6 +564,8 @@ def make(args, folder, identity, team, carried, run):
             previous_release(args.version),
         )
         (folder / "appcast.xml").write_bytes(feed)
+    elif package_app.SPARKLE_PUBLIC_KEY:
+        print("Skipped appcast.xml: there is no release key.")
     else:
         print(
             "Skipped appcast.xml: SPARKLE_PUBLIC_KEY in dev/tools/package_app.py "
@@ -621,10 +640,19 @@ def main(argv=None):
             "there are no notary credentials: NOTARY_PROFILE, or NOTARY_KEY, "
             "NOTARY_KEY_ID and NOTARY_ISSUER"
         )
+    # The release key's private half, which signs the appcast once both
+    # notarizations are done: SPARKLE_KEY_FILE's, or the keychain item
+    # generate_appcast reads.
+    release_key = bool(args.sparkle_key_file) or appcast.keychain_holds_key()
     if not package_app.SPARKLE_PUBLIC_KEY:
         problems.append(
             "SPARKLE_PUBLIC_KEY in dev/tools/package_app.py is empty, and apps "
             "built without it check for no update"
+        )
+    elif not release_key:
+        problems.append(
+            f"there is no release key: no keychain holds one for {appcast.ACCOUNT}, "
+            "and SPARKLE_KEY_FILE is not set"
         )
     if release.exists():
         problems.append(f"{release} exists")
@@ -640,8 +668,6 @@ def main(argv=None):
         )
         for problem in problems:
             print(f"A release would stop here: {problem}.")
-        if folder.exists():
-            shutil.rmtree(folder)
     elif problems:
         sys.exit("\n".join(f"error: {problem}" for problem in problems))
     run = Runner(args.dry_run)
@@ -649,10 +675,13 @@ def main(argv=None):
     staged = Path(tempfile.mkdtemp(prefix=f".{folder.name}-", dir=folder.parent))
     run.shown[str(staged)] = str(release)
     try:
-        make(args, staged, args.sign or UNSET_IDENTITY, team, carried, run)
+        make(args, staged, args.sign or UNSET_IDENTITY, team, carried, release_key, run)
     except BaseException:
         print(f"Stopped; what it made is in {staged}.", file=sys.stderr)
         raise
+    # An earlier dry run goes only once this one is whole.
+    if folder.exists():
+        shutil.rmtree(folder)
     staged.replace(folder)
     print(f"Wrote {folder}:")
     for path in sorted(folder.rglob("*")):
