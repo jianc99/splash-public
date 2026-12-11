@@ -1239,6 +1239,11 @@ void Engine::completeAdmission(Request &active, CacheLookup &lookup,
   // suspended lane's resume, through its own reply, shows nothing.
   if (!resuming)
     active.rendersReplies = lookup.rendersReply;
+  // A start that resumes where an earlier reply ended, short of its replay
+  // point, starts its own reply's chain from that state (replyState).
+  const uint64_t resumed = lookup.state ? lookup.state->kvBlock() : 0;
+  const bool seeds = !resuming && resumed && model_.capturesInDecode() && cache_.heldReply(resumed);
+  active.replySeed = seeds && resumeBoundary < promptReplayBoundary(active) ? resumed : 0;
   if (lookup.state) {
     active.unprovenState = lookup.state->kvBlock();
     active.latestCheckpoint = cache_.checkpointState(lookup.state->kvBlock());
@@ -1466,6 +1471,16 @@ bool Engine::checkpointPinned(const Request &active) const {
   return !checkpointShared(active) && cache_.checkpointPinned(active.latestCheckpoint);
 }
 
+uint64_t Engine::replyState(const Request &active) const {
+  if (!active.lane || active.finalized || active.pendingEnd)
+    return 0;
+  const Phase phase = scheduler_.phase(active.request.id);
+  if (const uint64_t head = active.latestCheckpoint.kvBlock;
+      head && (phase == Phase::Decode || phase == Phase::WaitingMask) && cache_.stateResident(head))
+    return head;
+  return active.replySeed && cache_.stateResident(active.replySeed) ? active.replySeed : 0;
+}
+
 bool Engine::retireCheckpoint(Request &active) {
   // Shared progress points remain disposable under memory pressure, but a
   // lane's normal rolling replacement must not retire its peer's recovery point.
@@ -1604,13 +1619,16 @@ bool Engine::publishStateBoundary(Request &active, Request::StateBoundary object
     // checkpoint is taken from the lane now. The replay point and the
     // head's state keep that checkpoint only beside buffers of their own;
     // refused them, each takes the checkpoint's unless a peer still holds
-    // it. Then what the ledger frees for the state's claim (stateClaim).
+    // it or it is the lane's reply seed, which the ledger keeps for its
+    // reply where the claim's rights do (replyState). Then what the ledger
+    // frees for the state's claim (stateClaim).
     if (fromLane) {
       bool first = true;
       recycled = allocate(
                      [&] {
                        state = model_.snapshot(active.request.id);
                        if (!state && std::exchange(first, false) && keeps && resident &&
+                           active.latestCheckpoint.kvBlock != active.replySeed &&
                            !checkpointShared(active) && retireCheckpoint(active))
                          state = model_.snapshot(active.request.id);
                        return StateBuffers{.ok = state != nullptr};
@@ -2401,6 +2419,7 @@ void Engine::vacateLane(Request &active, bool keepContinuation) {
     model_.end(id);
   cache_.endRequest(id);
   active.lane.reset();
+  active.replySeed = 0;
 }
 
 void Engine::release(Request &active) {

@@ -901,6 +901,7 @@ public:
     for (const std::vector<uint64_t> &chain = request(requestId).cachedBlocks; first < chain.size(); ++first)
       kv_.noteReply(chain[first]);
   }
+  [[nodiscard]] bool heldReply(uint64_t kvBlock) const { return kv_.heldReply(kvBlock); }
   // Notes the block the request's reply shares with its prompt's last
   // `promptTokens % pageTokens` tokens, once published (KvCache::noteReplyStart).
   void noteReplyStart(uint64_t requestId, uint32_t promptTokens) {
@@ -1339,6 +1340,8 @@ private:
     // and the chain a start's placement reuses (VictimQuery::kept).
     const RestoredChains *restored = nullptr;
     const RestoredChains *reused = nullptr;
+    // And the lanes' reply states its claim does not take (VictimQuery::keptStates).
+    const std::vector<uint64_t> *replies = nullptr;
     std::optional<Shortfall> refused;
     bool keepRunway = false;
     bool device = false;
@@ -1361,7 +1364,7 @@ private:
       const auto in = [&](const RestoredChains *chains) {
         return chains && std::ranges::find(chains->states(), block) != chains->states().end();
       };
-      return in(restored) || in(reused);
+      return in(restored) || in(reused) || (replies && std::ranges::find(*replies, block) != replies->end());
     }
     [[nodiscard]] bool keepsBlock(uint64_t block) const {
       return (restored && restored->holds(block)) || (reused && reused->holds(block));
@@ -1580,8 +1583,8 @@ private:
   [[nodiscard]] StateReclaim stateReclaim(const Walk &walk, uint64_t block, uint64_t staged = 0,
                                           const std::unordered_set<uint64_t> &gone = {}) const;
   // The states a walk keeps beside those in use, which it passes over: the
-  // resume point while it keeps it and the states the chains it keeps
-  // restore from.
+  // resume point while it keeps it, the states the chains it keeps
+  // restore from, and the lanes' reply states it keeps.
   [[nodiscard]] std::vector<uint64_t> keptStates(const Walk &walk) const;
   // The reasons whose chains a walk's reclaims of a class keep, as the KV
   // cache counts them (KvCache::kChainKeeps): below InUse those of the

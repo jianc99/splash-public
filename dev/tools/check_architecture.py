@@ -487,7 +487,15 @@ NOTE_ALLOWANCE: dict[str, int] = {
 # 35,862 adds 5 for the count of requests refused for the pixels of images
 # they left out, which the server sends again with them, apart from the
 # failed requests (EngineSnapshot::pixelsNeeded, requests.pixels_needed).
-ENGINE_LINE_BUDGET = 35_862
+# 35,946 adds 84 for a decoding lane's reply state as the lane's own memory
+# (#1155): the state its reply's next capture retires, or before its chain has
+# one the state its start resumed from at an earlier reply's end, which every
+# claim's walk keeps but in-service work that can wait, critical pressure and
+# the lane's own capture in the cycle sure to reach its page
+# (Engine::replyState, TakeRights::replyChains, VictimSource::statesKept), and
+# /status's count of the pages whose capture memory refused
+# (cache.reply_capture_refusals).
+ENGINE_LINE_BUDGET = 35_946
 C_LIKE_SUFFIXES = SOURCE_SUFFIXES | {".swift"}
 HASH_COMMENT_SUFFIXES = {"", ".sh", ".bash", ".fish", ".mk", ".yml", ".yaml", ".toml"}
 C_LIKE_COMMENT = re.compile(

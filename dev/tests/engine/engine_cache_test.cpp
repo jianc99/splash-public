@@ -1368,8 +1368,8 @@ void testConversationsTakingTurnsAtAFullTemporaryQuotaResume() {
 // that can wait. An Immediate claim passes over a leaf that needs a write and
 // counts it so: short of its need, it takes nothing.
 void testALeafWhoseWriteFindsNoSlotGoesWithItsSubtree() {
-  for (const ClaimSpec claim : {test::kInServiceGrowth,
-                                ClaimSpec{.cls = ClaimClass::InService, .timing = NeedTiming::Immediate}}) {
+  for (const ClaimSpec &claim : {test::kInServiceGrowth,
+                                 ClaimSpec{.cls = ClaimClass::InService, .timing = NeedTiming::Immediate}}) {
     test::TestKvTier tier;
     tier.capacity = 1;
     test::TestKvStorage storage{4, 100, 1};
@@ -1693,6 +1693,54 @@ void testPromotionNeverDropsAUniqueState() {
             onDisk ? "a refused promotion took the RAM of a state with a disk copy"
                    : "a refused promotion dropped a state's only copy");
   }
+}
+
+// #1155: a walk passes over the states its query keeps (VictimQuery::keptStates, the lanes' reply states that the
+// claim's rights do not take): a count leaves them out and the takes leave them in RAM, a checkpoint and an ordinary
+// state alike, where a query that keeps none counts and takes them as before.
+class KeptStates final : public engine::VictimSource {
+public:
+  explicit KeptStates(std::vector<uint64_t> states) : states_(std::move(states)) {}
+  [[nodiscard]] std::string_view name() const noexcept override { return "kept"; }
+  [[nodiscard]] std::optional<engine::Victim> peek(const VictimQuery &, const engine::Victim *) const override {
+    return std::nullopt;
+  }
+  FreeResult take(const VictimQuery &, const engine::Victim &) override { return {}; }
+  [[nodiscard]] std::vector<uint64_t> statesKept(const VictimQuery &) const override { return states_; }
+
+private:
+  std::vector<uint64_t> states_;
+};
+
+void testAWalkPassesOverTheStatesItsQueryKeeps() {
+  std::array<uint64_t, 2> counted{};
+  for (const bool keeps : {true, false}) {
+    CacheFixture fixture;
+    for (uint32_t block = 0; block < 4; ++block)
+      fixture.cache.publishCompositeState(fixture.blocks[block], std::make_shared<TestState>(100), block % 2 == 0);
+    KeptStates kept(keeps ? std::vector<uint64_t>{fixture.blocks[0], fixture.blocks[1]} : std::vector<uint64_t>{});
+    engine::MemoryLedger ledger;
+    ledger.addSource(fixture.cache);
+    ledger.addSource(kept);
+    // Each state's buffers free 1000 bytes once they leave the model's pool.
+    ledger.setBufferBytes([](uint32_t states, bool, bool) { return uint64_t{states} * 1000; });
+    const ClaimSpec capture{.cls = ClaimClass::Optional, .requestId = 2, .timing = NeedTiming::Immediate};
+    counted[keeps] = ledger.available(capture, {.bytes = 100'000}, 0, MemoryPressure::Normal);
+    uint32_t taken = 0;
+    for (bool gave = true; gave && taken < 8; taken += gave) {
+      const ClaimId claim = ledger.open(capture);
+      gave = ledger.free(claim, {.stateBuffers = 1}, 0, MemoryPressure::Normal).gave();
+      ledger.close(claim);
+    }
+    const bool resident =
+        fixture.cache.stateResident(fixture.blocks[0]) && fixture.cache.stateResident(fixture.blocks[1]);
+    require(taken == (keeps ? 2u : 4u) && resident == keeps,
+            std::string(keeps ? "a walk that keeps two states" : "a walk that keeps none") + " took " +
+                std::to_string(taken) + " of four, the first two " + (resident ? "resident" : "gone"));
+  }
+  require(counted[false] == counted[true] + 2000,
+          "a count left out " + std::to_string(counted[false] - counted[true]) +
+              " bytes of the two states its walk keeps, not their buffers' 2000");
 }
 
 // An opportunistic reply's state frees for nothing: of the oldest
@@ -8764,8 +8812,8 @@ void testResumePointAndWantedChainsAreCertainReuse() {
     return units;
   };
   // Prompt 1's state (wanted), prompt 2's and prompt 3's (the resume point).
-  for (const ClaimSpec spec : {ClaimSpec{.cls = ClaimClass::InService}, ClaimSpec{.cls = ClaimClass::Start},
-                               ClaimSpec{.cls = ClaimClass::Host, .takesReuse = true}})
+  for (const ClaimSpec &spec : {ClaimSpec{.cls = ClaimClass::InService}, ClaimSpec{.cls = ClaimClass::Start},
+                                ClaimSpec{.cls = ClaimClass::Host, .takesReuse = true}})
     require(offered(spec, {.stateBuffers = 1}).first == 3,
             "a claim of class " + std::to_string(static_cast<int>(spec.cls)) +
                 " was not offered the resume point and the wanted chain's state");
@@ -10227,6 +10275,7 @@ int main() {
     testDemotionCostsNoSecondState();
     testPromotionIdentityAndDenial();
     testPromotionNeverDropsAUniqueState();
+    testAWalkPassesOverTheStatesItsQueryKeeps();
     testOpportunisticReplyGoesWithoutAWrite();
     testRepublicationKeepsTheDiskCopy();
     testLostStatesAreCounted();

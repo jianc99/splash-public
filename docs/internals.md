@@ -2539,7 +2539,8 @@ take is skipped, not a stop:
    where 24 fit).
 2. Cached units that free memory now (copied, dead or needing no write, a
    reply's opportunistic state among them), in the cache's one order
-   (`Cache::walkFor`).
+   (`Cache::walkFor`), but a lane's reply state for a claim whose rights do
+   not take it ([Replay points](#replay-points-and-checkpoints)).
 3. Caches the model rebuilds on use: the vision encoder's scratch, images'
    encoded rows, idle history staging, the SSD cache's state staging while
    its tier takes no cache write, and the hot block cache while no lane
@@ -2579,19 +2580,19 @@ step 4.
 **Who takes what**, derived in one function (`takeRights`) whose `TakeRights`
 every source of units reads (`MemoryLedger::Order`, `Cache::walkFor`):
 
-| Claimant | Cache that frees now | Cache that frees once its write lands | Rebuilt caches | Pass command, own conversion | Lanes' landed pages | Pools above their floors | Resume point | Queued chains | In use | Next lane's buffers |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| `InService`, can wait | yes | yes | yes | yes | its own, and its priority's or lower | yes | yes | yes | where it reaches them | last, for KV |
-| `InService`, immediate | yes | no | yes | no | no | no | yes | yes | no | no |
-| `Start` | yes | yes | yes | no | its priority's or lower | no | yes | yes | no | no |
-| `Optional` of a request | yes | no | yes | no | no | no | yes | no | no | no |
-| `Optional` KV its lane takes anyway (`laneNeeds`) | yes | no | yes | no | its own | no | yes | no | no | no |
-| `Optional` of the engine's own, of no request | no | no | no | no | no | no | no | no | no | no |
-| `Growth` | yes | no | no | no | no | no | no | no | no | no |
-| `Host` with a deficit | yes | yes | yes | no | every lane's under warning pressure; none at normal | no | while a start it refused waits | while a start it refused waits | no | no |
-| `Host` of a released engine | yes | yes | yes | no | none: no lane runs | no | yes | yes | no | no |
-| `Host` under critical pressure | yes | no | yes | no | every lane's | yes | yes | yes | yes | first |
-| A need the host refused | in place | no | yes | no | its own, in place | no | as its class | as its class | no | no |
+| Claimant | Cache that frees now | Cache that frees once its write lands | Rebuilt caches | Pass command, own conversion | Lanes' landed pages | Pools above their floors | Resume point | Queued chains | In use | Next lane's buffers | Lanes' reply states |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `InService`, can wait | yes | yes | yes | yes | its own, and its priority's or lower | yes | yes | yes | where it reaches them | last, for KV | yes |
+| `InService`, immediate | yes | no | yes | no | no | no | yes | yes | no | no | no |
+| `Start` | yes | yes | yes | no | its priority's or lower | no | yes | yes | no | no | no |
+| `Optional` of a request | yes | no | yes | no | no | no | yes | no | no | no | its own, a reply's capture sure to reach its page |
+| `Optional` KV its lane takes anyway (`laneNeeds`) | yes | no | yes | no | its own | no | yes | no | no | no | no |
+| `Optional` of the engine's own, of no request | no | no | no | no | no | no | no | no | no | no | no |
+| `Growth` | yes | no | no | no | no | no | no | no | no | no | no |
+| `Host` with a deficit | yes | yes | yes | no | every lane's under warning pressure; none at normal | no | while a start it refused waits | while a start it refused waits | no | no | no |
+| `Host` of a released engine | yes | yes | yes | no | none: no lane runs | no | yes | yes | no | no | none: no lane runs |
+| `Host` under critical pressure | yes | no | yes | no | every lane's | yes | yes | yes | yes | first | yes |
+| A need the host refused | in place | no | yes | no | its own, in place | no | as its class | as its class | no | no | as its class, short of critical pressure none but a capture's own |
 
 Under critical pressure every claim that takes units takes the next lane's buffers
 first, with the idle ones, and the empty extent the next request starts from,
@@ -2818,8 +2819,9 @@ takes: it goes only with its lane (`KvBlockCache::releaseLane`).
 waits a settle second (1 s) before the next. With a deficit, a headroom below
 the 1 GiB margin plus what host-refused requests wait to retry, less what
 transfers return (`HostRule::deficitBytes`), the host takes up to the smaller
-of the margin and the deficit, by the `Host` with a deficit row. Without a
-deficit it takes nothing, under macOS's warning too; the warning still holds
+of the margin and the deficit, by the `Host` with a deficit row, which
+leaves the lanes' reply states ([below](#replay-points-and-checkpoints)).
+Without a deficit it takes nothing, under macOS's warning too; the warning still holds
 back elective admission and growth into free room. Under critical pressure
 one immediate host claim each settle second takes up to the margin plus what
 refused requests wait to retry, in the take order (`MemoryGovernor::hostPass`).
@@ -3356,7 +3358,8 @@ it, 5.7e-2, and every other state to 1.2e-3.
 A reply's state is opportunistic (`StateCache::markReply`): reclaim takes it
 among the units that free for nothing, a checkpoint first in the cache's order,
 and never writes it to the SSD, as only a next prompt that renders the reply
-back resumes there, and a running reply's is replaced a page on. A capture at a
+back resumes there, and a running reply's is replaced a page on; but a lane's
+reply state is its own (below). A capture at a
 page that holds a checkpoint already, a peer's prefill checkpoint or the state
 an identical earlier turn kept, reuses it as it is. A chat client
 that sends no reasoning back never renders a reasoning reply back: kept as
@@ -3397,6 +3400,33 @@ state in its cells: they have no bytes, every lane and state shares one empty ce
 that holds no memory, so a lane holds the draft's rings and window and a
 cached state the window alone, and `state.idle_gdn_cells` and
 `idle_cached_cells` stay 0.
+
+A lane's reply state is the lane's own memory (`Engine::replyState`): while it
+decodes, its latest reply state, which its next capture retires; until its
+chain has one, its seed, the state its start resumed from where it ends an
+earlier reply its prompt renders back, short of the prompt's replay point,
+which then supersedes it (`Request::replySeed`). In-service work that can
+wait, which the host did not refuse, takes it where it takes a recovery point,
+and so does every claim under macOS's critical pressure; every other claim
+keeps it (`TakeRights::replyChains`, `VictimQuery::keptStates`), the host's
+passes short of critical pressure, starts, a pool's growth and other lanes'
+captures among them, and a replay point the host refuses passes the host on
+its in-service exemption rather than take it. Short of the host's margin the
+host refuses a capture as optional growth, and before this its passes took the
+lane's latest reply state with the idle buffers its next capture would have
+taken: a reply kept no state past the first pass and the next turn prefilled
+up to the whole reply again (#1155: 69% of captures refused and 33 of 60 turns
+short on a 32 GB M1 Pro). Now a capture the host refuses takes its own lane's
+reply state in the cycle sure to reach its page, one token short of it, as
+every cycle keeps a row: its walk takes it after the units that cost less, and
+the state it captures takes its buffers, so the chain allocates nothing there.
+Short of the margin a reply so holds one state and captures each page such a
+cycle reaches, every page at a token a cycle and about one page in the tokens
+a cycle keeps otherwise, so its next turn prefills up to that many pages of it
+again; with room it holds two and captures every page, as before. A model
+that captures no state in its decode keeps none. `/status` counts the pages
+whose capture memory refused at its first claim
+(`cache.reply_capture_refusals`).
 
 ### Prefill and decode scheduling
 

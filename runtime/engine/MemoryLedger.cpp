@@ -120,7 +120,9 @@ TakeRights takeRights(const ClaimSpec &spec, const Need &need, MemoryPressure pr
                                                                            : Lanes::None,
           .laneStart = critical                         ? LaneStart::First
                        : inService && waits && need.kv ? LaneStart::Last
-                                                       : LaneStart::Kept};
+                                                       : LaneStart::Kept,
+          .replyChains = critical || (inService && waits),
+          .ownReplyState = spec.replyCapture ? spec.requestId : 0};
 }
 
 bool VictimQuery::reaches(uint64_t lane, RequestPriority lanePriority) const noexcept {
@@ -664,6 +666,8 @@ VictimQuery MemoryLedger::claimQuery(const ClaimSpec &spec, const Need &need, Me
     const std::array<uint32_t, kv::kPageForms> into = source->movesInto(query);
     for (size_t form = 0; form < into.size(); ++form)
       query.movedInto[form] += into[form];
+    const std::vector<uint64_t> kept = source->statesKept(query);
+    query.keptStates.insert(query.keptStates.end(), kept.begin(), kept.end());
   }
   return query;
 }
@@ -887,8 +891,8 @@ uint64_t MemoryLedger::available(const ClaimSpec &spec, const Need &need, uint64
 // request's claim waits for memory, or its request to retry what the host
 // refused: the claim takes the memory that appears. A unit takes the room it
 // lacks from cache units that free memory now, in the cache's order, as an
-// Immediate Growth claim: never what is in use, of certain reuse, or frees
-// only once a write lands; it takes the state the idle staging buffer
+// Immediate Growth claim: never what is in use, of certain reuse, a lane's
+// reply state, or frees only once a write lands; it takes the state the idle staging buffer
 // writes. Growing into free room alone, the lanes' KV cached after a burst
 // that shrank the store would keep it at its floor. A count (bound) first
 // finds what the cache funds at most; the host then judges the unit's net
@@ -941,9 +945,7 @@ bool MemoryLedger::grow(uint64_t freeBytes, const GrowthHost &host) {
       uint64_t funded = 0;
       bool grown = true;
       if (lacking) {
-        const VictimQuery query{.rights = takeRights(spec, {.bytes = unit}, MemoryPressure::Normal, lanePriority_),
-                                .need = {.bytes = unit}};
-        const Run run = bound(query, {.bytes = lacking});
+        const Run run = bound(claimQuery(spec, {.bytes = unit}, MemoryPressure::Normal, nullptr), {.bytes = lacking});
         if (run.uncopied)
           uncopiedReachedSeconds_ = nowSeconds_;
         grown = run.covered;
