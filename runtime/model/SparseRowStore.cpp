@@ -42,22 +42,35 @@ static_assert(kSparseRowMaximumBytes <= kBlockReadBytes);
 
 // Reads the source a table's metadata was parsed from, as it was opened
 // (WeightSource): a new file at its path changes nothing, and a write to it
-// is a change. A row reads as the aligned blocks it lies in
+// is a change. An uncached row reads as the aligned blocks it lies in
 // (SourceRead::Blocks): on a TB5 NVMe (M5 Max) a cold row's read takes about
 // 0.3 ms so, against 0.6-0.8 ms at its own offset; a resident page is copied
-// as before.
+// as before. With the file cache on or auto, a row reads through it, on the
+// source opened again, as its spans allow (CachedSpans).
 class SourceRowReader final : public RowReader {
 public:
-  explicit SourceRowReader(std::shared_ptr<const WeightSource> source) : source_(std::move(source)) {}
+  SourceRowReader(std::shared_ptr<const WeightSource> source, TableFileCache fileCache, const SparseRowTable &table)
+      : source_(std::move(source)),
+        cached_(fileCache == TableFileCache::Off ? nullptr : reopenWeightSource(*source_, WeightReads::Cached)) {
+    if (cached_)
+      spans_.emplace(std::vector{CachedSpans::Span{cached_.get(), table.offset, table.rows * table.rowBytes}},
+                     fileCache);
+  }
   WeightReads read(uint64_t offset, std::span<uint8_t> bytes) override {
+    if (spans_ && spans_->cached()) {
+      cached_->readFile(offset, bytes);
+      return WeightReads::Cached;
+    }
     source_->readFile(offset, bytes, SourceRead::Blocks);
     return WeightReads::Uncached;
   }
   void checkUnchanged() override { source_->checkUnchanged(); }
   [[nodiscard]] uint64_t size() const override { return source_->bytes(); }
+  [[nodiscard]] CachedSpans *cachedSpans() noexcept override { return spans_ ? &*spans_ : nullptr; }
 
 private:
-  std::shared_ptr<const WeightSource> source_;
+  std::shared_ptr<const WeightSource> source_, cached_;
+  std::optional<CachedSpans> spans_;
 };
 
 uint64_t nanosecondsSince(Clock::time_point start) {
@@ -555,8 +568,9 @@ SparseRowStats SparseRowStore::stats() const {
   return result;
 }
 
-std::unique_ptr<RowReader> openRowReader(std::shared_ptr<const WeightSource> source) {
-  return std::make_unique<SourceRowReader>(std::move(source));
+std::unique_ptr<RowReader> openRowReader(std::shared_ptr<const WeightSource> source, TableFileCache fileCache,
+                                         const SparseRowTable &table) {
+  return std::make_unique<SourceRowReader>(std::move(source), fileCache, table);
 }
 
 } // namespace splash::model

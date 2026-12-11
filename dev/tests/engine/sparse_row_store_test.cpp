@@ -427,7 +427,8 @@ void countsReadsThroughTheFileCache(const std::filesystem::path &directory) {
   const WeightSource uncached(path);
   const std::shared_ptr<const WeightSource> source = reopenWeightSource(uncached, WeightReads::Cached);
   require(source != nullptr, "the kept fixture was not opened again");
-  CachedSpans spans({{source.get(), 16384, 2 * 16384}}, [] { return std::optional<FileCacheSample>{}; });
+  CachedSpans spans({{source.get(), 16384, 2 * 16384}}, TableFileCache::On,
+                    [] { return std::optional<FileCacheSample>{}; });
   f.reader->spans = &spans;
   const std::optional<CachedSpansStats> kept = f.store->stats().fileCache;
   require(kept && kept->bytes == 2 * 16384 && !kept->cached && !kept->samples && !kept->drops,
@@ -556,6 +557,38 @@ void readsAnOpenFile(const std::filesystem::path &directory) {
   require(truncated.stats().poisoned, "a truncated file did not poison its store");
 }
 
+// With the file cache on or auto, the production reader reads the same rows
+// through it, on the file opened again, from several threads at once, as the
+// host allows, and reports the table's span of the file.
+void readsThroughTheFileCache(const std::filesystem::path &directory) {
+  const auto path = directory / "cached.bin";
+  const uint64_t rows = 3 * 4096 / 64 + 5;
+  const std::vector<uint8_t> bytes = randomBytes(kOffset + rows * rowBytes, 13);
+  splash::test::writeFile(path, bytes);
+  for (const TableFileCache mode : {TableFileCache::On, TableFileCache::Auto}) {
+    const std::unique_ptr<RowReader> reader =
+        openRowReader(std::make_shared<WeightSource>(path), mode, tableOf(rows));
+    require(reader->cachedSpans() && reader->cachedSpans()->bytes() == rows * rowBytes,
+            "a reader of the file cache reported other bytes than its table's");
+    std::atomic<uint64_t> wrong{0}, cached{0};
+    std::vector<std::thread> threads;
+    for (uint32_t t = 0; t < 4; ++t)
+      threads.emplace_back([&, t] {
+        std::vector<uint8_t> row(rowBytes);
+        for (uint64_t id = t; id < rows; id += 4) {
+          if (reader->read(kOffset + id * rowBytes, row) == WeightReads::Cached) cached.fetch_add(1);
+          if (std::memcmp(row.data(), bytes.data() + kOffset + id * rowBytes, rowBytes)) wrong.fetch_add(1);
+        }
+      });
+    for (std::thread &thread : threads) thread.join();
+    require(!wrong.load(), "a row read through the file cache differs from the file's");
+    const std::optional<FileCacheSample> host = sampleFileCache();
+    if (host && host->normalPressure && (mode == TableFileCache::On || fileCacheRoom(*host)))
+      require(cached.load() > 0, "a reader of the file cache read no row through it on a host with room");
+    if (!host) require(!cached.load(), "a reader of the file cache read through it on a host it cannot sample");
+  }
+}
+
 // The production reader reads a row as the aligned blocks it lies in: every
 // row of a file whose rows straddle block boundaries and whose last block is
 // short reads back exactly, from several threads at once.
@@ -608,6 +641,7 @@ int main() {
       countsReadsThroughTheFileCache(directory.path());
       readsAnOpenFile(directory.path());
       readsRowsAcrossBlocks(directory.path());
+      readsThroughTheFileCache(directory.path());
       keepsTheSourceIdentity(directory.path());
     }
   } catch (const std::exception &error) {

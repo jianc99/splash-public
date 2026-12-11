@@ -76,15 +76,19 @@ public:
   virtual void checkUnchanged() = 0;
   // The file's size when it was opened.
   [[nodiscard]] virtual uint64_t size() const = 0;
-  // The spans of its files it reads through the file cache while the host
-  // has room for their pages, if any (--ple-file-cache on).
+  // The spans of its files it reads through the file cache as the host
+  // allows, if any (--ple-file-cache on or auto).
   [[nodiscard]] virtual CachedSpans *cachedSpans() noexcept { return nullptr; }
 };
 
-// A reader of the source the table's metadata was parsed from, uncached, as
-// it was opened: a new file at its path changes nothing, and a write to the
-// open file since it was opened is a change. It holds the source.
-[[nodiscard]] std::unique_ptr<RowReader> openRowReader(std::shared_ptr<const WeightSource> source);
+// A reader of the source the table's metadata was parsed from, as it was
+// opened: a new file at its path changes nothing, and a write to the open
+// file since it was opened is a change. It holds the source. Uncached, or
+// with `fileCache` on or auto `table`'s rows read through the file cache on
+// the source opened again (CachedSpans, reopenWeightSource).
+[[nodiscard]] std::unique_ptr<RowReader> openRowReader(std::shared_ptr<const WeightSource> source,
+                                                       TableFileCache fileCache = TableFileCache::Off,
+                                                       const SparseRowTable &table = {});
 
 struct SparseRowStoreOptions final {
   // The cache and working-memory reservation (committedBytes): workingBytes
@@ -100,11 +104,11 @@ struct SparseRowStoreOptions final {
   // The ids of a stage whose scratch the working memory holds; a larger
   // stage grows its scratch past that.
   uint32_t stageRows = 0;
-  // --ple-file-cache on: an MLX checkpoint's table reads its rows' scales and
-  // biases through the file cache while the host has room for their pages
-  // (SafetensorsTarget's TableReader); off, every read is uncached. The store
-  // itself reads as its reader does.
-  bool fileCache = false;
+  // --ple-file-cache: how the table's reader reads its rows, a GGUF's
+  // (openRowReader) or an MLX checkpoint's (SafetensorsTarget's
+  // TableReader); off, every read is uncached. The store itself reads as its
+  // reader does.
+  TableFileCache fileCache = TableFileCache::Off;
 };
 
 // What a stage or prefetch was for, which its statistics are kept by.

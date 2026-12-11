@@ -1202,7 +1202,7 @@ int main(int argc, char **argv) {
       // A streamed table's stages and reads over the whole run (--ple-memory),
       // which tell what reading its rows from its source costs, and how many
       // of the stages that read rows read them through the file cache
-      // (--ple-file-cache on).
+      // (--ple-file-cache on or auto).
       if (const model::SparseRowStore *store = model.streamedTable()) {
         const model::SparseRowStats stats = store->stats();
         for (uint32_t use = 0; use < model::kSparseRowUses; ++use) {
@@ -1224,7 +1224,7 @@ int main(int argc, char **argv) {
                     (unsigned long long)stats.prefetchReadRows, stats.read.p50Milliseconds, stats.read.p95Milliseconds,
                     stats.read.p99Milliseconds);
         if (const std::optional<model::CachedSpansStats> &spans = stats.fileCache)
-          std::printf("table %s file cache: %.1f MiB of scales and biases, %s now; %llu samples of the host, "
+          std::printf("table %s file cache: %.1f MiB of its files, %s now; %llu samples of the host, "
                       "%llu drops\n",
                       stats.table.c_str(), double(spans->bytes) / double(1 << 20),
                       spans->cached ? "cached" : "uncached", (unsigned long long)spans->samples,

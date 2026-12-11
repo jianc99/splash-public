@@ -128,7 +128,7 @@ void writeLatency(json::Writer &w, const model::LatencyStats &latency) {
 // A streamed table's store (--ple-memory), or null: its memory, its cache,
 // per use (prefill, decode) its stages, rows and stage latencies and those
 // read through the file cache, its reads and prefetches, its file cache
-// (--ple-file-cache on, else null), and whether a failure poisoned it.
+// (--ple-file-cache on or auto, else null), and whether a failure poisoned it.
 void writeStreamedTable(json::Writer &w, const std::optional<model::SparseRowStats> &table) {
   if (!table) {
     w.null();

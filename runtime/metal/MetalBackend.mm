@@ -1801,10 +1801,15 @@ struct MetalBackend::Impl {
     // rest of `join`; else the buffer after the step. Between the two, for an
     // awake step, a buffer of one host_step_wait waits for the step's signal
     // and spins until the runner raises the release counter past the step,
-    // which keeps the GPU awake: a GPU idle through a step starts the work
-    // after it 75-80 us after the release (M5 Max, M5 Pro; M3 Max 100 us), and
-    // after 3-10 ms of idling 0.4-0.7 ms after it, at low clocks for 2-3 ms
-    // more; awake it starts in 12-22 us (M3 Max 70-80 us). The spin orders
+    // which keeps the GPU awake: a GPU idle through 3-10 ms of a step starts
+    // the work after it 0.4-0.7 ms after the release, at low clocks for 2-3 ms
+    // more. What the spin does not save is the start of the buffer after the
+    // step, which the runner commits once the step returned: the spin ends
+    // 3-15 us after the release, but that buffer starts 0.11-0.13 ms after it
+    // on an M5 Max and 0.20-0.23 ms on a 16-core M5 Pro (a decode cycle's
+    // streamed PLE step, 0.12-0.27 ms from the step's return to the work
+    // after it); an earlier commit, held by an event the runner raises,
+    // starts as late. The spin orders
     // nothing: the work after the step starts in a buffer of its own, and only
     // a buffer's start makes what the CPU wrote visible (a wait inside a buffer
     // that the GPU reaches after the signal leaves stale lines); a runner done
