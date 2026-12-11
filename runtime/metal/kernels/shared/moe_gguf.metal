@@ -452,20 +452,18 @@ MOE_GATE_UP_LORA_INSTANCES("moe_expert_gguf_m32", 32, 1)
 // dispatch's values, through plain and coherent pointers alike.
 constant constexpr uint kMoeChainedReady = 1, kMoeChainedGivenUp = 2;
 static_assert(MOE_CHAINED_MAX_DOWN_COLUMNS <= GGUF_STAGED_THREADS, "a thread marks each down column tile");
-template <ushort Rows, ushort Tables, uint Shared, class Activation, ushort Partitions>
-kernel void moe_expert_gguf_chained(
-    device bfloat *input [[buffer(0)]], device const MoeTileDescriptor *tiles [[buffer(1)]],
-    device uint *tile_count [[buffer(2)]], device uchar *gsw0 [[buffer(3)]], device uchar *gsw1 [[buffer(4)]],
-    device uchar *gsmeta [[buffer(5)]], device uchar *usw0 [[buffer(6)]], device uchar *usw1 [[buffer(7)]],
-    device uchar *usmeta [[buffer(8)]], device bfloat *intermediate [[buffer(9)]],
-    device const uint *slots [[buffer(10)]], device const float *expert_scales [[buffer(11)]],
-    device const uint *grouped_routes [[buffer(12)]], device uchar *dsw0 [[buffer(13)]],
-    device uchar *dsw1 [[buffer(14)]], device uchar *dsmeta [[buffer(15)]], device bfloat *output [[buffer(16)]],
-    constant MoeGgufChainedParams &p [[buffer(17)]], constant ulong *chunks [[buffer(18)]],
-    uint i [[threadgroup_position_in_grid]], uint thread_index [[thread_index_in_threadgroup]],
-    uint simd_lane [[thread_index_in_simdgroup]], uint simd_group [[simdgroup_index_in_threadgroup]]) {
-  threadgroup half stage[Partitions * kStagedStages]; threadgroup half2 tl[Tables * kQuantPairTableEntries];
-  threadgroup uint arrival[1], marks[MOE_CHAINED_MAX_DOWN_COLUMNS];
+// Threadgroup i's part of the chained passes, in the stage, tables and words its kernel declares, with the gate/up
+// pass's shared update where it is given one (moe_gguf_gate_up_tile).
+template <ushort Rows, ushort Tables, uint Shared, class Activation, ushort Partitions, class... Update>
+inline void moe_gguf_chained_tile(device bfloat *input, device const MoeTileDescriptor *tiles, device uint *tile_count,
+                                  device uchar *gsw0, device uchar *gsw1, device uchar *gsmeta, device uchar *usw0,
+                                  device uchar *usw1, device uchar *usmeta, device bfloat *intermediate,
+                                  device const uint *slots, device const float *expert_scales,
+                                  device const uint *grouped_routes, device uchar *dsw0, device uchar *dsw1,
+                                  device uchar *dsmeta, device bfloat *output, constant MoeGgufChainedParams &p,
+                                  constant ulong *chunks, uint i, uint thread_index, uint simd_lane, uint simd_group,
+                                  threadgroup half *stage, threadgroup half2 *tl, threadgroup uint *arrival,
+                                  threadgroup uint *marks, Update... update) {
   const uint G = p.gate_up.output_size / GGUF_STAGED_COLUMNS, D = p.down.output_size / GGUF_TILE_COLUMNS;
   const uint live = tile_count[0];
   device atomic_uint *counters =
@@ -481,7 +479,7 @@ kernel void moe_expert_gguf_chained(
     const uint y = i / G;
     moe_gguf_gate_up_tile<Rows, Tables, Shared, Activation, Partitions>(
         input, tiles, tile_count, gsw0, gsw1, gsmeta, usw0, usw1, usmeta, intermediate, slots, expert_scales,
-        grouped_routes, p.gate_up, chunks, uint2(i % G, y), simd_lane, simd_group, stage, tl);
+        grouped_routes, p.gate_up, chunks, uint2(i % G, y), simd_lane, simd_group, stage, tl, update...);
     device atomic_uint *tile = counters + y * moe_chained_tile_words(D);
     if (!split_arrive_last(tile, G, thread_index, arrival)) return;
     if (thread_index < D)
@@ -507,11 +505,27 @@ kernel void moe_expert_gguf_chained(
   atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
   down(x, y);
 }
-// The chained passes with a decode step's shared-expert update (moe_expert_gguf_gate_up_lora), as
-// moe_expert_gguf_chained runs them: its buffers, then t and the gate's and up's B before the parameters. A kernel of
-// its own, as the gate/up pass's, so that the chained passes without the update keep their code: their hand-off
-// below is moe_expert_gguf_chained's line for line, and a change to one is a change to both. (A body both kernels
-// inline changes the plain kernels' AIR: a call of the gate/up tile takes nounwind.)
+template <ushort Rows, ushort Tables, uint Shared, class Activation, ushort Partitions>
+kernel void moe_expert_gguf_chained(
+    device bfloat *input [[buffer(0)]], device const MoeTileDescriptor *tiles [[buffer(1)]],
+    device uint *tile_count [[buffer(2)]], device uchar *gsw0 [[buffer(3)]], device uchar *gsw1 [[buffer(4)]],
+    device uchar *gsmeta [[buffer(5)]], device uchar *usw0 [[buffer(6)]], device uchar *usw1 [[buffer(7)]],
+    device uchar *usmeta [[buffer(8)]], device bfloat *intermediate [[buffer(9)]],
+    device const uint *slots [[buffer(10)]], device const float *expert_scales [[buffer(11)]],
+    device const uint *grouped_routes [[buffer(12)]], device uchar *dsw0 [[buffer(13)]],
+    device uchar *dsw1 [[buffer(14)]], device uchar *dsmeta [[buffer(15)]], device bfloat *output [[buffer(16)]],
+    constant MoeGgufChainedParams &p [[buffer(17)]], constant ulong *chunks [[buffer(18)]],
+    uint i [[threadgroup_position_in_grid]], uint thread_index [[thread_index_in_threadgroup]],
+    uint simd_lane [[thread_index_in_simdgroup]], uint simd_group [[simdgroup_index_in_threadgroup]]) {
+  threadgroup half stage[Partitions * kStagedStages]; threadgroup half2 tl[Tables * kQuantPairTableEntries];
+  threadgroup uint arrival[1], marks[MOE_CHAINED_MAX_DOWN_COLUMNS];
+  moe_gguf_chained_tile<Rows, Tables, Shared, Activation, Partitions>(
+      input, tiles, tile_count, gsw0, gsw1, gsmeta, usw0, usw1, usmeta, intermediate, slots, expert_scales,
+      grouped_routes, dsw0, dsw1, dsmeta, output, p, chunks, i, thread_index, simd_lane, simd_group, stage, tl, arrival,
+      marks);
+}
+// The chained passes with a decode step's shared-expert update (moe_expert_gguf_gate_up_lora): its buffers, then t
+// and the gate's and up's B before the parameters.
 template <ushort Rows, ushort Tables, ushort Partitions>
 kernel void moe_expert_gguf_chained_lora(
     device bfloat *input [[buffer(0)]], device const MoeTileDescriptor *tiles [[buffer(1)]],
@@ -526,52 +540,12 @@ kernel void moe_expert_gguf_chained_lora(
     constant ulong *chunks [[buffer(21)]], uint i [[threadgroup_position_in_grid]],
     uint thread_index [[thread_index_in_threadgroup]], uint simd_lane [[thread_index_in_simdgroup]],
     uint simd_group [[simdgroup_index_in_threadgroup]]) {
-  constexpr uint Shared = 1;
-  using Activation = MoeSiluGate;
-  constant MoeGgufChainedParams &p = q.base;
   threadgroup half stage[Partitions * kStagedStages]; threadgroup half2 tl[Tables * kQuantPairTableEntries];
   threadgroup uint arrival[1], marks[MOE_CHAINED_MAX_DOWN_COLUMNS];
-  const uint G = p.gate_up.output_size / GGUF_STAGED_COLUMNS, D = p.down.output_size / GGUF_TILE_COLUMNS;
-  const uint live = tile_count[0];
-  device atomic_uint *counters =
-      reinterpret_cast<device atomic_uint *>(tile_count + sizeof(MoeTileCount) / sizeof(uint));
-  const auto down = [&](uint x, uint y) {
-    moe_gguf_expert_tile<Rows, Shared, 2, Partitions>(intermediate, tiles, tile_count, dsw0, dsw1, dsmeta, slots,
-                                                      expert_scales, p.down, chunks, uint2(x, y), simd_lane,
-                                                      simd_group, stage, tl,
-                                                      [&](ulong o, float v) { output[o] = bfloat(v); },
-                                                      moe_chained_down_formats(), kMoeColumnTiles);
-  };
-  if (i < G * live) {
-    const uint y = i / G;
-    moe_gguf_gate_up_tile<Rows, Tables, Shared, Activation, Partitions>(
-        input, tiles, tile_count, gsw0, gsw1, gsmeta, usw0, usw1, usmeta, intermediate, slots, expert_scales,
-        grouped_routes, p.gate_up, chunks, uint2(i % G, y), simd_lane, simd_group, stage, tl,
-        MoeSharedUpdate{t, gate_b, up_b, q.lora});
-    device atomic_uint *tile = counters + y * moe_chained_tile_words(D);
-    if (!split_arrive_last(tile, G, thread_index, arrival)) return;
-    if (thread_index < D)
-      marks[thread_index] = atomic_exchange_explicit(tile + 1 + thread_index, kMoeChainedReady, memory_order_relaxed);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint x = 0; x < D; ++x)
-      if (marks[x] == kMoeChainedGivenUp) {
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        down(x, y);
-      }
-    return;
-  }
-  const uint j = i - G * live, y = j / D, x = j % D;
-  device atomic_uint *mark = counters + y * moe_chained_tile_words(D) + 1 + x;
-  if (thread_index == 0) {
-    bool ready = false;
-    for (uint poll = 0; poll < p.polls && !ready; ++poll)
-      ready = atomic_load_explicit(mark, memory_order_relaxed) == kMoeChainedReady;
-    arrival[0] = ready || atomic_exchange_explicit(mark, kMoeChainedGivenUp, memory_order_relaxed) == kMoeChainedReady;
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (!arrival[0]) return;
-  atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
-  down(x, y);
+  moe_gguf_chained_tile<Rows, Tables, 1, MoeSiluGate, Partitions>(
+      input, tiles, tile_count, gsw0, gsw1, gsmeta, usw0, usw1, usmeta, intermediate, slots, expert_scales,
+      grouped_routes, dsw0, dsw1, dsmeta, output, q.base, chunks, i, thread_index, simd_lane, simd_group, stage, tl,
+      arrival, marks, MoeSharedUpdate{t, gate_b, up_b, q.lora});
 }
 using MoeExpertGgufChainedLoraKernel = void(device bfloat *, device const MoeTileDescriptor *, device uint *,
                                             device uchar *, device uchar *, device uchar *, device uchar *,
