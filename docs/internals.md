@@ -3558,8 +3558,9 @@ landed within it, past the debt. These policies do not extend client deadlines.
 A Mac that serves for long grows loud: on a 64 GB M5 Pro MacBook Pro, one client
 decoding Qwen4-35B-A3B takes the fans from 1,400 rpm to 3,400-4,000 within three
 minutes, while macOS still reports the thermal state `nominal` or `fair`. The
-engine's GPU share (`--gpu-share`, `POST /v1/gpu-share`, `Engine::setGpuShare`)
-trades speed for power and fan noise: below 100 percent each command, prefill or
+engine's GPU share (`--gpu-share`, `POST /v1/gpu-share`, `Engine::setGpuShare`),
+a whole percent from 50 (`kLeastGpuSharePercent`) to 100, trades speed for
+power and fan noise: below 100 percent each command, prefill or
 decode, owes a pause of its own time times 100 / share − 1, and once the
 commands owe 50 ms (`kGpuSharePauseMilliseconds`) the retirement that reaches
 it holds the next plan back for all they owe, so that the GPU idles that long.
@@ -3629,9 +3630,18 @@ are what the commands owe, within 3% (`gpu_share.paused_ms` against
 after a pause runs as fast: three greedy replies of the same tokens decoded at
 75.2% and 49.5% of the speed at 100 on the MacBook Pro, whose commands took 0.1%
 and 1% longer, and at 70% and 45% on the Studio, whose commands took 8% and 11%
-longer (over the sustained decode, 72% and 48%). At 10 the GPU idles so long
-before each command that it takes 23% (MacBook Pro) and 41% (Studio) longer: 10
-decoded at 8% and 7% of the speed at 100. Every share gave the same tokens.
+longer (over the sustained decode, 72% and 48%). Every share gave the same
+tokens.
+
+The engine and the server refuse a share below 50, and the app offers 100, 75
+and 50 alone (Full, Balanced, Quiet). Below 50 each command owes more than its
+own time, nine times at 10, and the share buys less: at 10 the GPU idled so
+long before each command that it took 23% (MacBook Pro) and 41% (Studio)
+longer, and 10 decoded at 8% and 7% of the speed at 100. A request cancelled
+while its prompt shares a command in passes with other lanes ends with that
+command's last pass (`PassCommand`), so the pauses between the passes delay
+its end too: at 10 by about 18 s after 2 s of passes, at 50 by as long as the
+passes took. And 50 already halves the GPU's power.
 
 Pacing is the one measure that works the same on every Mac without sensors or
 root: fewer lanes, smaller prefill chunks or other formats change what a

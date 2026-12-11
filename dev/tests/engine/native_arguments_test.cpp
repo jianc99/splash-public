@@ -307,8 +307,11 @@ void testRefusals() {
   for (const char *share : {"-1", "nan", "inf", "half"})
     refuses({"auto", "auto", "--decode-share", share},
             "--decode-share requires a nonnegative number");
-  for (const char *percent : {"9", "101", "0", "60.5", "-60", ""})
-    refuses({"auto", "auto", "--gpu-share", percent}, "--gpu-share requires a percent in [10, 100]");
+  for (const char *percent : {"49", "10", "9", "101", "0", "60.5", "-60", ""})
+    refuses({"auto", "auto", "--gpu-share", percent}, "--gpu-share requires a percent in [50, 100]");
+  for (const uint32_t percent : {50U, 75U, 100U})
+    require(parse(model, {"auto", "auto", "--gpu-share", std::to_string(percent)}).gpuSharePercent == percent,
+            "--gpu-share " + std::to_string(percent) + " was not read");
   for (const char *patches : {"0", "6", "16388"})
     refuses({"auto", "auto", "--max-image-patches", patches},
             "--max-image-patches requires a positive multiple of 4");
