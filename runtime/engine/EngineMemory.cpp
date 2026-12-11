@@ -818,26 +818,31 @@ void Engine::reserveReplyCapture(Request &active, std::vector<StateCapture> &sta
   const uint32_t output = active.outputLimit - (held - active.promptTokens);
   if (page - held > std::min(model::ExecutionLimits::targetVerifyRows, output))
     return;
-  // In one attempt a reply at the wall keeps no state. The claim, optional
-  // work, takes no lane's state (laneState) and walks once a page. A cycle
-  // one token short of the page is sure to reach it, as every cycle keeps a
-  // row: there it walks again and takes its own lane's state too, whose
-  // buffers the state it captures takes, as a prefill's does from its lane
+  // A cycle one token short of the page is sure to reach it, as every cycle
+  // keeps a row: refused its first try, the state it captures takes the
+  // buffers of its lane's, which it retires, as a prefill's does
   // (publishStateBoundary; #1155: the host refuses captures short of its
-  // margin). It reaches that state where it reaches a recovery point: with
-  // no tier writing, before an idle conversation's newest state.
-  const bool sure = page - held == 1;
-  const bool claims = active.captureRefusedAt != page || sure;
+  // margin), and no other's. Else in one attempt a reply at the wall keeps
+  // no state: the claim, optional work, takes no lane's state and walks once
+  // a page.
   std::shared_ptr<StateReservation> buffers;
-  ClaimSpec spec = stateClaim(active, StateClass::Checkpoint, supersedes);
-  spec.replyCapture = sure;
-  static_cast<void>(allocate(
-      [&] {
-        metal::AllocationFailure refusal = metal::AllocationFailure::None;
-        buffers = model_.reserveState(active.request.id, page, refusal);
-        return StateBuffers{.ok = buffers != nullptr, .allocationFailure = refusal};
-      },
-      spec, claims ? Refusal::Settled : Refusal::SettledOnce));
+  const auto reserve = [&](Refusal refusal) {
+    static_cast<void>(allocate(
+        [&] {
+          metal::AllocationFailure failure = metal::AllocationFailure::None;
+          buffers = model_.reserveState(active.request.id, page, failure);
+          return StateBuffers{.ok = buffers != nullptr, .allocationFailure = failure};
+        },
+        stateClaim(active, StateClass::Checkpoint, supersedes), refusal));
+  };
+  if (page - held == 1) {
+    reserve(Refusal::SettledOnce);
+    if (!buffers && yieldState(active, cache_.laneState(active.request.id)))
+      reserve(Refusal::SettledOnce);
+  }
+  const bool claims = active.captureRefusedAt != page;
+  if (!buffers)
+    reserve(claims ? Refusal::Settled : Refusal::SettledOnce);
   active.captureRefusedAt = claims && !buffers ? page : active.captureRefusedAt;
   if (buffers) {
     states.push_back({page, std::move(buffers)});
@@ -1303,16 +1308,6 @@ FreeResult Engine::EngineVictims::take(const VictimQuery &query, const Victim &v
     return {};
   }
   return {};
-}
-
-std::vector<uint64_t> Engine::EngineVictims::statesKept(const VictimQuery &query) const {
-  std::vector<uint64_t> kept;
-  if (query.rights.laneStates)
-    return kept;
-  for (const auto &[id, active] : engine_.requests_)
-    if (const uint64_t state = engine_.laneState(active); state && id != query.rights.ownReplyState)
-      kept.push_back(state);
-  return kept;
 }
 
 std::array<uint32_t, kv::kPageForms> Engine::EngineVictims::movesInto(const VictimQuery &query) const {

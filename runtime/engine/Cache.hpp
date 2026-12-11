@@ -556,6 +556,16 @@ public:
   // commitment, as suspension does by ending it.
   void beginRequest(uint64_t requestId, KvMode mode = KvMode::Resident);
   void endRequest(uint64_t requestId);
+  // The states the lane of a request in service goes back to, its seed first,
+  // then its latest checkpoint (Engine::Request): its one state is the first
+  // in RAM (laneState). Every walk keeps the lanes' states but those of
+  // claims that take them (TakeRights::laneStates), which take them last by
+  // use where their leaving loses them; no tail of one is released.
+  void setLaneStates(uint64_t requestId, uint64_t seed, uint64_t latest);
+  [[nodiscard]] uint64_t laneState(uint64_t requestId) const;
+  // Gives up the RAM copy of a lane's state to the state that retires it,
+  // unwritten, a disk copy kept: false for one pinned or in use.
+  [[nodiscard]] bool retireState(uint64_t block);
 
   // Spilling. Whether a new Spill request may start, or a Resident one
   // convert: a writable tier, and a write budget that covers what Spill
@@ -1097,6 +1107,8 @@ private:
     // are absent (cutPageTable).
     uint32_t windowFrom = 0;
     std::vector<uint64_t> cachedBlocks;
+    // Its lane's seed and latest checkpoint (setLaneStates).
+    std::array<uint64_t, 2> laneStates{};
     KvMode mode = KvMode::Resident;
     // The last cut (cutPageTable) and the first page changed since, if any.
     uint64_t revision = 0;
@@ -1283,10 +1295,9 @@ private:
     // A phase by use goes over its items by what their leaving costs, each
     // pass by recency: what leaves at no loss (lostOnLeaving: a state the SSD
     // keeps a copy of or its release writes, a leaf with a copy or that a
-    // demotion writes); the running lanes' recovery points, rolling
-    // checkpoints each lane's next one supersedes (recoveryPoint); what is
-    // lost.
-    enum class Pass : uint8_t { NoLoss, Recovery, Lost };
+    // demotion writes); what is lost; the lanes' states that are lost
+    // (lastByUse), for the claims that take them.
+    enum class Pass : uint8_t { NoLoss, Lost, Lanes };
     Pass pass = Pass::NoLoss;
     TailRelease tails = TailRelease::History;
     bool started = false;
@@ -1340,8 +1351,9 @@ private:
     // and the chain a start's placement reuses (VictimQuery::kept).
     const RestoredChains *restored = nullptr;
     const RestoredChains *reused = nullptr;
-    // And the lanes' states its claim does not take (VictimQuery::keptStates).
-    const std::vector<uint64_t> *laneStates = nullptr;
+    // The lanes' states (laneState), which it keeps but where it takes them.
+    std::vector<uint64_t> laneStates;
+    bool takesLanes = false;
     std::optional<Shortfall> refused;
     bool keepRunway = false;
     bool device = false;
@@ -1364,8 +1376,9 @@ private:
       const auto in = [&](const RestoredChains *chains) {
         return chains && std::ranges::find(chains->states(), block) != chains->states().end();
       };
-      return in(restored) || in(reused) || (laneStates && std::ranges::find(*laneStates, block) != laneStates->end());
+      return in(restored) || in(reused) || (!takesLanes && lane(block));
     }
+    [[nodiscard]] bool lane(uint64_t block) const { return std::ranges::find(laneStates, block) != laneStates.end(); }
     [[nodiscard]] bool keepsBlock(uint64_t block) const {
       return (restored && restored->holds(block)) || (reused && reused->holds(block));
     }
@@ -1406,7 +1419,7 @@ private:
   [[nodiscard]] std::optional<WalkUnit> nextStepUnit(const Walk &walk, WalkCursor &cursor) const;
   // A cursor whose next unit is the one after this state unit of the walk
   // for states alone; at the walk's end when the unit is gone.
-  [[nodiscard]] WalkCursor cursorAfter(Unit unit, uint64_t block) const;
+  [[nodiscard]] WalkCursor cursorAfter(const Walk &walk, Unit unit, uint64_t block) const;
   // What a walk that counts its units, and takes none, knows a step would
   // have learnt by the units before the cursor: a checkpoint that waits for
   // the write in flight ends the checkpoints, and an older state of the
@@ -1470,16 +1483,19 @@ private:
                                    const std::unordered_set<uint64_t> &released = {},
                                    const KvCache::Gone &gone = {},
                                    const std::unordered_set<uint64_t> &evicted = {}) const;
-  // The checkpoint is a running lane's recovery point: on a page a request
-  // holds, no deeper state superseded it, and a reclaim would drop it, not
-  // write it. It is no disposable checkpoint (Checkpoints) but goes by use,
-  // after what leaves at no loss and before what else is lost
-  // (WalkCursor::Pass): where the tier writes the ordinary class, a lane at
-  // the wall no longer evicts each reply checkpoint it just captured (62
-  // published and 61 evicted over a 2,000-token reply, #818); where nothing
-  // is written, a lane's rolling checkpoint, which its next supersedes, goes
-  // before an idle conversation's newest state, as 1.7.3 took checkpoints.
-  [[nodiscard]] bool recoveryPoint(uint64_t block) const;
+  // The state is a lane's that a reclaim would drop, not write: no
+  // disposable checkpoint nor history, it goes by use after all else that is
+  // lost (WalkCursor::Pass::Lanes), with the tier or without, so a lane at the
+  // wall evicts no reply state it just captured while an idle conversation's
+  // state is left (62 published and 61 evicted over a 2,000-token reply,
+  // #818). A lane's state the tier writes goes in its place, at no loss.
+  [[nodiscard]] bool lastByUse(const Walk &walk, uint64_t block) const {
+    return walk.lane(block) && lostOnLeaving(block);
+  }
+  // Of the lanes' states the walk takes last, the oldest after `after`.
+  [[nodiscard]] std::optional<CacheEvictionCandidate> laneStateAfter(const Walk &walk,
+                                                                     std::optional<CacheEvictionCandidate> after) const;
+  [[nodiscard]] uint64_t laneState(const Request &active) const;
   // The walk's phase after `phase`.
   [[nodiscard]] WalkCursor::Phase phaseAfter(const Walk &walk, WalkCursor::Phase phase) const;
   // The one worth of a point's write the release mode, a state's write and

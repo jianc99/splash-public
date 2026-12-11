@@ -1700,37 +1700,29 @@ void testPromotionNeverDropsAUniqueState() {
   }
 }
 
-// #1155: a walk passes over the states its query keeps (VictimQuery::keptStates, the lanes' reply states that the
-// claim's rights do not take): a count leaves them out and the takes leave them in RAM, a checkpoint and an ordinary
-// state alike, where a query that keeps none counts and takes them as before.
-class KeptStates final : public engine::VictimSource {
-public:
-  explicit KeptStates(std::vector<uint64_t> states) : states_(std::move(states)) {}
-  [[nodiscard]] std::string_view name() const noexcept override { return "kept"; }
-  [[nodiscard]] std::optional<engine::Victim> peek(const VictimQuery &, const engine::Victim *) const override {
-    return std::nullopt;
-  }
-  FreeResult take(const VictimQuery &, const engine::Victim &) override { return {}; }
-  [[nodiscard]] std::vector<uint64_t> statesKept(const VictimQuery &) const override { return states_; }
-
-private:
-  std::vector<uint64_t> states_;
-};
-
-void testAWalkPassesOverTheStatesItsQueryKeeps() {
+// #1155: a walk keeps the lanes' states (Cache::setLaneStates), each lane's first in RAM of its seed and its latest
+// checkpoint, from a claim whose rights do not take them: a count leaves them out and the takes leave them in RAM, a
+// checkpoint and an ordinary state alike, where with no lane in service it counts and takes them as any. In-service
+// work that can wait takes them, after every other state, as their leaving loses them.
+void testAWalkKeepsTheLanesStatesButWhereItTakesThem() {
   std::array<uint64_t, 2> counted{};
-  for (const bool keeps : {true, false}) {
+  for (const bool lanes : {true, false}) {
     CacheFixture fixture;
     for (uint32_t block = 0; block < 4; ++block)
       fixture.cache.publishCompositeState(fixture.blocks[block], std::make_shared<TestState>(100), block % 2 == 0);
-    KeptStates kept(keeps ? std::vector<uint64_t>{fixture.blocks[0], fixture.blocks[1]} : std::vector<uint64_t>{});
+    // Two lanes in service: one's seed went, so its latest checkpoint is its state; the other's is its seed.
+    if (lanes) {
+      fixture.cache.beginRequest(77);
+      fixture.cache.setLaneStates(77, 12345, fixture.blocks[0]);
+      fixture.cache.beginRequest(78);
+      fixture.cache.setLaneStates(78, fixture.blocks[1], fixture.blocks[3]);
+    }
     engine::MemoryLedger ledger;
     ledger.addSource(fixture.cache);
-    ledger.addSource(kept);
     // Each state's buffers free 1000 bytes once they leave the model's pool.
     ledger.setBufferBytes([](uint32_t states, bool, bool) { return uint64_t{states} * 1000; });
     const ClaimSpec capture{.cls = ClaimClass::Optional, .requestId = 2, .timing = NeedTiming::Immediate};
-    counted[keeps] = ledger.available(capture, {.bytes = 100'000}, 0, MemoryPressure::Normal);
+    counted[lanes] = ledger.available(capture, {.bytes = 100'000}, 0, MemoryPressure::Normal);
     uint32_t taken = 0;
     for (bool gave = true; gave && taken < 8; taken += gave) {
       const ClaimId claim = ledger.open(capture);
@@ -1739,13 +1731,23 @@ void testAWalkPassesOverTheStatesItsQueryKeeps() {
     }
     const bool resident =
         fixture.cache.stateResident(fixture.blocks[0]) && fixture.cache.stateResident(fixture.blocks[1]);
-    require(taken == (keeps ? 2u : 4u) && resident == keeps,
-            std::string(keeps ? "a walk that keeps two states" : "a walk that keeps none") + " took " +
-                std::to_string(taken) + " of four, the first two " + (resident ? "resident" : "gone"));
+    require(taken == (lanes ? 2u : 4u) && resident == lanes,
+            std::string(lanes ? "a walk that keeps two lanes' states" : "a walk that keeps none") + " took " +
+                std::to_string(taken) + " of four, the lanes' two " + (resident ? "resident" : "gone"));
+    if (!lanes)
+      continue;
+    // Work in service that can wait takes the lanes' states once nothing else is left, the older first.
+    const ClaimId claim = ledger.open({.cls = ClaimClass::InService, .requestId = 77});
+    const bool first = ledger.free(claim, {.stateBuffers = 1}, 0, MemoryPressure::Normal).gave();
+    ledger.close(claim);
+    require(first && !fixture.cache.stateResident(fixture.blocks[0]) && fixture.cache.stateResident(fixture.blocks[1]),
+            "work in service that can wait did not take the older lane's state once nothing else was left");
+    fixture.cache.endRequest(77);
+    fixture.cache.endRequest(78);
   }
   require(counted[false] == counted[true] + 2000,
           "a count left out " + std::to_string(counted[false] - counted[true]) +
-              " bytes of the two states its walk keeps, not their buffers' 2000");
+              " bytes of the two lanes' states its walk keeps, not their buffers' 2000");
 }
 
 // An opportunistic reply's state frees for nothing: of the oldest
@@ -10280,7 +10282,7 @@ int main() {
     testDemotionCostsNoSecondState();
     testPromotionIdentityAndDenial();
     testPromotionNeverDropsAUniqueState();
-    testAWalkPassesOverTheStatesItsQueryKeeps();
+    testAWalkKeepsTheLanesStatesButWhereItTakesThem();
     testOpportunisticReplyGoesWithoutAWrite();
     testRepublicationKeepsTheDiskCopy();
     testLostStatesAreCounted();

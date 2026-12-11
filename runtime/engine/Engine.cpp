@@ -1264,6 +1264,7 @@ void Engine::completeAdmission(Request &active, CacheLookup &lookup,
       active.replayPoint = cache_.useState(lookup.state->kvBlock());
     }
   }
+  noteLaneStates(active);
   model_.setDraftContextPlan(active.request.id, std::move(draft));
   // A request whose output a start or a resume bounds counts once. A lane
   // bounded before it converts started Spill and never converts, so its
@@ -1474,13 +1475,9 @@ bool Engine::checkpointPinned(const Request &active) const {
   return !checkpointShared(active) && cache_.checkpointPinned(active.latestCheckpoint);
 }
 
-uint64_t Engine::laneState(const Request &active) const {
-  if (!active.lane || active.finalized || !model_.capturesInDecode())
-    return 0;
-  for (const uint64_t state : {active.replySeed, active.latestCheckpoint.kvBlock})
-    if (state && cache_.stateResident(state))
-      return state;
-  return 0;
+void Engine::noteLaneStates(const Request &active) {
+  if (active.lane)
+    cache_.setLaneStates(active.request.id, active.replySeed, active.latestCheckpoint.kvBlock);
 }
 
 bool Engine::retireCheckpoint(Request &active) {
@@ -1489,6 +1486,23 @@ bool Engine::retireCheckpoint(Request &active) {
   if (!checkpointShared(active) && !cache_.retireCheckpointState(active.latestCheckpoint))
     return false;
   active.latestCheckpoint = {};
+  noteLaneStates(active);
+  return true;
+}
+
+bool Engine::yieldState(Request &active, uint64_t block) {
+  const bool latest = block == active.latestCheckpoint.kvBlock;
+  if (!block || (!latest && block != active.replySeed))
+    return false;
+  for (const auto &[_, peer] : requests_)
+    if (&peer != &active && !peer.finalized && (peer.replySeed == block || peer.latestCheckpoint.kvBlock == block))
+      return false;
+  if (latest)
+    return retireCheckpoint(active);
+  if (!cache_.retireState(block))
+    return false;
+  active.replySeed = 0;
+  noteLaneStates(active);
   return true;
 }
 
@@ -1616,21 +1630,21 @@ bool Engine::publishStateBoundary(Request &active, Request::StateBoundary object
     }
     const bool resident = cache_.stateResident(active.latestCheckpoint.kvBlock);
     if (!keeps && resident)
-      static_cast<void>(retireCheckpoint(active));
+      static_cast<void>(yieldState(active, active.latestCheckpoint.kvBlock));
     // The command has completed, so the state it ended at for its lane's
     // checkpoint is taken from the lane now. The replay point and the
     // head's state keep that checkpoint only beside buffers of their own;
     // refused them, each takes the checkpoint's unless a peer still holds
     // it. Then what the ledger frees for the state's claim (stateClaim). So a
-    // state takes the buffers of the one it retires, as a decode capture
-    // sure to reach its page does (reserveReplyCapture).
+    // state takes the buffers of the one it retires (yieldState), as a decode
+    // capture sure to reach its page does (reserveReplyCapture).
     if (fromLane) {
       bool first = true;
       recycled = allocate(
                      [&] {
                        state = model_.snapshot(active.request.id);
                        if (!state && std::exchange(first, false) && keeps && resident &&
-                           !checkpointShared(active) && retireCheckpoint(active))
+                           yieldState(active, active.latestCheckpoint.kvBlock))
                          state = model_.snapshot(active.request.id);
                        return StateBuffers{.ok = state != nullptr};
                      },
@@ -1676,8 +1690,15 @@ bool Engine::publishStateBoundary(Request &active, Request::StateBoundary object
   // above to give this state its buffers.
   if (!keeps)
     static_cast<void>(retireCheckpoint(active));
+  // The checkpoint the replay point keeps seeds a reply with no seed: the
+  // state its chain starts from (#1155: a first turn short of the host's
+  // margin started none), as llama.cpp keeps a checkpoint short of a prompt's
+  // end.
+  if (replay && model_.capturesInDecode() && !active.replySeed && cache_.stateResident(active.latestCheckpoint.kvBlock))
+    active.replySeed = active.latestCheckpoint.kvBlock;
   active.latestCheckpoint = checkpoint ? cache_.checkpointState(block)
                                        : StateCheckpoint{};
+  noteLaneStates(active);
   // The head's state goes to write-behind as a head, which new conversations
   // start from whether or not this one goes on from it.
   if (objective.tokens == headBoundary(active))
@@ -2120,8 +2141,10 @@ void Engine::apply(const Pending &command, std::span<const ModelStepResult> resu
         if (published && fresh)
           cache_.markReply(active.latestCheckpoint);
         // The reply's chain holds a state: its seed is the lane's no more.
-        if (published)
+        if (published) {
           active.replySeed = 0;
+          noteLaneStates(active);
+        }
       }
       if (model_.capturesInDecode() && pagesReached > published)
         counters_.replyPagesUncaptured += pagesReached - published;

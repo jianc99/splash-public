@@ -499,7 +499,13 @@ NOTE_ALLOWANCE: dict[str, int] = {
 # keeps the chains those starts restore, and a need the host refused keeps the
 # chains queued requests restore (TakeRights::CertainReuse::ForStarts,
 # Cache::setWantedChains).
-ENGINE_LINE_BUDGET = 35_965
+# 36,010 adds 45 for one definition of a lane's state, the cache's own record
+# of each lane's seed and latest checkpoint that every walk and count reads,
+# given up last by use where its leaving loses it (Cache::setLaneStates), in
+# place of the recovery points the cache guessed, the tails' newest state of
+# each lane and the kept states each query carried; and one way a state sure
+# to be published takes the buffers of the one it retires (Engine::yieldState).
+ENGINE_LINE_BUDGET = 36_010
 C_LIKE_SUFFIXES = SOURCE_SUFFIXES | {".swift"}
 HASH_COMMENT_SUFFIXES = {"", ".sh", ".bash", ".fish", ".mk", ".yml", ".yaml", ".toml"}
 C_LIKE_COMMENT = re.compile(

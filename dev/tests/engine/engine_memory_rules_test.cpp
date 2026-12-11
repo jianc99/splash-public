@@ -997,6 +997,45 @@ void testATurnRenderingItsReplyBackStartsItsChainShortOfTheMargin() {
     }
 }
 
+// #1155: a conversation's first turn, whose prompt renders no reply back, starts its reply's chain short of the host's
+// margin from the checkpoint its replay point keeps, which its lane holds as its seed until the reply's first state
+// (Engine::publishStateBoundary), as llama.cpp keeps a checkpoint short of a prompt's end: a new prompt of 6,400
+// tokens, its prefill's checkpoint at 4,096, decodes 300 tokens short of the margin from its first token on; its chain
+// runs to its last page (6,688), where turn 2 resumes. With an SSD tier and without one. Before, the host's passes took
+// that checkpoint, the reply's captures found nothing in place, and turn 2 resumed at turn 1's replay point (6,368).
+void testAFirstTurnStartsItsChainShortOfTheMargin() {
+  for (const Tier tier : {Tier::None, Tier::Writes}) {
+    ReplyBand band(tier);
+    const std::string label = tier == Tier::Writes ? "with an SSD tier: " : "without one: ";
+    const std::vector<uint32_t> prompt = band.converse(1, tokensFrom(1, 6400), 300, true);
+    static_cast<void>(band.converse(2, renderedBack(prompt), 1));
+    require(band.start(2) == 6688, label + "turn 2 resumed at " + std::to_string(band.start(2)) +
+                                       ", not at turn 1's last page, 6,688");
+  }
+}
+
+// #1155: a lane of a model that captures no state in decode holds its prefill's recovery point too, its latest
+// checkpoint (4,096 of a 6,400-token prompt), which a cancelled, failed or suspended command goes back to: the host's
+// pass short of its margin leaves it. Before, the cache's recovery points went by use, a pass for the host's margin took
+// it once nothing else was left, and a suspension then prefilled the turn's whole prompt again.
+void testANonCapturingLanesCheckpointIsItsState() {
+  ReplyBand band;
+  test::EngineHarness &h = band.h;
+  h.model.decodeStateCaptures = false;
+  // An idle conversation's newest state, the resume point a pass for the host's margin keeps.
+  static_cast<void>(band.converse(9, tokensFrom(50'001), 1));
+  const std::vector<uint32_t> prompt = tokensFrom(1, 6400);
+  band.submit(1, prompt, 300);
+  band.runUntil([&] { return test::stateAt(h.cache, prompt, 4096) != 0 && !h.engine.commandInFlight(); },
+                "the lane published no checkpoint at 4,096");
+  const uint64_t checkpoint = test::stateAt(h.cache, prompt, 4096);
+  band.shortHost(true);
+  band.pass();
+  require(h.cache.stateResident(checkpoint), "the host's pass short of its margin took a prefilling lane's checkpoint");
+  band.shortHost(false);
+  band.runUntil([&] { return h.events.usage.contains(1); }, "the turn did not complete");
+}
+
 // #1155: two replies decoding side by side short of the host's margin each keep their own state: neither's capture
 // takes the other's, and each next turn resumes at its reply's last page (352).
 void testTwoRepliesKeepTheirStatesFromEachOtherShortOfTheMargin() {
@@ -1165,13 +1204,20 @@ void testCriticalPressureTakesAReplysStateAsBefore() {
 }
 
 // #1155 in the host's band above its margin, where the host refuses optional work but admits work in service, with the
-// engine at its own limit: work in service there, a lane's KV growth, takes a decoding lane's latest reply state where
-// it takes a recovery point, before the idle conversations' states with no SSD tier, as before #1155's change; the
-// capture at the next page, which the host refuses, takes an idle conversation's state in place and the chain starts
-// again, capturing each page to its last, where the next turn resumes. Order unchanged: 1.8.1 did the same.
-void testAReplyAboveTheMarginStartsItsChainAgainWhereGrowthTookIt() {
+// engine at its own limit: work in service there, a lane's KV growth, takes the idle conversations' states before a
+// decoding lane's latest reply state, with no SSD tier and one whose write budget is spent, and the chain goes on,
+// capturing each page to its last, where the next turn resumes. 1.8.1 took the reply's state first there: a lane's
+// recovery point went before what else was lost. Where a tier writes the idle states, what frees with no write goes
+// first in each claim's order (ReclaimPhase), the reply's state among it, as before.
+void aReplyAboveTheMarginKeepsItsChain(Tier tier) {
   test::EngineHarness h({.pages = 1024, .pageBytes = 16, .extentPages = 4, .memory = test::FakeMemory::Config{},
                          .limits = {.limitBytes = 1280}});
+  const std::string label = tier == Tier::None ? "no tier: " : tier == Tier::Writes ? "a tier: " : "its writes spent: ";
+  if (tier != Tier::None) {
+    h.model.offloadTier = std::make_shared<test::OffloadControl>();
+    h.model.offloadTier->ready = true;
+    h.model.offloadTier->spent = tier == Tier::Spent;
+  }
   h.model.restoreControl->ready = true;
   h.model.decodeFinishes = false;
   const auto converse = [&](uint64_t id, const std::vector<uint32_t> &prompt, uint32_t output) {
@@ -1192,7 +1238,8 @@ void testAReplyAboveTheMarginStartsItsChainAgainWhereGrowthTookIt() {
   const auto idle = [&] {
     uint32_t resident = 0;
     for (uint64_t id = 100; id < 120; ++id)
-      resident += test::stateAt(h.cache, std::vector<uint32_t>(72, static_cast<uint32_t>(900 + id)), 64) != 0;
+      resident += h.cache.stateResident(
+          test::stateAt(h.cache, std::vector<uint32_t>(72, static_cast<uint32_t>(900 + id)), 64));
     return resident;
   };
   experts.regrows = true;
@@ -1224,22 +1271,27 @@ void testAReplyAboveTheMarginStartsItsChainAgainWhereGrowthTookIt() {
   const uint32_t before = idle();
   MemoryLedger &ledger = h.governor->ledger();
   const ClaimId growth = ledger.open({.cls = ClaimClass::InService, .requestId = 1});
-  for (uint32_t each = 0; each < 64 && h.cache.stateResident(head); ++each)
+  for (uint32_t each = 0; each < 4 && h.cache.stateResident(head); ++each)
     static_cast<void>(ledger.free(growth, {.bytes = 64, .kv = true}, 0, MemoryPressure::Normal));
   ledger.close(growth);
-  require(!h.cache.stateResident(head) && idle() == before,
-          "work in service took " + std::to_string(before - idle()) + " idle conversations' states and " +
+  require(h.cache.stateResident(head) && idle() < before,
+          label + "work in service took " + std::to_string(before - idle()) + " idle conversations' states and " +
               (h.cache.stateResident(head) ? "left" : "took") + " the decoding lane's latest reply state");
-  h.runUntil([&] { return h.events.usage.contains(1); }, "the reply did not complete");
+  h.runUntil([&] { return h.events.usage.contains(1); }, label + "the reply did not complete");
   require(!h.governor->snapshot().hostGrowthAllowed && h.governor->snapshot().hostHeadroomBytes >= kHostMarginBytes,
           "fixture: the host left its band above the margin");
   const std::vector<uint32_t> captured = pages();
-  require(captured.back() == 352, "after work in service took its latest state the reply's last capture was at " +
+  require(captured.back() == 352, label + "after work in service took its latest state the reply's last capture was at " +
                                       std::to_string(captured.back()) + ", not its last page, 352");
   std::vector<uint32_t> prompt = tokensFrom(1);
   prompt.resize(360, 42);
   converse(2, renderedBack(prompt), 1);
-  require(h.events.starts.back() == 352, "the next turn resumed at " + std::to_string(h.events.starts.back()));
+  require(h.events.starts.back() == 352, label + "the next turn resumed at " + std::to_string(h.events.starts.back()));
+}
+
+void testAReplyAboveTheMarginKeepsItsChainWhileIdleStatesLast() {
+  for (const Tier tier : {Tier::None, Tier::Spent})
+    aReplyAboveTheMarginKeepsItsChain(tier);
 }
 
 // #1155: a seed that is a checkpoint, the opportunistic last state of a turn 1 that ended with room to spare, stays
@@ -2775,8 +2827,9 @@ std::span<const test::TestCase> rulesTests() {
       {"testAgentTurnsShortOfTheMarginResumeNearTheirReplies", testAgentTurnsShortOfTheMarginResumeNearTheirReplies},
       {"testAWindowedReplyKeepsItsStateShortOfTheMargin", testAWindowedReplyKeepsItsStateShortOfTheMargin},
       {"testCriticalPressureTakesAReplysStateAsBefore", testCriticalPressureTakesAReplysStateAsBefore},
-      {"testAReplyAboveTheMarginStartsItsChainAgainWhereGrowthTookIt",
-       testAReplyAboveTheMarginStartsItsChainAgainWhereGrowthTookIt},
+      {"testAReplyAboveTheMarginKeepsItsChainWhileIdleStatesLast", testAReplyAboveTheMarginKeepsItsChainWhileIdleStatesLast},
+      {"testAFirstTurnStartsItsChainShortOfTheMargin", testAFirstTurnStartsItsChainShortOfTheMargin},
+      {"testANonCapturingLanesCheckpointIsItsState", testANonCapturingLanesCheckpointIsItsState},
       {"testASeedThatIsACheckpointOutlivesItsPrefillShortOfTheMargin",
        testASeedThatIsACheckpointOutlivesItsPrefillShortOfTheMargin},
       {"testAResumedReplyKeepsItsStateThroughItsReplayShortOfTheMargin",

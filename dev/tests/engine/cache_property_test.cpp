@@ -271,15 +271,22 @@ public:
                              : Need{.hostRefused = chance(50), .pages = pick(1, 8), .form = form,
                                     .stateBuffers = stateBuffers},
                     chance(10));
-    // The lanes' states the engine keeps for a claim whose rights do not take them (VictimSource::statesKept): at
-    // random, states on the chains of the requests in service, on pages they hold, as a lane's seed and its
-    // latest checkpoint are.
-    if (keepsLaneStates_ && !query.rights.laneStates)
-      for (const auto &[id, request] : requests_)
-        for (uint32_t page = 1; page <= request.pages; ++page)
-          if (const uint64_t block = cache_.blockAt(id, page * KvCache::pageTokens);
-              cache_.stateResident(block) && std::bernoulli_distribution(0.3)(keptRandom_))
-            query.keptStates.push_back(block);
+    // The lanes' states (Cache::setLaneStates): at random, of each request in service a seed and a latest
+    // checkpoint among the states on its chain, on pages it holds, as the engine names them, from a stream of
+    // their own. Every walk keeps the first in RAM but where its rights take it.
+    std::vector<uint64_t> laneStates;
+    if (keepsLaneStates_)
+      for (const auto &[id, request] : requests_) {
+        std::array<uint64_t, 2> named{};
+        for (uint64_t &state : named)
+          for (uint32_t page = 1; page <= request.pages && !state; ++page)
+            if (const uint64_t block = cache_.blockAt(id, page * KvCache::pageTokens);
+                cache_.stateResident(block) && std::bernoulli_distribution(0.3)(keptRandom_))
+              state = block;
+        cache_.setLaneStates(id, named[0], named[1]);
+        if (const uint64_t state = cache_.laneState(id))
+          laneStates.push_back(state);
+      }
     const bool immediate = !query.rights.waitsForWrites;
     std::vector<uint64_t> inUse;
     for (const auto &[_, request] : requests_)
@@ -557,9 +564,11 @@ public:
     for (const uint64_t block : inUse)
       require(query.rights.inUse || cache_.stateResident(block),
               "a claim that does not reach what is in use took a state in use");
-    for (const uint64_t block : query.keptStates)
-      require(cache_.stateResident(block), "a claim took a lane's state its query keeps");
-    keptLaneStates += query.keptStates.size();
+    for (const uint64_t block : laneStates)
+      require(query.rights.laneStates || cache_.stateResident(block), "a claim took a lane's state it keeps");
+    keptLaneStates += query.rights.laneStates ? 0 : laneStates.size();
+    for (const auto &[id, _] : requests_)
+      cache_.setLaneStates(id, 0, 0);
     require(takesCertain || !wantedResident || cache_.stateResident(wanted.back()),
             "a claim that does not take what is of certain reuse took the state a waiting request restores");
     if (!wanted.empty())
