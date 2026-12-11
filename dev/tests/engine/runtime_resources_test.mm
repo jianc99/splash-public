@@ -2039,7 +2039,10 @@ void testThePlanCountsEveryBuffer(const char *metallibPath) {
 // 160K plans the arenas with it from the first, as the stores the plan sizes
 // for it leave the KV of that context alone, where an automatic context's
 // plan takes it in, and an automatic context that reaches 128K without the
-// scratch but not with it serves 128K without it.
+// scratch but not with it serves 128K without it, bound by memory, not the
+// window. A relaunch of
+// --max-context 160K whose budget now holds less than 128K gives it back:
+// its decode arena is a start of 128K's at that budget.
 void testShardedSelectionOnlyWhereTheContextReachesIt(const char *metallibPath) {
   const test::TemporaryDirectory root("splash-sharded-selection");
   RuntimeResourcesConfig config = flashNextConfig(metallibPath, root.path());
@@ -2047,6 +2050,7 @@ void testShardedSelectionOnlyWhereTheContextReachesIt(const char *metallibPath) 
     uint64_t planned = 0, allocated = 0, taken = 0;
     uint32_t context = 0;
     bool sharded = false;
+    ContextBounds bounds;
   };
   // A start asked for `maxContext` (zero: automatic), with its runtime
   // where `runtime`.
@@ -2056,7 +2060,7 @@ void testShardedSelectionOnlyWhereTheContextReachesIt(const char *metallibPath) 
     const EngineMemoryPlan &plan = resources->memoryPlan();
     const model::ModelMemoryPlan &arenas = plan.model().footprint.runtime;
     Started started{plan.breakdown().sharedDecodeBytes, 0, arenas.shardedSelectionBytes, plan.maximumContextTokens(),
-                    arenas.shardedSelection};
+                    arenas.shardedSelection, plan.breakdown().contextBounds};
     if (!runtime)
       return started;
     std::unique_ptr<model::RuntimeModel> model;
@@ -2075,9 +2079,8 @@ void testShardedSelectionOnlyWhereTheContextReachesIt(const char *metallibPath) 
               std::to_string(past.allocated - below.allocated) + " allocated)");
   require(automatic.context > 131'072 && automatic.sharded,
           "an automatic context past 128K tokens did not hold sharded selection's scratch");
-  require(!past.taken && automatic.taken == 8'404'992,
-          "--max-context 160K did not plan the arenas with sharded selection's scratch from the first, or an "
-          "automatic context's plan did not take it in");
+  require(past.taken == 8'404'992 && automatic.taken == 8'404'992,
+          "the plan of --max-context 160K or of an automatic context did not count sharded selection's scratch");
   // The least budget a start needs, and a budget whose KV holds about 50K
   // tokens beside the floors (4,416 B a token), its parts streaming.
   const uint64_t least = startStreamed(config).minimumRequired;
@@ -2085,6 +2088,14 @@ void testShardedSelectionOnlyWhereTheContextReachesIt(const char *metallibPath) 
   const Started tight = start(0, false);
   require(tight.context <= 131'072 && !tight.sharded,
           "an automatic context of " + std::to_string(tight.context) + " tokens held sharded selection's scratch");
+  config.relaunchContext = 163'840;
+  const Started relaunched = start(163'840, false);
+  config.relaunchContext = 0;
+  const Started at128 = start(131'072, false);
+  require(!relaunched.sharded && relaunched.context <= 131'072 && relaunched.planned == at128.planned,
+          "a relaunch of --max-context 160K whose budget holds " + std::to_string(relaunched.context) +
+              " tokens kept sharded selection's scratch: its decode arena " +
+              std::to_string(relaunched.planned - at128.planned) + " bytes past a start of 128K's");
   // Halving, to a MiB, from it to 2 GiB above the least budget for the least
   // budget whose automatic context holds the scratch: a MiB less, the plan
   // without it reaches 128K and the one with it does not, and the start
@@ -2101,6 +2112,10 @@ void testShardedSelectionOnlyWhereTheContextReachesIt(const char *metallibPath) 
   require(!capped.sharded && capped.context == 131'072,
           "an automatic context that reaches 128K tokens without sharded selection's scratch but not with it "
           "served " + std::to_string(capped.context) + " tokens" + (capped.sharded ? " with it" : ""));
+  require(capped.bounds.bound() == "memory" && capped.bounds.window == automatic.bounds.window,
+          "the context capped at 128K for the scratch memory lacks was bound by " +
+              std::string(capped.bounds.bound()) + ", window " + std::to_string(capped.bounds.window) + " of " +
+              std::to_string(automatic.bounds.window));
 }
 
 // The decode arena holds a step of four lanes of a verify block's 16 rows,
