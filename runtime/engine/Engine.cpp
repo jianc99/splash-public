@@ -2222,9 +2222,10 @@ void Engine::settle(Request &active, LaneEnd end) {
   }
   // A request its deadline ended counts timed out, whatever end it reports.
   if (end.outcome != LaneOutcome::Stopped)
-    ++(end.timedOut                                ? counters_.timedOut
-       : end.outcome == LaneOutcome::Cancelled ? counters_.cancelled
-                                               : counters_.failed);
+    ++(end.timedOut                                        ? counters_.timedOut
+       : end.outcome == LaneOutcome::Cancelled         ? counters_.cancelled
+       : end.outcome == LaneOutcome::ImagePixelsNeeded ? counters_.pixelsNeeded
+                                                       : counters_.failed);
   if (end.outcome == LaneOutcome::Cancelled)
     finish(active, EngineFinishReason::Cancelled, {});
   else if (end.outcome == LaneOutcome::Stopped)

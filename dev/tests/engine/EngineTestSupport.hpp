@@ -116,7 +116,8 @@ public:
 // Every submitted request has ended and no command is in flight.
 inline bool idle(const engine::Engine &engine) {
   const engine::EngineSnapshot counts = engine.snapshot();
-  return counts.submitted == counts.completed + counts.cancelled + counts.timedOut + counts.failed &&
+  return counts.submitted ==
+             counts.completed + counts.cancelled + counts.timedOut + counts.failed + counts.pixelsNeeded &&
          !engine.commandInFlight();
 }
 

@@ -2027,6 +2027,10 @@ void testOmittedImagePixelsNeedTheirCachedPrefix() {
   h.runUntilIdle();
   require(events.completedCount == 3 && events.failures.empty(),
           "the request sent again with its image's pixels did not run");
+  // The refusals count as such, not as failures: the server sends them again.
+  const engine::EngineSnapshot counted = engine.snapshot();
+  require(counted.submitted == 5 && counted.completed == 3 && counted.pixelsNeeded == 2 && counted.failed == 0,
+          "the refusals for an image's pixels did not count as pixels_needed alone");
 }
 
 // A prompt's state its capture never got, refused for memory, leaves a request without the pixels of an image in

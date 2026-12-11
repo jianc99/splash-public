@@ -888,7 +888,8 @@ std::string runtimeStatusJson(const StatusStart &start, const StatusSample &samp
           .field("completed", core.completed)
           .field("cancelled", core.cancelled)
           .field("timed_out", core.timedOut)
-          .field("failed", core.failed);
+          .field("failed", core.failed)
+          .field("pixels_needed", core.pixelsNeeded);
     });
     w.key("metrics");
     writeMetrics(w, sample.metrics, core);
