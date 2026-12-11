@@ -812,7 +812,11 @@ inline constexpr DraftKernelCalibration kApple10Draft{.topThreadgroupsPerFourCor
 // context, 8 and 16 rows a lane (0.24-0.32 ms of GPU time, 256 cycles, two
 // ABBA blocks). Where threadgroups share cores they run at DRAM's rate and
 // sixteen take longer: 0.10 ms more a step at 8 rows on a 20-core M5 Pro,
-// whose 32 threadgroups share 20 cores. Apple9 keeps eight, unmeasured.
+// whose 32 threadgroups share 20 cores. Apple9 keeps eight, the kernel it
+// ran before sixteen were added beside it, unmeasured: sixteen run only
+// where a step's threadgroups fit the GPU's cores (the 35B's 32 at one lane
+// fit an M3 or M4 Max of 32 cores or more and the M3 Ultra), and no such
+// Apple9 GPU has been measured.
 inline constexpr GdnKernelCalibration kApple10Gdn{.ownCoreSimdgroups = 16};
 inline constexpr GdnKernelCalibration kApple9Gdn{.ownCoreSimdgroups = 8};
 
@@ -833,7 +837,9 @@ inline constexpr GdnKernelCalibration kApple9Gdn{.ownCoreSimdgroups = 8};
 // from 9 to 24 rows on the M5 Pro (within its noise) and 0.09 less at 32, and
 // on the M6 0.01 to 0.07 less from 10 to 12 rows and 0.05 to 0.29 from 16:
 // past about four threadgroups a core a group of one row reads its stream's
-// injection weights once a row and waits on them. Apple9 takes it unmeasured.
+// injection weights once a row and waits on them. Apple9 takes it unmeasured:
+// 1.8.0's threadgroup a row, the kernel it ran before, is gone, where GDN's
+// eight simdgroups remain beside sixteen (kApple9Gdn).
 inline constexpr HyperNormCalibration kHyperNorm{.rowThreadgroupsPerCore = 4};
 
 // ---- The device's row ------------------------------------------------------
