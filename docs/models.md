@@ -1822,11 +1822,8 @@ be:
   of their ranks together);
 - a dense FFN's `mlp.gate_proj`, `up_proj` and `down_proj`;
 - on Qwen4-35B-A3B and Qwen3.8-Flash-Next, not looped, a MoE layer's shared
-  expert, `mlp.shared_expert.gate_proj`, `up_proj` and `down_proj`, which then
-  runs as an FFN of its own beside the routed experts: its extra BF16
-  roundings change the output even where B is zero, by about what
-  `--activations auto` changes (a KL of 0.0006-0.006 a token on
-  Qwen3.8-Flash-Next);
+  expert, `mlp.shared_expert.gate_proj`, `up_proj` and `down_proj`, whose
+  update the MoE passes add, in decode steps and prompt chunks alike;
 - the vocabulary head, `lm_head`.
 
 A MoE layer's routed experts take none (PEFT's `target_parameters`, which
@@ -1866,9 +1863,9 @@ Max at 1 to 16 rows, up to 12% at four lanes of Qwen3.8-27B
 ([how it runs](internals.md#lora-updates)). On Qwen4-35B-A3B UD-Q4_K_M a
 rank-16 adapter on its 250 attention, GDN and shared-expert modules makes a
 decode cycle 3-13% longer on an M5 Pro (8-9% at one row), most of it the fixed
-cost of the small dispatches it adds rather than its bytes; a decode step runs
-the shared expert's update inside the MoE passes, where running the shared
-expert as an FFN of its own beside them took 16-17% at one row. The `lm_head`
+cost of the small dispatches it adds rather than its bytes; the shared
+expert's update runs inside the MoE passes, where running the shared expert as
+an FFN of its own beside them took 16-17% at one row. The `lm_head`
 adapter above took 30.6 MiB (its rank rounded up to 64) and a decode of
 Qwen4-35B-A3B UD-Q4_K_M 3-4% longer on a 48 GB M5 Pro, one request at a time:
 its kernels add the 1% that reading its B and the logits' F32 rows once more

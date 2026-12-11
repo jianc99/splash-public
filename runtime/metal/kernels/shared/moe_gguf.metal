@@ -1,6 +1,7 @@
 // GGUF MoE experts on the staged decode tile (kernels/common/gguf_staged_tile.h).
 #pragma clang fp reassociate(off)
 #include "metal/kernels/common/moe_gguf_expert_tile.h"
+#include "metal/kernels/common/moe_shared_update.h"
 #include "metal/kernels/common/softcapped_swiglu.h"
 #include "metal/kernels/common/split_reduce.h"
 
@@ -140,38 +141,14 @@ __attribute__((noinline)) void moe_gate_up_staged(device bfloat *x, MoeGgufSegme
       reinterpret_cast<threadgroup bfloat *>(my)[row * GGUF_STAGED_COLUMNS + column] = bfloat(v * scale);
     });
 }
-// A decode step's LoRA update of its shared expert's gate and up (ops::MoeConfig::sharedUpdate, MoeSharedLoraParams),
-// which a shared tile's up simdgroup adds to the bf16 up and gate values it activates (moe_gguf_gate_up_tile): the
-// _lora instances pass one MoeSharedUpdate, the others none.
-struct MoeSharedUpdate {
-  device const bfloat *t;
-  device const bfloat *gate_b;
-  device const bfloat *up_b;
-  MoeSharedLoraParams p;
-};
-// B t of one column: its row of `rank` values of B dotted with a row of t, in fp32. Out of line, as the column and
-// staged tiles are (moe_gate_up_column).
-__attribute__((noinline)) float moe_shared_lora_delta(device const bfloat *t, device const bfloat *b, uint rank) {
-  float sum = 0.0f;
-  for (uint j = 0; j < rank; j += 4)
-    sum += dot(float4(*reinterpret_cast<device const bfloat4 *>(b + j)),
-               float4(*reinterpret_cast<device const bfloat4 *>(t + j)));
-  return sum;
-}
 // Activation::value of a tile's bf16 up and gate values at `column` of live row `row`, a shared tile's (tile.expert
-// from p.experts on) with `update` added to each: B of the column times t of the row its route routes
+// from p.experts on) with `update` added to each (moe_shared_update) at the token row its route routes
 // (grouped_routes, as the narrow step's input rows).
 template <class Activation>
 inline float moe_shared_activation(float up, float gate, MoeTileDescriptor tile, constant MoeGgufGateUpParams &p,
                                    device const uint *grouped_routes, uint row, uint column, MoeSharedUpdate update) {
-  if (tile.expert >= p.experts) {
-    device const bfloat *t =
-        update.t + ulong(grouped_routes[tile.first_row + row] / p.routes_per_row) * update.p.t_stride;
-    up += moe_shared_lora_delta(t + update.p.up_offset, update.up_b + ulong(column) * update.p.up_rank,
-                                update.p.up_rank);
-    gate += moe_shared_lora_delta(t + update.p.gate_offset, update.gate_b + ulong(column) * update.p.gate_rank,
-                                  update.p.gate_rank);
-  }
+  if (tile.expert >= p.experts)
+    moe_shared_update(up, gate, update, grouped_routes[tile.first_row + row] / p.routes_per_row, column);
   return Activation::value(up, gate);
 }
 // The gate and up passes in one over a tile's K partitions (Partitions, MoeConfig::gateUpPartitions, downPartitions): threadgroup (x, y)
@@ -388,9 +365,9 @@ template [[host_name("moe_expert_gguf_m8k2_gate_up_s0_softcap4_25")]] kernel Moe
     moe_expert_gguf_gate_up<8, 1, 0, SoftcappedSwiglu<4, 25>, 2>;
 template [[host_name("moe_expert_gguf_m8k2_gate_up_mixed_s0_softcap4_25")]] kernel MoeExpertGgufGateUpKernel
     moe_expert_gguf_gate_up<8, 2, 0, SoftcappedSwiglu<4, 25>, 2>;
-// A decode step's pass with its shared expert's LoRA update (MoeSharedUpdate, ops::MoeConfig::sharedUpdate): the
-// pass's buffers, then t and the gate's and up's B before the parameters; of the routing of one gated shared slice
-// and SiLU (ops::kCompiledMoeRoutings' first), on the decode tiles.
+// A pass with its shared expert's LoRA update (MoeSharedUpdate, ops::MoeShape::sharedLora): the pass's buffers, then
+// t and the gate's and up's B before the parameters; of a routing of one shared slice and SiLU
+// (ops::CompiledMoeRouting::takesSharedUpdate), on every tile a plan of it runs.
 template <ushort Rows, ushort Tables, ushort Partitions>
 kernel void moe_expert_gguf_gate_up_lora(
     device bfloat *input [[buffer(0)]], device const MoeTileDescriptor *tiles [[buffer(1)]],
@@ -422,6 +399,7 @@ MOE_GATE_UP_LORA_INSTANCES("moe_expert_gguf_m8", 8, 1)
 MOE_GATE_UP_LORA_INSTANCES("moe_expert_gguf_m8k2", 8, 2)
 MOE_GATE_UP_LORA_INSTANCES("moe_expert_gguf_m16", 16, 1)
 MOE_GATE_UP_LORA_INSTANCES("moe_expert_gguf_m32", 32, 1)
+MOE_GATE_UP_LORA_INSTANCES("moe_expert_gguf_m64", 64, 1)
 #undef MOE_GATE_UP_LORA_INSTANCES
 
 // The gate/up and down passes of a decode step in one dispatch (ops::MoeConfig::chainedPasses, ops/MoE.cpp): the
@@ -520,8 +498,8 @@ kernel void moe_expert_gguf_chained(
       grouped_routes, dsw0, dsw1, dsmeta, output, p, chunks, i, thread_index, simd_lane, simd_group, stage, tl, arrival,
       marks);
 }
-// The chained passes with a decode step's shared-expert update (moe_expert_gguf_gate_up_lora): its buffers, then t
-// and the gate's and up's B before the parameters.
+// The chained passes with the shared expert's update (moe_expert_gguf_gate_up_lora): its buffers, then t and the
+// gate's and up's B before the parameters.
 template <ushort Rows, ushort Tables, ushort Partitions>
 kernel void moe_expert_gguf_chained_lora(
     device bfloat *input [[buffer(0)]], device const MoeTileDescriptor *tiles [[buffer(1)]],

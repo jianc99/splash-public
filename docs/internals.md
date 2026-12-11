@@ -1638,16 +1638,13 @@ step at a time behind barriers, which took longer than that kernel's pass over t
 A GDN layer's modules update its packed input's q|k|v and z segments and its output projection,
 whose A takes a GGUF's tiled value-head order
 (`QwenGdnWeights::outputHeadOrder`). A Qwen4 MoE's shared expert runs inside
-the MoE passes. Where an adapter names it, a decode step's passes run its update themselves
-(`MoeConfig::sharedUpdate`), reading the planes the adapter's dense projections keep: one `A x` of
-its gate and up before the routing, each one's `B t` added to the shared tiles' gate and up values
-before the activation (the passes' `_lora` instances), and down's `B (A h)`, `h` its intermediate,
-times the shared route's weight in the combine (`moe_combine_lora`). A prefill chunk's passes read
-zeros for its planes (views of one region of the adapter's buffer, which `loraAdapterBytes` counts),
-and the target runs the shared expert as a dense FFN of its own beside them
-(`Qwen4ExpTarget::addPrefillExperts`), gated by the block's scalar gate, into the branch the combine
-reads. The shared expert of a layer the adapter leaves runs in the plain passes over its own
-segments.
+the MoE passes, and so does its update where an adapter names it (`MoeShape::sharedLora`), in every
+plan, a decode step's and a prompt chunk's, the int8 passes among them: one `A x` of its gate and up
+before the routing, into the step's MoE scratch, which carries it past a prompt group's other chunks
+to the step's passes (`MoeScratch::sharedLoraRows`); each one's `B t` added to the shared tiles' gate
+and up values before the activation (the passes' `_lora` instances); and down's `B (A h)`, `h` its
+intermediate, times the shared route's weight in the combine (`moe_combine_lora`). The shared expert
+of a layer the adapter leaves runs in the plain passes.
 
 Without an adapter none of this runs: the LoRA kernels are instances of their own, the plain
 kernels run their bodies without a correction, and a projection's shape, its plans and the arenas

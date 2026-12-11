@@ -297,9 +297,10 @@ struct MoeGgufChainedParams {
 static_assert(sizeof(MoeGgufChainedParams) == 84,
               "MoE GGUF chained parameters are 84 bytes on both sides");
 
-// A decode step's LoRA update of its shared expert's gate and up inside the
-// gate/up pass (ops::MoeConfig::sharedUpdate; the _lora instances of
-// moe_expert_gguf_m<rows>_gate_up and _chained): a shared tile's up writes
+// A runtime LoRA adapter's update of a block's shared expert's gate and up
+// inside its passes (ops::MoeShape::sharedLora; the _lora instances of
+// moe_expert_gguf_m<rows>_gate_up and _chained and of the int8 up pass,
+// kernels/common/moe_shared_update.h): a shared tile's up writes
 // Act(up + B_u t_u, gate + B_g t_g), t the bf16 rows t = A x of the step's
 // rows (ops::lora::addDown), t_stride values a row, each update's rank values
 // from its offset; B_g and B_u bf16 rows [column][rank]. A rank of 0: no
@@ -323,6 +324,15 @@ struct MoeGgufChainedLoraParams {
 };
 static_assert(sizeof(MoeGgufChainedLoraParams) == 104,
               "MoE GGUF chained LoRA parameters are 104 bytes on both sides");
+// The int8 up pass with the update (moe_expert_int8_<format>_up_lora): a
+// grouped row's token row is its route / routes_per_row.
+struct MoeInt8ExpertLoraParams {
+  struct MoeInt8ExpertParams base;
+  uint32_t routes_per_row;
+  struct MoeSharedLoraParams lora;
+};
+static_assert(sizeof(MoeInt8ExpertLoraParams) == 60,
+              "MoE int8 expert LoRA parameters are 60 bytes on both sides");
 
 // One projection (gate, up or down) of the experts a load writes into their
 // slots (moe_expert_load, model/ExpertStore.cpp): rows x columns in `format`,
@@ -377,8 +387,8 @@ struct MoeCombineParams {
 static_assert(sizeof(MoeCombineParams) == 12,
               "MoE combine parameters are 12 bytes on both sides");
 
-// A decode step's combine with its shared expert's LoRA update of down
-// (moe_combine_lora, ops::MoeConfig::sharedUpdate): a row's combined value
+// A combine with its shared expert's LoRA update of down (moe_combine_lora,
+// ops::MoeShape::sharedLora): a row's combined value
 // plus its shared route's routing weight times B_d (A_d h), h the shared
 // route's intermediate (its route shared_slot, ops::MoeShape::expertsPerToken)
 // of intermediate_size values, A_d bf16 rows [rank][intermediate_size] and

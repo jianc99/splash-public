@@ -40,8 +40,9 @@ struct LoraLayerTargets final {
   // order, takes its columns (attachLoraAdapter).
   ops::Projection *gdnInput = nullptr, *gdnOutput = nullptr;
   ops::GdnHeadOrder gdnOutputOrder = ops::GdnHeadOrder::Grouped;
-  // A MoE block's shared expert, whose segments the adapter wraps as dense
-  // projections (see BlockMoeWeights::sharedLora); null without one.
+  // A MoE block's shared expert, whose segments the adapter wraps as
+  // projections that carry its updates (see BlockMoeWeights::sharedLora);
+  // null without one.
   ops::BlockMoeWeights *moe = nullptr;
 };
 
@@ -51,9 +52,10 @@ struct LoraGdnHeads final {
   uint32_t keyHeads = 0, valueHeads = 0, headDimension = 0;
 };
 
-// Whether a target of `layout` runs a shared expert an adapter may update
-// as a dense FFN beside its MoE passes (attachLoraAdapter): a Qwen4 MoE's,
-// not looped, of one shared slice.
+// Whether a target of `layout` runs a shared expert an adapter may update in
+// its MoE passes, whose target writes the update's rows t before them
+// (Qwen4ExpTarget::addPrefillLayer): a Qwen4 MoE's, not looped, of one shared
+// slice.
 template <class Layout> [[nodiscard]] constexpr bool loraSharedExpert(const Layout &layout) noexcept {
   if constexpr (requires { layout.looped(); layout.sharedExpertSlices; })
     return !layout.looped() && layout.sharedExpertSlices == 1;
@@ -72,7 +74,8 @@ struct LoraSegment final {
 // take its input's third segment, a row of each value head, b's first (HF's
 // beta | alpha), and the B of the slot they share holds the rows the loaders
 // may pad that segment to, whole quantized tiles (gguf::tiledRows). The
-// shared expert's are none where no external FFN runs it (loraSharedExpert).
+// shared expert's are none where the target takes no update of it
+// (loraSharedExpert).
 struct LoraTargetShapes final {
   struct Layer final {
     LoraSegment query, key, value, attentionOutput, gate, up, down, gdnQkv, gdnZ, gdnBeta, gdnAlpha, gdnOutput,
@@ -88,9 +91,9 @@ struct LoraTargetShapes final {
 // shared expert's where `sharedExpert` (loraSharedExpert).
 [[nodiscard]] LoraTargetShapes loraTargetShapes(const QwenTargetDimensions &dimensions, bool sharedExpert);
 // A target's, from the projections of its loaded layers and its head, the
-// shared expert's where `sharedExternal`, a GDN's b and a of `gdnHeads`.
+// shared expert's where `sharedExpert`, a GDN's b and a of `gdnHeads`.
 [[nodiscard]] LoraTargetShapes loraTargetShapes(std::span<const LoraLayerTargets> layers, const ops::Projection &head,
-                                                bool sharedExternal, LoraGdnHeads gdnHeads);
+                                                bool sharedExpert, LoraGdnHeads gdnHeads);
 
 // The bytes attachLoraAdapter allocates for the adapter in `directory`. Read
 // before the target's weights load (ModelSizing), it refuses there the
@@ -104,7 +107,7 @@ struct LoraTargetShapes final {
 // updates' values.
 void attachLoraAdapter(metal::MetalBackend &backend, std::span<const LoraLayerTargets> layers,
                        const std::filesystem::path &directory, const LoraAdapterLayout &layout,
-                       QwenTargetWeightsBase &weights, bool sharedExternal, LoraGdnHeads gdnHeads);
+                       QwenTargetWeightsBase &weights, bool sharedExpert, LoraGdnHeads gdnHeads);
 
 // The projections of a family's layer: its attention mixer's and its dense
 // FFN's, by the members the families name them with.
@@ -151,17 +154,15 @@ void attachLoraAdapter(metal::MetalBackend &backend, Weights &weights, const std
                        const LoraAdapterLayout &layout) {
   std::vector<LoraLayerTargets> layers;
   for (auto &layer : weights.layers) layers.push_back(loraLayerTargets(layer));
-  // Only a target whose prefill runs the shared expert as a dense FFN outside
-  // the MoE passes takes a runtime adapter's external shared FFN (the
-  // non-looped Qwen4Exp family, of one shared slice): a looped target runs
-  // its shared expert inside the loop steps, and the other MoE targets run
-  // none outside their passes, so an adapter naming the shared expert there
-  // is refused rather than silently dropped.
-  const bool sharedExternal = loraSharedExpert(weights.layout);
+  // Only a target that writes a shared expert update's rows t for its MoE
+  // passes takes one (the non-looped Qwen4Exp family, of one shared slice):
+  // an adapter naming the shared expert of any other is refused rather than
+  // silently dropped.
+  const bool sharedExpert = loraSharedExpert(weights.layout);
   LoraGdnHeads gdnHeads;
   if constexpr (requires { weights.layout.gdnKeyHeads; })
     gdnHeads = {weights.layout.gdnKeyHeads, weights.layout.gdnValueHeads, weights.layout.gdnHeadDimension};
-  attachLoraAdapter(backend, layers, directory, layout, weights, sharedExternal, gdnHeads);
+  attachLoraAdapter(backend, layers, directory, layout, weights, sharedExpert, gdnHeads);
 }
 
 } // namespace splash::model

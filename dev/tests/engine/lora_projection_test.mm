@@ -13,8 +13,7 @@
 //   sums at a decode tile's rows and at a chunk's, each plan adding its own update in its tile or after it, and at
 //   a decode step's rows past one tile's, whose gate plan and up plan add the updates in the staged tile's two row
 //   groups; its down's rows are the residual projection's of those rows plus down's own update.
-// - shared expert kernels and the fp32 head: shared_scalar_gate per row, shared_swiglu_scale, and a
-//   FloatOutput::Float32 projection's update added to its fp32 rows in place.
+// - the fp32 head: a FloatOutput::Float32 projection's update added to its fp32 rows in place.
 // - adapter: a PEFT checkpoint's modules become the projections' updates with the adapter's scale, each product
 //   B A within bf16 rounding of the checkpoint's, in F32, F16 and BF16, at a rank padded to whole steps; the
 //   weights' fingerprint and allocation count it; and a tensor that is no module's, a module without its B, of
@@ -401,6 +400,7 @@ void updates(MetalBackend &backend, const Linear &linear) {
   }
   section("update: three tensors fused, the middle one without a module, rank 64, on both decode tiles and the "
           "prefill tile");
+
   // A projection whose last segment is a float one of 40 columns without a module, as a GDN's b|a may be F32, before
   // 24 columns of padding: a plan that leaves the update to lora_tile (a projection with a float segment, on any
   // tile) writes the float segment's every column as the plain plan does, bit for bit, and no padding column, and
@@ -449,7 +449,6 @@ void updates(MetalBackend &backend, const Linear &linear) {
   }
   section("update: a projection of a quantized segment with a module and a float one of 40 columns without, before "
           "padding, on the register, staged and prefill tiles and the device's plans");
-
 
   // A view of a tensor's leading rows keeps the update over them.
   {
@@ -643,52 +642,6 @@ void swiGlu(MetalBackend &backend, const Linear &linear, StepKind step) {
                     ? "SwiGLU: a gate, up and down with updates at a decode tile's rows and a bf16 chunk's"
                     : "SwiGLU: a gate, up and down with updates at a decode tile's rows and a chunk's");
 }
-void sharedKernels(MetalBackend &backend) {
-  // shared_scalar_gate: one threadgroup per row, each row's dot with the scalar gate's weight row.
-  {
-    constexpr uint32_t rows = 3, hidden = 256;
-    const auto x = activations(rows, hidden);
-    float w[hidden];
-    for (uint32_t d = 0; hidden > d; ++d) w[d] = float(d % 7) * 0.01f - 0.03f;
-    const Guarded xbuf = rowsOf(backend, x, hidden, rows, rows);
-    const MetalBuffer wbuf = upload(backend, w, sizeof(w));
-    const Guarded y(backend, rows * sizeof(float), 0xFF);
-    CommandGraph graph;
-    lora::addSharedScalarGate(graph, xbuf.view, wbuf, y.view, rows, hidden);
-    (void)backend.submitCommandAsync(graph.dispatches()).wait();
-    if (!xbuf.intact() || !y.intact()) fail("shared_scalar_gate: a write past a buffer");
-    const float *got = (const float *)y.view.contents();
-    for (uint32_t r = 0; rows > r; ++r) {
-      double want = 0;
-      for (uint32_t d = 0; hidden > d; ++d) want += double(x[r * hidden + d]) * w[d];
-      if (!std::isfinite(got[r]) || std::fabs(double(got[r]) - want) > 5e-3)
-        fail("shared_scalar_gate row " + std::to_string(r) + ": not that row's dot with the weight");
-    }
-  }
-  // shared_swiglu_scale at a width past one threadgroup's 256 threads, gated and not.
-  for (const bool gated : {true, false}) {
-    constexpr uint32_t rows = 2, width = 512;
-    const auto gate = activations(rows, width), inter = activations(rows, width);
-    const float scalars[rows] = {0.75f, -1.25f};
-    const Guarded gatebuf = rowsOf(backend, gate, width, rows, rows);
-    const Guarded interbuf = rowsOf(backend, inter, width, rows, rows);
-    const MetalBuffer scalarbuf = upload(backend, scalars, sizeof(scalars));
-    CommandGraph graph;
-    lora::addSharedSwigluScale(graph, gatebuf.view, interbuf.view, scalarbuf, rows, width, gated);
-    (void)backend.submitCommandAsync(graph.dispatches()).wait();
-    if (!gatebuf.intact() || !interbuf.intact()) fail("shared_swiglu_scale: a write past a buffer");
-    const auto got = interbuf.halves();
-    for (uint64_t i = 0; uint64_t{rows} * width > i; ++i) {
-      double want = double(inter[i]) * silu(double(gate[i]));
-      if (gated) want *= 1.0 / (1.0 + std::exp(-double(scalars[i / width])));
-      const double tol = 4.0 * ulpBf16(float(want)) + 1e-3 * std::fabs(want);
-      if (!std::isfinite(bf16ToFloat(got[i])) || std::fabs(double(bf16ToFloat(got[i])) - want) > tol)
-        fail("shared_swiglu_scale: value " + std::to_string(i) + " is not inter silu(gate), scaled");
-    }
-  }
-  section("shared expert kernels: scalar gate per row and swiglu scale at 512 wide, gated and not");
-}
-
 void float32Head(MetalBackend &backend) {
   const Linear linear(backend.capabilities(), Int8Activations::On, StepKind::Decode);
   constexpr uint32_t rows = 2, N = 192, K = 1024;
@@ -1218,7 +1171,7 @@ void adapter(MetalBackend &backend) {
     model::LoraTargetShapes shapes;
     shapes.layers.resize(1);
     test::rejects([&] { static_cast<void>(model::loraAdapterBytes(directory.path(), layout, shapes)); },
-                  "updates a shared expert no external FFN runs: layer 0 mlp.shared_expert.down_proj",
+                  "updates a shared expert the model takes no update of: layer 0 mlp.shared_expert.down_proj",
                   "a shared expert's module was sized for a target that runs none");
     shapes.layers[0].sharedDown = {256, 512};
     test::require(model::loraAdapterBytes(directory.path(), layout, shapes) > 0,
@@ -1297,7 +1250,6 @@ int main(int argc, char **argv) {
       swiGlu(backend, linear, StepKind::Prefill);
       swiGlu(backend, Linear(backend.capabilities(), Int8Activations::Off, StepKind::Prefill), StepKind::Prefill);
       swiGlu(backend, Linear(backend.capabilities(), Int8Activations::On, StepKind::Decode), StepKind::Decode);
-      sharedKernels(backend);
       float32Head(backend);
       tilesAddUpdate(backend);
       adapter(backend);

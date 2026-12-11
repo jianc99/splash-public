@@ -22,8 +22,8 @@
 //   a start of a small Qwen3.8 model with an adapter of every module it takes and lm_head counts the adapter's
 //   bytes among the target's weights and its updates' scratch in the arenas, and its backend holds at Ready no
 //   byte the plan leaves uncounted that the same start without the adapter does not;
-// - a Qwen4 shared expert: its segments zeroed in the adapter's own buffer for the MoE passes, its dense
-//   projections updated, and the shared expert of a layer the adapter leaves with its own segments and no update;
+// - a Qwen4 shared expert: its segments kept for the MoE passes, which add the updates its projections carry, and
+//   the shared expert of a layer the adapter leaves with its own segments and no update;
 //   and refusals by name of tensors and shapes no module of the target takes.
 // The section "negative" checks the checks, with references gone wrong that they must refuse.
 //
@@ -1093,10 +1093,10 @@ void rejects(const fs::path &dir, const model::LoraAdapterLayout &layout, const 
   fail(what + ": accepted");
 }
 
-// A Qwen4 shared expert: attach builds its dense projections with their updates and zeroes the segments the MoE
-// passes read, in views of the adapter's own buffer that loraAdapterBytes counts; the shared expert of a layer the
-// adapter leaves (an adapter of some layers' shared experts) keeps its segments, which the MoE passes read, and takes
-// no dense projections.
+// A Qwen4 shared expert: attach builds the projections of its segments with their updates, which the MoE passes add
+// (gguf-moe's shared-lora section runs them), and leaves the segments the passes read as they are; the shared expert
+// of a layer the adapter leaves (an adapter of some layers' shared experts) keeps its segments and takes no
+// projections. The updates against PEFT's formula through Linear.
 void shared(MetalBackend &backend) {
   const Linear decode(backend.capabilities(), Int8Activations::On, StepKind::Decode);
   const test::TemporaryDirectory root("splash-lora-shared");
@@ -1111,7 +1111,6 @@ void shared(MetalBackend &backend) {
       moe.up.shared = u.segment;
       moe.down.shared = d.segment;
       ops::BlockMoeWeights left = moe;
-      const QuantizedSegment original = moe.gate.shared;
       // Layer 1's shared expert takes the adapter, layer 0's it leaves.
       std::vector<model::LoraLayerTargets> t(2);
       t[0].moe = &left;
@@ -1131,7 +1130,7 @@ void shared(MetalBackend &backend) {
       writeAdapter(dir, modules, Dtype::BF16, adapterConfig(16, 32, false));
       const model::LoraAdapterLayout layout{16, float(scale)};
       rejects(dir, layout, model::loraTargetShapes(t, weights.logitsProjection, false, {}), "shared_expert",
-              "a shared expert without an external FFN");
+              "a shared expert of a target that takes no update of it");
       const model::LoraTargetShapes shapes = model::loraTargetShapes(t, weights.logitsProjection, true, {});
       if (!(shapes.layers.at(1).sharedGate == model::LoraSegment{kShared, kHidden} &&
             shapes.layers[1].sharedDown == model::LoraSegment{kHidden, kShared}))
@@ -1145,25 +1144,20 @@ void shared(MetalBackend &backend) {
              std::to_string(planned) + " planned");
       if (!moe.sharedLora || !moe.sharedGateProjection.lora || !moe.sharedUpProjection.lora ||
           !moe.sharedDownProjection.lora)
-        fail(name + ": the shared expert's dense projections hold no updates");
-      for (const QuantizedSegment *s : {&moe.gate.shared, &moe.up.shared, &moe.down.shared})
-        for (const MetalBuffer *b : {&s->plane0, &s->plane1, &s->meta}) {
-          if (!b->sizeBytes()) continue;
-          const auto *bytes = static_cast<const uint8_t *>(b->contents());
-          if (!std::all_of(bytes, bytes + b->sizeBytes(), [](uint8_t v) { return v == 0; }))
-            fail(name + ": a shared segment the MoE passes read is not zero");
-        }
-      if (moe.gate.shared.plane0.sizeBytes() != original.plane0.sizeBytes())
-        fail(name + ": a zeroed shared plane changed its size");
+        fail(name + ": the shared expert's projections hold no updates");
       const auto kept = [](const QuantizedSegment &s, const Tensor &w) {
         return s.plane0.contents() == w.segment.plane0.contents() &&
                s.plane1.contents() == w.segment.plane1.contents() && s.meta.contents() == w.segment.meta.contents();
       };
+      if (!kept(moe.gate.shared, g) || !kept(moe.up.shared, u) || !kept(moe.down.shared, d) ||
+          !kept(moe.sharedGateProjection.blocks().segments.front(), g) ||
+          !kept(moe.sharedDownProjection.blocks().segments.front(), d))
+        fail(name + ": the updated shared expert's segments or its projections' are not the checkpoint's");
       if (left.sharedLora || left.sharedGateProjection.lora || left.sharedUpProjection.lora ||
           left.sharedDownProjection.lora || !kept(left.gate.shared, g) || !kept(left.up.shared, u) ||
           !kept(left.down.shared, d))
         fail(name + ": the shared expert of a layer the adapter leaves lost its segments or took an update");
-      // The dense projections against PEFT's formula, decode rows.
+      // The projections against PEFT's formula, decode rows.
       for (const uint32_t rows : {1u, 4u, 16u, 37u}) {
         const std::vector<float> x = randomRows(rows, kHidden), h = randomRows(rows, kShared), res = randomRows(rows, kHidden, 2.f);
         const auto check = [&](const Projection &p, const Tensor &w, const Module &m, Kind kind,
@@ -1190,7 +1184,7 @@ void shared(MetalBackend &backend) {
       fail(name + ": " + e.what());
     }
   }
-  section("a Qwen4 shared expert: dense projections updated, the MoE passes' segments zeroed in counted bytes; a layer "
+  section("a Qwen4 shared expert: its segments' projections updated, the segments the MoE passes read kept; a layer "
           "the adapter leaves keeps its own");
 }
 

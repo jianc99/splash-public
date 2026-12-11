@@ -64,8 +64,8 @@ std::string_view moduleName(Module module) {
   return kModuleCount > index ? kModuleNames[index] : "lm_head";
 }
 
-// A shared expert's segment as a dense projection of its own, which the
-// adapter updates like any other (the external shared FFN).
+// A shared expert's segment as a projection of its own, whose update the
+// adapter sets as any other's and the MoE passes add (ops::BlockMoeWeights).
 ops::Projection sharedProjection(const ops::QuantizedSegment &segment) {
   return ops::Projection(segment.outputSize, segment.inputSize, ops::BlockWeights{{segment}});
 }
@@ -305,7 +305,7 @@ std::vector<UpdatePlan> planUpdates(const Modules &modules, const LoraTargetShap
     LoraSegment segment = shapes.head;
     if (module != Module::LmHead) {
       if (sharedModule(moduleId) && (layer >= shapes.layers.size() || !(shapes.layers[layer].*at.shape).rows))
-        throw WeightStoreError("LoRA adapter module updates a shared expert no external FFN runs: " + where);
+        throw WeightStoreError("LoRA adapter module updates a shared expert the model takes no update of: " + where);
       segment = layer < shapes.layers.size() ? shapes.layers[layer].*at.shape : LoraSegment{};
     }
     if (!segment.rows)
@@ -341,24 +341,13 @@ std::vector<UpdatePlan> planUpdates(const Modules &modules, const LoraTargetShap
   return plans;
 }
 
-// The bytes of the adapter's A and B rows (one buffer, each view aligned), and
-// of the zeros the MoE passes read for a shared expert the adapter updates:
-// a view at least as large as any plane of such a segment, a float32 weight
-// each at most, which every zeroed plane shares (attachLoraAdapter).
-struct AdapterBytes final {
-  uint64_t rows = 0, zeros = 0;
-  [[nodiscard]] uint64_t total() const noexcept { return rows + zeros; }
-};
-AdapterBytes adapterBytes(const std::vector<UpdatePlan> &plans) {
-  AdapterBytes bytes;
+// The bytes of the adapter's A and B rows: one buffer, each view aligned.
+uint64_t adapterBytes(const std::vector<UpdatePlan> &plans) {
+  uint64_t bytes = 0;
   for (const UpdatePlan &plan : plans) {
     const uint32_t rank = plan.rank();
-    bytes.rows += aligned(plan.slots.size() * uint64_t{rank} * plan.inputs * sizeof(uint16_t));
-    for (const SlotPlan &slot : plan.slots) {
-      bytes.rows += aligned(uint64_t{slot.rows} * rank * sizeof(uint16_t));
-      if (plan.target == Target::SharedGate || plan.target == Target::SharedUp || plan.target == Target::SharedDown)
-        bytes.zeros = std::max(bytes.zeros, aligned(uint64_t{slot.rows} * plan.inputs * sizeof(float)));
-    }
+    bytes += aligned(plan.slots.size() * uint64_t{rank} * plan.inputs * sizeof(uint16_t));
+    for (const SlotPlan &slot : plan.slots) bytes += aligned(uint64_t{slot.rows} * rank * sizeof(uint16_t));
   }
   return bytes;
 }
@@ -443,7 +432,7 @@ LoraTargetShapes loraTargetShapes(const QwenTargetDimensions &g, bool sharedExpe
 }
 
 LoraTargetShapes loraTargetShapes(std::span<const LoraLayerTargets> layers, const ops::Projection &head,
-                                  bool sharedExternal, LoraGdnHeads gdnHeads) {
+                                  bool sharedExpert, LoraGdnHeads gdnHeads) {
   const auto of = [](const ops::Projection *projection, size_t segment) {
     if (!projection || segment >= projection->blocks().segments.size()) return LoraSegment{};
     return LoraSegment{projection->blocks().segments[segment].outputSize, projection->inputSize};
@@ -467,7 +456,7 @@ LoraTargetShapes loraTargetShapes(std::span<const LoraLayerTargets> layers, cons
     if (heads && ab.rows >= 2 * heads && ab.rows <= gguf::tiledRows(2 * heads) && ab.rows % GGUF_STAGED_COLUMNS == 0)
       layer.gdnBeta = layer.gdnAlpha = {heads, ab.inputs};
     layer.gdnOutput = of(targets.gdnOutput, 0);
-    if (targets.moe && sharedExternal) {
+    if (targets.moe && sharedExpert) {
       const ops::BlockMoeWeights &moe = *targets.moe;
       layer.sharedGate = {moe.gate.shared.outputSize, moe.gate.shared.inputSize};
       layer.sharedUp = {moe.up.shared.outputSize, moe.up.shared.inputSize};
@@ -481,18 +470,18 @@ LoraTargetShapes loraTargetShapes(std::span<const LoraLayerTargets> layers, cons
 uint64_t loraAdapterBytes(const std::filesystem::path &directory, const LoraAdapterLayout &layout,
                           const LoraTargetShapes &shapes) {
   const SafetensorsCheckpoint checkpoint(directory);
-  return adapterBytes(planUpdates(indexModules(checkpoint, layout), shapes)).total();
+  return adapterBytes(planUpdates(indexModules(checkpoint, layout), shapes));
 }
 
 void attachLoraAdapter(metal::MetalBackend &backend, std::span<const LoraLayerTargets> layers,
                        const std::filesystem::path &directory, const LoraAdapterLayout &layout,
-                       QwenTargetWeightsBase &weights, bool sharedExternal, LoraGdnHeads gdnHeads) {
+                       QwenTargetWeightsBase &weights, bool sharedExpert, LoraGdnHeads gdnHeads) {
   const uint64_t allocationBaseline = backend.memoryStats().allocatedBytes;
   const SafetensorsCheckpoint checkpoint(directory);
   // The checks loraAdapterBytes made before the weights loaded, against the
   // projections they loaded as.
   const std::vector<UpdatePlan> plans = planUpdates(
-      indexModules(checkpoint, layout), loraTargetShapes(layers, weights.logitsProjection, sharedExternal, gdnHeads));
+      indexModules(checkpoint, layout), loraTargetShapes(layers, weights.logitsProjection, sharedExpert, gdnHeads));
   // A GGUF's GDN writes its output, out_proj's input, in llama.cpp's tiled
   // value-head order (QwenGdnWeights::outputHeadOrder).
   for (const UpdatePlan &plan : plans)
@@ -503,15 +492,12 @@ void attachLoraAdapter(metal::MetalBackend &backend, std::span<const LoraLayerTa
              uint64_t{gdnHeads.valueHeads} * gdnHeads.headDimension != plan.inputs))
           throw WeightStoreError("LoRA adapter module's GDN heads do not tile its projection's inputs: " +
                                  label(part.layer, part.module));
-  // One buffer of every A and B, which the CPU reads too (ops::AneFfn), and
-  // after them the zeros of the shared experts the adapter updates.
-  const AdapterBytes bytes = adapterBytes(plans);
-  metal::MetalBuffer buffer = backend.allocateBuffer(bytes.total(), metal::BufferStorage::Shared, "lora adapter");
+  // One buffer of every A and B, which the CPU reads too (ops::AneFfn).
+  metal::MetalBuffer buffer = backend.allocateBuffer(adapterBytes(plans), metal::BufferStorage::Shared, "lora adapter");
   auto *base = static_cast<uint8_t *>(buffer.contents());
   std::memset(base, 0, buffer.sizeBytes());
-  bool anyShared = false;
-  // The projection a plan updates; a shared expert's the dense projections
-  // of its segments, which the MoE passes then read zeroed.
+  // The projection a plan updates; a shared expert's the projections of its
+  // segments (sharedProjection).
   const auto projectionOf = [&](const UpdatePlan &plan) -> ops::Projection & {
     if (plan.target == Target::Head) return weights.logitsProjection;
     const LoraLayerTargets &layer = layers[plan.layer];
@@ -531,25 +517,6 @@ void attachLoraAdapter(metal::MetalBackend &backend, std::span<const LoraLayerTa
       moe.sharedUpProjection = sharedProjection(moe.up.shared);
       moe.sharedDownProjection = sharedProjection(moe.down.shared);
       moe.sharedLora = true;
-      anyShared = true;
-      // The MoE passes read these segments no more: the target adds the
-      // shared FFN itself from the projections, whose segments still hold
-      // the checkpoint's buffers.
-      const auto zeroed = [&](ops::QuantizedSegment &seg) {
-        const auto zero = [&](metal::MetalBuffer &buf) {
-          if (!buf.sizeBytes()) return;
-          if (buf.sizeBytes() > bytes.zeros)
-            throw WeightStoreError("LoRA adapter's shared expert holds a plane past its zeros: layer " +
-                                   std::to_string(plan.layer));
-          buf = backend.view(buffer, bytes.rows, buf.sizeBytes());
-        };
-        zero(seg.plane0);
-        zero(seg.plane1);
-        zero(seg.meta);
-      };
-      zeroed(moe.gate.shared);
-      zeroed(moe.up.shared);
-      zeroed(moe.down.shared);
     }
     return plan.target == Target::SharedGate ? moe.sharedGateProjection
            : plan.target == Target::SharedUp ? moe.sharedUpProjection
@@ -613,9 +580,6 @@ void attachLoraAdapter(metal::MetalBackend &backend, std::span<const LoraLayerTa
   weights.manifestFingerprintSha256 =
       weightDigest(weights.manifestFingerprintSha256 + " lora " +
                    weightDigest(std::span(static_cast<const uint8_t *>(base), buffer.sizeBytes())));
-  if (anyShared)
-    weights.manifestFingerprintSha256 =
-        weightDigest(weights.manifestFingerprintSha256 + " lora shared zeroed");
   weights.actualAllocatedBytes += metal::allocationDelta(allocationBaseline, backend.memoryStats().allocatedBytes);
 }
 

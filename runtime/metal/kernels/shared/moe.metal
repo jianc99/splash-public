@@ -476,10 +476,10 @@ kernel void moe_combine(
       bfloat(moe_combine_value(expert_output, route_rows, routing_weights, residual, params, row, dimension));
 }
 
-// A decode step's combine with its shared expert's LoRA update of down (MoeCombineLoraParams,
-// ops::MoeConfig::sharedUpdate), threadgroup `row` of MOE_COMBINE_LORA_THREADS threads: t = A_d h of the row's shared
-// route's intermediate h in fp32, each simdgroup a value of t at a time, then each dimension moe_combine's value plus
-// the shared route's routing weight times B_d t, in fp32, rounded once.
+// A combine with its shared expert's LoRA update of down (MoeCombineLoraParams, ops::MoeShape::sharedLora),
+// threadgroup `row` of MOE_COMBINE_LORA_THREADS threads: t = A_d h of the row's shared route's intermediate h in fp32,
+// each simdgroup a value of t at a time, then each dimension moe_combine's value plus the shared route's routing
+// weight times B_d t, in fp32, rounded once.
 kernel void moe_combine_lora(
     device const bfloat *expert_output [[buffer(0)]], device const uint *route_rows [[buffer(1)]],
     device const float *routing_weights [[buffer(2)]], device const bfloat *residual [[buffer(3)]],

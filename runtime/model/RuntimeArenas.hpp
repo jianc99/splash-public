@@ -298,10 +298,11 @@ struct TargetRows final {
 // Whether a target tensor's rows outlive a layer of a prefill group, which
 // then holds every chunk's: the rows the layers carry (the hidden rows and
 // RoPE), those of the FFN its routed experts read after the layer's load
-// (input, the mixer's output they add to, the MoE's routing and its copy of
-// the slot table). The chunks share the rest of the MoE scratch, which each
-// chunk's expert passes use from its gather through its combine, one chunk's
-// after another's (QwenTarget::addPrefillLayers).
+// (input, the mixer's output they add to, the MoE's routing, its copy of
+// the slot table and the rows t of a shared expert's update, which the step
+// writes before its routing). The chunks share the rest of the MoE scratch,
+// which each chunk's expert passes use from its gather through its combine,
+// one chunk's after another's (QwenTarget::addPrefillLayers).
 [[nodiscard]] constexpr bool targetGroupTensor(TargetTensor tensor) noexcept {
   switch (tensor) {
   case TargetTensor::Hidden0:
@@ -318,7 +319,7 @@ struct TargetRows final {
   for (const auto routing : {&ops::MoeScratch::selectedExperts, &ops::MoeScratch::routingWeights,
                              &ops::MoeScratch::tileDescriptors, &ops::MoeScratch::tileCount,
                              &ops::MoeScratch::groupedRoutes, &ops::MoeScratch::routeRows,
-                             &ops::MoeScratch::expertSlots})
+                             &ops::MoeScratch::expertSlots, &ops::MoeScratch::sharedLoraRows})
     for (size_t field = 0; field < ops::kMoeScratchFields.size(); ++field)
       if (ops::kMoeScratchFields[field].buffer == routing && tensor == moeScratchTensor<TargetTensor>(field))
         return true;

@@ -4,6 +4,7 @@
 #include "metal/abi/MoE.h"
 #include "metal/kernels/common/gguf_prefill_int8_tile.h"
 #include "metal/kernels/common/moe_expert_slab.h"
+#include "metal/kernels/common/moe_shared_update.h"
 
 #include <metal_stdlib>
 using namespace metal;
@@ -63,6 +64,53 @@ kernel void moe_expert_int8(device const char *codes [[buffer(0)]], device const
                            moe_expert_scale(expert_scales, tile.expert, p.experts, Projection));
 }
 
+// The up pass with the shared expert's LoRA update (ops::MoeShape::sharedLora, MoeSharedUpdate): a shared tile's
+// element is bf16((bf16(up) + B_u t) silu(gate + B_g t)), as the gate/up passes' _lora instances write it, t the row
+// of its route's token row (the grouped routes); any other tile's the up pass's. The pass's buffers, then the grouped
+// routes, t and the gate's and up's B before the parameters, of a routing of one shared slice.
+struct MoeInt8SharedUp {
+  MoeSharedUpdate update;
+  device const uint *grouped_routes;
+  uint first_row, routes_per_row;
+  bool shared;
+  bfloat operator()(uint row, uint column, float up, bfloat gate) const {
+    float u = float(bfloat(up)), g = float(gate);
+    if (shared) moe_shared_update(u, g, update, grouped_routes[first_row + row] / routes_per_row, column);
+    return bfloat(u * splash_silu(g));
+  }
+};
+template <uint F>
+kernel void moe_expert_int8_up_lora(device const char *codes [[buffer(0)]], device const float2 *scales [[buffer(1)]],
+                                    device const MoeTileDescriptor *tiles [[buffer(2)]],
+                                    device const uint *tile_count [[buffer(3)]], device uchar *sw0 [[buffer(4)]],
+                                    device uchar *sw1 [[buffer(5)]], device uchar *smeta [[buffer(6)]],
+                                    device bfloat *output [[buffer(7)]], device const uint *slots [[buffer(8)]],
+                                    device const float *expert_scales [[buffer(9)]],
+                                    device const uint *grouped_routes [[buffer(10)]],
+                                    device const bfloat *t [[buffer(11)]], device const bfloat *gate_b [[buffer(12)]],
+                                    device const bfloat *up_b [[buffer(13)]],
+                                    constant MoeInt8ExpertLoraParams &q [[buffer(14)]],
+                                    constant ulong *chunks [[buffer(15)]],
+                                    uint2 group [[threadgroup_position_in_grid]],
+                                    ushort lane [[thread_index_in_simdgroup]],
+                                    ushort simd_group [[simdgroup_index_in_threadgroup]]) {
+  constant MoeInt8ExpertParams &p = q.base;
+  const uint t_index = moe_first_tile(tile_count, p.tiles) + group.y;
+  if (t_index >= moe_end_tile(tile_count, p.tiles)) return;
+  const MoeTileDescriptor tile = tiles[t_index];
+  const MoeGgufSegment s =
+      moe_gguf_segment<1>(tile.expert, p.experts, p.input_size, p.output_size, p.routed_format, p.shared_format,
+                          slots, chunks, p.floor_slots, p.chunk_slots, 1, sw0, sw1, smeta);
+  const ulong out = ulong(tile.first_row) * p.output_size;
+  prefill_int8_tile<F, EpUpWithGate>(codes + ulong(tile.first_row) * p.input_size, scales + tile.first_row, s.w0, s.w1,
+                                     s.meta, output + out, output + out,
+                                     {p.input_size, tile.rows, p.routes, p.output_size, 0, p.input_size},
+                                     uint2(group.x, 0), lane, simd_group,
+                                     moe_expert_scale(expert_scales, tile.expert, p.experts, 1),
+                                     MoeInt8SharedUp{{t, gate_b, up_b, q.lora}, grouped_routes, tile.first_row,
+                                                     q.routes_per_row, tile.expert >= p.experts});
+}
+
 using MoeExpertInt8Kernel = void(device const char *, device const float2 *, device const MoeTileDescriptor *,
                                  device const uint *, device uchar *, device uchar *, device uchar *, device bfloat *,
                                  device const uint *, device const float *, constant MoeInt8ExpertParams &,
@@ -77,6 +125,15 @@ using MoeExpertInt8Kernel = void(device const char *, device const float2 *, dev
       moe_expert_int8<F, EpNone, Shared, 2>;
 MOE_EXPERT_INT8(GGUF_FMT_AF4G64, af4g64, 1, "")
 MOE_EXPERT_INT8(GGUF_FMT_AF5G64, af5g64, 1, "")
+using MoeExpertInt8UpLoraKernel = void(device const char *, device const float2 *, device const MoeTileDescriptor *,
+                                       device const uint *, device uchar *, device uchar *, device uchar *,
+                                       device bfloat *, device const uint *, device const float *, device const uint *,
+                                       device const bfloat *, device const bfloat *, device const bfloat *,
+                                       constant MoeInt8ExpertLoraParams &, constant ulong *, uint2, ushort, ushort);
+template [[host_name("moe_expert_int8_af4g64_up_lora")]] kernel MoeExpertInt8UpLoraKernel
+    moe_expert_int8_up_lora<GGUF_FMT_AF4G64>;
+template [[host_name("moe_expert_int8_af5g64_up_lora")]] kernel MoeExpertInt8UpLoraKernel
+    moe_expert_int8_up_lora<GGUF_FMT_AF5G64>;
 MOE_EXPERT_INT8(GGUF_FMT_AF4G64, af4g64, 2, "_s2")
 MOE_EXPERT_INT8(GGUF_FMT_AF5G64, af5g64, 2, "_s2")
 #undef MOE_EXPERT_INT8

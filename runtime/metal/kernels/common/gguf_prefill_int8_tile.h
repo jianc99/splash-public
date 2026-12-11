@@ -35,12 +35,15 @@ inline uint prefill_int8_fifth(uint b) {
 
 // A tile of GGUF_PREFILL_INT8_SIMDGROUPS simdgroups, each 32 rows (two 16-row fragments) by 32 columns, at (column
 // tile, row tile) `tile`, its sums times `scale` (an expert pass's expert scale, moe_int8.metal) before the epilogue,
-// of weights in format F (GGUF_FMT_*, one of QUANT_PREFILL_INT8_FORMATS), into rows of the destination's type.
-template <uint F, GgufEpilogue Ep, class Out>
+// of weights in format F (GGUF_FMT_*, one of QUANT_PREFILL_INT8_FORMATS), into rows of the destination's type; with
+// an `update`, each output is update(row, column, sum, aux value) in place of the epilogue's (an expert pass's shared
+// expert update, moe_int8.metal).
+template <uint F, GgufEpilogue Ep, class Out, class... Update>
 inline void prefill_int8_tile(device const char *codes, device const float2 *scales, device const uchar *w0,
                               device const uchar *w1, device const uchar *meta, device Out *output,
                               device const bfloat *aux, PrefillInt8Shape p, uint2 tile, ushort lane,
-                              ushort simd_group, float scale = 1.0f) {
+                              ushort simd_group, float scale = 1.0f, Update... update) {
+  static_assert(sizeof...(Update) <= 1, "a tile takes one update or none");
   using namespace mpp::tensor_ops;
   // The codes' width; an affine format's group of 64 holds one s and z, Q8_0's 32-groups a d each.
   constexpr bool kAffine = quant_affine_format(F);
@@ -218,6 +221,9 @@ inline void prefill_int8_tile(device const char *codes, device const float2 *sca
       const int m = m_base + i * kInt8FragM + ((e & 7) >> 2) * 8;
       if (m >= M) continue;
       const ulong o = ulong(m) * p.out_stride + p.out_offset + n_run + (e & 3) + 16 * (e >> 3);
-      output[o] = gguf_epilogue<Ep, Out>(cf[i][e] * scale, aux, o);
+      if constexpr (sizeof...(Update) == 0)
+        output[o] = gguf_epilogue<Ep, Out>(cf[i][e] * scale, aux, o);
+      else
+        output[o] = (update(uint(m), n_run + (e & 3) + 16 * (e >> 3), cf[i][e] * scale, aux[o]), ...);
     }
 }

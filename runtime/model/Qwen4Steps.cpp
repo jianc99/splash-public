@@ -153,14 +153,6 @@ std::vector<Tensor> tensors(const QwenTargetGeometry &g, uint64_t pleRowBytes, b
     result.push_back({&Qwen4Scratch::pleSlots, bytesFor<uint32_t>(g.pleHeads()), 0, true});
     result.push_back({&Qwen4Scratch::pleStaging, uint64_t{g.pleHeads()} * pleRowBytes, 0, true});
   }
-  // A runtime LoRA adapter's shared-expert FFN beside the MoE passes
-  // (QwenTargetGeometry::sharedExpertLora), of a target that is not looped.
-  if (g.sharedExpertLora) {
-    const uint64_t width = uint64_t{g.sharedExpertSlices} * g.expertIntermediateSize;
-    result.push_back({&Qwen4Scratch::sharedScalar, sizeof(float), 0, false});
-    result.push_back({&Qwen4Scratch::sharedGate, bytesFor<uint16_t>(width), 0, false});
-    result.push_back({&Qwen4Scratch::sharedInter, bytesFor<uint16_t>(width), 0, false});
-  }
   if (looped) {
     result.push_back({&Qwen4Scratch::loopAnchor, bytesFor<float>(g.streamWidth()), 0, true});
     result.push_back({&Qwen4Scratch::loopExit, bytesFor<float>(g.streamWidth()), 0, true});

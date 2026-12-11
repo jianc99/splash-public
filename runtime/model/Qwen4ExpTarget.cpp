@@ -281,20 +281,15 @@ void Qwen4ExpTarget::addPrefillLayer(PrefillStep &step, uint32_t index) const {
       },
       layer.mixer);
   addMix(step, layer.ffnHyper, b.normalized, true);
-  // A decode step's passes add a runtime LoRA adapter's updates of the shared
-  // expert (its MoE plan's sharedUpdate) from the rows t = A x of its gate
-  // and up, one dispatch for both, into the linear scratch's rows t: between
-  // here and the gate/up pass no projection runs through Linear, which writes
-  // them (the router is a float projection of its own, ops::MoE::addRoutes),
-  // and no other step's layer, a decode step running alone.
+  // The MoE passes add a runtime LoRA adapter's updates of the shared expert
+  // (ops::MoeShape::sharedLora) from the rows t = A x of its gate and up, one
+  // dispatch for both, into the step's MoE scratch, which carries them past
+  // the other steps' layers to its passes (ops::MoeScratch::sharedLoraRows).
   const ops::BlockMoeWeights &ffn = layer.ffn;
-  step.ffn.sharedLora = {};
-  if (step.moe->configuration().sharedUpdate && (ffn.sharedGateProjection.lora || ffn.sharedUpProjection.lora)) {
-    if (!step.singleStep) throw std::logic_error("a shared-expert update's rows t of a step beside others");
-    step.ffn.sharedLora = ops::lora::addDown(step.graph, linear(step), b.normalized, rows,
-                                             &ffn.sharedGateProjection.lora, &ffn.sharedUpProjection.lora,
-                                             step.buffers.linearScratch.loraDown, rows <= ops::kMaximumStagedRows);
-  }
+  if (ffn.sharedLora && (ffn.sharedGateProjection.lora || ffn.sharedUpProjection.lora))
+    static_cast<void>(ops::lora::addDown(step.graph, linear(step), b.normalized, rows, &ffn.sharedGateProjection.lora,
+                                         &ffn.sharedUpProjection.lora, step.ffn.scratch.sharedLoraRows,
+                                         step.decode && rows <= ops::kMaximumStagedRows));
   ops::MoE::addRouting(step.graph, step.ffn, layer.ffn, *step.moe);
 }
 
@@ -361,26 +356,6 @@ const ops::BlockMoeWeights *Qwen4ExpTarget::moe(uint32_t index) const { return &
 void Qwen4ExpTarget::addPrefillExperts(PrefillStep &step, uint32_t index) const {
   const Qwen4Scratch &h = step.scratch;
   ops::MoE::addRouted(step.graph, step.ffn, applications_[index]->ffn, *step.moe);
-  if (applications_[index]->ffn.sharedLora && !step.moe->configuration().sharedUpdate) {
-    // A runtime LoRA adapter updates the shared expert, which a prefill
-    // chunk's MoE passes read zeroed (model/LoraAdapter), so this dense FFN
-    // adds the shared expert to the routed branch, scaled by the scalar gate
-    // where the block has one; a decode step's passes run it with its
-    // updates (addPrefillLayer).
-    const ops::BlockMoeWeights &ffn = applications_[index]->ffn;
-    const ops::Linear &linear = this->linear(step);
-    const ops::LinearScratch scratch = step.buffers.linearScratch;
-    linear.addProjection(step.graph, step.buffers.normalized, ffn.sharedGateProjection, h.sharedGate, step.rows, scratch);
-    linear.addProjection(step.graph, step.buffers.normalized, ffn.sharedUpProjection, h.sharedInter, step.rows, scratch);
-    const bool gated = ffn.sharedScalarGate.outputSize != 0;
-    if (gated)
-      ops::lora::addSharedScalarGate(step.graph, step.buffers.normalized, ffn.sharedScalarGate.plane0, h.sharedScalar, step.rows,
-                                     ffn.sharedScalarGate.inputSize);
-    ops::lora::addSharedSwigluScale(step.graph, h.sharedGate, h.sharedInter, h.sharedScalar, step.rows,
-                                    ffn.sharedGateProjection.outputSize, gated);
-    linear.addResidualProjection(step.graph, h.sharedInter, ffn.sharedDownProjection, h.branch, h.branch, step.rows,
-                                 scratch);
-  }
   if (!defersCombine(step, index))
     ops::HyperConnection::addCombine(step.graph, h.streams, h.branch, h.weights, hyperShape(geometry_), step.rows);
   // The draft reads a decode step's every row of the layers it captures: the
@@ -678,14 +653,14 @@ void includeFamilyProjections(QwenTargetGeometry &geometry, const Qwen4ExpWeight
       geometry.include(layer.ple->key);
       geometry.include(layer.ple->value);
     }
-    // A runtime LoRA adapter's external shared FFN runs these projections
-    // beside the MoE passes (addPrefillExperts); register them like the
-    // hyper mixes so their plans calibrate.
+    // A runtime LoRA adapter's update of the shared expert, which the MoE
+    // passes add, from rows t of its gate's and up's in the MoE scratch
+    // (addPrefillLayer).
     if (layer.ffn.sharedLora) {
       geometry.sharedExpertLora = true;
-      geometry.include(layer.ffn.sharedGateProjection);
-      geometry.include(layer.ffn.sharedUpProjection);
-      geometry.include(layer.ffn.sharedDownProjection);
+      geometry.sharedExpertLoraValues =
+          std::max(geometry.sharedExpertLoraValues,
+                   layer.ffn.sharedGateProjection.lora.values() + layer.ffn.sharedUpProjection.lora.values());
     }
   }
   hyper(weights.finalHyper);
