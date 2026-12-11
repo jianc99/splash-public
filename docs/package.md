@@ -117,8 +117,7 @@ Looped-Qwen4-35B-A3B's repository, which a Qwen4-35B-A3B start fetches into
 the Hugging Face cache before the server starts offline, at once where the
 cache holds it ([loop adapters](models.md#loop-adapters)). Its GPU
 use option sets `--gpu-share`: Full, the default, 100; Balanced 75; or Quiet 50,
-the least the server takes; a percent an earlier build kept is read as the
-preset at or above it. Balanced answers at about three quarters of the speed and
+the least the server takes. Balanced answers at about three quarters of the speed and
 Quiet at about half, the GPU drawing that much less power: on a 48 GB M5 Pro
 MacBook Pro decoding Qwen4-35B-A3B, 18 W and 12 W instead of 24-25 W, the fans
 at about 5,000-5,300 rpm after 3-5 minutes and at Quiet at their floor for 3
