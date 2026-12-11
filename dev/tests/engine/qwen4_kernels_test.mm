@@ -1372,14 +1372,16 @@ QsaTreeResult qsaTreeStep(MetalBackend &backend, std::span<const QsaTreeLane> la
   result.rowMasks = upload(backend, std::vector<uint32_t>(rows, kQsaPoison));
   const uint32_t laneCap = most <= 8 ? 8u : 16u;
   const ops::IndexerTreeRows treeRowsOf{laneRows, treeRows, rows, laneCap, anchors, {tables, 0}, top, words, stride};
+  const MetalBuffer queryRows = upload(backend, query), keyRows = upload(backend, key),
+                    blockRecords = upload(backend, records);
   CommandGraph graph;
   ops::RoPE::addTables(graph, upload(backend, ropePositions), draftRope, weights.invFreq, draftRope, cosT, sinT,
                        draftRope, draftRope, {rows, 0, 1.0F}, rows);
-  ops::BlockIndexer::addProject(graph, upload(backend, query), upload(backend, key), weights.queryNorm, cosT, sinT,
-                                result.queries, result.keys, laneRows,
-                                {static_cast<uint32_t>(lanes.size()), rows, laneCap});
-  ops::BlockIndexer::addTreePool(graph, {upload(backend, records), counts, kLaneRecords, result.keys, pending},
-                                 result.blockKeys, weights.keyNorm, weights.invFreq, 1.0F, treeRowsOf);
+  // The step's projection and pool in one dispatch, as a decode step runs
+  // them, which the two dispatches apart match bit for bit (below).
+  ops::BlockIndexer::addTreeProjectPool(graph, queryRows, keyRows, weights.queryNorm, cosT, sinT, result.queries,
+                                        {blockRecords, counts, kLaneRecords, result.keys, pending}, result.blockKeys,
+                                        weights.keyNorm, weights.invFreq, 1.0F, treeRowsOf);
   ops::BlockIndexer::addTreeSelect(graph, result.queries, result.blockKeys, result.scores, result.mask,
                                    result.rowMasks, treeRowsOf);
   if (!paths.empty()) {
@@ -1390,6 +1392,19 @@ QsaTreeResult qsaTreeStep(MetalBackend &backend, std::span<const QsaTreeLane> la
                                          anchors, pending, result.pendingAfter, tables, 0});
   }
   run(backend, graph);
+  const MetalBuffer queries = scratch(backend, uint64_t{rows} * H * D * 2), keys = scratch(backend, uint64_t{rows} * D * 2),
+                    blockKeys = upload(backend, std::vector<uint16_t>(uint64_t{rows} * D, 0x7FC1));
+  CommandGraph apart;
+  ops::BlockIndexer::addProject(apart, queryRows, keyRows, weights.queryNorm, cosT, sinT, queries, keys, laneRows,
+                                {static_cast<uint32_t>(lanes.size()), rows, laneCap});
+  ops::BlockIndexer::addTreePool(apart, {blockRecords, counts, kLaneRecords, keys, pending}, blockKeys,
+                                 weights.keyNorm, weights.invFreq, 1.0F, treeRowsOf);
+  run(backend, apart);
+  check(download<uint16_t>(queries, uint64_t{rows} * H * D) == download<uint16_t>(result.queries, uint64_t{rows} * H * D) &&
+            download<uint16_t>(keys, uint64_t{rows} * D) == download<uint16_t>(result.keys, uint64_t{rows} * D) &&
+            download<uint16_t>(blockKeys, uint64_t{rows} * D) ==
+                download<uint16_t>(result.blockKeys, uint64_t{rows} * D),
+        "a verify step's projection and pool in one dispatch are those of the two apart, bit for bit");
   return result;
 }
 

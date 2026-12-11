@@ -50,7 +50,7 @@
 // indexer queries sharing most of their direction as consecutive tokens' do;
 // a prefill chunk as a prompt sequence (ops::BlockIndexer::addPool,
 // addSelect), the verify lanes as a verify step whose lanes are chains on the
-// device (addTreePool, addTreeSelect: each row's own blocks pooled into its
+// device (addTreeProjectPool, addTreeSelect: each row's own blocks pooled into its
 // block key and scored from there).
 // q4 is Qwen4-35B-A3B's GQA-8 attention over the same sparse pages, which
 // --qsa and --located take as fn's; its kernels alone are compiled for
@@ -448,9 +448,6 @@ metal::CommandGraph caseGraph(const AttentionFixture &fixture, const QsaBlocks &
   const AttentionFixturePlan &plan = fixture.plan();
   metal::CommandGraph graph;
   if (const QsaIndexer *indexer = qsa.indexer ? &*qsa.indexer : nullptr) {
-    BlockIndexer::addProject(graph, indexer->query, indexer->key, {indexer->norm, true}, indexer->ropeCos,
-                             indexer->ropeSin, indexer->queries, indexer->keys, indexer->laneRows,
-                             {plan.lanes, plan.lanes * plan.rows, plan.rows});
     if (indexer->tree) {
       const ops::IndexerTreeRows rows{indexer->laneRows,
                                       indexer->tree,
@@ -461,13 +458,18 @@ metal::CommandGraph caseGraph(const AttentionFixture &fixture, const QsaBlocks &
                                       kQsaTopBlocks,
                                       qsa.words,
                                       qsa.words * 32};
-      BlockIndexer::addTreePool(graph,
-                                {indexer->records, indexer->counts, indexer->laneRecords, indexer->keys,
-                                 indexer->pending},
-                                indexer->blockKeys, {indexer->norm, true}, indexer->inverseFrequencies, 1.0F, rows);
+      BlockIndexer::addTreeProjectPool(graph, indexer->query, indexer->key, {indexer->norm, true}, indexer->ropeCos,
+                                       indexer->ropeSin, indexer->queries,
+                                       {indexer->records, indexer->counts, indexer->laneRecords, indexer->keys,
+                                        indexer->pending},
+                                       indexer->blockKeys, {indexer->norm, true}, indexer->inverseFrequencies, 1.0F,
+                                       rows);
       BlockIndexer::addTreeSelect(graph, indexer->queries, indexer->blockKeys, indexer->scores, qsa.bitmaps,
                                   indexer->rowMasks, rows);
     } else {
+      BlockIndexer::addProject(graph, indexer->query, indexer->key, {indexer->norm, true}, indexer->ropeCos,
+                               indexer->ropeSin, indexer->queries, indexer->keys, indexer->laneRows,
+                               {plan.lanes, plan.lanes * plan.rows, plan.rows});
       const ops::IndexerSequence sequence{plan.rows, indexer->firstPositions[0], indexer->tables[0], 0,
                                           kQsaTopBlocks, qsa.words, qsa.words * 32};
       BlockIndexer::addPool(graph, {indexer->records, indexer->counts[0], indexer->keys, indexer->pending[0]},
