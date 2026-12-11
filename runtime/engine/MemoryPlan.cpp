@@ -382,7 +382,7 @@ uint64_t EngineMemoryPlan::residentTokensBeside(uint64_t besideBytes, bool lone)
                                            beside + besideBytes);
   const uint64_t pages =
       std::min<uint64_t>(kvPagesWithin(layout, room, floorBlocks, 1), std::numeric_limits<uint32_t>::max());
-  const uint64_t held = lone ? pages - pages % breakdown_.kvExtentPages : kvCapacityPagesFor(layout, pages);
+  const uint64_t held = pages - pages % breakdown_.kvExtentPages;
   return saturatingSubtract(uint64_t{kv::kPageTokens} * kvPageBlocks(layout, held, floorBlocks),
                             model::ExecutionLimits::speculativeScratchTokens);
 }
