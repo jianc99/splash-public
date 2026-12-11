@@ -5,6 +5,7 @@
 #include "engine/FdTransport.hpp"
 #include "engine/Bootstrap.hpp"
 #include "engine/Json.hpp"
+#include "engine/MemoryPlan.hpp"
 #include "engine/NativeArguments.hpp"
 #include "model/ModelDescriptor.hpp"
 
@@ -444,7 +445,9 @@ int checkModel(int argc, char **argv) {
       argv[2], argv[3], argv[4], draftIndex == 6 ? path(5) : std::nullopt, path(draftIndex), &weights);
   // quantizable_weights: whether --weights auto loads any weight of the
   // target in another format; weight_bytes: the bytes its weights load into
-  // under either; both absent where its headers were not given.
+  // under either; memory_budget_bytes: the most this Mac's GPU holds of a
+  // start without --max-memory, weights and all (the engine's automatic
+  // budget); all absent where its headers were not given.
   json::Writer w;
   w.object([&] {
     w.field("family", family);
@@ -455,6 +458,9 @@ int checkModel(int argc, char **argv) {
         w.field("original", weights->originalBytes);
         w.field("auto", weights->autoBytes);
       });
+      const DeviceCapabilities device = metal::probeDeviceCapabilities();
+      w.field("memory_budget_bytes", engine::EngineMemoryPolicy::hardBudgetBytes(
+                                         device.recommendedMaxWorkingSetBytes, 0, device.physicalMemoryBytes));
     }
   });
   std::printf("%s\n", w.str().c_str());

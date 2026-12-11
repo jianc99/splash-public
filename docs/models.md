@@ -776,13 +776,18 @@ family's release, takes about twice the memory of its Q8_0: Qwen4-35B-A3B's
 BF16 GGUF 65.8 GiB of weights as stored and 35.2 GiB under `--weights auto`,
 its PLE table besides, which streams where memory is short. The engine's
 model check of its headers reports both (`weight_bytes` beside
-`quantizable_weights`), and where the Mac's memory holds less than the
-weights as stored and at least them under `auto`, the installer says so
-before any download, naming `--weights auto` (the app's Weights: Auto): as
-stored, a MoE model's routed experts would stream from the SSD, twice
-Q8_0's bytes at every step, and a dense model would not load. It says
-nothing of a model that fits as stored, or of one, such as Unsloth's
-UD-Q4_K_M and UD-Q8_K_XL, that keeps a few projections 16-bit. No suggested
+`quantizable_weights`) and the most the Mac's GPU holds of a start, its
+automatic budget (`memory_budget_bytes`: 26.0 GiB on a 36 GB Mac, 35.5 GiB
+on a 48 GB one, 49.5 GiB on a 64 GB one). Where the weights as stored take more than
+that budget, the installer says so before any download: where they fit it
+under `auto`, naming `--weights auto` (the app's Weights: Auto), as stored a
+MoE model's routed experts would stream from the SSD, twice Q8_0's bytes at
+every step, and a dense model would not load; where they take more than it
+either way, as Qwen3.8-27B's BF16 release (50.5 GiB, 27.8 GiB under `auto`)
+does on a 36 GB Mac, that a MoE model's routed experts stream under either
+and a dense model does not load. It says nothing of a model that fits as
+stored, or of one, such as Unsloth's UD-Q4_K_M and UD-Q8_K_XL, that keeps a
+few projections 16-bit. No suggested
 model (`install/suggested-models.tsv`) is a 16-bit variant: one installs by
 its ID, such as `unsloth/Qwen3.6-35B-A3B-GGUF:BF16` or
 `mlx-community/Qwen3.6-35B-A3B-bf16`, and `--weights` stays `original` by

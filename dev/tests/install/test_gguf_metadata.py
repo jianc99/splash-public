@@ -877,15 +877,20 @@ class GgufMetadataTests(unittest.TestCase):
             fake.publish(repo, "a" * 40, build)
             with self.subTest(kind=kind):
                 chosen = selection(self.root, f"{repo}:{kind}", language_only=True)
-                # On a Mac of 64 GB, which holds them only as Q8_0.
-                with mock.patch.object(upstream, "physical_memory", lambda: 64 * 2**30):
+                # On a Mac of 64 GB, whose GPU holds them only as Q8_0.
+                checked = upstream._model_check
+
+                def on_64_gb(*arguments):
+                    return checked(*arguments) | {"memory_budget_bytes": 49 * 2**30}
+
+                with mock.patch.object(upstream, "_model_check", on_64_gb):
                     output = self.prepare(chosen)
                 self.assertIn(f"Selected 2 split files {names[0]} ...", output)
                 self.assertRegex(
                     output,
                     r"Its weights take [\d.]+ GiB as stored [(]--weights original, the "
-                    r"default[)], more than this Mac's 64 GiB of memory, and [\d.]+ GiB "
-                    r"under --weights auto",
+                    r"default[)] and [\d.]+ GiB under --weights auto, .* this Mac's "
+                    r"GPU holds at most 49.0 GiB of a start: start it with --weights auto",
                 )
                 record = assembly.verify(chosen.link, full=True)
                 self.assertEqual(record["family"], MOE.name)
