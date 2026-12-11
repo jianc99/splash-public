@@ -263,17 +263,18 @@ struct SlotPlan final {
     return sum;
   }
 };
-// A projection's update: of `inputs`, at the padded rank of its largest slot,
-// seeded by its first module.
+// A projection's update: of `inputs`, at the padded rank of its largest slot
+// or its gate/up pair's where larger (planUpdates), seeded by its first module.
 struct UpdatePlan final {
   uint32_t layer = 0;
   Target target = Target::Head;
   uint32_t inputs = 0, seed = 0;
   std::vector<SlotPlan> slots;
+  uint32_t pairRank = 0;
   [[nodiscard]] uint32_t rank() const noexcept {
     uint32_t largest = 0;
     for (const SlotPlan &slot : slots) largest = std::max(largest, slot.rank());
-    return paddedRank(largest);
+    return std::max(paddedRank(largest), pairRank);
   }
 };
 
@@ -321,6 +322,15 @@ std::vector<UpdatePlan> planUpdates(const Modules &modules, const LoraTargetShap
     if (slot == of->slots.end()) slot = of->slots.insert(of->slots.end(), {at.segment, slotRows, {}});
     const uint32_t rankOffset = slot->rank();
     slot->parts.push_back({layer, module, tensors, module == Module::GdnAlpha ? segment.rows : 0u, rankOffset});
+  }
+  // A dense FFN's gate and up run in one plan of one rank (ops::Linear::add,
+  // lora::addSwiGluTile): each at the larger of their padded ranks, the rows
+  // past its own zeros.
+  for (UpdatePlan &gate : plans) {
+    if (gate.target != Target::Gate) continue;
+    const auto up = std::find_if(plans.begin(), plans.end(),
+                                 [&](const UpdatePlan &p) { return p.layer == gate.layer && p.target == Target::Up; });
+    if (up != plans.end()) gate.pairRank = up->pairRank = std::max(gate.rank(), up->rank());
   }
   return plans;
 }
