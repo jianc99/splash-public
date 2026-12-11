@@ -278,8 +278,8 @@ void loraShapes() {
 
 // The decode tiles that add a LoRA update in their own kernels (Linear::takesLora): a decode step's one or two rows
 // on the column tile, plain, residual, a one-pass gate/up and a fused projection, into bf16 and the vocabulary
-// head's fp32; three to 128 rows on the matrix tile, fp32 among them; and the staged tile into bf16 alone. The
-// hyper-connection epilogues and the register tile leave it to lora_tile.
+// head's fp32; three to 128 rows on the matrix tile and the staged tile into bf16 alone. The vocabulary head on the
+// matrix tile leaves it to lora_tile_f32, and the hyper-connection epilogues and the register tile to lora_tile.
 void loraTiles() {
   const Projection one = blockProjection(2048, 2048, 1), fused = blockProjection(3072, 2048, 3);
   Projection head = blockProjection(248320, 2048, 1);
@@ -306,8 +306,8 @@ void loraTiles() {
     if (family < 10) continue;
     for (const uint32_t rows : {3U, 16U, 64U, 128U}) {
       const LinearPlan logits = linear.plan(head, rows);
-      require(logits.configuration().tile == LinearTile::GgufMatrix && linear.takesLora(logits),
-              "the matrix tile adds the vocabulary head's update to its fp32 logits at " + std::to_string(rows) +
+      require(logits.configuration().tile == LinearTile::GgufMatrix && !linear.takesLora(logits),
+              "the matrix tile leaves the vocabulary head's update to lora_tile_f32 at " + std::to_string(rows) +
                   " rows");
     }
   }

@@ -308,9 +308,12 @@ std::array<metal::MetalBuffer, 2> Linear::splitScratch(const LinearBuffers &buff
 bool Linear::takesLora(const LinearPlan &plan) const noexcept {
   const LinearConfig c = plan.configuration();
   const LinearEpilogue epilogue = plan.workload().epilogue;
-  // The column and matrix tiles' fp32 instances of a plain projection add it too (a vocabulary head's logits).
+  // The column tile's fp32 instance of a plain projection adds it too (a vocabulary head's logits at one or two
+  // rows). The matrix tile's head leaves it to lora_tile_f32: the tile would stage B's rows a step at a time behind
+  // barriers after its K loop, which took longer than that kernel's pass over the logits (2.07 against 1.84 + 0.15 ms
+  // a head of 8 rows, Qwen4-35B-A3B's rank-37 lm_head adapter on a 20-core M5 Pro).
   const bool destination = plan.destination() == FloatOutput::BFloat16 ||
-                           (c.tile != LinearTile::GgufStaged && epilogue == LinearEpilogue::None);
+                           (c.tile == LinearTile::GgufColumn && epilogue == LinearEpilogue::None);
   return (c.tile == LinearTile::GgufStaged || c.tile == LinearTile::GgufMatrix || c.tile == LinearTile::GgufColumn) &&
          !c.decodeInt8 && !plan.rotated_ && destination && epilogue != LinearEpilogue::HyperLow &&
          epilogue != LinearEpilogue::HyperMix;
