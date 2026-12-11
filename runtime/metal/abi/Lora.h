@@ -49,21 +49,19 @@ struct GgufMatrixFusedLoraParams {
 };
 static_assert(sizeof(GgufMatrixFusedLoraParams) == 76, "GGUF fused matrix LoRA parameters are 76 bytes on both sides");
 
-// A chunk's tile kernels (lora_tile, lora_swiglu_tile), which add B t to
-// the sums a plan without the update wrote: rows of row_stride values, the
-// update's segment from `column`. lora_tile takes one correction and its
-// flags, lora_swiglu_tile the gate's (0) and the up's (1).
-#define LORA_TILE_RESIDUAL 1u  // lora_tile adds the residual rows
-#define LORA_TILE_DITHER 2u    // lora_tile rounds with a dither of `seed`
+// The tile kernel (lora_tile_*) that adds B t to the fp32 sums a plan
+// without the update wrote, then the plan's epilogue: rows of row_stride
+// values, up to three consecutive segments of `cols` columns each (0 past
+// the last) from `column` on, in one dispatch; segment s takes correction s
+// of `lora` (flags bit s, t_offset[s]) where it has one.
 struct LoraTileParams {
   uint32_t rows;
   uint32_t row_stride;
+  uint32_t cols[3];
   uint32_t column;
-  uint32_t flags;
-  uint32_t seed;
   struct GgufLora lora;
 };
-static_assert(sizeof(LoraTileParams) == 44, "LoRA chunk tile parameters are 44 bytes on both sides");
+static_assert(sizeof(LoraTileParams) == 48, "LoRA tile parameters are 48 bytes on both sides");
 
 // The shared-expert dense FFN's activation (shared_swiglu_scale,
 // kernels/shared/gguf_linear.metal): inter = inter * silu(gate), and with

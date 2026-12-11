@@ -85,12 +85,13 @@ struct ProjectionShape final {
   uint32_t planOutputs = 0;
   // The values of a row of its LoRA update's t = A x (ProjectionLora::values);
   // 0 without one. The linear scratch holds the rows t and, for a plan whose
-  // tile does not add the update, the plan's sums before it
+  // tile does not add the update, the plan's fp32 sums before it
   // (Linear::scratchSize).
   uint32_t loraValues = 0;
-  // Its destination is FloatOutput::Float32 (the vocabulary head): its LoRA
-  // update is added to its fp32 output rows in place, so it takes no
-  // loraRows scratch (Linear::scratchSize).
+  // Its destination is FloatOutput::Float32 (the vocabulary head): a plan
+  // that does not add its LoRA update writes its fp32 sums there and the
+  // update is added in place, so it takes no loraRows scratch
+  // (Linear::scratchSize).
   bool float32Output = false;
   auto operator<=>(const ProjectionShape &) const = default;
 };
@@ -192,8 +193,6 @@ struct ProjectionLora final {
   QuantizedSegment a;
   // One per segment of the projection.
   std::vector<Segment> segments;
-  // Tells the dither of this projection's rows from another's (lora_tile).
-  uint32_t seed = 0;
   [[nodiscard]] explicit operator bool() const noexcept { return rank != 0; }
   // The values of a row of t.
   [[nodiscard]] uint32_t values() const noexcept { return slots * rank; }

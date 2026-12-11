@@ -81,7 +81,7 @@ inline void gguf_store_gate_up(thread Acc &gate, thread Acc &up, uint splits, ui
 // for them is no faster.
 // gguf_prefill_sums hands store(row, column, sum) each sum of the simdgroups' rows, padding rows past `rows` in a
 // simdgroup that owns some among them, the row from the tile's first and the column from output_origin's tile's
-// first of the segment; gguf_prefill_tile stores them into bf16 rows through the GGUF epilogue.
+// first of the segment; gguf_prefill_tile stores them into rows of the destination's type through the GGUF epilogue.
 template <class F, ushort RowsPerSG, ushort Simdgroups, ushort TileN, ushort KS, class Store>
 inline void gguf_prefill_sums(device bfloat *input, device uchar *w0, device uchar *w1, device uchar *meta,
                               uint input_size, uint output_origin, uint rows, threadgroup half *stage,
@@ -101,14 +101,14 @@ inline void gguf_prefill_sums(device bfloat *input, device uchar *w0, device uch
     store(simd_group * RowsPerSG + index[1], output_origin + index[0], acc[i]);
   }
 }
-template <class F, ushort RowsPerSG, ushort Simdgroups, ushort TileN, ushort KS, GgufEpilogue Ep = EpNone>
-inline void gguf_prefill_tile(device bfloat *input, device uchar *w0, device uchar *w1, device uchar *meta, device bfloat *output,
+template <class F, ushort RowsPerSG, ushort Simdgroups, ushort TileN, ushort KS, GgufEpilogue Ep = EpNone, class Out>
+inline void gguf_prefill_tile(device bfloat *input, device uchar *w0, device uchar *w1, device uchar *meta, device Out *output,
                     uint input_size, uint output_origin, uint rows, threadgroup half *stage, threadgroup half2 *tl,
                     uint simd_lane, uint simd_group, uint out_stride, uint out_offset, device bfloat *aux = nullptr) {
   gguf_prefill_sums<F, RowsPerSG, Simdgroups, TileN, KS>(input, w0, w1, meta, input_size, output_origin, rows, stage, tl,
                                                          simd_lane, simd_group, [&](uint row, uint column, float v) {
     const ulong o = ulong(row) * out_stride + out_offset + column;
-    output[o] = gguf_epilogue<Ep>(v, aux, o);
+    output[o] = gguf_epilogue<Ep, Out>(v, aux, o);
   });
 }
 
@@ -494,15 +494,18 @@ GGUF_DECODE_FUSED_ROWS(64)
 // projection that share a format run as one dispatch, grid.y over their column tiles in segment order. A row tile's
 // input and output rows are offset past the first tile alone, as gguf_decode's row groups are (#807, #844): with the
 // offsets computed in every tile, shader validation on a 40-core M4 Max read row 0 of a q6k|iq3s|iq3xxs prefill of 8
-// to 168 rows as zero (#981). Every tile reads and writes the addresses it did before.
-#define GGUF_PREFILL(F, f)                                                                                         \
-  kernel void gguf_prefill_##f##_a(device bfloat *input [[buffer(0)]], GGUF_SEGMENTS,                            \
-                                   device bfloat *output [[buffer(10)]],                                          \
-                                   constant GgufPrefillSegmentsParams &p [[buffer(11)]], GGUF_PREFILL_THREAD) {    \
+// to 168 rows as zero (#981). Every tile reads and writes the addresses it did before. Its _f32 instance writes the
+// fp32 sums of a projection whose LoRA update a kernel after it adds (ops::Linear::add, lora_tile).
+#define GGUF_PREFILL(F, f, Out, suffix)                                                                            \
+  kernel void gguf_prefill_##f##_a##suffix(device bfloat *input [[buffer(0)]], GGUF_SEGMENTS,                    \
+                                           device Out *output [[buffer(10)]],                                     \
+                                           constant GgufPrefillSegmentsParams &p [[buffer(11)]],                  \
+                                           GGUF_PREFILL_THREAD) {                                                 \
     GGUF_PREFILL_TABLES(F);                                                                                        \
     GGUF_SEGMENT_OF(group.y, p.cols, GGUF_TILE_COLUMNS);                                                           \
     const uint first = group.x * GGUF_PREFILL_ROWS, rows = p.rows > first ? p.rows - first : 0;                    \
-    device bfloat *tile_input = input, *tile_output = output;                                                      \
+    device bfloat *tile_input = input;                                                                             \
+    device Out *tile_output = output;                                                                              \
     if (group.x != 0) {                                                                                            \
       tile_input += ulong(first) * p.input_size;                                                                   \
       tile_output += ulong(first) * p.out_stride;                                                                  \
@@ -525,14 +528,16 @@ GGUF_DECODE_FUSED_ROWS(64)
 // The plain kernel on the narrow tile (GGUF_PREFILL_NARROW_COLUMNS columns, GGUF_PREFILL_NARROW_STEP-input steps), for
 // a dispatch whose 64-column grid leaves cores idle (ops::prefillColumns): grid (row tiles, its narrow column tiles).
 // Its row offsets are the plain kernel's, past the first tile alone (#981).
-#define GGUF_PREFILL_NARROW(F, f)                                                                                  \
-  kernel void gguf_prefill_##f##_a_n32(device bfloat *input [[buffer(0)]], GGUF_SEGMENTS,                       \
-                                       device bfloat *output [[buffer(10)]],                                      \
-                                       constant GgufPrefillSegmentsParams &p [[buffer(11)]], GGUF_PREFILL_THREAD) { \
+#define GGUF_PREFILL_NARROW(F, f, Out, suffix)                                                                     \
+  kernel void gguf_prefill_##f##_a_n32##suffix(device bfloat *input [[buffer(0)]], GGUF_SEGMENTS,               \
+                                               device Out *output [[buffer(10)]],                                 \
+                                               constant GgufPrefillSegmentsParams &p [[buffer(11)]],              \
+                                               GGUF_PREFILL_THREAD) {                                             \
     GGUF_PREFILL_TABLES(F);                                                                                        \
     GGUF_SEGMENT_OF(group.y, p.cols, GGUF_PREFILL_NARROW_COLUMNS);                                                 \
     const uint first = group.x * GGUF_PREFILL_ROWS, rows = p.rows > first ? p.rows - first : 0;                    \
-    device bfloat *tile_input = input, *tile_output = output;                                                      \
+    device bfloat *tile_input = input;                                                                             \
+    device Out *tile_output = output;                                                                              \
     if (group.x != 0) {                                                                                            \
       tile_input += ulong(first) * p.input_size;                                                                   \
       tile_output += ulong(first) * p.out_stride;                                                                  \
@@ -546,7 +551,8 @@ GGUF_DECODE_FUSED_ROWS(64)
 static_assert(GGUF_PREFILL_NARROW_COLUMNS * GGUF_PREFILL_NARROW_STEP == GGUF_TILE_COLUMNS * GGUF_PREFILL_STEP,
               "the narrow prefill tile's stage holds the prefill tile's bytes");
 #define GGUF_PREFILL_FORMAT(F, f)                                                                                  \
-  GGUF_PREFILL(F, f) GGUF_PREFILL_NARROW(F, f) GGUF_PREFILL_EPILOGUE(F, f, r, EpResidual)                          \
+  GGUF_PREFILL(F, f, bfloat, ) GGUF_PREFILL(F, f, float, _f32) GGUF_PREFILL_NARROW(F, f, bfloat, )                 \
+  GGUF_PREFILL_NARROW(F, f, float, _f32) GGUF_PREFILL_EPILOGUE(F, f, r, EpResidual)                                \
   GGUF_PREFILL_EPILOGUE(F, f, g, EpUpWithGate)
 QUANT_FORMATS(GGUF_PREFILL_FORMAT)
 #undef GGUF_PREFILL_FORMAT
@@ -900,115 +906,57 @@ GGUF_DECODE_INT8_FORMAT(FmtPQ20, pq20)
 #undef GGUF_DECODE_INT8_ROWS
 #undef GGUF_DECODE_INT8
 
-// A projection's LoRA update where its plan's tile does not add it (Linear::add): the plan writes its sums, rounded,
-// and these kernels add B t to them as the decode tiles do, a matmul of the rows t with the tile's rows of B, before
-// the value that depends on the sum is rounded. Grid (32-column tiles of the update's segment, kLoraTileRows-row
-// tiles of the rows), one simdgroup each; the rows t hold whole tiles of rows.
+// A projection's LoRA update where its plan's tile does not add it (Linear::add): the plan writes its fp32 sums,
+// and lora_tile adds B t to them as the decode tiles do, a matmul of the rows t with the tile's rows of B, then the
+// plan's epilogue (gguf_epilogue: the residual, or the bf16 up value times silu of the gate), rounding once into the
+// destination's type, as a decode tile that adds the update rounds its sums. A dispatch runs up to three segments of
+// the projection, as the fused tiles do: grid (32-column tiles of each segment in turn, kLoraTileRows-row tiles of the
+// rows), one simdgroup each, a segment's last tile storing its columns alone (a float segment's may be 8 of them);
+// the rows t hold whole tiles of rows. A segment without a correction (lora.flags) takes the epilogue of its sums
+// alone. `sums` may be `y`, an fp32 destination's: each thread reads a value before it writes it.
 constant constexpr ushort kLoraTileRows = 32;
-// A dither of one unit of `base`'s bf16 rounding, a hash of the column, the values and the seed, so that it repeats
-// for a row wherever the step puts it.
-// Uses exact IEEE exponent bits instead of fast-math log2/exp2.
-inline float lora_dither(float base, float delta, uint column, uint seed) {
-  const uint exp_bits = (as_type<uint>(fabs(base)) >> 23) & 0xFFu;
-  const float unit = exp_bits > 8u ? as_type<float>((exp_bits - 7u) << 23) : 0x1p-126f;
-  uint h = (column + 0x9E3779B9u) ^ (seed * 0x85EBCA6Bu) ^ (as_type<uint>(base) * 0xC2B2AE35u) ^
-           (as_type<uint>(delta) * 0x27D4EB2Fu);
-  h ^= h >> 16;
-  h *= 0x7FEB352Du;
-  h ^= h >> 15;
-  h *= 0x846CA68Bu;
-  h ^= h >> 16;
-  return (float(h >> 8) * (1.0f / 16777216.0f) - 0.5f) * unit;
-}
-// y = bf16(sums + B t), with the residual rows under LORA_TILE_RESIDUAL; without a correction (lora.flags) the sums
-// alone take them. `sums` may be `y`: each thread reads a value before it writes it. Sums that take no residual were
-// rounded to the grid y is rounded to, on which a correction below half a unit would be lost whole and one above it
-// rounded up whole: LORA_TILE_DITHER rounds with a uniform dither of one unit, which keeps the correction in
-// expectation, as rounding the unrounded sum would. A correction of 0 has nothing to keep and takes none: such a sum
-// is on y's grid already, where a dither would move a quarter of the values at a power of two a unit down.
-// The fp32 instance below (lora_tile_f32) adds the same correction to a vocabulary head's unrounded fp32 sums.
-kernel void lora_tile(device const bfloat *sums [[buffer(0)]], device const bfloat *t [[buffer(1)]],
-                      device const bfloat4 *b [[buffer(2)]], device const bfloat *residual [[buffer(3)]],
-                      device bfloat *y [[buffer(4)]], constant LoraTileParams &p [[buffer(5)]],
+template <GgufEpilogue Ep, class Out>
+kernel void lora_tile(device const float *sums [[buffer(0)]], device const bfloat *t [[buffer(1)]],
+                      device const bfloat4 *b0 [[buffer(2)]], device const bfloat4 *b1 [[buffer(3)]],
+                      device const bfloat4 *b2 [[buffer(4)]], device const bfloat *aux [[buffer(5)]],
+                      device Out *y [[buffer(6)]], constant LoraTileParams &p [[buffer(7)]],
                       uint2 tile [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
   threadgroup half stage[GGUF_STAGED_COLUMNS * GGUF_STAGED_STEP];
-  const uint origin = tile.x * GGUF_STAGED_COLUMNS, row0 = tile.y * kLoraTileRows;
+  // The threadgroup's segment s, its tile within it and the segment's first column.
+  uint s = 0, local = tile.x, column = p.column;
+  for (; s < 2; ++s) {
+    const uint tiles = (p.cols[s] + GGUF_STAGED_COLUMNS - 1) / GGUF_STAGED_COLUMNS;
+    if (local < tiles) break;
+    local -= tiles;
+    column += p.cols[s];
+  }
+  const uint origin = local * GGUF_STAGED_COLUMNS, row0 = tile.y * kLoraTileRows;
   auto acc = staged_accumulator<kLoraTileRows, GGUF_STAGED_COLUMNS, GGUF_STAGED_STEP>(
       const_cast<device bfloat *>(t), p.lora.t_stride, stage);
   gguf_zero(acc);
-  if (p.lora.flags & 1u)
-    gguf_lora_steps<kLoraTileRows>(t + ulong(row0) * p.lora.t_stride, b, p.lora, 0, origin, lane, stage, acc);
+  if (p.lora.flags & (1u << s))
+    gguf_lora_steps<kLoraTileRows>(t + ulong(row0) * p.lora.t_stride, s == 0 ? b0 : s == 1 ? b1 : b2, p.lora, s,
+                                   origin, lane, stage, acc);
 #pragma unroll
   for (ushort i = 0; i < acc.get_capacity(); ++i) {
     if (!acc.is_valid_element(i)) continue;
     const auto index = acc.get_multidimensional_index(i);
     const uint row = row0 + index[1];
-    if (row >= p.rows) continue;
-    const uint column = p.column + origin + index[0];
-    const ulong at = ulong(row) * p.row_stride + column;
-    const float base = float(sums[at]);
-    const float delta = float(acc[i]);
-    float sum = base + delta;
-    if (p.flags & LORA_TILE_RESIDUAL) sum += float(residual[at]);
-    if ((p.flags & LORA_TILE_DITHER) && delta != 0.0f) sum += lora_dither(base, delta, column, p.seed);
-    y[at] = bfloat(sum);
+    if (row >= p.rows || origin + index[0] >= p.cols[s]) continue;
+    const ulong at = ulong(row) * p.row_stride + column + origin + index[0];
+    y[at] = gguf_epilogue<Ep, Out>(sums[at] + float(acc[i]), aux, at);
   }
 }
-// y = float(sums + B t), with the residual rows under LORA_TILE_RESIDUAL: lora_tile over fp32 rows (a
-// FloatOutput::Float32 destination), whose sums were never rounded, so no dither is taken.
-kernel void lora_tile_f32(device const float *sums [[buffer(0)]], device const bfloat *t [[buffer(1)]],
-                      device const bfloat4 *b [[buffer(2)]], device const float *residual [[buffer(3)]],
-                      device float *y [[buffer(4)]], constant LoraTileParams &p [[buffer(5)]],
-                      uint2 tile [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
-  threadgroup half stage[GGUF_STAGED_COLUMNS * GGUF_STAGED_STEP];
-  const uint origin = tile.x * GGUF_STAGED_COLUMNS, row0 = tile.y * kLoraTileRows;
-  auto acc = staged_accumulator<kLoraTileRows, GGUF_STAGED_COLUMNS, GGUF_STAGED_STEP>(
-      const_cast<device bfloat *>(t), p.lora.t_stride, stage);
-  gguf_zero(acc);
-  if (p.lora.flags & 1u)
-    gguf_lora_steps<kLoraTileRows>(t + ulong(row0) * p.lora.t_stride, b, p.lora, 0, origin, lane, stage, acc);
-#pragma unroll
-  for (ushort i = 0; i < acc.get_capacity(); ++i) {
-    if (!acc.is_valid_element(i)) continue;
-    const auto index = acc.get_multidimensional_index(i);
-    const uint row = row0 + index[1];
-    if (row >= p.rows) continue;
-    const ulong at = ulong(row) * p.row_stride + p.column + origin + index[0];
-    const float base = float(sums[at]);
-    const float delta = float(acc[i]);
-    float sum = base + delta;
-    if (p.flags & LORA_TILE_RESIDUAL) sum += float(residual[at]);
-    y[at] = sum;
-  }
-}
-// The FFN's intermediate rows: h = bf16((up + B t) * silu(gate + B t)), gate and up the rows their plans wrote; `up`
-// may be `h`.
-kernel void lora_swiglu_tile(device const bfloat *gate [[buffer(0)]], device const bfloat *up [[buffer(1)]],
-                             device const bfloat *t [[buffer(2)]], device const bfloat4 *gate_b [[buffer(3)]],
-                             device const bfloat4 *up_b [[buffer(4)]], device bfloat *h [[buffer(5)]],
-                             constant LoraTileParams &p [[buffer(6)]], uint2 tile [[threadgroup_position_in_grid]],
-                             uint lane [[thread_index_in_simdgroup]]) {
-  threadgroup half stage[GGUF_STAGED_COLUMNS * GGUF_STAGED_STEP];
-  const uint origin = tile.x * GGUF_STAGED_COLUMNS, row0 = tile.y * kLoraTileRows;
-  device const bfloat *rows = t + ulong(row0) * p.lora.t_stride;
-  auto g = staged_accumulator<kLoraTileRows, GGUF_STAGED_COLUMNS, GGUF_STAGED_STEP>(
-      const_cast<device bfloat *>(t), p.lora.t_stride, stage);
-  auto u = staged_accumulator<kLoraTileRows, GGUF_STAGED_COLUMNS, GGUF_STAGED_STEP>(
-      const_cast<device bfloat *>(t), p.lora.t_stride, stage);
-  gguf_zero(g);
-  gguf_zero(u);
-  if (p.lora.flags & 1u) gguf_lora_steps<kLoraTileRows>(rows, gate_b, p.lora, 0, origin, lane, stage, g);
-  if (p.lora.flags & 2u) gguf_lora_steps<kLoraTileRows>(rows, up_b, p.lora, 1, origin, lane, stage, u);
-#pragma unroll
-  for (ushort i = 0; i < g.get_capacity(); ++i) {
-    if (!g.is_valid_element(i)) continue;
-    const auto index = g.get_multidimensional_index(i);
-    const uint row = row0 + index[1];
-    if (row >= p.rows) continue;
-    const ulong at = ulong(row) * p.row_stride + p.column + origin + index[0];
-    h[at] = bfloat((float(up[at]) + float(u[i])) * splash_silu(float(gate[at]) + float(g[i])));
-  }
-}
+template <class Out>
+using LoraTileKernel = void(device const float *, device const bfloat *, device const bfloat4 *, device const bfloat4 *,
+                            device const bfloat4 *, device const bfloat *, device Out *, constant LoraTileParams &,
+                            uint2, uint);
+// lora_tile_<epilogue>: of a plain projection into bf16 (a) or fp32 (a_f32, the vocabulary head's logits), of a
+// residual projection (r) and of an up projection of the gate's SiLU (g).
+template [[host_name("lora_tile_a")]] kernel LoraTileKernel<bfloat> lora_tile<EpNone, bfloat>;
+template [[host_name("lora_tile_a_f32")]] kernel LoraTileKernel<float> lora_tile<EpNone, float>;
+template [[host_name("lora_tile_r")]] kernel LoraTileKernel<bfloat> lora_tile<EpResidual, bfloat>;
+template [[host_name("lora_tile_g")]] kernel LoraTileKernel<bfloat> lora_tile<EpUpWithGate, bfloat>;
 
 #undef GGUF_SEGMENT_OF
 #undef GGUF_SEGMENT_PLANE

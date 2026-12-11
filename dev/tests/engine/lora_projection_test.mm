@@ -4,13 +4,15 @@
 //   each output within the two runs' bf16 rounding and the rounding of t = A x of the fp64 sum, and the outputs
 //   together on a line of slope one through the fp64 corrections. On the staged decode tile at every K split and
 //   epilogue, in one row group and in two, whose tile adds the update to its sums; on the register tile and on the prefill tiles, bf16 and int8,
-//   whose sums a kernel after them corrects, a chunk whose last tile of rows is not whole included; a fused
+//   whose fp32 sums a kernel after them corrects, a chunk whose last tile of rows is not whole included; a fused
 //   projection of three tensors, the middle one without an update; and a view of a tensor's leading rows.
 // - zero: an update whose B is zero changes no bit of the staged decode tile's rows, in one row group or two.
+// - rounding: a plan whose tile leaves the update to a kernel after it rounds each output once, bf16 of its fp32
+//   sums plus the update (and the residual), and keeps an update below half a unit in expectation.
 // - SwiGLU: Linear::addSwiGlu of a gate and an up with updates writes (up + B t) silu(gate + B t) of the plain plans'
-//   sums at a decode tile's rows and at a chunk's, and at a decode step's rows past one tile's, whose gate plan and
-//   up plan add the updates in the staged tile's two row groups; its down's rows are the residual projection's of
-//   those rows plus down's own update.
+//   sums at a decode tile's rows and at a chunk's, each plan adding its own update in its tile or after it, and at
+//   a decode step's rows past one tile's, whose gate plan and up plan add the updates in the staged tile's two row
+//   groups; its down's rows are the residual projection's of those rows plus down's own update.
 // - shared expert kernels and the fp32 head: shared_scalar_gate per row, shared_swiglu_scale, and a
 //   FloatOutput::Float32 projection's update added to its fp32 rows in place.
 // - adapter: a PEFT checkpoint's modules become the projections' updates with the adapter's scale, each product
@@ -127,7 +129,6 @@ Update attach(MetalBackend &backend, Projection &p, uint32_t rank, const std::ve
   Update update{rank, {}, {}};
   ProjectionLora lora;
   lora.rank = rank;
-  lora.seed = 3;
   lora.segments.resize(segments.size());
   std::vector<float> stacked;
   for (size_t index = 0; index < segments.size(); ++index) {
@@ -400,6 +401,55 @@ void updates(MetalBackend &backend, const Linear &linear) {
   }
   section("update: three tensors fused, the middle one without a module, rank 64, on both decode tiles and the "
           "prefill tile");
+  // A projection whose last segment is a float one of 40 columns without a module, as a GDN's b|a may be F32, before
+  // 24 columns of padding: a plan that leaves the update to lora_tile (a projection with a float segment, on any
+  // tile) writes the float segment's every column as the plain plan does, bit for bit, and no padding column, and
+  // the quantized segment's columns follow its update.
+  {
+    constexpr uint32_t kFloatColumns = 40, kOutputs = 192;
+    const std::vector<float> weights = bf16Values(uint64_t{kFloatColumns} * K, 0.05f);
+    QuantizedSegment quantized = tensor(backend, Q4K, 128, K),
+                     floats = QuantizedSegment::floats(kFloatColumns, K,
+                                                       upload(backend, weights.data(), weights.size() * 4));
+    quantized.columnOffset = 0;
+    floats.columnOffset = 128;
+    Projection p(kOutputs, K, BlockWeights{{quantized, floats}});
+    const Update update = attach(backend, p, 32, {true, false});
+    std::vector<std::pair<std::string, LinearPlan>> plans;
+    if (quant_register_tensor(Q4K, K))
+      plans.emplace_back("register 24 rows", Linear::plan({{kOutputs, K}, 24, LinearEpilogue::None},
+                                                          config(LinearTile::GgufRegister, 1), FloatOutput::BFloat16));
+    plans.emplace_back("staged 16 rows", Linear::plan({{kOutputs, K}, 16, LinearEpilogue::None},
+                                                      config(LinearTile::GgufStaged, 1), FloatOutput::BFloat16));
+    plans.emplace_back("prefill 200 rows", Linear::plan({{kOutputs, K}, 200, LinearEpilogue::None},
+                                                        config(LinearTile::GgufPrefill, 1), FloatOutput::BFloat16));
+    for (const uint32_t rows : {1u, 16u, 200u})
+      plans.emplace_back("device plan " + std::to_string(rows) + " rows", linear.plan(p, rows));
+    for (const auto &[what, plan] : plans) {
+      const std::string label = "float segment, " + what;
+      const uint32_t rows = plan.workload().rows;
+      const std::vector<float> x = activations(rows, K);
+      const std::vector<uint16_t> plain = run(backend, linear, plan, withoutUpdate(p), x, {}, label),
+                                  updated = run(backend, linear, plan, p, x, {}, label);
+      const Corrections want = corrections(p, update, x, rows);
+      for (uint32_t r = 0; r < rows; ++r)
+        for (uint32_t c = 0; c < kOutputs; ++c) {
+          const uint64_t i = uint64_t{r} * kOutputs + c;
+          if (c >= 128 + kFloatColumns) {
+            if (updated[i] != kUnwritten) fail(label + ": writes padding column " + std::to_string(c));
+          } else if (c >= 128) {
+            if (updated[i] != plain[i]) fail(label + ": float column " + std::to_string(c) + " is not the plain plan's");
+          } else {
+            const float before = bf16ToFloat(plain[i]), after = bf16ToFloat(updated[i]);
+            if (!(std::fabs(double(after) - before - want.value[i]) <= ulpBf16(before) + ulpBf16(after) + want.bound[i]))
+              fail(label + ": output " + std::to_string(i) + " does not follow its correction");
+          }
+        }
+    }
+  }
+  section("update: a projection of a quantized segment with a module and a float one of 40 columns without, before "
+          "padding, on the register, staged and prefill tiles and the device's plans");
+
 
   // A view of a tensor's leading rows keeps the update over them.
   {
@@ -445,6 +495,71 @@ void zeroUpdate(MetalBackend &backend, const Linear &linear) {
   }
   section("zero: an update whose B is zero changes no bit of the staged or matrix decode tile's Q4_K and IQ2_XXS rows, "
           "in one row group and two");
+}
+
+// A plan whose tile leaves the update to a kernel after it rounds each output once, as a tile that adds it does:
+// bf16(S + B t), with the residual bf16(S + B t + r), S the plan's own fp32 sums (its fp32 plan without the update),
+// within half a unit of the output past t's rounding, where a second rounding of bf16 sums moves it by up to a unit
+// more; and an update below half a unit is kept in expectation (the outputs follow the corrections at slope one),
+// where a second rounding loses it. On the register tile at 24 rows and the prefill tile at 200.
+void rounding(MetalBackend &backend, const Linear &linear) {
+  constexpr uint32_t K = 1024, N = 192;
+  for (const Fmt f : {Q4K, Fmt(GGUF_FMT_AF4G64)})
+    for (const float scale : {0.5f, 1e-3f}) {
+      Projection p = projection({tensor(backend, f, N, K)});
+      const Update update = attach(backend, p, 32, {true}, scale);
+      const Projection plain = withoutUpdate(p);
+      for (const LinearTile tile : {LinearTile::GgufRegister, LinearTile::GgufPrefill})
+        for (const LinearEpilogue epilogue : {LinearEpilogue::None, LinearEpilogue::Residual}) {
+          if (tile == LinearTile::GgufRegister && !quant_register_tensor(f, K)) continue;
+          const uint32_t rows = tile == LinearTile::GgufRegister ? 24 : 200;
+          const std::string label = std::string(fmtName(f)) +
+                                    (tile == LinearTile::GgufRegister ? " register" : " prefill") +
+                                    (epilogue == LinearEpilogue::None ? " plain" : " residual") +
+                                    (scale < 0.01f ? ", corrections below half a unit" : "");
+          try {
+            const LinearPlan plan = Linear::plan({{N, K}, rows, epilogue}, config(tile, 1), FloatOutput::BFloat16);
+            const LinearPlan sums = Linear::plan({{N, K}, rows, LinearEpilogue::None}, config(tile, 1),
+                                                 FloatOutput::Float32);
+            const std::vector<float> x = activations(rows, K);
+            std::vector<float> residual;
+            if (epilogue == LinearEpilogue::Residual) residual = activations(rows, N, kResidualMagnitude);
+            const std::vector<uint16_t> y = run(backend, linear, plan, p, x, residual, label);
+            // The plain projection's fp32 sums on the same tile.
+            const Scratch scratch(backend, scratchSize(linear, sums, plain, rows));
+            const Guarded input = rowsOf(backend, x, K, rows, sums.storageRows());
+            const Guarded output(backend, uint64_t{sums.storageRows()} * N * sizeof(float), 0xFF);
+            CommandGraph graph;
+            static_cast<void>(linear.add(graph, {.input = input.view, .output = output.view,
+                                                 .scratch = scratch.bindings()},
+                                         plain, sums));
+            static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+            const auto *s = static_cast<const float *>(output.view.contents());
+            const Corrections want = corrections(p, update, x, rows);
+            double product = 0, square = 0;
+            for (uint64_t i = 0; i < uint64_t{rows} * N; ++i) {
+              const double r = residual.empty() ? 0.0 : residual[i];
+              const double exact = double(s[i]) + want.value[i] + r;
+              const float got = bf16ToFloat(y[i]);
+              // Half a unit of the output, t's rounding and the fp32 sums of the update and the residual.
+              const double bound = 0.5 * ulpBf16(got) + want.bound[i] +
+                                   std::ldexp(std::fabs(s[i]) + std::fabs(want.value[i]) + std::fabs(r), -22);
+              if (!(std::fabs(got - exact) <= bound))
+                fail(label + ": output " + std::to_string(i) + " is " + std::to_string(got) + ", one rounding of " +
+                     std::to_string(exact) + " within " + std::to_string(bound));
+              const double moved = got - double(bf16ToFloat(floatToBf16(float(double(s[i]) + r))));
+              product += moved * want.value[i];
+              square += want.value[i] * want.value[i];
+            }
+            if (!(std::fabs(product / square - 1.0) <= 0.15))
+              fail(label + ": the outputs follow the corrections at slope " + std::to_string(product / square));
+          } catch (const std::exception &e) {
+            fail(label + ": " + e.what());
+          }
+        }
+    }
+  section("rounding: a plan whose tile leaves the update to a kernel rounds each output once, on the register and "
+          "prefill tiles, plain and residual, corrections of about a unit and below half a unit");
 }
 
 double silu(double x) { return x / (1.0 + std::exp(-x)); }
@@ -648,7 +763,7 @@ Ran runKernels(MetalBackend &backend, const Linear &linear, const LinearPlan &pl
   return ran;
 }
 
-// The plan's kernels add the update themselves: no lora_tile, lora_tile_f32 or lora_swiglu_tile after them, and
+// The plan's kernels add the update themselves: no lora_tile_* after them, and
 // one of their _lora instances.
 void requireTileAdds(const Ran &ran, const std::string &label) {
   bool adds = false;
@@ -706,8 +821,8 @@ void tileCase(MetalBackend &backend, const Linear &linear, const LinearPlan &pla
     }
 }
 
-// A plan of `bare` into fp32 whose tile leaves the update to lora_tile_f32 (the vocabulary head on the matrix tile):
-// the plan's own kernels plain, lora_tile_f32 after them, and each output the plain plan's plus the fp64 correction
+// A plan of `bare` into fp32 whose tile leaves the update to lora_tile_a_f32 (the vocabulary head on the matrix tile):
+// the plan's own kernels plain, lora_tile_a_f32 after them, and each output the plain plan's plus the fp64 correction
 // within t's rounding (float32Head's bound).
 void tileAfterCase(MetalBackend &backend, const Linear &linear, const LinearPlan &plan, const Projection &bare,
                    uint32_t rank, uint32_t live, const std::string &label) {
@@ -721,9 +836,9 @@ void tileAfterCase(MetalBackend &backend, const Linear &linear, const LinearPlan
   for (const std::string &kernel : ran.kernels) {
     if (kernel.find("_lora") != std::string::npos && kernel.rfind("gguf_float", 0) != 0)
       fail(label + ": " + kernel + " adds the update in the plan");
-    after |= kernel == "lora_tile_f32";
+    after |= kernel == "lora_tile_a_f32";
   }
-  if (!after) fail(label + ": no lora_tile_f32 adds the update after the plan");
+  if (!after) fail(label + ": no lora_tile_a_f32 adds the update after the plan");
   const Corrections want = corrections(p, update, x, w.rows);
   for (size_t i = 0; i < plain.values.size(); ++i) {
     const double value = double(plain.values[i]) + want.value[i];
@@ -826,7 +941,7 @@ void tilesAddUpdate(MetalBackend &backend) {
   section("column: a one-pass gate/up, both updated and the up alone, at 1 and 2 rows and 1 and 4 splits");
 
   // The vocabulary head's fp32 logits: the column tile at one and two rows adds the update; the matrix tile at 3 to
-  // 128 rows in one row group and two, where the family has it, leaves it to lora_tile_f32.
+  // 128 rows in one row group and two, where the family has it, leaves it to lora_tile_a_f32.
   for (const uint32_t rows : {1u, 2u})
     for (const uint32_t splits : {1u, 8u}) {
       Projection head = projection({tensor(backend, affine, N, K)});
@@ -857,7 +972,7 @@ void tilesAddUpdate(MetalBackend &backend) {
       tileAfterCase(backend, linear, plan, head, 32, 0, "fp32 device plan rows " + std::to_string(rows));
   }
   section(linear.calibration().projection.matrixSplits
-              ? "fp32 head: the column tile at 1 and 2 rows adds the update to the logits, and lora_tile_f32 after "
+              ? "fp32 head: the column tile at 1 and 2 rows adds the update to the logits, and lora_tile_a_f32 after "
                 "the matrix tile at 3-128 rows"
               : "fp32 head: the column tile at 1 and 2 rows adds the update to the logits");
 }
@@ -1178,6 +1293,7 @@ int main(int argc, char **argv) {
       const Linear linear(backend.capabilities(), Int8Activations::On, StepKind::Prefill);
       updates(backend, linear);
       zeroUpdate(backend, linear);
+      rounding(backend, linear);
       swiGlu(backend, linear, StepKind::Prefill);
       swiGlu(backend, Linear(backend.capabilities(), Int8Activations::Off, StepKind::Prefill), StepKind::Prefill);
       swiGlu(backend, Linear(backend.capabilities(), Int8Activations::On, StepKind::Decode), StepKind::Decode);

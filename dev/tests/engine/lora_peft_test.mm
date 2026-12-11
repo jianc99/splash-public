@@ -9,14 +9,14 @@
 //   A columns are the grouped order's), the vocabulary head into fp32, and Prism ML's rotated input (the update
 //   reads x, not the rotated rows);
 // - each output within the distance of the plan's own run without the update from its fp64 value, plus the update's
-//   bf16 roundings (A, t = A x and B: 2^-7 of sum |s B| |A x|), two bf16 units of the output and, where a residual
-//   plan rounds its sums before it adds the residual, one of the sums: a missing, transposed, misplaced or misscaled
-//   update lies far outside; the updates' rms within 3% of the fp64 updates past the rounding of both runs;
+//   bf16 roundings (A, t = A x and B: 2^-7 of sum |s B| |A x|) and two bf16 units of the output: a missing,
+//   transposed, misplaced or misscaled update lies far outside; the updates' rms within 3% of the fp64 updates past
+//   the rounding of both runs;
 // - rows 1 to 16 of a decode step, ragged steps past them (lanes of 1, 3, 16 and 5 rows and the like, to two row
 //   groups), and prefill chunks to 300 rows and a chunk's tail, on the representative formats; fewer on the rest;
-// - B = 0: every output of a plan bit for bit that of the projection without an update, but for a residual plan
-//   whose tile does not add the update (its sums rounded before the residual, as bf16 PEFT rounds the projection's
-//   output before the residual add) and the FFN after one, within 2^-7 of their sums in rms;
+// - B = 0: every output of a plan bit for bit that of the projection without an update, a plan that leaves the
+//   update to a kernel after it (whose fp32 sums take B t and the epilogue, rounded once) among them; the FFN within
+//   2^-7 of its sums in rms where the updates run its gate and up as two plans that one plan runs without them;
 // - memory: the adapter's buffer is the bytes loraAdapterBytes plans before the weights load, the plans write no
 //   byte past the scratch Linear::scratchSize sizes for the shape with its update (guard bands) and allocate none;
 //   a start of a small Qwen3.8 model with an adapter of every module it takes and lm_head counts the adapter's
@@ -473,26 +473,19 @@ struct Tally {
   }
   [[nodiscard]] double deltaRelative() const { return deltaRms ? std::sqrt(deltaError / deltaRms) : 0; }
   // The updates' error within 3% of their rms past the noise of rounding both runs' outputs (four times the
-  // variance of one rounding each, a dither's and a double rounding's included).
+  // variance of one rounding each).
   [[nodiscard]] bool deltaWithin() const { return deltaError <= 9e-4 * deltaRms + noise; }
 };
 // Each output of `lora` within |base - ref base| + 2^-7 sum |s B||A x| + 2 bf16 units (fp32: 2^-20 |y|) of the fp64
 // ref base + delta; the rms of lora - base against delta.
-// A residual plan whose tile does not add the update rounds its sums before it adds the residual and the update, as
-// bf16 PEFT does (the projection's bf16 output, then the residual add): one bf16 unit more of the sums past the
-// residual, which may be many of the output's where the residual cancels them.
 Tally compare(const Run &lora, const Run &base, const std::vector<double> &refBase, const std::vector<double> &delta,
-              const std::vector<double> &magnitude, bool fp32, const std::string &label,
-              const std::vector<float> *residual = nullptr) {
+              const std::vector<double> &magnitude, bool fp32, const std::string &label) {
   Tally t;
   for (size_t i = 0; i < lora.y.size(); ++i) {
     const double want = refBase[i] + delta[i], got = lora.y[i], plain = base.y[i];
     const double units = fp32 ? std::ldexp(std::max({std::fabs(got), std::fabs(plain), std::fabs(want)}), -20)
                               : 2.0 * ulpBf16(float(std::max({std::fabs(got), std::fabs(plain), std::fabs(want)})));
-    const double sums = residual ? ulpBf16(float(std::max(std::fabs(want - (*residual)[i]),
-                                                          std::fabs(refBase[i] - (*residual)[i]))))
-                                 : 0.0;
-    const double allowed = std::fabs(plain - refBase[i]) + std::ldexp(magnitude[i], -7) + units + sums;
+    const double allowed = std::fabs(plain - refBase[i]) + std::ldexp(magnitude[i], -7) + units;
     const double error = std::fabs(got - want);
     ++t.values;
     if (!(error <= allowed)) {
@@ -506,7 +499,7 @@ Tally compare(const Run &lora, const Run &base, const std::vector<double> &refBa
     t.deltaRms += delta[i] * delta[i];
     const double ul = fp32 ? std::ldexp(std::fabs(got), -20) : ulpBf16(float(got)),
                  ub = fp32 ? std::ldexp(std::fabs(plain), -20) : ulpBf16(float(plain));
-    t.noise += (ul * ul + ub * ub + sums * sums) / 3;
+    t.noise += (ul * ul + ub * ub) / 3;
     t.loraError += (got - want) * (got - want);
     t.baseError += (plain - refBase[i]) * (plain - refBase[i]);
     t.reference += want * want;
@@ -855,8 +848,7 @@ void checkRows(MetalBackend &backend, const Linear &linear, const Layer &l, cons
     if (!b.intact || !u.intact) fail(at + " " + what + ": a write past a buffer");
     if (u.allocated || b.allocated) fail(at + " " + what + ": a run allocated " + std::to_string(u.allocated) + " bytes");
     if (takesLoraPipelines(b)) fail(at + " " + what + ": the projection without an update ran a LoRA kernel");
-    const Tally t = compare(u, b, refBase, delta, magnitude, kind == Kind::Head, at + " " + what,
-                            kind == Kind::Residual ? &r.residual : nullptr);
+    const Tally t = compare(u, b, refBase, delta, magnitude, kind == Kind::Head, at + " " + what);
     if (t.outside) fail(t.first + " (" + std::to_string(t.outside) + " of " + std::to_string(t.values) + " outside)");
     if (!t.deltaWithin())
       fail(at + " " + what + ": the update's rms error is " + fixed(100 * t.deltaRelative(), 3) +
@@ -1030,11 +1022,10 @@ void zero(MetalBackend &backend) {
               }
               ru = run(backend, linear, kind, u, x, r.residual, rows, 0, gate, up);
               const bool tileAdds = std::any_of(ru.pipelines.begin(), ru.pipelines.end(), [](const std::string &p) {
-                return p.find("lora") != std::string::npos && p.find("lora_tile") == std::string::npos &&
-                       p.find("lora_swiglu") == std::string::npos;
+                return p.find("lora") != std::string::npos && p.find("lora_tile") == std::string::npos;
               });
               const bool post = std::any_of(ru.pipelines.begin(), ru.pipelines.end(), [](const std::string &p) {
-                return p.find("lora_tile") != std::string::npos || p.find("lora_swiglu") != std::string::npos;
+                return p.find("lora_tile") != std::string::npos;
               });
               Count &c = counts[std::string(isDecode ? "decode " : "prefill ") + what +
                                 (tileAdds ? " (tile adds B t)" : post ? " (kernel after the plan)" : "")];
@@ -1080,15 +1071,13 @@ void zero(MetalBackend &backend) {
                          fixed(c.worst, 3) + " units, rms " + fixed(100 * rms, 3) + "% of the sums past the residual" +
                          (c.first.empty() ? std::string() : "; first " + c.first)
                    : std::string()));
-    // A residual plan that rounds its sums first, as bf16 PEFT does, and the FFN, whose up sums round before the
-    // SwiGLU and so its intermediate a unit apart: within 2^-7 of their sums in rms, about two units of bf16 rounding
-    // of the sums and the output (a unit of each but where the sums cancel to a few of their own units: their fp32
-    // accumulation's error, not the update's).
-    const bool residual = what.find("residual") != std::string::npos, ffn = what.find("ffn") != std::string::npos;
-    if ((c.differ && !residual && !ffn) || ((residual || ffn) && rms > std::ldexp(1.0, -7)))
-      fail("B = 0 changes " + what);
+    // The FFN, whose gate and up the updates may run as two plans where one runs them without (Linear::addSwiGlu):
+    // its intermediate a unit apart, within 2^-7 of its sums in rms, about two units of bf16 rounding of the sums
+    // and the output.
+    const bool ffn = what.find("ffn") != std::string::npos;
+    if ((c.differ && !ffn) || (ffn && rms > std::ldexp(1.0, -7))) fail("B = 0 changes " + what);
   }
-  section("B = 0: the projections without updates bit for bit (residual plans and the FFN within 2^-7 rms)");
+  section("B = 0: the projections without updates bit for bit (the FFN within 2^-7 rms)");
 }
 
 // Fails unless loraAdapterBytes refuses the adapter in `dir` over a target of `shapes`, naming `name`.
@@ -1187,8 +1176,7 @@ void shared(MetalBackend &backend) {
           update(m, scale, in, rows, inWidth, {}, 0, w.N, delta, magnitude);
           const Run b = run(backend, decode, kind, without, in, res, rows);
           const Run u = run(backend, decode, kind, p, in, res, rows);
-          const Tally tally = compare(u, b, ref, delta, magnitude, false, name + " shared " + m.name,
-                                      kind == Kind::Residual ? &res : nullptr);
+          const Tally tally = compare(u, b, ref, delta, magnitude, false, name + " shared " + m.name);
           if (tally.outside || !tally.deltaWithin() || !u.intact)
             fail(tally.first.empty() ? name + " shared " + m.name + ": update rms error " +
                                            fixed(100 * tally.deltaRelative(), 3) + "%"

@@ -453,12 +453,10 @@ Model loraModel(MetalBackend &backend) {
     }
     return upload(backend, bytes);
   };
-  uint32_t seed = 0;
   for (Projection &projection : model.projections) {
     ProjectionLora update;
     update.rank = kLoraRank;
     update.slots = 1;
-    update.seed = seed++;
     update.a = QuantizedSegment::rows(GGUF_FMT_BF16, kLoraRank, projection.inputSize,
                                       rows(uint64_t{kLoraRank} * projection.inputSize, 0x1p-9f));
     update.segments.push_back({rows(uint64_t{projection.outputSize} * kLoraRank, 0.9f), 0});

@@ -1858,7 +1858,7 @@ fewer rows, and a cycle gave 5.4% fewer tokens.
 
 An adapter costs its own size in memory at BF16 with its rank rounded up to
 a multiple of 32 (a rank-8 adapter takes four times its own BF16 size), about
-300 MB at rank 32 on every module of Qwen3.8-27B, with about 170 MB more of
+300 MB at rank 32 on every module of Qwen3.8-27B, with about 240 MB more of
 scratch and of the Neural Engine split's own rows, and some speed: with a
 rank-16 adapter on every module and `lm_head`, a decode step of Qwen3.6-35B-A3B
 or Qwen3.8-27B GGUF takes 5-7% longer on an M6 and 5-10% longer on an M5

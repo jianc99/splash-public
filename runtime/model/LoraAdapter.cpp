@@ -272,11 +272,11 @@ struct SlotPlan final {
   }
 };
 // A projection's update: of `inputs`, at the padded rank of its largest slot
-// or its gate/up pair's where larger (planUpdates), seeded by its first module.
+// or its gate/up pair's where larger (planUpdates).
 struct UpdatePlan final {
   uint32_t layer = 0;
   Target target = Target::Head;
-  uint32_t inputs = 0, seed = 0;
+  uint32_t inputs = 0;
   std::vector<SlotPlan> slots;
   uint32_t pairRank = 0;
   [[nodiscard]] uint32_t rank() const noexcept {
@@ -319,20 +319,18 @@ std::vector<UpdatePlan> planUpdates(const Modules &modules, const LoraTargetShap
         segmentRows % GGUF_STAGED_COLUMNS || segment.inputs % 32)
       throw WeightStoreError("LoRA adapter module does not match its projection of " + std::to_string(segment.rows) +
                              " x " + std::to_string(segment.inputs) + ": " + where);
-    const uint32_t seedLayer = module == Module::LmHead ? uint32_t(shapes.layers.size()) : layer;
     const uint32_t planLayer = module == Module::LmHead ? 0 : layer;
     auto of = std::find_if(plans.begin(), plans.end(),
                            [&](const UpdatePlan &p) { return p.layer == planLayer && p.target == at.target; });
-    if (of == plans.end())
-      of = plans.insert(plans.end(), {planLayer, at.target, segment.inputs, seedLayer * kModuleCount + moduleId, {}});
+    if (of == plans.end()) of = plans.insert(plans.end(), {planLayer, at.target, segment.inputs, {}});
     auto slot = std::find_if(of->slots.begin(), of->slots.end(),
                              [&](const SlotPlan &s) { return s.segment == at.segment; });
     if (slot == of->slots.end()) slot = of->slots.insert(of->slots.end(), {at.segment, slotRows, {}});
     const uint32_t rankOffset = slot->rank();
     slot->parts.push_back({layer, module, tensors, module == Module::GdnAlpha ? segment.rows : 0u, rankOffset});
   }
-  // A dense FFN's gate and up run in one plan of one rank (ops::Linear::add,
-  // lora::addSwiGluTile): each at the larger of their padded ranks, the rows
+  // A dense FFN's gate and up run in one plan of one rank (ops::Linear::add
+  // of a gate/up pair): each at the larger of their padded ranks, the rows
   // past its own zeros.
   for (UpdatePlan &gate : plans) {
     if (gate.target != Target::Gate) continue;
@@ -569,7 +567,6 @@ void attachLoraAdapter(metal::MetalBackend &backend, std::span<const LoraLayerTa
     ops::ProjectionLora update;
     update.rank = rank;
     update.slots = slots;
-    update.seed = plan.seed;
     update.segments.resize(projection.blocks().segments.size());
     // The slots' A one after another; the views are of whole slots, so the
     // padding of each lies between them.

@@ -192,17 +192,15 @@ uint64_t LinearPlan::gateScratchBytes() const noexcept {
 LinearPlan::LinearPlan(LinearWorkload w, LinearConfig config, FloatOutput destination)
     : workload_(w), config_(config), destination_(destination) {
   validate(w);
-  // Only the decode tiles have fp32 instances, of their plain projection.
-  if (destination == FloatOutput::Float32 &&
-      (config.tile == LinearTile::GgufPrefill || config.tile == LinearTile::GgufPrefillInt8 ||
-       w.epilogue != LinearEpilogue::None))
-    throw std::invalid_argument("an fp32 destination takes a plain projection on the decode tiles");
+  // The tiles' fp32 instances are of their plain projection.
+  if (destination == FloatOutput::Float32 && w.epilogue != LinearEpilogue::None)
+    throw std::invalid_argument("an fp32 destination takes a plain projection");
   // Kernel names follow the segment formats (LinearGguf.cpp).
   requireConfiguration();
 }
 
 LinearPlan LinearPlan::sums() const {
-  LinearPlan plan({workload_.matrix, workload_.rows, LinearEpilogue::None}, config_, destination_);
+  LinearPlan plan({workload_.matrix, workload_.rows, LinearEpilogue::None}, config_, FloatOutput::Float32);
   plan.rotated_ = rotated_;
   return plan;
 }
@@ -215,11 +213,15 @@ Linear::Linear(const DeviceCapabilities &device, Int8Activations int8Activations
 uint32_t Linear::storageRows(uint32_t rows, ProjectionShape shape) const {
   // The None and Residual plans share a tile; a gate/up pair of one format
   // counts both tensors' columns in one pass and may stage where they do not.
-  // Past the decode tiles a pair runs as its tensors' own plans.
+  // Past the decode tiles a pair runs as its tensors' own plans, and so does
+  // a pair with a LoRA update whose one plan does not add it (addSwiGlu):
+  // its up plan, whose tile may stage where the pair's does not.
   UnitFormats unit = unitFormats(shape);
   uint32_t storage = 0;
-  for (const auto epilogue : {LinearEpilogue::None, LinearEpilogue::GateUp}) {
-    if (epilogue == LinearEpilogue::GateUp && rows > kMaximumDecodeTileRows) continue;
+  for (const auto epilogue : {LinearEpilogue::None, LinearEpilogue::GateUp, LinearEpilogue::UpWithGate}) {
+    if ((epilogue == LinearEpilogue::GateUp && rows > kMaximumDecodeTileRows) ||
+        (epilogue == LinearEpilogue::UpWithGate && !shape.loraValues))
+      continue;
     const LinearWorkload w{{shape.outputSize, shape.inputSize}, rows, epilogue};
     validate(w);
     unit.oneFormat = epilogue == LinearEpilogue::GateUp;
@@ -273,12 +275,15 @@ LinearScratchSize Linear::scratchSize(ProjectionShape shape, uint32_t rows) cons
   if (!rows || rows > SPLASH_PREFILL_TOKEN_BUDGET) throw std::invalid_argument("invalid linear scratch rows");
   LinearScratchSize bound;
   // Split scratch and tables grow with the rows of the decode tiles, each
-  // count of rows any tile the device may run it on; the prefill tiles never
-  // split (LinearGguf.cpp).
+  // count of rows any tile the device may run it on, an updated pair's up
+  // plan among them (storageRows); the prefill tiles never split
+  // (LinearGguf.cpp).
   const LinearMatrix matrix{shape.outputSize, shape.inputSize};
   for (uint32_t count = 1; count <= std::min(rows, kMaximumStagedRows); ++count)
-    for (const auto epilogue : {LinearEpilogue::None, LinearEpilogue::Residual, LinearEpilogue::GateUp})
-      if (epilogue != LinearEpilogue::GateUp || count <= kMaximumDecodeTileRows)
+    for (const auto epilogue :
+         {LinearEpilogue::None, LinearEpilogue::Residual, LinearEpilogue::GateUp, LinearEpilogue::UpWithGate})
+      if ((epilogue != LinearEpilogue::GateUp || count <= kMaximumDecodeTileRows) &&
+          (epilogue != LinearEpilogue::UpWithGate || shape.loraValues))
         bound.include(ggufDecodeScratchSize({matrix, count, epilogue}, unitFormats(shape), shape.planOutputs));
   // A plan stores at most its rows' tiles: the decode tiles' up to their rows
   // (decodeTileRows), the staged tile's or the matrix tile's fragments, the
@@ -289,11 +294,11 @@ LinearScratchSize Linear::scratchSize(ProjectionShape shape, uint32_t rows) cons
                                : (rows + GGUF_PREFILL_ROWS - 1) / GGUF_PREFILL_ROWS * GGUF_PREFILL_ROWS;
   if (shape.rotated) bound.rotated = rotatedBytes(shape.inputSize, storage);
   // A LoRA update's rows t, and, for a plan whose tile does not add it at a
-  // bf16 destination, the sums of the plan before it: an fp32 destination's
-  // update is added to its output rows in place instead (Linear::add).
+  // bf16 destination, the plan's fp32 sums before it: an fp32 destination
+  // holds its own (Linear::add).
   if (shape.loraValues) {
     bound.loraDown = lora::rowsBytes(storage, 2 * shape.loraValues);
-    if (!shape.float32Output) bound.loraRows = uint64_t{storage} * shape.outputSize * sizeof(uint16_t);
+    if (!shape.float32Output) bound.loraRows = uint64_t{storage} * shape.outputSize * sizeof(float);
   }
   // The most rows' plan, whose codes and scales the int8 prefill tile holds
   // where it takes the shape's formats.
@@ -315,7 +320,7 @@ bool Linear::takesLora(const LinearPlan &plan) const noexcept {
   const LinearConfig c = plan.configuration();
   const LinearEpilogue epilogue = plan.workload().epilogue;
   // The column tile's fp32 instance of a plain projection adds it too (a vocabulary head's logits at one or two
-  // rows). The matrix tile's head leaves it to lora_tile_f32: the tile would stage B's rows a step at a time behind
+  // rows). The matrix tile's head leaves it to lora_tile_a_f32: the tile would stage B's rows a step at a time behind
   // barriers after its K loop, which took longer than that kernel's pass over the logits (2.07 against 1.84 + 0.15 ms
   // a head of 8 rows, Qwen4-35B-A3B's rank-37 lm_head adapter on a 20-core M5 Pro).
   const bool destination = plan.destination() == FloatOutput::BFloat16 ||
@@ -370,8 +375,6 @@ PreparedInput Linear::add(metal::CommandGraph &graph, LinearBuffers b, const Pro
   if (b.lora) throw std::invalid_argument("a plan's LoRA corrections are its projections' updates");
   if (!p.lora && !(gate && gate->lora)) return addPlan(graph, std::move(b), p, selected, gate);
   const LinearWorkload w = selected.workload();
-  if (selected.destination() == FloatOutput::Float32 && (gate || w.epilogue != LinearEpilogue::None))
-    throw std::invalid_argument("a projection with a LoRA update writes bf16 rows, or fp32 rows with no epilogue");
   const ProjectionLora *first = gate ? &gate->lora : &p.lora, *second = gate ? &p.lora : nullptr;
   const std::vector<QuantizedSegment> &segments = p.blocks().segments;
   const auto hasFloat = [](const Projection &proj) {
@@ -405,22 +408,19 @@ PreparedInput Linear::add(metal::CommandGraph &graph, LinearBuffers b, const Pro
     b.lora = &corrections;
     return addPlan(graph, std::move(b), p, selected, gate);
   }
-  const bool decodeDown = step_ == StepKind::Decode && w.rows <= kMaximumStagedRows;
-  if (w.epilogue == LinearEpilogue::None) {
-    const PreparedInput prepared = addPlan(graph, b, p, selected, nullptr);
-    const LoraRows down = lora::addDown(graph, *this, b.input, w.rows, first, nullptr, b.scratch.loraDown, decodeDown);
-    lora::addTile(graph, p, down, b.output, {}, b.output, w.rows, selected.destination());
-    return prepared;
-  }
-  if (w.epilogue != LinearEpilogue::Residual)
-    throw std::logic_error("a gate/up pair's LoRA updates on plans that do not add them are addSwiGlu's");
-  // The plan without its residual, into the scratch's rows.
+  if (gate) throw std::logic_error("a gate/up pair runs as one plan only where its tile adds the updates (pairs)");
+  // The plan's sums in fp32, into its fp32 destination or the scratch's rows, which lora_tile turns into the
+  // plan's output: the update added, then the plan's epilogue, rounded once.
+  const metal::MetalBuffer sums = selected.destination() == FloatOutput::Float32 ? b.output : b.scratch.loraRows;
   LinearBuffers plain = b;
-  plain.output = b.scratch.loraRows;
+  plain.output = sums;
   plain.residual = {};
   const PreparedInput prepared = addPlan(graph, std::move(plain), p, selected.sums(), nullptr);
-  const LoraRows down = lora::addDown(graph, *this, b.input, w.rows, first, nullptr, b.scratch.loraDown, decodeDown);
-  lora::addTile(graph, p, down, b.scratch.loraRows, b.residual, b.output, w.rows, selected.destination());
+  const LoraRows down = lora::addDown(graph, *this, b.input, w.rows, &p.lora, nullptr, b.scratch.loraDown,
+                                      step_ == StepKind::Decode && w.rows <= kMaximumStagedRows);
+  lora::addTile(graph, p, down, sums, w.epilogue,
+                w.epilogue == LinearEpilogue::UpWithGate ? b.gateScratch : b.residual, b.output, w.rows,
+                selected.destination());
   return prepared;
 }
 
@@ -443,14 +443,6 @@ bool Linear::pairs(const SwiGluProjections &ffn, uint32_t rows, uint32_t chunkRo
   return takesLora(plan(*ffn.up, rows, LinearEpilogue::GateUp, ffn.gate, chunkRows));
 }
 
-// Past one tile's rows a decode step runs the pair as a gate plan and an up
-// plan on the staged tile's row groups, whose tiles add the updates.
-bool Linear::passesTakeLora(const SwiGluProjections &ffn, uint32_t rows, uint32_t chunkRows) const {
-  return (chunkRows ? chunkRows : rows) > kMaximumDecodeTileRows &&
-         takesLora(plan(*ffn.gate, rows, LinearEpilogue::None, nullptr, chunkRows)) &&
-         takesLora(plan(*ffn.up, rows, LinearEpilogue::UpWithGate, nullptr, chunkRows));
-}
-
 LinearInput Linear::swiGluInput(const SwiGluProjections &ffn, uint32_t rows, uint32_t chunkRows) const {
   if (pairs(ffn, rows, chunkRows)) return plan(*ffn.up, rows, LinearEpilogue::GateUp, ffn.gate, chunkRows).input();
   return plan(*ffn.gate, rows, LinearEpilogue::None, nullptr, chunkRows).input();
@@ -464,18 +456,6 @@ void Linear::addSwiGlu(metal::CommandGraph &graph, const SwiGluProjections &ffn,
         {.input = b.normalized, .output = b.intermediate, .gateScratch = b.gateScratch, .scratch = b.scratch,
          .prepared = normalized},
         *ffn.up, plan(*ffn.up, rows, LinearEpilogue::GateUp, ffn.gate, chunkRows), ffn.gate);
-  } else if ((ffn.gate->lora || ffn.up->lora) && !passesTakeLora(ffn, rows, chunkRows)) {
-    normalized = addPlan(graph,
-                         {.input = b.normalized, .output = b.scratch.loraRows, .scratch = b.scratch,
-                          .prepared = normalized},
-                         *ffn.gate, plan(*ffn.gate, rows, LinearEpilogue::None, nullptr, chunkRows), nullptr);
-    addPlan(graph,
-            {.input = b.normalized, .output = b.intermediate, .scratch = b.scratch, .prepared = normalized},
-            *ffn.up, plan(*ffn.up, rows, LinearEpilogue::None, nullptr, chunkRows), nullptr);
-    const LoraRows down =
-        lora::addDown(graph, *this, b.normalized, rows, &ffn.gate->lora, &ffn.up->lora, b.scratch.loraDown,
-                      step_ == StepKind::Decode && rows <= kMaximumStagedRows);
-    lora::addSwiGluTile(graph, *ffn.gate, *ffn.up, down, b.scratch.loraRows, b.intermediate, b.intermediate, rows);
   } else {
     normalized = add(graph,
                      {.input = b.normalized, .output = b.gateScratch, .scratch = b.scratch, .prepared = normalized},

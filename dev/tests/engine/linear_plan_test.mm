@@ -88,8 +88,10 @@ Projection blockProjection(uint32_t n, uint32_t k, uint32_t segments, uint32_t f
 
 // fp32 destinations (the logits): the plan of a projection with an fp32
 // destination keeps the configuration, input table and scratch of its bf16
-// plan on every family and core count, and only plain plans on the decode
-// tiles take one. ggufProjectionMatrix checks the fp32 kernel it encodes.
+// plan on every family and core count, and only plain plans take one, a
+// prefill chunk's too (the fp32 sums a kernel after the plan adds a LoRA
+// update to, LinearPlan::sums). ggufProjectionMatrix checks the fp32 kernel it
+// encodes.
 void floatOutputPlans() {
   const auto fp32 = [](Projection p) {
     p.destination = FloatOutput::Float32;
@@ -111,17 +113,21 @@ void floatOutputPlans() {
           }
         }
     }
-  std::vector<LinearWorkload> others{{{5120, 2048}, 8, LinearEpilogue::Residual},
-                                     {{5120, 2048}, 8, LinearEpilogue::GateUp},
-                                     {{5120, 2048}, 8, LinearEpilogue::UpWithGate}};
-  for (const auto epilogue : {LinearEpilogue::None, LinearEpilogue::Residual, LinearEpilogue::UpWithGate})
-    others.push_back({{5120, 2048}, 2048, epilogue});
   const Linear linear = gpu(10, 20);
   const Projection p = blockProjection(5120, 2048, 1);
+  const LinearWorkload chunk{{5120, 2048}, 2048, LinearEpilogue::None};
+  const LinearPlan chunkHead = linear.plan(chunk, fp32(p));
+  if (chunkHead.configuration() != linear.plan(chunk, p).configuration() ||
+      chunkHead.destination() != FloatOutput::Float32)
+    broke("a chunk's fp32 plan differs from its bf16 plan", 10, 20, chunk);
+  const std::initializer_list<LinearWorkload> others{
+      {{5120, 2048}, 8, LinearEpilogue::Residual},      {{5120, 2048}, 8, LinearEpilogue::GateUp},
+      {{5120, 2048}, 8, LinearEpilogue::UpWithGate},    {{5120, 2048}, 2048, LinearEpilogue::Residual},
+      {{5120, 2048}, 2048, LinearEpilogue::UpWithGate}};
   for (const LinearWorkload &w : others) {
     (void)linear.plan(w, p);
-    rejects([&] { (void)linear.plan(w, fp32(p)); }, "an fp32 destination takes a plain projection on the decode tiles",
-            "an fp32 plan of other than a plain projection on the decode tiles was accepted");
+    rejects([&] { (void)linear.plan(w, fp32(p)); }, "an fp32 destination takes a plain projection",
+            "an fp32 plan of other than a plain projection was accepted");
   }
 }
 
@@ -279,7 +285,7 @@ void loraShapes() {
 // The decode tiles that add a LoRA update in their own kernels (Linear::takesLora): a decode step's one or two rows
 // on the column tile, plain, residual, a one-pass gate/up and a fused projection, into bf16 and the vocabulary
 // head's fp32; three to 128 rows on the matrix tile and the staged tile into bf16 alone. The vocabulary head on the
-// matrix tile leaves it to lora_tile_f32, and the hyper-connection epilogues and the register tile to lora_tile.
+// matrix tile leaves it to lora_tile_a_f32, the hyper-connection epilogues and the register tile to lora_tile.
 void loraTiles() {
   const Projection one = blockProjection(2048, 2048, 1), fused = blockProjection(3072, 2048, 3);
   Projection head = blockProjection(248320, 2048, 1);
@@ -307,7 +313,7 @@ void loraTiles() {
     for (const uint32_t rows : {3U, 16U, 64U, 128U}) {
       const LinearPlan logits = linear.plan(head, rows);
       require(logits.configuration().tile == LinearTile::GgufMatrix && !linear.takesLora(logits),
-              "the matrix tile leaves the vocabulary head's update to lora_tile_f32 at " + std::to_string(rows) +
+              "the matrix tile leaves the vocabulary head's update to lora_tile_a_f32 at " + std::to_string(rows) +
                   " rows");
     }
   }
@@ -316,15 +322,15 @@ void loraTiles() {
                .takesLora(Linear::plan(staged, LinearConfig{.tile = LinearTile::GgufStaged}, FloatOutput::Float32)),
           "the staged tile has no fp32 instance that adds an update");
   // The sums of a plan whose tile leaves the update to a kernel after it (Linear::add) are the plan's own
-  // configuration at its rows without its epilogue, whatever tile the rows select: the register tile's up to its 32
-  // rows, the staged and matrix tiles', the prefill tiles' past them.
+  // configuration at its rows without its epilogue, into fp32, whatever tile the rows select: the register tile's up
+  // to its 32 rows, the staged and matrix tiles', the prefill tiles' past them.
   for (const uint32_t family : {9U, 10U, 11U})
     for (const StepKind step : {StepKind::Decode, StepKind::Prefill}) {
       const Linear linear = gpu(family, 16, step);
       for (const uint32_t rows : {1U, 8U, 24U, 32U, 33U, 64U, 65U, 128U, 200U, 2048U}) {
         if (step == StepKind::Decode && rows > kMaximumStagedRows) continue;
         const LinearPlan plan = linear.plan(one, rows, LinearEpilogue::Residual), sums = plan.sums();
-        require(sums.configuration() == plan.configuration() && sums.destination() == plan.destination() &&
+        require(sums.configuration() == plan.configuration() && sums.destination() == FloatOutput::Float32 &&
                     sums.workload() == LinearWorkload{plan.workload().matrix, rows, LinearEpilogue::None},
                 "a residual plan's sums are its configuration at its rows, family " + std::to_string(family) + ", " +
                     std::to_string(rows) + " rows");

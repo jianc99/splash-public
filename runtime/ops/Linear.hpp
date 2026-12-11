@@ -267,8 +267,9 @@ struct LinearScratch final {
   // (ProjectionShape::rotated), sized by scratchSize(shape, rows).rotated.
   metal::MetalBuffer rotated{};
   // Of a projection with a LoRA update (ProjectionLora): the rows t = A x of
-  // a plan's input, a gate/up pair's two, and the sums of a plan whose tile
-  // does not add the update, which a kernel after it does (ops/Lora.hpp).
+  // a plan's input, a gate/up pair's two, and the fp32 sums of a plan whose
+  // tile does not add the update, which a kernel after it does
+  // (ops/Lora.hpp).
   metal::MetalBuffer loraDown{};
   metal::MetalBuffer loraRows{};
 };
@@ -434,8 +435,8 @@ public:
   // Whether the plan's tile adds a LoRA update to its sums: the staged,
   // matrix and column decode tiles in bf16 activations over plain rows, into
   // bf16 or, the column tile's plain projection, fp32. Any other plan of an
-  // updated projection writes its sums, and a kernel after it adds the update
-  // (add()).
+  // updated projection writes its fp32 sums, and a kernel after it adds the
+  // update (add()).
   [[nodiscard]] bool takesLora(const LinearPlan &plan) const noexcept;
   [[nodiscard]] LinearPlan plan(LinearWorkload workload) const;
   // The plan of `workload` for the projection, into its destination type; a gate/up plan also runs `gate`. A
@@ -451,7 +452,8 @@ public:
                                 LinearEpilogue epilogue = LinearEpilogue::None, const Projection *gate = nullptr,
                                 uint32_t chunkRows = 0) const;
   // Rows of storage a step of `rows` rows binds for a projection of `shape`:
-  // the most storageRows of its plans, a one-pass gate/up pair's among them.
+  // the most storageRows of its plans, a one-pass gate/up pair's among them,
+  // and with a LoRA update a pair's up plan of its own (addSwiGlu).
   [[nodiscard]] uint32_t storageRows(uint32_t rows, ProjectionShape shape) const;
   // The scratch of every plan of up to `rows` rows of a projection of
   // `shape`, every epilogue and every tile the device may run them on: the
@@ -485,10 +487,11 @@ public:
   // Returns what the scratch table describes after the dispatch. A
   // projection's LoRA update (ProjectionLora) is part of it: a plan that
   // takesLora() adds B t to its sums, t = A x written by a dispatch before
-  // it; any other plan writes its sums as without the update and lora_tile
-  // adds B t to them, with the residual of a residual plan, whose sums go to
-  // the scratch, and with a dither otherwise (ops/Lora.hpp). A gate/up
-  // pair's updates on a plan that does not take them are addSwiGlu's.
+  // it; any other plan writes its sums (sums()) in fp32 into the scratch, or
+  // into its fp32 destination, and lora_tile adds B t to them, then the
+  // plan's epilogue, rounding once as a tile that adds it does
+  // (ops/Lora.hpp). A gate/up pair runs as one plan only where its tile adds
+  // the updates (addSwiGlu).
   PreparedInput add(metal::CommandGraph &graph, LinearBuffers buffers,
                     const Projection &projection, const LinearPlan &plan,
                     const Projection *gate = nullptr) const;
@@ -507,10 +510,9 @@ public:
   // one gate/up plan where the chunk's rows run the decode tiles, otherwise a
   // gate plan and an up plan that takes what gate's plan leaves of x in the
   // scratch table; `normalized` describes what its producer wrote of the
-  // first plan's input (swiGluInput). A gate or up with a LoRA update on
-  // plans that do not take it: a gate plan into the scratch's rows and an up
-  // plan, whose sums lora_swiglu_tile corrects where it multiplies them; a
-  // decode step's two plans past one tile's rows add it in their tiles.
+  // first plan's input (swiGluInput). A gate or up with a LoRA update runs
+  // as one plan only where that plan's tile adds the updates, else as the
+  // gate plan and the up plan, each of which adds its own (add()).
   void addSwiGlu(metal::CommandGraph &graph, const SwiGluProjections &ffn, const PrefillFfnBuffers &buffers,
                  metal::MetalBuffer residual, metal::MetalBuffer output, uint32_t rows, uint32_t chunkRows = 0,
                  PreparedInput normalized = {}) const;
@@ -526,10 +528,6 @@ private:
   // Whether a SwiGLU's gate and up run as one plan: on the decode tiles,
   // and with a LoRA update only where that plan adds it.
   [[nodiscard]] bool pairs(const SwiGluProjections &ffn, uint32_t rows, uint32_t chunkRows) const;
-  // Whether a SwiGLU that does not run as one plan adds its LoRA updates in
-  // the tiles of its gate plan and its up plan: a decode step's past one
-  // tile's rows, both on the staged tile's row groups.
-  [[nodiscard]] bool passesTakeLora(const SwiGluProjections &ffn, uint32_t rows, uint32_t chunkRows) const;
   // The partials and counters a dispatch of `splits` K partitions binds: the
   // scratch's, or for one partition, which reads neither, the output.
   [[nodiscard]] static std::array<metal::MetalBuffer, 2> splitScratch(const LinearBuffers &buffers,

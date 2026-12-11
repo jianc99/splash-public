@@ -141,8 +141,8 @@ __attribute__((noinline)) void moe_gate_up_staged(device bfloat *x, MoeGgufSegme
     });
 }
 // A decode step's LoRA update of its shared expert's gate and up (ops::MoeConfig::sharedUpdate, MoeSharedLoraParams),
-// which a shared tile's up simdgroup adds to the bf16 up and gate values it activates (moe_gguf_gate_up_tile), as
-// lora_swiglu_tile adds it to a dense FFN's: the _lora instances pass one MoeSharedUpdate, the others none.
+// which a shared tile's up simdgroup adds to the bf16 up and gate values it activates (moe_gguf_gate_up_tile): the
+// _lora instances pass one MoeSharedUpdate, the others none.
 struct MoeSharedUpdate {
   device const bfloat *t;
   device const bfloat *gate_b;

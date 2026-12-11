@@ -1600,13 +1600,12 @@ struct SharedLora {
 // A shared projection of `t` as the adapter wraps it (model/LoraAdapter sharedProjection), with an update of rank
 // `rank` (`used` of them nonzero) of B rows `b` ([rows][rank], bf16 values) and A rows `a` ([rank][inputs]).
 Projection sharedDense(MetalBackend &backend, const Tensor &t, uint32_t rank, const std::vector<float> &b,
-                       const std::vector<float> &a, uint32_t seed) {
+                       const std::vector<float> &a) {
   Projection projection(t.segment.outputSize, t.segment.inputSize, splash::ops::BlockWeights{{t.segment}});
   if (!rank) return projection;
   splash::ops::ProjectionLora update;
   update.rank = rank;
   update.slots = 1;
-  update.seed = seed;
   update.a = QuantizedSegment::rows(GGUF_FMT_BF16, rank, t.segment.inputSize, bfloatBuffer(backend, a, "lora-a"));
   update.segments = {{bfloatBuffer(backend, b, "lora-b"), 0}};
   projection.lora = std::move(update);
@@ -1841,10 +1840,10 @@ int sharedUpdate(MetalBackend &backend) {
         BlockMoeWeights w = m.weights;
         const auto zero = [&](const std::vector<float> &v) { return zeroB ? std::vector<float>(v.size()) : v; };
         w.sharedGateProjection = sharedDense(backend, m.shared[0], lora.gateRank, zero(values.gateB),
-                                             loraValues(uint64_t{lora.gateRank} * kHidden, kHidden, kHidden, 0.05f), 1);
+                                             loraValues(uint64_t{lora.gateRank} * kHidden, kHidden, kHidden, 0.05f));
         w.sharedUpProjection = sharedDense(backend, m.shared[1], lora.upRank, zero(values.upB),
-                                           loraValues(uint64_t{lora.upRank} * kHidden, kHidden, kHidden, 0.05f), 2);
-        w.sharedDownProjection = sharedDense(backend, m.shared[2], lora.downRank, zero(values.downB), values.downA, 3);
+                                           loraValues(uint64_t{lora.upRank} * kHidden, kHidden, kHidden, 0.05f));
+        w.sharedDownProjection = sharedDense(backend, m.shared[2], lora.downRank, zero(values.downB), values.downA);
         w.sharedLora = true;
         for (BlockExpertProjection *p : {&w.gate, &w.up, &w.down}) {
           QuantizedSegment &segment = p->shared;

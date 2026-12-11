@@ -1620,20 +1620,19 @@ decode tiles then add `B t` to their own sums before rounding or epilogues (`ggu
 column tile in its first K partition, each simdgroup its share of the rank, before the parts meet),
 so the tile's store and epilogue are the plain tile's and an update of zeros changes no bit; a decode
 step of more than 64 rows adds it in each of the tile's two row groups, its gate plan and its up plan
-each with their own. A plan on any other tile, a chunk's int8 prefill tile and a decode step's int8,
-rotated and hyper-connection plans among them, writes its sums as without the update, and a tile
-kernel after it adds `B t` by the same matmul where the value that depends on the sum is rounded
-(`lora_tile`, `lora_swiglu_tile`): a residual plan's sums go to the
-scratch and take the residual with the update; a gate and an up are multiplied with theirs; and rows
-that are stored as they are, the attention's packed q, k and v, are rounded again with a dither of
-one unit, since on the grid they were rounded to a correction below half a unit would be lost whole.
-The rows `t` and those sums are linear scratch of the arenas, sized from the projections' shapes
-(`ProjectionShape::loraValues`).
+each with their own. A plan on any other tile, a chunk's prefill tiles (bf16 and int8) and a decode
+step's register, int8 and rotated plans among them, writes its sums in fp32 (the tiles' `_f32`
+instances, `LinearPlan::sums`), and a tile kernel after it adds `B t` by the same matmul, then the
+plan's epilogue, the residual or the up value times the gate's SiLU, rounding once as the tiles that
+add the update do (`lora_tile_a`, `_r`, `_g`); a correction below half a unit is so kept as it is in
+an unrounded sum. A gate/up pair whose one plan does not add the updates runs as its gate plan and its
+up plan, each adding its own. The rows `t` and those fp32 sums are linear scratch of the arenas, sized
+from the projections' shapes (`ProjectionShape::loraValues`).
 
 The vocabulary head's update is added to its fp32 logits by the column tile at a decode step's one
 or two rows (its fp32 instance, `gguf_column_lora_a_f32`), on any other tile in place after it
-(`lora_tile_f32`), and the draft's head is the target's without it, as the draft runs without the
-adapter. The matrix tile leaves it to `lora_tile_f32` too: after its K loop it would stage B's rows a
+(`lora_tile_a_f32`), and the draft's head is the target's without it, as the draft runs without the
+adapter. The matrix tile leaves it to `lora_tile_a_f32` too: after its K loop it would stage B's rows a
 step at a time behind barriers, which took longer than that kernel's pass over the logits (a head of
 8 rows 2.07 ms against 1.84 + 0.15 ms with Qwen4-35B-A3B's rank-37 `lm_head` adapter on an M5 Pro).
 A GDN layer's modules update its packed input's q|k|v and z segments and its output projection,

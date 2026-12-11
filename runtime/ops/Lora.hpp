@@ -22,8 +22,8 @@ struct LoraRows final {
 // runs them over its own rows.
 namespace lora {
 
-// The rows of a tile of the kernels that add B t (lora_tile,
-// lora_swiglu_tile): they read the rows t of whole tiles.
+// The rows of a tile of the kernel that adds B t (lora_tile): it reads the
+// rows t of whole tiles.
 inline constexpr uint32_t kTileRows = 32;
 // The bytes of the rows t of `rows` rows of `values` values.
 [[nodiscard]] constexpr uint64_t rowsBytes(uint64_t rows, uint32_t values) noexcept {
@@ -43,18 +43,15 @@ inline constexpr uint32_t kTileRows = 32;
 [[nodiscard]] LoraRows addDown(metal::CommandGraph &graph, const Linear &linear, metal::MetalBuffer x, uint32_t rows,
                                const ProjectionLora *first, const ProjectionLora *second, metal::MetalBuffer t,
                                bool decode);
-// y = sums + B t over the segments of `p`, `down` holding the rows t of
-// its update (lora_tile, or lora_tile_f32 at a FloatOutput::Float32
-// destination): with `residual`, every segment's rows take it; without, the
-// bf16 segments' rows are rounded with a dither, in place where `sums` is
-// `y`. Rows of p.outputSize values of the destination's element type.
+// y = the plan's epilogue of sums + B t over the segments of `p`, `down`
+// holding the rows t of its update (lora_tile_<epilogue>): `sums` the plan's
+// fp32 sums (LinearPlan::sums), `aux` the residual rows of a residual plan
+// or the gate rows of an up-with-gate plan, rounded once into the
+// destination's type; `sums` may be an fp32 `y`. Rows of p.outputSize
+// values.
 void addTile(metal::CommandGraph &graph, const Projection &p, const LoraRows &down, metal::MetalBuffer sums,
-             metal::MetalBuffer residual, metal::MetalBuffer y, uint32_t rows, FloatOutput destination);
-// h = bf16((up + B t) * silu(gate + B t)) of a pair of one tensor each, `down`
-// holding the gate's rows t and the up's (lora_swiglu_tile); `upRows` may be
-// `h`.
-void addSwiGluTile(metal::CommandGraph &graph, const Projection &gate, const Projection &up, const LoraRows &down,
-                   metal::MetalBuffer gateRows, metal::MetalBuffer upRows, metal::MetalBuffer h, uint32_t rows);
+             LinearEpilogue epilogue, metal::MetalBuffer aux, metal::MetalBuffer y, uint32_t rows,
+             FloatOutput destination);
 // inter = bf16(inter * silu(gate)) (shared_swiglu_scale), each row also by
 // sigmoid(scalars[row]) where `gated` (a block's scalar-shared gate); gate
 // and inter hold `rows` bf16 rows of `width` values, inter in place.
