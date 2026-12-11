@@ -50,8 +50,9 @@ inline void hyper_table16_write(device bfloat *table, device float *sums, uint w
 // stream's injection weight.
 inline float hyper_combined(float x, float branch, float weight) { return x + branch * weight; }
 
-// Prefill's rows, and a mix that injects nothing: a threadgroup of
-// kRowThreads threads per row; each thread holds its values of every stream.
+// A mix of more than HYPER_CONNECTION_NORM_STREAM_ROWS rows (prefill's), one
+// that injects nothing as well: a threadgroup of kRowThreads threads per row;
+// each thread holds its values of every stream.
 template <uint kNormHidden, bool kCombines>
 inline void hyper_norm_loaded_row(device float *streams, device const float *norm, device const float *inject,
                                   device bfloat *normalized, device float *weights, device const bfloat *branch,

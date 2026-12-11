@@ -2606,20 +2606,49 @@ void commandTails(const std::string &metallibPath) {
             "a command continues no tail of the command before it", "a command continued a tail another followed");
     require(*value == expected && backend.healthy() && !backend.commandInFlight(),
             "a refused continuation ran or held the backend");
+    // A continuation refused as its submission begins (here: its command is
+    // still in flight, held at a host step) leaves the tail in flight to the
+    // next command.
+    std::atomic<bool> release{false};
+    const std::vector<EventStep> hold{{1, {}, 0, EventStep::Kind::Host, [&] {
+                                           while (!release) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                                       }}};
+    CommandTicket held =
+        backend.submitCommandPartsAsync(Command{part, {}}, [&] { return Command{part, hold}; }, {}, tailPart);
+    const uint64_t heldTail = backend.tailFollows();
+    rejects([&] { (void)backend.submitCommandPartsAsync(Command{part, {}}, [&] { return Command{part, {}}; }, {}, {}, true); },
+            "Metal backend already has an in-flight command", "a continuation ran beside the command in flight");
+    const uint64_t afterRefusal = backend.tailFollows();
+    release = true;
+    (void)held.wait();
+    expected += 2;
+    require(heldTail != 0 && afterRefusal == heldTail,
+            "a continuation refused as its submission began dropped the tail in flight");
+    (void)backend.submitCommandPartsAsync(Command{part, {}}, [&] { return Command{part, {}}; }, {}, {}, true).wait();
+    expected += kTailDispatches + 2;
+    require(*value == expected && backend.tailFollows() == 0 && backend.healthy() && !backend.commandInFlight(),
+            "the command after a refused continuation did not continue the tail in flight");
     // Memory goes once the tail ends.
     MetalBuffer released = sharedBuffer(backend, sizeof(uint32_t));
     (void)backend.submitCommandPartsAsync(Command{part, {}}, [&] { return Command{part, {}}; }, {}, tailPart).wait();
     expected += 2 + kTailDispatches;
     backend.releaseMemory(released);
     require(backend.tailFollows() == 0 && *value == expected, "memory was released before the tail ended");
-    // A tail that cannot be built is left out; the command runs.
+    // A tail that cannot be built is left out; the command runs. The first
+    // left out is logged, with why.
     const uint32_t beforeUnbuilt = *value;
-    (void)backend
-        .submitCommandPartsAsync(Command{part, {}}, [&] { return Command{part, {}}; }, {},
-                                 [&]() -> Command { throw std::runtime_error("no tail"); })
-        .wait();
-    require(backend.tailFollows() == 0 && *value == beforeUnbuilt + 2 && backend.healthy(),
+    const std::string leftOut = capturedStderr([&] {
+        for (int command = 0; command < 2; ++command)
+            (void)backend
+                .submitCommandPartsAsync(Command{part, {}}, [&] { return Command{part, {}}; }, {},
+                                         [&]() -> Command { throw std::runtime_error("no tail"); })
+                .wait();
+    });
+    require(backend.tailFollows() == 0 && *value == beforeUnbuilt + 4 && backend.healthy(),
             "a tail that could not be built was kept, or failed its command");
+    const size_t logged = leftOut.find("Metal left a command's tail out (no tail)");
+    require(logged != std::string::npos && leftOut.find("Metal left a command's tail", logged + 1) == std::string::npos,
+            "a tail left out was not logged once, with why: " + leftOut);
     std::cout << "PASS a command's tail runs after it, continued or waited for\n";
 }
 

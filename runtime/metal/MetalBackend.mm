@@ -2045,12 +2045,13 @@ struct MetalBackend::Impl {
                          const std::function<Command()> &tailPart = {},
                          bool continuesTail = false) {
         // A command that does not continue the tail in flight waits for it
-        // first; one that does takes its buffer (CommandTail).
+        // first; one that does takes its buffer (CommandTail) once its
+        // submission began, so that a command refused before then leaves the
+        // tail to the next one, or to settleTail.
         std::shared_ptr<CommandTail> continued;
         if (continuesTail) {
             if (!tail || tail->after != asyncState->lastSequence())
                 throw MetalBackendError("a command continues no tail of the command before it");
-            continued = std::move(tail);
         } else {
             settleTail();
         }
@@ -2062,6 +2063,7 @@ struct MetalBackend::Impl {
         ticketState->completion = std::move(completion);
         ticketState->retainedAllocations = std::move(retained);
         ticketState->sequence = asyncState->beginSubmission();
+        if (continuesTail) continued = std::move(tail);
 
         auto failEncoding = [](std::string message) { throw MetalBackendError(std::move(message)); };
         // Why a second part was not built (below), if it was not.
@@ -2310,6 +2312,19 @@ struct MetalBackend::Impl {
                         tail = std::move(made);
                     } catch (...) {
                         tail.reset();
+                        if (!tailLeftOut) {
+                            tailLeftOut = true;
+                            constexpr std::string_view kLeftOut =
+                                ": the GPU does not run its work behind the command; tails left out later are not "
+                                "logged";
+                            try {
+                                throw;
+                            } catch (const std::exception &error) {
+                                logWarning("Metal left a command's tail out (", error.what(), ")", kLeftOut);
+                            } catch (...) {
+                                logWarning("Metal left a command's tail out", kLeftOut);
+                            }
+                        }
                     }
                 }
             } catch (...) {
@@ -2400,6 +2415,8 @@ struct MetalBackend::Impl {
     // The tail the last command left that no command continued or waited
     // for yet (CommandTail); the submitting thread's.
     std::shared_ptr<CommandTail> tail;
+    // Whether a tail was left out (commit), which is logged once.
+    bool tailLeftOut = false;
 
     // Waits for the tail in flight, if any, as long as the watchdog lets a
     // command go without progress; a tail that failed or never ended leaves
