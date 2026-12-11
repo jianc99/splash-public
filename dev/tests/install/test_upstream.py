@@ -36,6 +36,8 @@ from dev.tests.installer_fixtures import (
     QWEN4,
     RADIXARK_DRAFT,
     RELEASE,
+    RELEASE_TEMPLATE,
+    TIKTOKEN_FILES,
     FakeHub,
     blob_bytes,
     borrowing,
@@ -1746,10 +1748,10 @@ class UpstreamTest(unittest.TestCase):
         # A checkpoint of Qwen4's release may keep only its tiktoken tokenizer,
         # leaving out tokenizer-compat/ (dsif2012/Qwen4-35B-A3B-Uncensored-
         # oQ4e-mtp): its family's release serves its tokenizer, every file of
-        # the release's tokenizer-compat/, once its tiktoken.model is the
-        # release's and its tokenizer_config.json adds the release's tokens.
-        # The record names the release as a third source, whose snapshot the
-        # installation pins.
+        # the release's tokenizer-compat/, once each file of its tiktoken
+        # tokenizer is the release's, checked before any of its draft's
+        # downloads. The record names the release as a third source, whose
+        # snapshot the installation pins.
         borrowing(self)
         fake = FakeHub(self, self.cache)
         fake.publish(MODEL, "a" * 40, lambda p: tiktoken_target(p, DENSE))
@@ -1773,6 +1775,18 @@ class UpstreamTest(unittest.TestCase):
         self.assertIn((release, RELEASE.repo), assembly.pins(record))
         self.assertIn((RELEASE.repo, RELEASE.revision), fake.requests)
         self.assertNotIn(f"{RELEASE.repo}/tiktoken.model", fake.downloads)
+        drafts = [d for d in fake.downloads if d.startswith(DENSE.draft_repo)]
+        checked = [f"{MODEL}/{n}" for n in TIKTOKEN_FILES] + [
+            f"{RELEASE.repo}/tokenizer-compat/tokenizer.json"
+        ]
+        self.assertLess(
+            max(fake.downloads.index(d) for d in checked),
+            min(fake.downloads.index(d) for d in drafts),
+        )
+        self.assertLess(
+            fake.requests.index((RELEASE.repo, RELEASE.revision)),
+            fake.requests.index((DENSE.draft_repo, None)),
+        )
         # A start asks the Hub for the target and its draft alone: the
         # release's commit never moves.
         fake.requests.clear(), fake.downloads.clear()
@@ -1792,33 +1806,96 @@ class UpstreamTest(unittest.TestCase):
         )
 
     def test_a_tiktoken_tokenizer_other_than_its_releases_is_refused(self):
-        # Another vocabulary, or other added tokens, are not the release's
-        # tokenizer: refused, the release asked for only once the vocabulary
-        # matches.
+        # Another vocabulary, another configuration of the same added tokens
+        # (one that splits text otherwise, or names a chat template), or
+        # other remote code that renders a chat, is not the release's
+        # tokenizer, nor is one missing a file of it: refused before the
+        # release or the draft is asked for.
         borrowing(self)
         fake = FakeHub(self, self.cache)
         fake.publish(DENSE.draft_repo, DRAFT_COMMIT, lambda p: draft_dir(p, DENSE))
         fake.publish(RELEASE.repo, RELEASE.revision, tokenizer_release)
-        for name, build, refusal in (
+        config = json.loads(TIKTOKEN_FILES["tokenizer_config.json"])
+        for name, files, refusal in (
             (
                 "someone/vocabulary",
-                lambda p: tiktoken_target(p, DENSE, tiktoken=b"other"),
+                {"tiktoken.model": b"other"},
                 "someone/vocabulary's tiktoken.model is not someone/release's",
             ),
             (
-                "someone/tokens",
-                lambda p: tiktoken_target(p, DENSE, added={}),
-                "someone/tokens's tokenizer_config.json adds other tokens than "
-                "someone/release's",
+                "someone/split",
+                {
+                    "tokenizer_config.json": json.dumps(
+                        config | {"pretokenize_regex": "\\s+"}
+                    ).encode()
+                },
+                "someone/split's tokenizer_config.json is not someone/release's",
+            ),
+            (
+                "someone/template",
+                {
+                    "tokenizer_config.json": json.dumps(
+                        config | {"chat_template": "{{ other }}"}
+                    ).encode(),
+                    "encoding_release.py": b"# renders another chat",
+                },
+                "someone/template's encoding_release.py, tokenizer_config.json are "
+                "not someone/release's",
+            ),
+            (
+                "someone/no-encoding",
+                {"encoding_release.py": None},
+                "someone/no-encoding holds no encoding_release.py of "
+                "someone/release's tiktoken tokenizer",
             ),
         ):
-            fake.publish(name, "a" * 40, build)
-            with self.assertRaisesRegex(
-                models.ModelError,
-                f"{refusal}.*; Splash does not load a tiktoken tokenizer",
-            ):
-                self.prepare(selection(self.root, name))
-        self.assertEqual(fake.requests.count((RELEASE.repo, RELEASE.revision)), 1)
+            with self.subTest(name=name):
+                fake.publish(
+                    name, "a" * 40, lambda p, f=files: tiktoken_target(p, DENSE, f)
+                )
+                with self.assertRaisesRegex(
+                    models.ModelError,
+                    f"{refusal}.*; Splash does not load a tiktoken tokenizer",
+                ):
+                    self.prepare(selection(self.root, name))
+        self.assertNotIn((RELEASE.repo, RELEASE.revision), fake.requests)
+        self.assertNotIn((DENSE.draft_repo, None), fake.requests)
+        self.assertFalse([d for d in fake.downloads if d.startswith(DENSE.draft_repo)])
+
+    def test_a_tiktoken_target_keeps_its_own_chat_template(self):
+        # A chat template the checkpoint keeps beside its tiktoken tokenizer
+        # renders its chats, the release's tokenizer files the rest; one that
+        # is not the release's is said.
+        borrowing(self)
+        fake = FakeHub(self, self.cache)
+        fake.publish(DENSE.draft_repo, DRAFT_COMMIT, lambda p: draft_dir(p, DENSE))
+        fake.publish(RELEASE.repo, RELEASE.revision, tokenizer_release)
+        for name, template, said in (
+            ("someone/own-template", b"{{ own }}", True),
+            ("someone/same-template", RELEASE_TEMPLATE.encode(), False),
+        ):
+            with self.subTest(name=name):
+                files = {"chat_template.jinja": template}
+                fake.publish(
+                    name, "a" * 40, lambda p, f=files: tiktoken_target(p, DENSE, f)
+                )
+                chosen = selection(self.root, name)
+                output, _ = self.prepare(chosen)
+                link = chosen.link / "tokenizer"
+                self.assertEqual(
+                    (link / "chat_template.jinja").readlink(),
+                    fake.snapshot(name, "a" * 40) / "chat_template.jinja",
+                )
+                self.assertEqual(
+                    (link / "tokenizer.json").readlink(),
+                    fake.snapshot(RELEASE.repo, RELEASE.revision)
+                    / "tokenizer-compat/tokenizer.json",
+                )
+                message = (
+                    f"{name} renders chats with its own chat_template.jinja, not "
+                    "someone/release's."
+                )
+                (self.assertIn if said else self.assertNotIn)(message, output)
 
     def test_a_tiktoken_tokenizer_of_a_family_without_a_release_is_refused(self):
         fake = FakeHub(self, self.cache)
@@ -1840,7 +1917,24 @@ class UpstreamTest(unittest.TestCase):
             families.TokenizerRelease(
                 "Qwen/Qwen4-35B-A3B",
                 "c93e56b88723044caa5fb44d752795e41f7a0cc8",
-                "0962a705e31bbe4a227efd28017240ad97378a5aeb16ea0fa0b818048dda7315",
+                (
+                    (
+                        "tiktoken.model",
+                        "0962a705e31bbe4a227efd28017240ad97378a5aeb16ea0fa0b818048dda7315",
+                    ),
+                    (
+                        "tokenizer_config.json",
+                        "905ca410d792e6ac350c8b3047f49ea51ab5e9a2e83f054226a68cf458112d15",
+                    ),
+                    (
+                        "tokenization_qwen4.py",
+                        "ce4252e2cbc736892abbb28b20270c3aa72246c42699367d926de1128e6eaa18",
+                    ),
+                    (
+                        "encoding_qwen4.py",
+                        "65b904c1196040fce39387469b9c94a80d005a031eef441fdcdc282f2ee50ad7",
+                    ),
+                ),
             ),
         )
         others = [f for f in families.FAMILIES if f is not QWEN4]

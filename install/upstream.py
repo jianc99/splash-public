@@ -48,6 +48,9 @@ TOKENIZER_COMPAT = "tokenizer-compat/"
 # the transformers tokenizer (ModelFamily.tokenizer_release,
 # borrowed_tokenizer).
 TIKTOKEN_MODEL = "tiktoken.model"
+# The chat template among TOKENIZER_FILES, which a target that keeps only a
+# tiktoken tokenizer may hold beside it (borrowed_tokenizer).
+CHAT_TEMPLATE = "chat_template.jinja"
 # The name prefixes of a safetensors checkpoint's vision tower tensors: MLX's,
 # transformers' (as NVIDIA's Model Optimizer keeps them, and Inkling 2's
 # release its own), and transformers' Inkling 2 (as its MLX conversions keep
@@ -749,8 +752,8 @@ def mlx_target(repo, language_only):
     tokenizer files are all its root's or, where only TOKENIZER_COMPAT holds
     a tokenizer.json, all that directory's: one tokenizer's files. One that
     holds neither but a tiktoken tokenizer (TIKTOKEN_MODEL) is served its
-    family's release's (Target.tokenizer), and refused for a family without
-    one."""
+    family's release's (Target.tokenizer), but for a chat template of its
+    own, and refused for a family without one."""
     compat = TOKENIZER_COMPAT + "tokenizer.json" in repo.files
     tokenizer = (
         TOKENIZER_COMPAT if compat and "tokenizer.json" not in repo.files else ""
@@ -793,12 +796,12 @@ def mlx_target(repo, language_only):
         # A checkpoint that lacks only the processor can serve text.
         refuse(models.VisionError, [" or ".join(PROCESSOR_FILES)])
     files = {path: "config.json" for path in ("config.json", "tokenizer/config.json")}
-    if not tiktoken:
-        files |= {
-            "tokenizer/" + n: tokenizer + n
-            for n in TOKENIZER_FILES
-            if tokenizer + n in repo.files
-        }
+    # A tiktoken tokenizer's chat template, where it keeps one beside it,
+    # renders its chats over its release's (borrowed_tokenizer).
+    names = (CHAT_TEMPLATE,) if tiktoken else TOKENIZER_FILES
+    files |= {
+        "tokenizer/" + n: tokenizer + n for n in names if tokenizer + n in repo.files
+    }
     # The target's shards: those holding a tensor other than the tower's. A
     # tower in a shard of its own is not the target's (an OptiQ checkpoint
     # keeps it in a subdirectory).
@@ -834,30 +837,39 @@ def mlx_target(repo, language_only):
 def borrowed_tokenizer(repo, release, resolve):
     """(release's repository, its tokenizer files by assembly path) for the
     MLX target in repo that holds only a tiktoken tokenizer
-    (Target.tokenizer): repo's TIKTOKEN_MODEL must be release's, byte for
-    byte (TokenizerRelease.tiktoken_sha256), and its tokenizer_config.json
-    must add the tokens release's does, before release's repository is
-    resolved, resolve(), and its tokenizer files downloaded
-    (release_tokenizer). A ModelError refuses any other."""
-    own = repo.download({TIKTOKEN_MODEL, "tokenizer_config.json"})
+    (Target.tokenizer): each file of release's tiktoken tokenizer
+    (TokenizerRelease.files) must be repo's too, byte for byte, before
+    release's repository is resolved, resolve(), and its tokenizer files
+    downloaded (release_tokenizer). A ModelError refuses any other. A chat
+    template repo keeps of its own renders its chats instead (mlx_target),
+    which is said where it is not release's."""
+    pinned = dict(release.files)
     unserved = (
         f"; Splash does not load a tiktoken tokenizer, and {repo.name} holds no "
         f"tokenizer.json at its root or in {TOKENIZER_COMPAT}"
     )
-    if models.sha256(own[TIKTOKEN_MODEL]) != release.tiktoken_sha256:
+    if missing := sorted(set(pinned) - repo.files):
         raise models.ModelError(
-            f"{repo.name}'s {TIKTOKEN_MODEL} is not {release.repo}'s, whose "
+            f"{repo.name} holds no {', '.join(missing)} of {release.repo}'s "
+            "tiktoken tokenizer" + unserved
+        )
+    own = repo.download(set(pinned) | ({CHAT_TEMPLATE} & repo.files))
+    if changed := sorted(n for n in pinned if models.sha256(own[n]) != pinned[n]):
+        raise models.ModelError(
+            f"{repo.name}'s {', '.join(changed)} "
+            f"{'is' if len(changed) == 1 else 'are'} not {release.repo}'s, whose "
             f"{TOKENIZER_COMPAT} tokenizer serves only its own" + unserved
         )
     source = resolve()
     files = release_tokenizer(source)
-    added = "added_tokens_decoder"
-    if models.read_json(own["tokenizer_config.json"]).get(added) != models.read_json(
-        files["tokenizer/tokenizer_config.json"]
-    ).get(added):
-        raise models.ModelError(
-            f"{repo.name}'s tokenizer_config.json adds other tokens than "
-            f"{release.repo}'s {TOKENIZER_COMPAT} tokenizer" + unserved
+    released = files.get("tokenizer/" + CHAT_TEMPLATE)
+    if CHAT_TEMPLATE in own and (
+        released is None or own[CHAT_TEMPLATE].read_bytes() != released.read_bytes()
+    ):
+        print(
+            f"{repo.name} renders chats with its own {CHAT_TEMPLATE}, not "
+            f"{release.repo}'s.",
+            flush=True,
         )
     return source, files
 
@@ -1370,6 +1382,12 @@ def _install(
         if language_only is None:
             language_only = selection.language_only
         target = inspect_target(repo, selection.variant, language_only, Path(scratch))
+        # A tokenizer its release serves is checked before the draft is.
+        tokenizer, borrowed = None, {}
+        if target.tokenizer is not None:
+            tokenizer, borrowed = _tokenizer(
+                target.tokenizer, repo, installed, selection
+            )
         if draft is None:
             draft = _resolve_draft(target.family, selection, installed, repo)
         # The target's files download after the draft's, which makes room for
@@ -1378,12 +1396,7 @@ def _install(
         names = set(target.files.values())
         following = sum(size for size, _ in repo.missing(names))
         draft, files = _draft(target, installed, draft, following)
-        tokenizer = None
-        if target.tokenizer is not None:
-            tokenizer, borrowed = _tokenizer(
-                target.tokenizer, repo, installed, selection
-            )
-            files |= borrowed
+        files |= borrowed
         vision = "disabled" if target.vision_format == "none" else "enabled"
         if target.vision_note:
             vision += f" ({target.vision_note})"

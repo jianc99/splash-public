@@ -129,14 +129,13 @@ def _prepare(target, draft, mmproj, language_only, models_root):
     with tempfile.TemporaryDirectory(prefix="splash-target-") as scratch:
         source, inspected = _inspect(target, mmproj, language_only, Path(scratch))
         inspected = _prepared_tower(target, mmproj, source, inspected, Path(scratch))
-        repo = _draft(inspected.family, draft)
-        files = upstream.draft_files(repo, inspected)
-        tokenizer = None
+        tokenizer, files = None, {}
         if inspected.tokenizer is not None:
-            tokenizer, borrowed = upstream.borrowed_tokenizer(
+            tokenizer, files = upstream.borrowed_tokenizer(
                 source, inspected.tokenizer, lambda: _release(inspected.tokenizer)
             )
-            files |= borrowed
+        repo = _draft(inspected.family, draft)
+        files |= upstream.draft_files(repo, inspected)
     files |= {path: source.paths[name] for path, name in inspected.files.items()}
     record = upstream.assembly_record(
         str(target), inspected, source, repo, tokenizer=tokenizer
