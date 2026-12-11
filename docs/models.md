@@ -1814,7 +1814,9 @@ each module of its projection's shape, in F32, F16 or BF16. A module takes
 the adapter's rank and alpha, or its own where `rank_pattern` or
 `alpha_pattern` names it as PEFT matches their keys (a key is a module's name
 or its trailing part, such as `linear_attn.out_proj`); a projection's modules
-run at the largest rank among them. Its modules may be:
+run at the largest rank among them, and a dense FFN's `gate_proj` and
+`up_proj`, which run as one pass, at the larger of their two. Its modules may
+be:
 
 - an attention layer's `self_attn.q_proj`, `k_proj`, `v_proj` and `o_proj`;
 - a GDN layer's `linear_attn.in_proj_qkv`, `in_proj_z`, `in_proj_b`,

@@ -1606,7 +1606,8 @@ prefill arena holds the codes, 47 MB at 2,048 rows on the 35B.
 A [LoRA adapter](models.md#lora-adapters) is loaded beside the target (`runtime/model/LoraAdapter.cpp`)
 and attached to the projections its modules name as their update (`ops::ProjectionLora`): the
 tensors' A one after another as BF16 rows, each segment's B as BF16 rows with the adapter's scale in
-them, the rank padded with zeros to whole steps of the staged tile. From there the update is part of
+them, the rank padded with zeros to whole steps of the staged tile (a dense FFN's gate and up to the
+larger of their two, which their pair's plans share). From there the update is part of
 the projection: `Linear` adds it wherever it runs the projection, and neither the model's steps nor
 the engine know of it. A quantized weight cannot take the update itself, which is smaller than the
 weight's rounding, so the update stays a second, low-rank product.

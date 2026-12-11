@@ -4,9 +4,10 @@
 // device's policy picks for a decode step and a prefill chunk, against y = W x + s B (A x) in fp64 from the
 // checkpoint's values, s = lora_alpha / r or, with use_rslora, lora_alpha / sqrt(r) (peft/tuners/lora/layer.py):
 // - every format, on a layer of an attention's q|k|v (q without k's update) and o, a dense FFN's gate, up and down
-//   (the SwiGLU with its residual), a GDN's qkv|z|b|a input and its output in a GGUF's tiled value-head order and in
-//   the grouped one (ops::GdnHeadOrder: the adapter's A columns are the grouped order's), the vocabulary head into
-//   fp32, and Prism ML's rotated input (the update reads x, not the rotated rows);
+//   (the SwiGLU with its residual; up of a rank_pattern rank padded to another step than gate's), a GDN's qkv|z|b|a
+//   input and its output in a GGUF's tiled value-head order and in the grouped one (ops::GdnHeadOrder: the adapter's
+//   A columns are the grouped order's), the vocabulary head into fp32, and Prism ML's rotated input (the update
+//   reads x, not the rotated rows);
 // - each output within the distance of the plan's own run without the update from its fp64 value, plus the update's
 //   bf16 roundings (A, t = A x and B: 2^-7 of sum |s B| |A x|), two bf16 units of the output and, where a residual
 //   plan rounds its sums before it adds the residual, one of the sums: a missing, transposed, misplaced or misscaled
@@ -603,24 +604,26 @@ struct Adapter {
   bool rslora = false;
   Dtype dtype = Dtype::F32;
   Module q, v, o, gate, up, down, qkv, z, beta, gdnAlpha, outTiled, outGrouped, head;
-  // rank_pattern gives v_proj (by its whole name) and in_proj_b (by its trailing part) ranks of their own, and
-  // alpha_pattern in_proj_b an alpha of its own: their projections run at their largest padded rank, the rest
-  // of each module's rows zeros.
-  uint32_t vRank = 0, betaRank = 0;
+  // rank_pattern gives v_proj (by its whole name), in_proj_b and up_proj (by their trailing parts) ranks of their
+  // own, and alpha_pattern in_proj_b an alpha of its own: their projections run at their largest padded rank, the
+  // rest of each module's rows zeros. up_proj's pads to another step than gate_proj's, whose plans run the pair at
+  // one rank.
+  uint32_t vRank = 0, betaRank = 0, upRank = 0;
   double betaAlpha = 0;
   [[nodiscard]] std::vector<Module> modules() const {
     return {q, v, o, gate, up, down, qkv, z, beta, gdnAlpha, outTiled, outGrouped, head};
   }
   [[nodiscard]] std::string rankPattern() const {
     return "{\"model.layers.0.self_attn.v_proj\": " + std::to_string(vRank) + ", \"linear_attn.in_proj_b\": " +
-           std::to_string(betaRank) + "}";
+           std::to_string(betaRank) + ", \"mlp.up_proj\": " + std::to_string(upRank) + "}";
   }
   [[nodiscard]] std::string alphaPattern() const { return "{\"in_proj_b\": " + std::to_string(betaAlpha) + "}"; }
   [[nodiscard]] model::LoraAdapterLayout layout() const {
     model::LoraAdapterLayout result(rank, float(scale));
     result.alpha = alpha;
     result.rsLora = rslora;
-    result.rankPattern = {{"model.layers.0.self_attn.v_proj", vRank}, {"linear_attn.in_proj_b", betaRank}};
+    result.rankPattern = {{"model.layers.0.self_attn.v_proj", vRank}, {"linear_attn.in_proj_b", betaRank},
+                          {"mlp.up_proj", upRank}};
     result.alphaPattern = {{"in_proj_b", betaAlpha}};
     return result;
   }
@@ -644,6 +647,7 @@ Adapter randomAdapter(const Layer &l, uint32_t rank, double alpha, bool rslora, 
   a.dtype = d;
   a.vRank = rank + 5;
   a.betaRank = rank > 2 ? rank / 2 : rank + 2;
+  a.upRank = rank > 32 ? rank / 2 : rank + 32;
   a.betaAlpha = 2 * alpha;
   const double s = a.scale, x = 1 / std::sqrt(3.0);
   const auto target = [&](const Tensor &t, double inputRms = 1 / std::sqrt(3.0)) {
@@ -661,7 +665,9 @@ Adapter randomAdapter(const Layer &l, uint32_t rank, double alpha, bool rslora, 
   a.v.scale = vScale;
   a.o = randomModule("model.layers.0.self_attn.o_proj", kQuery, kHidden, rank, s, target(l.o), d);
   a.gate = randomModule("model.layers.0.mlp.gate_proj", kHidden, kFfn, rank, s, target(l.gate), d);
-  a.up = randomModule("model.layers.0.mlp.up_proj", kHidden, kFfn, rank, s, target(l.up), d);
+  const double upScale = scaleOf(alpha, a.upRank);
+  a.up = randomModule("model.layers.0.mlp.up_proj", kHidden, kFfn, a.upRank, upScale, target(l.up), d);
+  a.up.scale = upScale;
   a.down = randomModule("model.layers.0.mlp.down_proj", kFfn, kHidden, rank, s, target(l.down, h), d, h);
   a.qkv = randomModule("model.layers.1.linear_attn.in_proj_qkv", kHidden, kGdnQkv, rank, s, target(l.qkv), d);
   a.z = randomModule("model.layers.1.linear_attn.in_proj_z", kHidden, kGdnZ, rank, s, target(l.z), d);
@@ -721,6 +727,9 @@ Updated attach(MetalBackend &backend, Layer &l, const Adapter &a, const fs::path
   for (const Projection *p : {&l.attention, &l.output, &l.gateP, &l.upP, &l.downP, &l.gdnIn, &l.gdnOutTiled,
                               &l.gdnOutGrouped, &l.weights.logitsProjection})
     if (!p->lora) fail(label + ": a projection an adapter module names holds no update");
+  if (l.gateP.lora.rank != l.upP.lora.rank)
+    fail(label + ": gate_proj's update of rank " + std::to_string(l.gateP.lora.rank) + " and up_proj's of rank " +
+         std::to_string(l.upP.lora.rank) + ", which one plan runs");
   return copies(l);
 }
 
@@ -777,7 +786,7 @@ References references(const Layer &l, const Adapter &a, uint32_t rows) {
   const std::vector<double> g = matmul({&l.gate}, x, rows), u = matmul({&l.up}, x, rows);
   std::vector<double> dg = zeros(kFfn), du = zeros(kFfn), m = zeros(kFfn);
   update(a.gate, a.scale, r.x, rows, kHidden, none, 0, kFfn, dg, m);
-  update(a.up, a.scale, r.x, rows, kHidden, none, 0, kFfn, du, m);
+  update(a.up, a.up.scale, r.x, rows, kHidden, none, 0, kFfn, du, m);
   for (const bool lora : {false, true}) {
     std::vector<float> h(uint64_t{rows} * kFfn);
     for (size_t i = 0; i < h.size(); ++i)
@@ -1300,7 +1309,8 @@ void refusals(MetalBackend &backend) {
 }
 
 // The memory plan of a start with an adapter (model::loraAdapterBytes in ModelSizing, the updates' scratch in the
-// arenas): test::loadableConfig's model, without and with an adapter of every module its layers take and lm_head.
+// arenas): test::loadableConfig's model, without and with an adapter of every module its layers take and lm_head,
+// up_proj of a rank_pattern rank that pads to another step than gate_proj's.
 void plan(const char *metallib) {
   struct Start {
     engine::EngineMemoryBreakdown budget;
@@ -1317,8 +1327,8 @@ void plan(const char *metallib) {
                      kv = t.attentionKvHeads * t.attentionHeadDimension,
                      values = t.gdnValueHeads * t.gdnHeadDimension;
       std::vector<Module> modules;
-      const auto add = [&](const std::string &name, uint32_t in, uint32_t out) {
-        modules.push_back(randomModule(name, in, out, 16, 2.0, 0.01, Dtype::BF16));
+      const auto add = [&](const std::string &name, uint32_t in, uint32_t out, uint32_t rank = 16) {
+        modules.push_back(randomModule(name, in, out, rank, 32.0 / rank, 0.01, Dtype::BF16));
       };
       for (uint32_t layer = 0; layer < t.layers; ++layer) {
         const std::string at = "model.layers." + std::to_string(layer) + ".";
@@ -1335,12 +1345,13 @@ void plan(const char *metallib) {
           add(at + "linear_attn.out_proj", values, h);
         }
         add(at + "mlp.gate_proj", h, t.intermediateSize);
-        add(at + "mlp.up_proj", h, t.intermediateSize);
+        add(at + "mlp.up_proj", h, t.intermediateSize, 48);
         add(at + "mlp.down_proj", t.intermediateSize, h);
       }
       add("lm_head", h, t.vocabularySize);
-      writeAdapter(root.path() / "lora", modules, Dtype::BF16, adapterConfig(16, 32, false));
+      writeAdapter(root.path() / "lora", modules, Dtype::BF16, adapterConfig(16, 32, false, "", R"({"up_proj": 48})"));
       config.model.lora = model::LoraAdapterLayout{16, 2.0f};
+      config.model.lora->rankPattern = {{"up_proj", 48}};
       result.planned =
           model::loraAdapterBytes(root.path() / "lora", *config.model.lora, model::loraTargetShapes(t, false));
     }
