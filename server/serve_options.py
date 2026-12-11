@@ -956,15 +956,15 @@ SERVE_OPTIONS = (
             type=parse_strict_thinking,
             nargs="?",
             const="on",
-            default="auto",
+            default="off",
             metavar="auto|on|off",
             help="while a request's thinking is open, never end its output on "
             "a stop token: some reasoning models end a turn inside their "
             "thinking, which leaves an answer of reasoning alone. auto holds "
-            "the requests that may call a tool, an agent's turns; on every "
+            "only the requests that offer tools, an agent's turns; on every "
             "thinking request; off none. A request generated under a grammar "
             "ends no thinking on a stop token either way; the flag alone is on "
-            "(default: SPLASH_STRICT_THINKING, else auto)",
+            "(default: SPLASH_STRICT_THINKING, else off)",
         ),
         environment="SPLASH_STRICT_THINKING",
         needs="prompt_switches_reasoning",

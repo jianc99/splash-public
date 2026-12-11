@@ -125,7 +125,7 @@ class ThinkingTokenBudgetTests(unittest.TestCase):
             sent(runtime),
             [(strict, budget(32)), (strict, budget(7)), (0, None), (0, None)],
         )
-        # By default (auto), only for a request that may call a tool.
+        # Off by default.
         harness, runtime = self.harness()
         self.post(harness, "/v1/chat/completions", fixtures.chat_body(max_tokens=32))
         self.assertEqual(sent(runtime), [(0, None)])
