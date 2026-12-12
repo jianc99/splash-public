@@ -647,8 +647,9 @@ bool Cache::stateResident(uint64_t kvBlock) const noexcept {
 }
 
 bool Cache::retireState(uint64_t kvBlock) noexcept {
-  const StateCheckpoint checkpoint = states_.checkpointState(kvBlock);
-  return checkpoint && states_.retireCheckpointState(checkpoint);
+  if (const StateCheckpoint checkpoint = states_.checkpointState(kvBlock))
+    return states_.retireCheckpointState(checkpoint);
+  return states_.retireOwned(kvBlock);
 }
 
 const CompositeState *Cache::ramState(uint64_t kvBlock) const noexcept { return states_.ram(kvBlock); }

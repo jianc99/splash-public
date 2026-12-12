@@ -1203,7 +1203,7 @@ struct Runtime::Impl {
   StateAdmission activate(const ModelRequest &request, uint32_t stateLane,
                           std::vector<ImageState> &images) {
     if (request.images.empty())
-      return laneAdmission(stateLane, states.tryActivateLane(stateLane, request.id));
+      return laneAdmission(stateLane, states.tryActivateLane(stateLane, request.id, 0, {}, request.adoptedStates));
     // The engine rejects image requests at submission when there is no vision.
     if (!model.descriptor.hasVision())
       throw std::logic_error("image request reached a model without vision");
@@ -1264,8 +1264,9 @@ struct Runtime::Impl {
         pixels += span.carriedPixelBytes(model.descriptor.vision.patchSize);
       }
     };
-    StateAdmission admission = laneAdmission(
-        stateLane, states.tryActivateLane(stateLane, request.id, encoderBytes + bytes, allocate));
+    StateAdmission admission =
+        laneAdmission(stateLane, states.tryActivateLane(stateLane, request.id, encoderBytes + bytes, allocate,
+                                                        request.adoptedStates));
     if (!admission.granted()) {
       admission.held = std::make_shared<const Matched>(
           Matched{std::move(shared), encodePatches && !encoderBytes ? vision : nullptr});
@@ -4630,6 +4631,10 @@ bool Runtime::refillLaneSlot(uint64_t requestId, uint32_t tokens, metal::Allocat
 
 void Runtime::releaseLaneState(const CompositeState &state) { impl_->states.releaseLaneState(state); }
 
+void Runtime::adoptLaneState(uint64_t requestId, const CompositeState &state) {
+  impl_->states.adoptLaneState(residentLane(requestId), state);
+}
+
 bool Runtime::capturesInDecode() const noexcept { return impl_->capturesInDecode(); }
 
 std::shared_ptr<const CompositeState> Runtime::snapshot(uint64_t requestId) {
@@ -4659,8 +4664,8 @@ CommandWork Runtime::prefillWork(std::span<const PrefillLane> lanes, uint32_t fi
 
 std::span<ElasticPool *const> Runtime::pools() noexcept { return impl_->pools; }
 
-std::optional<uint32_t> Runtime::statesToActivate() const noexcept {
-  return impl_->states.statesToActivate();
+std::optional<uint32_t> Runtime::statesToActivate(uint32_t adoptedStates) const noexcept {
+  return impl_->states.statesToActivate(adoptedStates);
 }
 
 uint64_t Runtime::idleBufferBytes(uint32_t evictedStates, bool afterStart, bool keepLane,

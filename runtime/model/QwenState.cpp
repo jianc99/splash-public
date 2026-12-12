@@ -413,22 +413,24 @@ const MetalBuffer &QwenStateStorage::window(uint32_t index) const {
 
 metal::AllocationResult
 QwenStateStorage::tryActivateLane(uint32_t index, uint64_t requestId, uint64_t extraBytes,
-                                  const std::function<void()> &allocateExtra) {
+                                  const std::function<void()> &allocateExtra, uint32_t adoptedStates) {
   if (!requestId)
     throw std::invalid_argument("request id must be non-zero");
+  if (adoptedStates > ExecutionLimits::laneSlots)
+    throw std::invalid_argument("a lane takes over more states than its slots");
   Lane &current = lane(index);
   if (current.metadata.assigned()) {
     throw std::logic_error("Qwen lane is already assigned");
   }
   Buffers buffers;
-  if (auto admission =
-          acquire(kLaneBuffers, "qwen-state-lane-" + std::to_string(index), buffers, extraBytes, allocateExtra);
+  if (auto admission = acquire(laneBuffers(adoptedStates), "qwen-state-lane-" + std::to_string(index), buffers,
+                               extraBytes, allocateExtra);
       !admission)
     return admission;
   // The lane's own window first, then its slots' buffers.
   current.slots = std::make_shared<QwenBufferPool>();
   current.slots->into = pool_;
-  for (uint32_t slot = 0; slot < ExecutionLimits::laneSlots; ++slot)
+  for (uint32_t slot = 0; slot < ExecutionLimits::laneSlots - adoptedStates; ++slot)
     current.slots->give({std::move(buffers.cached[slot]), std::move(buffers.windows[slot + 1])});
   buffers.cached.clear();
   buffers.windows.resize(1);
@@ -575,8 +577,8 @@ uint64_t QwenStateStorage::bytes(BufferCounts buffers) const noexcept {
          uint64_t{buffers.rings} * layout_.draft.ringBytes() + uint64_t{buffers.windows} * layout_.draft.windowBytes();
 }
 
-std::optional<uint32_t> QwenStateStorage::statesToActivate() const noexcept {
-  const BufferCounts lacked = beyond(kLaneBuffers, idle());
+std::optional<uint32_t> QwenStateStorage::statesToActivate(uint32_t adoptedStates) const noexcept {
+  const BufferCounts lacked = beyond(laneBuffers(std::min(adoptedStates, ExecutionLimits::laneSlots)), idle());
   // A lane takes no cell of the pool's when its cells have no bytes.
   if (lacked.rings || (lacked.cells && !emptyCell_))
     return std::nullopt;
@@ -687,6 +689,16 @@ void QwenStateStorage::releaseLaneState(const CompositeState &state) const {
     throw std::invalid_argument("incompatible Qwen composite state");
   if (typed->pool_ && typed->pool_->into == pool_)
     typed->pool_ = pool_;
+}
+
+void QwenStateStorage::adoptLaneState(uint32_t index, const CompositeState &state) {
+  Lane &assigned = lane(index);
+  requireAssigned(assigned);
+  const auto *typed = dynamic_cast<const QwenCompositeState *>(&state);
+  if (!typed)
+    throw std::invalid_argument("incompatible Qwen composite state");
+  if (typed->pool_ == pool_)
+    typed->pool_ = assigned.slots;
 }
 
 void QwenStateStorage::addCode(metal::CommandGraph &graph, bool quantize, const GdnParityBuffers &cell,

@@ -17,7 +17,7 @@ public:
   explicit Runtime(RuntimeContext context);
   ~Runtime() override;
   void checkHealth() override;
-  [[nodiscard]] std::optional<uint32_t> statesToActivate() const noexcept override;
+  [[nodiscard]] std::optional<uint32_t> statesToActivate(uint32_t adoptedStates) const noexcept override;
   [[nodiscard]] uint64_t idleBufferBytes(uint32_t evictedStates, bool afterStart, bool keepLane,
                                          bool laneSlots) const noexcept override;
   [[nodiscard]] uint64_t startStateBytes() const noexcept override;
@@ -56,6 +56,7 @@ public:
   reserveLaneState(uint64_t requestId, uint32_t tokens, metal::AllocationFailure &refusal) override;
   [[nodiscard]] bool refillLaneSlot(uint64_t requestId, uint32_t tokens, metal::AllocationFailure &refusal) override;
   void releaseLaneState(const CompositeState &state) override;
+  void adoptLaneState(uint64_t requestId, const CompositeState &state) override;
   [[nodiscard]] bool capturesInDecode() const noexcept override;
   [[nodiscard]] std::shared_ptr<const CompositeState>
   snapshot(uint64_t requestId) override;

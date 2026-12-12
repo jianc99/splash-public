@@ -1100,6 +1100,8 @@ bool Engine::admit(Request &active, double now) {
   modelRequest.maxNewTokens = active.outputLimit;
   const auto begin = [&] {
     modelRequest.restoredTokens = lookup.resumeBoundary();
+    active.adopted = adoptable(active, lookup);
+    modelRequest.adoptedStates = adoptedStates(active);
     return resuming ? model_.resume(modelRequest) : model_.begin(modelRequest);
   };
   auto state = allocate(begin, spec, Refusal::Waits);
@@ -1197,6 +1199,7 @@ bool Engine::admit(Request &active, double now) {
   // Admitted, it waits for nothing.
   active.resourceWait = {};
   governor().ledger().setWaiting(active.claim.id, false);
+  adopt(active);
   DraftContextPlan draft = configureDraftStatePlan(
       active, resumeBoundary, lookup.junctionBoundary);
   std::unique_ptr<StateRestore> transfer;
@@ -1228,9 +1231,6 @@ void Engine::completeAdmission(Request &active, CacheLookup &lookup,
   active.publishedTokens = std::max(active.publishedTokens, resumeBoundary);
   if (resuming)
     scheduler_.resumeFromResources(active.request.id, resumeBoundary, active.replayTokens);
-  active.laneState = 0;
-  active.laneReplay = 0;
-  active.keptAt = 0;
   active.unprovenState.reset();
   // A start shows whether its conversation renders replies back; a
   // suspended lane's resume, through its own reply, shows nothing.
@@ -1451,8 +1451,9 @@ void Engine::retireLaneState(Request &active, uint64_t block, uint32_t next) {
   // The last checkpoint below the head's state or the replay point stays
   // cached, best effort, where none the command captured does
   // (reserveCaptures): from the pool as those are, a new state's buffers
-  // taking its slot first under an Optional claim.
-  if (const uint32_t tokens = cache_.stateDepth(block); keptBeside(active, tokens, next)) {
+  // taking its slot first under an Optional claim. One its start took over
+  // (adopt) is its conversation's own.
+  if (const uint32_t tokens = cache_.stateDepth(block); !cache_.stateLeft(block) && keptBeside(active, tokens, next)) {
     const auto refill = allocate(
         [&] {
           metal::AllocationFailure refusal = metal::AllocationFailure::None;
@@ -1470,22 +1471,59 @@ void Engine::retireLaneState(Request &active, uint64_t block, uint32_t next) {
     handOver(block);
 }
 
-void Engine::handOver(uint64_t block) {
+void Engine::handOver(uint64_t block, bool left) {
   if (const CompositeState *state = cache_.ramState(block))
     model_.releaseLaneState(*state);
-  cache_.disownState(block);
+  cache_.disownState(block, left);
+}
+
+std::array<uint64_t, 2> Engine::adoptable(const Request &active, const CacheLookup &lookup) const {
+  const uint64_t restored = lookup.state ? lookup.state->kvBlock() : 0;
+  uint64_t replay = active.replayPoint.kvBlock();
+  if (!replay && lookup.resumeBoundary() == promptReplayBoundary(active))
+    replay = restored;
+  const auto own = [&](uint64_t block, bool used) {
+    return block && cache_.stateLeft(block) && !cache_.stateOwner(block) && cache_.stateResident(block) &&
+           (used || !cache_.stateInUse(block));
+  };
+  return {own(replay, true) ? replay : 0, restored != replay && own(restored, false) ? restored : 0};
+}
+
+uint32_t Engine::adoptedStates(const Request &active) noexcept {
+  return static_cast<uint32_t>(std::ranges::count_if(active.adopted, [](uint64_t block) { return block != 0; }));
+}
+
+void Engine::adopt(Request &active) {
+  active.keptAt = 0;
+  // One a reclaim took meanwhile leaves its slot to a refill
+  // (Model::reserveLaneState).
+  const auto take = [&](uint64_t block) -> uint64_t {
+    const CompositeState *state = block ? cache_.ramState(block) : nullptr;
+    if (!state || cache_.stateOwner(block))
+      return 0;
+    model_.adoptLaneState(active.request.id, *state);
+    cache_.adoptState(block, active.request.id);
+    return block;
+  };
+  active.laneReplay = take(active.adopted[0]);
+  active.laneState = take(active.adopted[1]);
 }
 
 void Engine::leaveLane(Request &active, bool resumes) {
   // The prompt's replay point first, ordinary already and in use until the
-  // request ends, so that the lane's newest state is stamped after it.
+  // request ends, so that the lane's newest state is stamped after it. Both
+  // are its conversation's own, and so is the state a suspended lane resumes
+  // from; a prefill's checkpoint a cancelled or failed request leaves is any
+  // branch's.
   if (const uint64_t replay = std::exchange(active.laneReplay, 0);
       replay && cache_.stateOwner(replay) == active.request.id)
-    handOver(replay);
+    handOver(replay, true);
   const uint64_t block = std::exchange(active.laneState, 0);
   const bool owned = block && cache_.stateOwner(block) == active.request.id;
+  const uint32_t depth = owned ? cache_.stateDepth(block) : 0;
+  const bool reply = depth > active.promptTokens;
   if (owned)
-    handOver(block);
+    handOver(block, resumes || reply);
   // A lane out of service owns no state: each it took to its slots went
   // back or to the cache.
   if (cache_.ownsStates(active.request.id))
@@ -1506,8 +1544,6 @@ void Engine::leaveLane(Request &active, bool resumes) {
   // tool loop. Elsewhere it is opportunistic: kept ordinary, 11 chats'
   // replies at a 22 GB limit left 1 cached prefix of 22, where keeping none
   // left 18. A prefill's checkpoint stays a checkpoint.
-  const uint32_t depth = cache_.stateDepth(block);
-  const bool reply = depth > active.promptTokens;
   const bool rendered =
       reply && active.rendersReplies && depth >= active.promptTokens + KvCache::pageTokens;
   if ((resumes || rendered) && cache_.reuseStoredState(block)) {

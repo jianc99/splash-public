@@ -119,7 +119,8 @@ auto Engine::allocate(Attempt &&attempt, const ClaimSpec &spec, Refusal refusal)
   while (refusal != Refusal::SettledOnce && memoryDenied(admission)) {
     std::optional<Need> part;
     if constexpr (std::is_same_v<Admission, StateAdmission>) {
-      const std::optional<uint32_t> states = model_.statesToActivate();
+      const std::optional<uint32_t> states =
+          model_.statesToActivate(spec.requestId ? adoptedStates(request(spec.requestId)) : 0);
       part = Need{.stateBuffers = states.value_or(0), .unheldStateBuffer = !states};
     } else {
       part = inPlace(admission, governor.heldPages(claim.id));

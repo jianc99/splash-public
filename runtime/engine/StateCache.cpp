@@ -180,6 +180,7 @@ void StateCache::publishCompositeState(uint64_t kvBlock,
   Entry &entry = publicationEntry(kvBlock, checkpoint);
   entry.ram = std::move(state);
   entry.owner = owner;
+  entry.left = false;
   kv_.countRamState(kvBlock, true, units);
   bytes_ += stateBytes;
   if (entry.checkpoint)
@@ -250,14 +251,42 @@ bool StateCache::owns(uint64_t requestId) const noexcept {
   return false;
 }
 
-void StateCache::disown(uint64_t kvBlock) noexcept {
+void StateCache::disown(uint64_t kvBlock, bool left) noexcept {
   const auto found = entries_.find(kvBlock);
   if (found == entries_.end() || !found->second.owner)
     return;
   found->second.owner = 0;
+  found->second.left = left;
   if (!found->second.pins)
     found->second.lastUsed = recency_.next();
   reindex(kvBlock, found->second);
+}
+
+bool StateCache::left(uint64_t kvBlock) const noexcept {
+  const auto found = entries_.find(kvBlock);
+  return found != entries_.end() && !found->second.invalid && found->second.left;
+}
+
+void StateCache::adopt(uint64_t kvBlock, uint64_t owner) noexcept {
+  const auto found = entries_.find(kvBlock);
+  if (found == entries_.end() || found->second.invalid)
+    return;
+  found->second.owner = owner;
+  reindex(kvBlock, found->second);
+}
+
+bool StateCache::retireOwned(uint64_t kvBlock) noexcept {
+  const auto found = entries_.find(kvBlock);
+  if (found == entries_.end() || !found->second.owner || !found->second.left || found->second.pins ||
+      inUse(kvBlock) || persisting(kvBlock))
+    return false;
+  Entry &target = found->second;
+  if (!target.disk)
+    return erase(kvBlock, true).evicted;
+  target.owner = 0;
+  discardRam(kvBlock, target);
+  reindex(kvBlock, target);
+  return true;
 }
 
 void StateCache::makeOrdinary(uint64_t kvBlock, Entry &entry) {

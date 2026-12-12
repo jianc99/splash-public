@@ -298,12 +298,13 @@ public:
             return entry.second.resident && entry.second.lane == lane;
           });
       if (!used) {
-        if (const metal::AllocationFailure refused = takeLaneState(); refused != metal::AllocationFailure::None)
+        if (const metal::AllocationFailure refused = takeLaneState(request.adoptedStates);
+            refused != metal::AllocationFailure::None)
           return {{}, StateFailure::MemoryPressure, refused};
         requests.emplace(
             request.id,
             Request{.lane = lane,
-                    .slots = laneSlots(),
+                    .slots = laneSlots(request.adoptedStates),
                     .resident = true,
                     .constrained =
                         request.constraint == ConstraintMode::TokenMask,
@@ -350,10 +351,11 @@ public:
                    candidate.second.lane == lane;
           });
       if (!used) {
-        if (const metal::AllocationFailure refused = takeLaneState(); refused != metal::AllocationFailure::None)
+        if (const metal::AllocationFailure refused = takeLaneState(request.adoptedStates);
+            refused != metal::AllocationFailure::None)
           return {{}, StateFailure::MemoryPressure, refused};
         entry.lane = lane;
-        entry.slots = laneSlots();
+        entry.slots = laneSlots(request.adoptedStates);
         entry.resident = true;
         entry.position = 0;
         entry.replaying = true;
@@ -714,6 +716,21 @@ public:
     ++slotRefills;
     return takeReservation(id, tokens, refusal, {.slots = requests.at(id).slots}, memory != nullptr) != nullptr;
   }
+  // Its buffers return to the lane's slot once it goes, as a state sealed
+  // there.
+  void adoptLaneState(uint64_t id, const CompositeState &state) override {
+    const std::shared_ptr<LaneSlots> &slots = requests.at(id).slots;
+    const auto adopt = [&](StateHome &home) {
+      if (!home.slots)
+        home = {.slots = slots};
+    };
+    if (const auto *captured = dynamic_cast<const State *>(&state))
+      adopt(captured->home);
+    else if (const auto *offloaded = dynamic_cast<const OffloadState *>(&state))
+      adopt(offloaded->home);
+    else if (const auto *kept = dynamic_cast<const KeptState *>(&state))
+      adopt(kept->home);
+  }
   void releaseLaneState(const CompositeState &state) override {
     // The pool takes the buffers of a lane whose slots cost memory.
     const auto rehome = [&](StateHome &home) {
@@ -747,7 +764,7 @@ public:
     ++diskSnapshots;
     return std::make_unique<OffloadTicket>(stateTier);
   }
-  std::optional<uint32_t> statesToActivate() const noexcept override {
+  std::optional<uint32_t> statesToActivate(uint32_t) const noexcept override {
     return statesLacked ? statesLacked() : std::optional<uint32_t>{0};
   }
   // What a lane's start allocates (takeLaneState). Nothing without `memory`.
@@ -1030,8 +1047,10 @@ public:
   // A lane's slots, each a state's buffers (State::bytes).
   static constexpr uint64_t kLaneSlotBytes = uint64_t{model::ExecutionLimits::laneSlots} * 64;
   // A lane's start takes its footprint and, where the model holds memory,
-  // its slots' buffers (LaneSlots).
-  uint64_t laneBytes() const noexcept { return laneFootprintBytes + (memory ? kLaneSlotBytes : 0); }
+  // its slots' buffers (LaneSlots), but those of the states it takes over.
+  uint64_t laneBytes(uint32_t adopted = 0) const noexcept {
+    return laneFootprintBytes + (memory ? kLaneSlotBytes - uint64_t{adopted} * State().bytes() : 0);
+  }
   // The buffers of states the cache has let go of, and of reservations no
   // step sealed, until releaseIdleBuffer takes them into the pool.
   std::shared_ptr<uint64_t> evictedStateBytes = std::make_shared<uint64_t>(0);
@@ -1172,8 +1191,9 @@ private:
   }
   // A lane's slots as its start takes them (takeLaneState): their buffers
   // return to the pool once it ends.
-  std::shared_ptr<LaneSlots> laneSlots() const {
-    return std::make_shared<LaneSlots>(LaneSlots{.free = model::ExecutionLimits::laneSlots, .pool = evictedStateBytes});
+  std::shared_ptr<LaneSlots> laneSlots(uint32_t adopted) const {
+    return std::make_shared<LaneSlots>(
+        LaneSlots{.free = model::ExecutionLimits::laneSlots - adopted, .pool = evictedStateBytes});
   }
   uint64_t freeSlotBytes() const noexcept {
     uint64_t bytes = 0;
@@ -1229,17 +1249,19 @@ private:
   struct LaneTake final {
     uint64_t idle = 0, pooled = 0, allocated = 0, reused = 0;
   };
-  LaneTake laneTake() const noexcept {
-    const uint64_t reused = std::min(*evictedStateBytes, laneBytes() - laneFootprintBytes);
-    const uint64_t idle = std::min(reclaimableIdleStateBytes, laneBytes() - reused);
-    const uint64_t pooled = std::min(pooledLaneBytes, laneBytes() - reused - idle);
-    return {idle, pooled, laneBytes() - reused - idle - pooled, reused};
+  LaneTake laneTake(uint32_t adopted = 0) const noexcept {
+    const uint64_t lane = laneBytes(adopted);
+    const uint64_t reused = std::min(*evictedStateBytes, lane - laneFootprintBytes);
+    const uint64_t idle = std::min(reclaimableIdleStateBytes, lane - reused);
+    const uint64_t pooled = std::min(pooledLaneBytes, lane - reused - idle);
+    return {idle, pooled, lane - reused - idle - pooled, reused};
   }
-  // Takes them: the cause of a refusal, or None.
-  metal::AllocationFailure takeLaneState() {
+  // Takes them, of a start that takes `adopted` states over as its slots
+  // (ModelRequest::adoptedStates): the cause of a refusal, or None.
+  metal::AllocationFailure takeLaneState(uint32_t adopted) {
     if (!memory)
       return metal::AllocationFailure::None;
-    const LaneTake take = laneTake();
+    const LaneTake take = laneTake(adopted);
     if (const metal::AllocationResult result = allocateStates(take.allocated); !result)
       return result.failure;
     reclaimableIdleStateBytes -= take.idle;

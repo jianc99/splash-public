@@ -293,10 +293,12 @@ public:
   // lengths; a lane that starts from length zero clears its current cell
   // with clearForColdStart before its first transition. Release returns the
   // lane's buffers to the pool, its free slots among them, and with them the
-  // buffers of every state sealed in its slots once that state goes.
+  // buffers of every state sealed in its slots once that state goes. A lane
+  // that takes `adoptedStates` cached states over as its slots
+  // (adoptLaneState) takes the buffers of the others alone.
   [[nodiscard]] metal::AllocationResult
   tryActivateLane(uint32_t lane, uint64_t requestId, uint64_t extraBytes = 0,
-                  const std::function<void()> &allocateExtra = {});
+                  const std::function<void()> &allocateExtra = {}, uint32_t adoptedStates = 0);
   void releaseLane(uint32_t lane, uint64_t requestId);
   // A lane that starts at length zero without a restore reads zero recurrent
   // state; its first transition overwrites the other parity.
@@ -328,7 +330,7 @@ public:
   // slots' cached cells and windows. No
   // cached state holds a lane's cell or the rings: while the pool lacks
   // either, no number of states makes up the lack, and it gives no value.
-  [[nodiscard]] std::optional<uint32_t> statesToActivate() const noexcept;
+  [[nodiscard]] std::optional<uint32_t> statesToActivate(uint32_t adoptedStates = 0) const noexcept;
   // What releaseOneIdle(keepLane, laneSlots), called until it gives none,
   // releases once `evictedStates` more cached states have returned their
   // cached cell and context window to the pool (QwenBufferPool::give), at
@@ -382,6 +384,9 @@ public:
   // return to the pool once it goes, and the lane refills the slot at its
   // next reserveLane() (Model::releaseLaneState). Nothing for any other.
   void releaseLaneState(const CompositeState &state) const;
+  // A cached state of the pool's is one sealed in a slot of the lane's,
+  // which took it over at its start (Model::adoptLaneState).
+  void adoptLaneState(uint32_t lane, const CompositeState &state);
   // The codec's quantize and decode of the lane's cell, its other cell
   // standing in for a cached one: what preparing their pipelines reads, which
   // nothing runs.
@@ -470,6 +475,10 @@ private:
   };
   static constexpr BufferCounts kLaneBuffers{CompositeStateLayout::kLaneGdnCells, ExecutionLimits::laneSlots, 1,
                                              1 + ExecutionLimits::laneSlots};
+  // Of a lane that takes `adopted` cached states over as its slots.
+  static constexpr BufferCounts laneBuffers(uint32_t adopted) noexcept {
+    return {kLaneBuffers.cells, kLaneBuffers.cachedCells - adopted, kLaneBuffers.rings, kLaneBuffers.windows - adopted};
+  }
   static constexpr BufferCounts kStateBuffers{0, 1, 0, 1};
 
   [[nodiscard]] Lane &lane(uint32_t index);

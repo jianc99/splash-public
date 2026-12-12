@@ -194,6 +194,9 @@ struct ModelRequest final {
   // rotary positions. Every image whose pixels the request omits ends there
   // (Engine::admit).
   uint32_t restoredTokens = 0;
+  // Cached states its lane takes over as its slots (Model::adoptLaneState):
+  // its start takes the buffers of the others alone.
+  uint32_t adoptedStates = 0;
 };
 
 // One image in the prompt: the run of placeholder tokens it occupies (one per
@@ -1027,6 +1030,13 @@ public:
   // more: its buffers return to the pool once it goes. A lane's end lets
   // every such state go so, and its free slots. Nothing for any other.
   virtual void releaseLaneState(const CompositeState &state) = 0;
+  // A cached state of the pool's becomes one sealed in a slot of the
+  // request's lane, which its start took over (ModelRequest::adoptedStates):
+  // its buffers return to that slot once it goes.
+  virtual void adoptLaneState(uint64_t requestId, const CompositeState &state) {
+    static_cast<void>(requestId);
+    static_cast<void>(state);
+  }
   // Whether a decode cycle captures the state of the page its retained rows
   // reach (ModelBatchItem::stateCaptures), which keeps its lanes' draft
   // context windows current for those states to take.
@@ -1074,10 +1084,14 @@ public:
   [[nodiscard]] virtual std::unique_ptr<StateOffload>
   snapshotToDisk(uint64_t, std::function<void()>) { return {}; }
   // The cached states whose eviction would return to the pool what a lane's
-  // activation still has to allocate: zero when the pool holds a lane's
+  // activation still has to allocate, of one that takes `adoptedStates`
+  // over (ModelRequest::adoptedStates): zero when the pool holds a lane's
   // buffers, and no value when no number of states does (a buffer no cached
   // state holds, such as Qwen's draft rings).
-  [[nodiscard]] virtual std::optional<uint32_t> statesToActivate() const noexcept { return 0; }
+  [[nodiscard]] virtual std::optional<uint32_t> statesToActivate(uint32_t adoptedStates) const noexcept {
+    static_cast<void>(adoptedStates);
+    return 0;
+  }
   // The bytes releaseIdleBuffer(keepLane), called until it gives none,
   // releases once the cache has let go of `evictedStates` more cached states,
   // whose buffers return to the pool: the pooled buffers, beyond those the

@@ -898,12 +898,21 @@ public:
   [[nodiscard]] bool stateResident(uint64_t kvBlock) const noexcept;
   // The request whose lane goes on from the state at this block; 0 for none.
   [[nodiscard]] uint64_t stateOwner(uint64_t kvBlock) const noexcept { return states_.owner(kvBlock); }
-  // Its lane lets the state go: the cache's, the newest of its class.
-  void disownState(uint64_t kvBlock) noexcept { states_.disown(kvBlock); }
+  // Its lane lets the state go: the cache's, the newest of its class; `left`
+  // as it leaves service (StateCache::disown).
+  void disownState(uint64_t kvBlock, bool left = false) noexcept { states_.disown(kvBlock, left); }
+  // A lane left the state at this block as it left service: its
+  // conversation's own (StateCache::left).
+  [[nodiscard]] bool stateLeft(uint64_t kvBlock) const noexcept { return states_.left(kvBlock); }
+  // A lane's start takes the state at this block over as its own
+  // (StateCache::adopt).
+  void adoptState(uint64_t kvBlock, uint64_t requestId) noexcept { states_.adopt(kvBlock, requestId); }
   // A state is this request's lane's (StateCache::owns).
   [[nodiscard]] bool ownsStates(uint64_t requestId) const noexcept { return states_.owns(requestId); }
-  // Its lane retires the checkpoint at this block, which leaves; false where
-  // it cannot: a reader pins it, or it is no checkpoint, as a state in use.
+  // Its lane retires the checkpoint at this block, which leaves, or an
+  // ordinary state it took over at its start, whose RAM copy leaves
+  // (StateCache::retireOwned); false where it cannot: a reader pins it, or
+  // it is neither, as a state in use.
   bool retireState(uint64_t kvBlock) noexcept;
   // The RAM copy of the state at this block; null without one.
   [[nodiscard]] const CompositeState *ramState(uint64_t kvBlock) const noexcept;

@@ -574,10 +574,15 @@ private:
     // gives it to the cache (leaveLane). 0 for none: one the lane restored
     // is the cache's.
     uint64_t laneState = 0;
-    // The block of the prompt's replay point its lane captured, its lane's
-    // own in a slot of the lane's until the lane's end gives it to the cache
-    // (leaveLane); 0 for none.
+    // The block of the prompt's replay point its lane captured or took over
+    // (adopt), its lane's own in a slot of the lane's until the lane's end
+    // gives it to the cache (leaveLane); 0 for none.
     uint64_t laneReplay = 0;
+    // The states its lane's start takes over as its slots (adoptable): its
+    // replay point's and the one it restores from past it, 0 for none. Its
+    // start takes the buffers of its other slots alone
+    // (ModelRequest::adoptedStates).
+    std::array<uint64_t, 2> adopted{};
     // Where it kept the last checkpoint its command captured below the
     // head's state or the replay point beside them (reserveCaptures); 0 for
     // none in this residency. Its own last one below them stays cached as
@@ -884,9 +889,11 @@ private:
   pendingDraftStatePlan(const Request &request, uint32_t stateBoundary) const;
   void discardPendingStateBoundaries(Request &request) noexcept;
   // The lane's state before its newest (Request::laneState), still its
-  // own, retires: it leaves, its buffers back in its lane's slot; one in
-  // use or that a reader pins goes to the cache (handOver), and the lane
-  // refills its slot at its next capture (Model::reserveLaneState).
+  // own, retires: it leaves, its buffers back in its lane's slot, an
+  // ordinary one its start took over its RAM copy alone
+  // (Cache::retireState); one in use or that a reader pins goes to the
+  // cache (handOver), and the lane refills its slot at its next capture
+  // (Model::reserveLaneState).
   void retireLaneState(Request &request, uint64_t block, uint32_t next);
   // The lane's checkpoint at `tokens`, which its state at `next` retires,
   // is the last below the head's state or the prompt's replay point
@@ -896,15 +903,32 @@ private:
   // own, an agent's environment block, inside the head's last page.
   [[nodiscard]] static bool keptBeside(const Request &request, uint32_t tokens, uint32_t next) noexcept;
   // The cache's from now: the newest of its class, its buffers the model's
-  // pool's once it goes.
-  void handOver(uint64_t block);
+  // pool's once it goes; `left` as its lane leaves service (leaveLane).
+  void handOver(uint64_t block, bool left = false);
   // As its lane leaves service, the prompt's replay point and then the state
   // the lane goes on from become the cache's (handOver): the latter ordinary
   // where the request resumes from it
   // (`resumes`), or its prompt rendered an earlier reply back past the
   // block the reply shares with its prompt; else a reply's opportunistic
-  // (Cache::markReply) and a prefill's checkpoint a checkpoint.
+  // (Cache::markReply) and a prefill's checkpoint a checkpoint. Its replay
+  // point, its reply's state and a suspended lane's are its conversation's
+  // own (Cache::stateLeft).
   void leaveLane(Request &request, bool resumes);
+  // The states in RAM a lane's start takes over as its slots
+  // (Request::adopted), each one its conversation's lane left
+  // (Cache::stateLeft) that no lane owns: its replay point, which a
+  // suspended lane keeps in use and a repeated prompt restores, and the
+  // state it restores from past it, its own previous reply's or replay
+  // point's or the one it was suspended at, which no other request uses. A
+  // state another conversation may go on from, the head's, a junction, a
+  // checkpoint kept beside or one a cancelled prefill left, stays the
+  // cache's.
+  [[nodiscard]] std::array<uint64_t, 2> adoptable(const Request &request, const CacheLookup &lookup) const;
+  // How many: its start takes the buffers of its other slots alone
+  // (ModelRequest::adoptedStates).
+  [[nodiscard]] static uint32_t adoptedStates(const Request &request) noexcept;
+  // Its lane takes them over (Model::adoptLaneState, Cache::adoptState).
+  void adopt(Request &request);
   // Publishes the request's complete blocks up to committedTokens and keeps
   // the tokens of those found cached for its next command to read.
   void publishCommittedBlocks(Request &request, uint32_t committedTokens);

@@ -63,6 +63,8 @@ public:
   ~StateUse() noexcept;
 
   void reset() noexcept;
+  // The block of the state in use; 0 for none.
+  [[nodiscard]] uint64_t kvBlock() const noexcept { return owner_ ? kvBlock_ : 0; }
 
 private:
   friend class StateCache;
@@ -193,9 +195,17 @@ public:
   void markReply(uint64_t kvBlock) noexcept;
   // The request whose lane owns the state at this block (publishCompositeState);
   // 0 for none. disown() gives the state to the cache: the newest of its
-  // class.
+  // class, `left` where its lane left it as it left service, its
+  // conversation's own (left()). adopt() makes it a lane's again.
   [[nodiscard]] uint64_t owner(uint64_t kvBlock) const noexcept;
-  void disown(uint64_t kvBlock) noexcept;
+  void disown(uint64_t kvBlock, bool left) noexcept;
+  [[nodiscard]] bool left(uint64_t kvBlock) const noexcept;
+  void adopt(uint64_t kvBlock, uint64_t owner) noexcept;
+  // Its lane retires the ordinary state at this block it took over
+  // (adopt), its conversation's own (left): its RAM copy leaves, and a disk
+  // copy stays the cache's. False for any other, and where a reader pins
+  // it, a request uses it, or a write reads it.
+  bool retireOwned(uint64_t kvBlock) noexcept;
   // A state is this request's lane's: a scan of the lanes' states.
   [[nodiscard]] bool owns(uint64_t requestId) const noexcept;
   // An unfinished request's conversation resumes from the state at this
@@ -371,6 +381,8 @@ private:
     bool reply = false;
     // The request whose lane goes on from it (publishCompositeState).
     uint64_t owner = 0;
+    // Its lane left it as it left service (disown).
+    bool left = false;
     bool invalid = false;
     uint64_t publication = 0;
     RecencyOrder::Node ramNode;
