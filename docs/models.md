@@ -1861,8 +1861,9 @@ a multiple of 32 (a rank-8 adapter takes four times its own BF16 size), about
 300 MB at rank 32 on every module of Qwen3.8-27B, with about 170 MB more of
 scratch and of the Neural Engine split's own rows, and some speed: with a
 rank-16 adapter on every module and `lm_head`, a decode step of Qwen3.6-35B-A3B
-or Qwen3.8-27B GGUF takes 5-7% longer on an M6 and 5-10% longer on an M5
-Max at 1 to 16 rows, up to 12% at four lanes of Qwen3.8-27B
+or Qwen3.8-27B GGUF took 5-7% longer on an M6 and 5-10% longer on an M5
+Max at 1 to 16 rows, up to 12% at four lanes of Qwen3.8-27B, before the
+tiles of one or two rows added the updates themselves
 ([how it runs](internals.md#lora-updates)). On Qwen4-35B-A3B UD-Q4_K_M a
 rank-16 adapter on its 250 attention, GDN and shared-expert modules makes a
 decode cycle 3-13% longer on an M5 Pro (8-9% at one row), most of it the fixed

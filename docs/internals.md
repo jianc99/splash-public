@@ -1667,9 +1667,10 @@ is, and one that updates only some layers' FFN keeps the FFN on the GPU.
 With an adapter of rank 32 on every module of Qwen3.8-27B MLX 4-bit, the memory plan holds 304 MiB for
 the adapter, 71 MiB more of linear scratch and 96 MiB more for the split; an adapter's rank is stored
 rounded up to a multiple of 32. With a rank-16 adapter on every module and `lm_head`, a decode step of
-Qwen3.6-35B-A3B UD-Q2_K_XL takes 5.2-6.9% longer on an M6 at 1, 2, 8 and 16 rows and four lanes of
+Qwen3.6-35B-A3B UD-Q2_K_XL took 5.2-6.9% longer on an M6 at 1, 2, 8 and 16 rows and four lanes of
 8, and of Qwen3.6-35B-A3B UD-Q4_K_M 4.7-10.1% longer on an M5 Max; of Qwen3.8-27B UD-IQ3_XXS on the M6
-Max 5.7% at one lane and 12% at four. The DFlash2 draft runs without the update: such an adapter, random,
+5.7% at one lane and 12% at four, measured before the column tile and the fp32 head's decode tiles
+added their projections' updates themselves. The DFlash2 draft runs without the update: such an adapter, random,
 takes its accepted tokens a cycle from 3.08 to 2.89 at one lane and from 12.06 to 11.70 at four.
 `lora-projection` checks each path against the float product on the device. `lora-peft` checks an adapter
 as PEFT saves it through the loader against PEFT's own formula in fp64 on the CPU, in every weight format and
