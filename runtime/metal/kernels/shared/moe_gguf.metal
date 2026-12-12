@@ -147,8 +147,12 @@ __attribute__((noinline)) void moe_gate_up_staged(device bfloat *x, MoeGgufSegme
 template <class Activation>
 inline float moe_shared_activation(float up, float gate, MoeTileDescriptor tile, constant MoeGgufGateUpParams &p,
                                    device const uint *grouped_routes, uint row, uint column, MoeSharedUpdate update) {
-  if (tile.expert >= p.experts)
-    moe_shared_update(up, gate, update, grouped_routes[tile.first_row + row] / p.routes_per_row, column);
+  if (tile.expert >= p.experts) {
+    const MoeSharedValues updated =
+        moe_shared_update(up, gate, update, grouped_routes[tile.first_row + row] / p.routes_per_row, column);
+    up = updated.up;
+    gate = updated.gate;
+  }
   return Activation::value(up, gate);
 }
 // The gate and up passes in one over a tile's K partitions (Partitions, MoeConfig::gateUpPartitions, downPartitions): threadgroup (x, y)

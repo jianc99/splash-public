@@ -75,7 +75,12 @@ struct MoeInt8SharedUp {
   bool shared;
   bfloat operator()(uint row, uint column, float up, bfloat gate) const {
     float u = float(bfloat(up)), g = float(gate);
-    if (shared) moe_shared_update(u, g, update, grouped_routes[first_row + row] / routes_per_row, column);
+    if (shared) {
+      const MoeSharedValues updated =
+          moe_shared_update(u, g, update, grouped_routes[first_row + row] / routes_per_row, column);
+      u = updated.up;
+      g = updated.gate;
+    }
     return bfloat(u * splash_silu(g));
   }
 };

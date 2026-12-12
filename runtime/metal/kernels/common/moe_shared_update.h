@@ -27,12 +27,16 @@ __attribute__((noinline)) static float moe_shared_lora_delta(device const bfloat
   return sum;
 }
 
-// Adds the update to a shared tile's bf16 up and gate values at `column` of token row `row`: B of the column times t
-// of the row, in fp32.
-inline void moe_shared_update(thread float &up, thread float &gate, MoeSharedUpdate update, uint row, uint column) {
+// A shared tile's bf16 up and gate values at `column` of token row `row` with the update added to each: B of the
+// column times t of the row, in fp32.
+struct MoeSharedValues {
+  float up, gate;
+};
+inline MoeSharedValues moe_shared_update(float up, float gate, MoeSharedUpdate update, uint row, uint column) {
   device const bfloat *t = update.t + ulong(row) * update.p.t_stride;
   up += moe_shared_lora_delta(t + update.p.up_offset, update.up_b + ulong(column) * update.p.up_rank,
                               update.p.up_rank);
   gate += moe_shared_lora_delta(t + update.p.gate_offset, update.gate_b + ulong(column) * update.p.gate_rank,
                                 update.p.gate_rank);
+  return {up, gate};
 }
