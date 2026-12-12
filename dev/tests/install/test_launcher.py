@@ -1345,11 +1345,11 @@ class LauncherTests(unittest.TestCase):
                             launcher._ensure_installed(selection(runtime))
                     else:
                         launcher._ensure_installed(selection(runtime))
-                self.assertEqual(len(calls), 1 if fail else 4)
+                self.assertEqual(len(calls), 1 if fail else 5)
                 if not fail:
                     # The device check runs on the built binary, unlocked.
                     self.assertEqual(
-                        calls[2], [str(launcher.paths.BINARY), "device-check"]
+                        calls[3], [str(launcher.paths.BINARY), "device-check"]
                     )
                 with (runtime / "build.lock").open("a+") as probe:
                     fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -1357,10 +1357,12 @@ class LauncherTests(unittest.TestCase):
     def test_an_offline_source_build_says_its_packages_come_from_no_index(self):
         # Under --offline (PIP_NO_INDEX) a source checkout's environment
         # installs no package it lacks, as a new pin after an update: its
-        # failure says how to install them. A compile's failure, or one
-        # online, is the build's alone.
+        # failure says how to install them. A Mac without Xcode's Metal tools
+        # (platform-check), a compile's failure, or one online, is the
+        # build's alone.
         for offline, failing, said in (
             (True, "install-environment", "start it once without --offline"),
+            (True, "platform-check", None),
             (True, "all", None),
             (False, "install-environment", None),
         ):
@@ -1584,11 +1586,8 @@ class LauncherTests(unittest.TestCase):
                         ]
                     )
                 self.assertEqual(
-                    built[0],
-                    (
-                        ["make", "platform-check", "install-environment"],
-                        "1" if offline else None,
-                    ),
+                    built[1],
+                    (["make", "install-environment"], "1" if offline else None),
                 )
 
     def test_offline_serve_forbids_the_hub_to_installer_and_server(self):

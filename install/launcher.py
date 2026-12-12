@@ -175,14 +175,18 @@ def _ensure_runtime():
             except BlockingIOError:
                 diagnostics.print_line("Another Splash build is running; waiting...")
                 fcntl.flock(lock, fcntl.LOCK_EX)
+            # Each its own make, so that a failure of the environment's alone,
+            # not a Mac without Xcode's Metal tools, says how --offline
+            # installs what it lacks.
             for command in (
-                ["make", "platform-check", "install-environment"],
+                ["make", "platform-check"],
+                ["make", "install-environment"],
                 ["make", "-j4", "all"],
             ):
                 if subprocess.run(
                     command, cwd=ROOT, pass_fds=(lock.fileno(),)
                 ).returncode:
-                    if "install-environment" in command and os.environ.get(
+                    if command[1] == "install-environment" and os.environ.get(
                         "PIP_NO_INDEX"
                     ):
                         # pip said which package it found no index for.
