@@ -538,9 +538,7 @@ def main(argv=None):
             if selection is not None:
                 outcome = upstream.prepare(selection)
             if args.loop_adapter is not None:
-                # A download that fails is worded by its kind, as a model's.
-                with hub.as_model_errors(f"cannot fetch {args.loop_adapter}"):
-                    hub.loop_adapter_folder(args.loop_adapter, cached=True)
+                hub.loop_adapter_folder(args.loop_adapter, cached=True)
             if args.json_progress and selection is not None:
                 # What it did, last, which the app words.
                 print(json.dumps({"event": "prepared", "outcome": outcome}), flush=True)

@@ -637,6 +637,28 @@ class LoopAdapterTest(unittest.TestCase):
         self.assertEqual(hub.loop_adapter_folder(local, cached=True), local)
         self.assertIsNone(hub.loop_adapter_folder(None))
 
+    def test_a_hub_loop_adapter_whose_download_fails_is_refused_by_its_kind(self):
+        """`splash serve --loop-adapter` fetches the adapter itself, as
+        `install/models.py prepare` does: a connection that drops mid-download
+        is the same refusal on both, worded and classed by its kind, not an
+        internal error with a traceback."""
+        import httpx
+
+        request = httpx.Request("GET", "https://huggingface.co/owner/looped")
+        with mock.patch("install.hub.Repository.resolve") as resolve:
+            resolve.return_value.unreachable_reason = None
+            resolve.return_value.download.side_effect = httpx.RemoteProtocolError(
+                "peer closed connection", request=request
+            )
+            with self.assertRaises(hub.models.ModelError) as caught:
+                hub.loop_adapter_folder(
+                    serve_options.HubLoopAdapter("owner/looped", "mlx/default_t2")
+                )
+        self.assertEqual(caught.exception.kind, "interrupted")
+        self.assertTrue(
+            str(caught.exception).startswith("cannot fetch owner/looped:mlx/default_t2")
+        )
+
 
 class SystemProxyTest(unittest.TestCase):
     def test_http_client_initializes_with_a_socks_fallback(self):

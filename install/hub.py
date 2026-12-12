@@ -924,25 +924,29 @@ def loop_adapter_folder(adapter, *, cached=False):
     adapter once, ahead of the offline starts that serve it. Where the Hub
     does not answer and the snapshot that stands in lacks the folder, as
     that of another adapter of the repository, the refusal is the Hub's, by
-    its kind."""
+    its kind; a download that fails is worded by its kind, as a model's
+    (as_model_errors)."""
     if not isinstance(adapter, serve_options.HubLoopAdapter):
         return adapter
-    if cached:
-        for commit in _cached_commits(adapter.repo, None, None):
-            path = snapshot(adapter.repo, commit) / adapter.folder
-            if all(
-                (path / name).is_file() for name in serve_options.LOOP_ADAPTER_FILES
-            ):
-                return path
-    names = [f"{adapter.folder}/{name}" for name in serve_options.LOOP_ADAPTER_FILES]
-    repository = Repository.resolve(adapter.repo)
-    if repository.unreachable_reason and not repository.files.issuperset(names):
-        raise models.ModelError(
-            f"cannot fetch {adapter}: could not reach the Hub "
-            f"({repository.unreachable_reason}), and the Hub cache lacks it",
-            kind=repository.unreachable_kind,
-        )
-    return repository.download(names)[names[0]].parent
+    with as_model_errors(f"cannot fetch {adapter}"):
+        if cached:
+            for commit in _cached_commits(adapter.repo, None, None):
+                path = snapshot(adapter.repo, commit) / adapter.folder
+                if all(
+                    (path / name).is_file() for name in serve_options.LOOP_ADAPTER_FILES
+                ):
+                    return path
+        names = [
+            f"{adapter.folder}/{name}" for name in serve_options.LOOP_ADAPTER_FILES
+        ]
+        repository = Repository.resolve(adapter.repo)
+        if repository.unreachable_reason and not repository.files.issuperset(names):
+            raise models.ModelError(
+                f"cannot fetch {adapter}: could not reach the Hub "
+                f"({repository.unreachable_reason}), and the Hub cache lacks it",
+                kind=repository.unreachable_kind,
+            )
+        return repository.download(names)[names[0]].parent
 
 
 def _paths(directory):
