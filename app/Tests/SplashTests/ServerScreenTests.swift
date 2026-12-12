@@ -196,6 +196,29 @@ extension ServerScreenTests {
         #expect(sent() == "50" && state.server.settings["--gpu-share"] == "50" && state.optionsChanged)
     }
 
+    /// GPU use set while the engine recovers, which the server cannot give it then, so that the
+    /// settings go back to the share it last took, reaches the engine that recovered: the change is
+    /// sent again once the recovery ends.
+    @Test func gpuUseSetWhileTheEngineRecoversReachesItOnceRecovered() async throws {
+        let fake = try FakeRuntime("splash-gpu-use-recovering", launcher: "stepped_server")
+        defer { try? FileManager.default.removeItem(at: fake.root) }
+        let state = fake.state()
+        defer { state.quit() }
+        func sent() -> String? { try? String(contentsOf: fake.root.appending(path: "gpu-share"), encoding: .utf8) }
+        state.options["--port"] = String(fake.port)
+        state.server.start("example/Model", settings: state.settings(for: "example/Model"))
+        for name in ["loaded", "warm", "recovering"] {
+            try "".write(to: fake.root.appending(path: name), atomically: true, encoding: .utf8)
+        }
+        try await waitFor(state.server.phase == .ready && state.server.recovering, "ready and recovering")
+        state.options["--gpu-share"] = "50"
+        try await waitFor(state.server.settings["--gpu-share"] == nil, "the share the server could not take undone")
+        #expect(sent() == nil && state.optionsChanged)
+        try FileManager.default.removeItem(at: fake.root.appending(path: "recovering"))
+        try await waitFor(sent() == "50", "Quiet sent once the engine recovered")
+        try await waitFor(state.server.settings["--gpu-share"] == "50" && !state.optionsChanged, "Quiet taken")
+    }
+
     /// The server's line for its own failure of a request the engine took names the request, as
     /// the backend's lines do: it ends that request's row, which stays the one row.
     @Test func aFailureLineThatNamesARequestEndsItsRow() throws {

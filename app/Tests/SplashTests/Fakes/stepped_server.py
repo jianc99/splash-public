@@ -86,6 +86,8 @@ class Handler(BaseHTTPRequestHandler):
                 "transport": {
                     "status_stale": age is not None,
                     "status_age_ms": age or 0.0,
+                    # Its engine failed and is starting again while the test's "recovering" is.
+                    "recovering": (root / "recovering").exists(),
                 },
             }
             # An SSD cache the disk left off, with the engine's reason the test writes.
@@ -101,13 +103,14 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         # GPU use, its percent written for the test to read; refused as an earlier version's server
         # refuses it where the test writes "refuse-gpu-share"; busy (503) once where it writes
-        # "busy-gpu-share"; taken by an engine in a long command (202) where it writes
-        # "later-gpu-share".
+        # "busy-gpu-share", and each time while its engine recovers ("recovering"); taken by an
+        # engine in a long command (202) where it writes "later-gpu-share".
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         refused = self.path != "/v1/gpu-share" or (root / "refuse-gpu-share").exists()
-        busy = not refused and (root / "busy-gpu-share").exists()
+        recovering = (root / "recovering").exists()
+        busy = not refused and (recovering or (root / "busy-gpu-share").exists())
         if busy:
-            (root / "busy-gpu-share").unlink()
+            (root / "busy-gpu-share").unlink(missing_ok=True)
         elif not refused:
             (root / "gpu-share").write_text(str(body["percent"]))
         data = b"{}"

@@ -117,7 +117,12 @@ final class Server {
     /// Once ready: whether the engine has given the weights back while idle.
     private(set) var asleep = false
     /// Once ready: whether the engine failed and the server is starting it again.
-    private(set) var recovering = false
+    private(set) var recovering = false {
+        didSet { if oldValue, !recovering { recovered() } }
+    }
+    /// Called each time the engine's recovery ends: a GPU use the server could not give the
+    /// engine meanwhile went back in `settings` (`share`).
+    @ObservationIgnored var recovered: () -> Void = {}
     /// Once ready: the tokens the model's context holds, as the option set it or Auto fitted it.
     private(set) var context: Int?
     /// Once ready: why the SSD cache the options asked for is off, in the engine's words, as on a

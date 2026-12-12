@@ -137,6 +137,8 @@ final class AppState {
             self?.refresh()
             self?.shareGpu()
         }
+        // The GPU use set while the engine recovered, which the server could not give it then.
+        server.recovered = { [weak self] in self?.shareGpu() }
         // Asked from the page, which then has the keyboard: the composer takes it back.
         transcript.askAgain = { [weak self] in
             self?.retry()
