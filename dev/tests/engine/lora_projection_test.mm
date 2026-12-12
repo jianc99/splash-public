@@ -13,6 +13,8 @@
 //   those rows plus down's own update.
 // - shared expert kernels and the fp32 head: shared_scalar_gate per row, shared_swiglu_scale, and a
 //   FloatOutput::Float32 projection's update added to its fp32 rows in place.
+// - repeats: the matrix tile's _lora kernels, run 1,000 times on the same rows, write every output of the first run
+//   bit for bit each time.
 // - adapter: a PEFT checkpoint's modules become the projections' updates with the adapter's scale, each product
 //   B A within bf16 rounding of the checkpoint's, in F32, F16 and BF16, at a rank padded to whole steps; the
 //   weights' fingerprint and allocation count it; and a tensor that is no module's, a module without its B, of
@@ -862,6 +864,81 @@ void tilesAddUpdate(MetalBackend &backend) {
               : "fp32 head: the column tile at 1 and 2 rows adds the update to the logits");
 }
 
+// The matrix tile's _lora kernels run again and again on the same rows: each run writes every output the first did,
+// bit for bit, as a tile whose sums meet in a fixed order and whose split partials add in split order must. On the
+// shapes of a small FFN's gate (768 x 1024) and down (1024 x 768, its residual) in IQ2_XXS, at a decode step's 64
+// rows and at 100 and 128 in two row groups, unsplit and in two K partitions. (Under shader validation on a 16-core
+// M5 Pro, a tile that kept each fragment's sums until all had met, and corrected and stored them after, lost or
+// changed some lanes' outputs in about one run of 2,000.)
+void matrixRepeats(MetalBackend &backend) {
+  const Linear linear(backend.capabilities(), Int8Activations::On, StepKind::Decode);
+  if (!linear.calibration().projection.matrixSplits) return;
+  constexpr uint32_t kRuns = 1000;
+  struct Shape {
+    uint32_t N, K;
+    LinearEpilogue epilogue;
+  };
+  for (const Shape shape : {Shape{768, 1024, LinearEpilogue::None}, Shape{1024, 768, LinearEpilogue::Residual}}) {
+    Projection p = projection({tensor(backend, IQ2XXS, shape.N, shape.K)});
+    static_cast<void>(attach(backend, p, 32, {true}));
+    for (const uint32_t rows : {64u, 100u, 128u})
+      for (const uint32_t splits : {1u, 2u}) {
+        const std::string label = std::string("matrix repeats ") +
+                                  (shape.epilogue == LinearEpilogue::None ? "plain" : "residual") + " rows " +
+                                  std::to_string(rows) + " splits " + std::to_string(splits);
+        const LinearPlan plan = Linear::plan({{shape.N, shape.K}, rows, shape.epilogue},
+                                             config(LinearTile::GgufMatrix, splits), FloatOutput::BFloat16);
+        const uint32_t storage = plan.storageRows();
+        const std::vector<float> x = activations(rows, shape.K);
+        const std::vector<float> residual = shape.epilogue == LinearEpilogue::Residual
+                                                ? activations(rows, shape.N, kResidualMagnitude)
+                                                : std::vector<float>{};
+        const Scratch scratch(backend, scratchSize(linear, plan, p, rows));
+        const Guarded input = rowsOf(backend, x, shape.K, rows, storage);
+        const Guarded aux =
+            rowsOf(backend, residual, shape.N, residual.empty() ? 0 : rows, residual.empty() ? 0 : storage);
+        const Guarded output(backend, uint64_t{storage} * shape.N * 2, 0xFF);
+        CommandGraph graph;
+        static_cast<void>(linear.add(graph,
+                                     {.input = input.view, .output = output.view, .residual = aux.view,
+                                      .scratch = scratch.bindings()},
+                                     p, plan));
+        bool tileAdds = false;
+        for (const auto &dispatch : graph.dispatches())
+          tileAdds |= dispatch.pipelineName.starts_with("gguf_matrix_lora");
+        if (!tileAdds) fail(label + ": no gguf_matrix_lora kernel in the plan");
+        const uint64_t count = uint64_t{rows} * shape.N;
+        std::vector<uint16_t> first;
+        for (uint32_t run = 0; run < kRuns; ++run) {
+          std::memset(output.view.contents(), 0xFF, output.bytes);
+          static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+          const auto *got = static_cast<const uint16_t *>(output.view.contents());
+          if (run == 0) {
+            first.assign(got, got + count);
+            if (std::find(first.begin(), first.end(), kUnwritten) != first.end()) {
+              fail(label + ": the first run leaves an output unwritten");
+              break;
+            }
+            continue;
+          }
+          uint64_t unwritten = 0, other = 0;
+          for (uint64_t i = 0; i < count; ++i)
+            if (got[i] != first[i]) ++(got[i] == kUnwritten ? unwritten : other);
+          if (unwritten || other) {
+            fail(label + ": run " + std::to_string(run + 1) + " of " + std::to_string(kRuns) + " leaves " +
+                 std::to_string(unwritten) + " outputs unwritten and writes " + std::to_string(other) +
+                 " others than the first run");
+            break;
+          }
+        }
+        if (!scratch.intact() || !input.intact() || !aux.intact() || !output.intact())
+          fail(label + ": a write past a buffer");
+      }
+  }
+  section("repeats: the matrix tile's _lora kernels, IQ2_XXS 768 x 1024 plain and 1024 x 768 residual at 64, 100 and "
+          "128 rows, unsplit and in two K partitions, 1,000 runs each: every run writes the first run's outputs");
+}
+
 // ---------------------------------------------------------------- the adapter
 std::vector<uint8_t> floats(const std::vector<float> &values, const std::string &dtype) {
   std::vector<uint8_t> bytes;
@@ -1184,6 +1261,7 @@ int main(int argc, char **argv) {
       sharedKernels(backend);
       float32Head(backend);
       tilesAddUpdate(backend);
+      matrixRepeats(backend);
       adapter(backend);
     } catch (const std::exception &e) {
       std::cerr << "lora-projection: FAIL: " << e.what() << '\n';

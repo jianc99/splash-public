@@ -96,8 +96,11 @@ inline void matrix_lora_add(MatrixLora m, uint row_first, uint rows, uint column
   }
 }
 
-// With a MatrixLora (Lora, one or none) the tile adds its correction to the reduced sums of K partition 0 before it
-// stores them (matrix_lora_add); without, it stores each fragment's sums as they meet.
+// Each fragment's sums meet after the K loop (matrix_sums' fold), and the tile stores them there: without a
+// MatrixLora (Lora, one or none) as they meet; with one, after it adds its correction to K partition 0's
+// (matrix_lora_add). (Holding every fragment's sums until all had met, and correcting and storing them after
+// fused_formats(), lost or changed some lanes' stores in about one dispatch of 2,000 under Metal's shader validation,
+// its threadgroup memory and resource usage checks together, on a 16-core M5 Pro; never without it.)
 template <GgufEpilogue Ep, ushort Fragments, class Out, class... Lora>
 inline void project(device const bfloat *input, Planes planes, device const bfloat *aux, device Out *output,
                     device coherent(device) float *partials, device atomic_uint *counters, const GgufColumnParams p,
@@ -144,27 +147,21 @@ inline void project(device const bfloat *input, Planes planes, device const bflo
               else output[at(r, column)] = gguf_epilogue<Ep, Out>(total, aux, at(r, column));
             }
           }
+          if constexpr (sizeof...(Lora) != 0) {
+            const MatrixLora m{lora...};
+            if (split == 0 && rows > 0 && ((m.lora.flags >> m.term) & 1u))
+              matrix_lora_add(m, row0 + first, rows, column0, tid, own[fi]);
+#pragma unroll
+            for (uint o = 0; o < kOutputs; ++o) {
+              const uint index = tid + o * GGUF_COLUMN_THREADS, row = index / GGUF_COLUMN_COLUMNS,
+                         column = index % GGUF_COLUMN_COLUMNS, r = row0 + first + row;
+              if (row >= rows) continue;
+              if (p.splits > 1) partials[partial(split, r, column)] = own[fi][o];
+              else output[at(r, column)] = gguf_epilogue<Ep, Out>(own[fi][o], aux, at(r, column));
+            }
+          }
         });
   });
-  if constexpr (sizeof...(Lora) != 0) {
-    // Out of fused_formats(), so that the correction and the stores are compiled once a kernel, not a format.
-    const MatrixLora m{lora...};
-#pragma unroll
-    for (ushort fi = 0; fi < Fragments; ++fi) {
-      const uint first = uint(fi) * kMatrixFragmentRows,
-                 rows = live > first ? min(live - first, uint(kMatrixFragmentRows)) : 0;
-      if (split == 0 && rows > 0 && ((m.lora.flags >> m.term) & 1u))
-        matrix_lora_add(m, row0 + first, rows, column0, tid, own[fi]);
-#pragma unroll
-      for (uint o = 0; o < kOutputs; ++o) {
-        const uint index = tid + o * GGUF_COLUMN_THREADS, row = index / GGUF_COLUMN_COLUMNS,
-                   column = index % GGUF_COLUMN_COLUMNS, r = row0 + first + row;
-        if (row >= rows) continue;
-        if (p.splits > 1) partials[partial(split, r, column)] = own[fi][o];
-        else output[at(r, column)] = gguf_epilogue<Ep, Out>(own[fi][o], aux, at(r, column));
-      }
-    }
-  }
   if (p.splits == 1) return;
   // One counter per 32 destination columns of each row group.
   device atomic_uint *counter =
