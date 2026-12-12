@@ -1012,6 +1012,22 @@ void adapter(MetalBackend &backend) {
     test::require(otherWeights.manifestFingerprintSha256 != weights.manifestFingerprintSha256,
                   "adapters of other values share a fingerprint");
   }
+  // The same values on another layer's module, or another module of the layer, are another adapter: its updates
+  // go elsewhere, and a cache entry its fingerprint names holds another model's state.
+  {
+    const auto fingerprint = [&](const std::string &name) {
+      Module moved = modules[4];
+      moved.name = name;
+      Layers other(backend);
+      model::QwenTargetWeightsBase otherWeights;
+      otherWeights.manifestFingerprintSha256 = "target";
+      static_cast<void>(attached(tensors({moved}, rank), other, otherWeights));
+      return otherWeights.manifestFingerprintSha256;
+    };
+    const std::string first = fingerprint("1.mlp.gate_proj");
+    test::require(fingerprint("0.mlp.gate_proj") != first, "an adapter's module on another layer has its fingerprint");
+    test::require(fingerprint("1.mlp.up_proj") != first, "an adapter's values on another module have its fingerprint");
+  }
   section("adapter: modules in F32, F16 and BF16 become their projections' updates at the adapter's scale");
 
   const auto refused = [&](std::vector<test::SyntheticTensor> shard, std::string_view error,

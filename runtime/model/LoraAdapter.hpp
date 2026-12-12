@@ -101,7 +101,7 @@ struct LoraTargetShapes final {
 
 // Attaches the adapter's updates to `layers`' projections and counts them in
 // `weights`: its allocation, and its fingerprint, which then covers the
-// updates' values.
+// updates' values and the modules they update.
 void attachLoraAdapter(metal::MetalBackend &backend, std::span<const LoraLayerTargets> layers,
                        const std::filesystem::path &directory, const LoraAdapterLayout &layout,
                        QwenTargetWeightsBase &weights, bool sharedExternal, LoraGdnHeads gdnHeads);

@@ -613,8 +613,14 @@ void attachLoraAdapter(metal::MetalBackend &backend, std::span<const LoraLayerTa
                                            backend.view(buffer, aOffset, slots * aBytes));
     projection.lora = std::move(update);
   }
+  // The modules in the order the buffer holds them, beside its bytes: the
+  // same values on another layer or module are another adapter.
+  std::string modules;
+  for (const UpdatePlan &plan : plans)
+    for (const SlotPlan &slot : plan.slots)
+      for (const Part &part : slot.parts) modules += label(part.layer, part.module) + ";";
   weights.manifestFingerprintSha256 =
-      weightDigest(weights.manifestFingerprintSha256 + " lora " +
+      weightDigest(weights.manifestFingerprintSha256 + " lora " + weightDigest(modules) + " " +
                    weightDigest(std::span(static_cast<const uint8_t *>(base), buffer.sizeBytes())));
   if (anyShared)
     weights.manifestFingerprintSha256 =
