@@ -234,7 +234,7 @@ struct TakeRights final {
   bool waitsForWrites = false;    // takes cache that frees only once its write lands
   bool waitsForLandings = false;  // waits for memory transfers return: the engine's limit refused it
   bool inUse = false;             // units other requests use
-  bool laneStates = false;        // past those, the states and free slots of the lanes in service
+  bool laneStates = false;        // past those, the states of the lanes in service
   CertainReuse certainReuse = CertainReuse::None;
   Reserves reserves = Reserves::None;
   bool rebuiltPools = false;      // pool units that cost only their rebuild (PoolState::rebuildOnly)
@@ -268,12 +268,11 @@ struct TakeRights final {
 // request a read-back, not its prefill. Kept from starts, queued chains made
 // sessions arriving together take turns (#758). An idle conversation's
 // states are the cache's as any, which the order gives up by use. The
-// states a lane in service goes on from, and its free slots
-// (Model::reserveLaneState), go to the host's pass under critical pressure
-// alone: the slots with the idle buffers, the states last of all. The host
-// waits for writes short of critical pressure and never for landings, which
-// its pass's target is net of; at critical pressure it is Immediate but
-// takes the store and units in use. No pool
+// states a lane in service goes on from go to the host's pass under
+// critical pressure alone, last of all. The host waits for writes short of
+// critical pressure and never for landings, which its pass's target is net
+// of; at critical pressure it is Immediate but takes the store and units in
+// use. No pool
 // unit for a claim below a lane in service, since the pools serve every
 // lane, and none for a pool's growth. The pooled buffers the next lane
 // starts from go to in-service KV that can wait, last of all: the memory
@@ -485,12 +484,11 @@ public:
                     std::function<Returning(std::span<const uint64_t> requestIds)> ofRequests);
   // The bytes the model's pool releases once `states` more state buffers
   // return to it, of the pool a start leaves with `afterStart`, beyond the
-  // buffers one lane starts from with `keepLane`, with the lanes' free
-  // slots too with `laneSlots` (Model::idleBufferBytes): the pool as it
-  // stands, the buffers of a state taken already in it. A unit's buffers
-  // give a need of bytes what they add to what it released before the units
-  // taken for the claim.
-  void setBufferBytes(std::function<uint64_t(uint32_t states, bool afterStart, bool keepLane, bool laneSlots)> bytes);
+  // buffers one lane starts from with `keepLane` (Model::idleBufferBytes):
+  // the pool as it stands, the buffers of a state taken already in it. A
+  // unit's buffers give a need of bytes what they add to what it released
+  // before the units taken for the claim.
+  void setBufferBytes(std::function<uint64_t(uint32_t states, bool afterStart, bool keepLane)> bytes);
   // The bytes of a KV page of each kv::PageForm (Cache::bytesPerPage), in
   // which the bytes waiting claims hold are held as pages (heldPages).
   void setPageBytes(const std::array<uint64_t, kv::kPageForms> &bytes) noexcept;
@@ -614,9 +612,8 @@ private:
   [[nodiscard]] bool holdsGrowth() const noexcept;
   // What the model's pool releases, for a need of bytes, once `states`
   // more state buffers return to it (setBufferBytes), keeping the buffers
-  // one lane starts from with `keepLane`, and the lanes' free slots unless
-  // the claim takes the lanes' states (TakeRights::laneStates): a run's
-  // buffers give what they add to what it released before the run.
+  // one lane starts from with `keepLane`: a run's buffers give what they add
+  // to what it released before the run.
   [[nodiscard]] uint64_t pooledBytes(const VictimQuery &query, const Lacking &lack, uint32_t states,
                                      bool keepLane = true) const;
   // What a lane's start takes from the model's pool, for a need afterStart:
@@ -653,7 +650,7 @@ private:
   uint64_t nextClaim_ = 1;
   std::function<Returning()> returning_;
   std::function<Returning(std::span<const uint64_t>)> returningFor_;
-  std::function<uint64_t(uint32_t, bool, bool, bool)> bufferBytes_;
+  std::function<uint64_t(uint32_t, bool, bool)> bufferBytes_;
   std::array<uint64_t, kv::kPageForms> pageBytes_{};
   uint64_t laneDemandBytes_ = 0;
   std::optional<RequestPriority> lanePriority_;

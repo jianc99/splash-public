@@ -201,7 +201,7 @@ void MemoryLedger::setReturning(std::function<Returning()> all,
   returningFor_ = std::move(ofRequests);
 }
 
-void MemoryLedger::setBufferBytes(std::function<uint64_t(uint32_t, bool, bool, bool)> bytes) {
+void MemoryLedger::setBufferBytes(std::function<uint64_t(uint32_t, bool, bool)> bytes) {
   bufferBytes_ = std::move(bytes);
 }
 
@@ -492,13 +492,13 @@ uint64_t MemoryLedger::pooledBytes(const VictimQuery &query, const Lacking &lack
                                    bool keepLane) const {
   if (!lack.bytes || !bufferBytes_)
     return 0;
-  return bufferBytes_(states, query.need.afterStart, keepLane, query.rights.laneStates);
+  return bufferBytes_(states, query.need.afterStart, keepLane);
 }
 
 uint64_t MemoryLedger::startPooledBytes(const VictimQuery &query) const {
   if (!query.need.afterStart || !bufferBytes_)
     return 0;
-  return saturatingSubtract(bufferBytes_(0, false, false, false), bufferBytes_(0, true, false, false));
+  return saturatingSubtract(bufferBytes_(0, false, false), bufferBytes_(0, true, false));
 }
 
 // The most the order gives a claim, counted without taking: the units

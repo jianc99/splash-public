@@ -63,6 +63,8 @@ public:
   ~StateUse() noexcept;
 
   void reset() noexcept;
+  // The block whose state it uses; 0 for none.
+  [[nodiscard]] uint64_t block() const noexcept { return kvBlock_; }
 
 private:
   friend class StateCache;
@@ -192,9 +194,10 @@ public:
   // ends it.
   void markReply(uint64_t kvBlock) noexcept;
   // The request whose lane owns the state at this block (publishCompositeState);
-  // 0 for none. disown() gives the state to the cache: the newest of its
-  // class.
+  // 0 for none. own() makes a RAM copy no lane owns `owner`'s; disown()
+  // gives the state to the cache: the newest of its class.
   [[nodiscard]] uint64_t owner(uint64_t kvBlock) const noexcept;
+  void own(uint64_t kvBlock, uint64_t owner) noexcept;
   void disown(uint64_t kvBlock) noexcept;
   // A state is this request's lane's: a scan of the lanes' states.
   [[nodiscard]] bool owns(uint64_t requestId) const noexcept;
@@ -219,8 +222,6 @@ public:
   [[nodiscard]] uint64_t bytes(uint64_t kvBlock) const noexcept;
   // A RAM copy exists.
   [[nodiscard]] bool stateResident(uint64_t kvBlock) const noexcept;
-  // The RAM copy; null without one.
-  [[nodiscard]] const CompositeState *ram(uint64_t kvBlock) const noexcept;
   // A disk copy exists, written or being written.
   [[nodiscard]] bool onDisk(uint64_t kvBlock) const noexcept;
   // Writes a disk copy of a RAM copy from the RAM copy's own buffers, which

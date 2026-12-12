@@ -1081,8 +1081,7 @@ void testKvGrowthProceedsThroughDemotion() {
     auto lookup = cache.lookup(std::vector<uint32_t>(33, 12), {});
     cache.recordLookup(lookup);
   }
-  // Room for the lane's slots alone (Model::reserveLaneState).
-  host.leaveRoom(Executor::kLaneSlotBytes);
+  host.leaveRoom(0);
   storage.growthAllowed = [&](uint32_t) {
     if (transfer->released)
       return true;

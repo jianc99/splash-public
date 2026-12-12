@@ -1257,7 +1257,7 @@ void testStateBuffersCountBeyondThoseThePoolKeeps() {
   cache.units = {{.key = 1, .stateBuffers = 1}, {.key = 2, .stateBuffers = 1}, unit(3, kGiB), unit(4, kGiB)};
   ledger.addSource(cache);
   ledger.addSource(pool);
-  ledger.setBufferBytes([&pool](uint32_t states, bool, bool, bool) { return pool.releases(states); });
+  ledger.setBufferBytes([&pool](uint32_t states, bool, bool) { return pool.releases(states); });
   const ClaimId claim = ledger.open(request(1, RequestPriority::Normal));
   const FreeResult freed = ledger.free(claim, {.bytes = 2 * kGiB}, 0, MemoryPressure::Normal);
   require(freed.outcome == FreeOutcome::Met && freed.nowBytes == 2 * kGiB &&
@@ -1299,8 +1299,7 @@ void testTheBuffersALaneStartsFromGoLast() {
     cache.units = {{.key = 1, .stateBuffers = 1}, unit(2, kGiB)};
     ledger.addSource(cache);
     ledger.addSource(pool);
-    ledger.setBufferBytes(
-        [&pool](uint32_t states, bool, bool keepLane, bool) { return pool.releases(states, keepLane); });
+    ledger.setBufferBytes([&pool](uint32_t states, bool, bool keepLane) { return pool.releases(states, keepLane); });
     const FreeResult freed = ledger.free(ledger.open(each.spec), each.need, 0, MemoryPressure::Normal);
     require(freed.outcome == each.outcome && cache.taken == each.taken && pool.idle == each.idle &&
                 freed.nowBytes == (each.outcome == FreeOutcome::Met ? each.need.bytes : 0),
@@ -1322,7 +1321,7 @@ void testStateBuffersMeetANeedOfBytes() {
   ledger.addSource(pool);
   // The first state's buffers release 64 MiB, each after it 32 MiB more:
   // two cover no 100 MiB, three do.
-  ledger.setBufferBytes([&pool](uint32_t states, bool, bool, bool) {
+  ledger.setBufferBytes([&pool](uint32_t states, bool, bool) {
     const uint32_t pooled = pool.idle + states;
     return pooled ? uint64_t{pooled + 1} * 32 * kMiB : 0;
   });
@@ -2456,7 +2455,7 @@ void testAStartsCountOfAStateWhoseBufferItTakesIsMet() {
   cache.units = {{.key = 1, .stateBuffers = 1}};
   ledger.addSource(cache);
   // A start takes a buffer from the pool first.
-  ledger.setBufferBytes([&pool](uint32_t states, bool afterStart, bool, bool) {
+  ledger.setBufferBytes([&pool](uint32_t states, bool afterStart, bool) {
     const uint32_t pooled = afterStart ? pool.idle - std::min(pool.idle, 1U) : pool.idle;
     return uint64_t{pooled + states} * 64;
   });
@@ -2486,7 +2485,7 @@ void testAStartsTakeOfABufferItWouldTakeCreditsNothing() {
   ledger.addSource(pool);
   ledger.addSource(cache);
   // A start takes a buffer from the pool first.
-  ledger.setBufferBytes([&pool](uint32_t states, bool afterStart, bool, bool) {
+  ledger.setBufferBytes([&pool](uint32_t states, bool afterStart, bool) {
     const uint32_t pooled = afterStart ? pool.idle - std::min(pool.idle, 1U) : pool.idle;
     return uint64_t{pooled + states} * 64;
   });
@@ -2634,7 +2633,7 @@ void testABytesNeedBesideBuffersNoStateGivesFreesTheirBytes() {
   cache.units.push_back({.key = 1, .stateBuffers = 1});
   ledger.addSource(cache);
   ledger.addSource(pool);
-  ledger.setBufferBytes([&pool](uint32_t states, bool, bool, bool) { return pool.releases(states); });
+  ledger.setBufferBytes([&pool](uint32_t states, bool, bool) { return pool.releases(states); });
   const ClaimId claim = ledger.open(request(1, RequestPriority::Normal, ClaimClass::Start));
   const FreeResult freed = ledger.free(claim, {.bytes = 48 * kMiB, .unheldStateBuffer = true}, 0, MemoryPressure::Normal);
   require(freed.outcome == FreeOutcome::Met && freed.nowBytes == 64 * kMiB &&

@@ -900,13 +900,13 @@ public:
   [[nodiscard]] uint64_t stateOwner(uint64_t kvBlock) const noexcept { return states_.owner(kvBlock); }
   // Its lane lets the state go: the cache's, the newest of its class.
   void disownState(uint64_t kvBlock) noexcept { states_.disown(kvBlock); }
+  // A resumed lane owns its replay point again (StateCache::own).
+  void ownState(uint64_t kvBlock, uint64_t requestId) noexcept { states_.own(kvBlock, requestId); }
   // A state is this request's lane's (StateCache::owns).
   [[nodiscard]] bool ownsStates(uint64_t requestId) const noexcept { return states_.owns(requestId); }
   // Its lane retires the checkpoint at this block, which leaves; false where
   // it cannot: a reader pins it, or it is no checkpoint, as a state in use.
   bool retireState(uint64_t kvBlock) noexcept;
-  // The RAM copy of the state at this block; null without one.
-  [[nodiscard]] const CompositeState *ramState(uint64_t kvBlock) const noexcept;
   // A reader pins the state at this block (pinState, a restore's lease).
   [[nodiscard]] bool statePinned(uint64_t kvBlock) const noexcept { return states_.pinned(kvBlock); }
   // Notes the request's published blocks from its `first` on as its reply's (KvCache::noteReply).

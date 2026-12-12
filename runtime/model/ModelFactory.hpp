@@ -236,15 +236,12 @@ struct StreamedParts final {
 // whatever streams of it as it loaded, of a runtime of `lanes` lanes
 // (QwenTargetGeometry::lanes), with sharded selection's scratch where
 // `shardedSelection` (ModelMemoryPlan::plannedWithShardedSelection; the
-// engine's plan takes it in later, ModelMemoryPlan::holdShardedSelection),
-// and a lane's slots of cached states in int8 codes unless not
-// `cachedCodes` (ExecutionLimits::laneSlots).
+// engine's plan takes it in later, ModelMemoryPlan::holdShardedSelection).
 [[nodiscard]] ModelMemoryPlan
 plannedRuntimeMemory(const LoadedModel &model,
                      const ops::ExecutionPlans &operators,
                      kv::Format kvFormat, ops::GdnStateFormat stateFormat, StreamedParts parts,
-                     uint32_t lanes = ExecutionLimits::defaultLanes, bool shardedSelection = true,
-                     bool cachedCodes = true);
+                     uint32_t lanes = ExecutionLimits::defaultLanes, bool shardedSelection = true);
 // Those of a model of `descriptor` whose target's files give `target`
 // (plannedTargetGeometry) with `parts` streaming, before it loads: they plan
 // the stores of every part that may stream (engine::planStreamedMemory).
@@ -253,7 +250,7 @@ plannedRuntimeMemory(const LoadedModel &model,
                                                    const ops::ExecutionPlans &operators, kv::Format kvFormat,
                                                    ops::GdnStateFormat stateFormat, StreamedParts parts,
                                                    uint32_t lanes = ExecutionLimits::defaultLanes,
-                                                   bool shardedSelection = true, bool cachedCodes = true);
+                                                   bool shardedSelection = true);
 [[nodiscard]] std::unique_ptr<RuntimeModel>
 createRuntime(RuntimeContext context);
 

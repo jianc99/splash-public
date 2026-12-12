@@ -250,6 +250,14 @@ bool StateCache::owns(uint64_t requestId) const noexcept {
   return false;
 }
 
+void StateCache::own(uint64_t kvBlock, uint64_t owner) noexcept {
+  const auto found = entries_.find(kvBlock);
+  if (found == entries_.end() || found->second.invalid || !found->second.ram || found->second.owner)
+    return;
+  found->second.owner = owner;
+  reindex(kvBlock, found->second);
+}
+
 void StateCache::disown(uint64_t kvBlock) noexcept {
   const auto found = entries_.find(kvBlock);
   if (found == entries_.end() || !found->second.owner)
@@ -295,11 +303,6 @@ uint64_t StateCache::bytes(uint64_t kvBlock) const noexcept {
 bool StateCache::stateResident(uint64_t kvBlock) const noexcept {
   const auto found = entries_.find(kvBlock);
   return found != entries_.end() && found->second.ram != nullptr;
-}
-
-const CompositeState *StateCache::ram(uint64_t kvBlock) const noexcept {
-  const auto found = entries_.find(kvBlock);
-  return found == entries_.end() ? nullptr : found->second.ram.get();
 }
 
 bool StateCache::onDisk(uint64_t kvBlock) const noexcept {

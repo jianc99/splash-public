@@ -3625,12 +3625,11 @@ void testAStartKeepsThePooledLaneBuffersItsKvTakesThemLast() {
     engine::Engine engine(host.connect({}), cache, executor, events);
     guardReleases(storage, engine);
     // The pool holds an extent's worth of the buffers the next lane starts
-    // from beside its slots, which a lane takes.
+    // from, beside a lane that takes none.
     host.bookStates(executor);
-    const uint64_t pooled = kExtent + Executor::kLaneSlotBytes;
-    host.memory.hold("states", pooled);
-    executor.heldStateBytes = pooled;
-    executor.pooledLaneBytes = pooled;
+    host.memory.hold("states", kExtent);
+    executor.heldStateBytes = kExtent;
+    executor.pooledLaneBytes = kExtent;
     if (refused == Refused::State) {
       executor.beginGrowthBlocked = [] { return true; };
       executor.beginAllocationFailure = metal::AllocationFailure::EngineBudget;
@@ -3655,7 +3654,7 @@ void testAStartKeepsThePooledLaneBuffersItsKvTakesThemLast() {
     require(idle(engine) && (events.completedCount == 1) == completes &&
                 events.failures == (completes ? std::vector<std::string>{}
                                               : std::vector<std::string>{"capacity_exhausted"}) &&
-                (executor.pooledLaneBytes == pooled) == (refused == Refused::State),
+                (executor.pooledLaneBytes == kExtent) == (refused == Refused::State),
             refused == Refused::State ? "a lane's start released the pooled buffers it starts from"
             : completes               ? "KV at the engine's limit kept the pooled buffers with nothing else to take"
                                       : "KV kept the pooled buffers under critical pressure");

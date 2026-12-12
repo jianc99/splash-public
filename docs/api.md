@@ -470,10 +470,12 @@ prompt. A response cancelled, failed or ended by a `stop` sequence keeps the
 state at the last boundary its generation crossed, which a next prompt that
 renders back the text up to it resumes from.
 
-While the reply decodes, its states are its lane's, captured in buffers the
-lane reserved as it started, so memory that runs short takes none of them and
-every page the reply crosses keeps one (`/status` counts the pages a reply
-stored without one in `cache.reply_pages_uncaptured`). Once the response ends
+While the reply decodes, its newest state and its prompt's replay point are
+its lane's, which memory that runs short takes only under macOS's critical
+pressure. Each page's capture takes its buffers as the cache's other claims
+do, idle cache first in its order of giving up; where memory has none to give,
+the page keeps no state and the reply goes on from the one before it (`/status`
+counts such pages in `cache.reply_pages_uncaptured`). Once the response ends
 the state is opportunistic: memory that runs short drops it first, and the SSD
 cache never writes it, so a client that never sends a reply back as it came
 costs the cache nothing. A request suspended for memory or a higher priority
@@ -991,7 +993,7 @@ fields; additional fields may be added:
 | `disk.written_last_hour_bytes`, `written_last_day_bytes` | The [SSD cache](server.md#ssd-cache)'s write rate: the bytes its writes took over the last hour and the last day the Mac was awake, in the host pages each write stores, as `--max-cache-disk-writes` counts them, with a write budget or without. Each window ends now and is exact to a minute; an engine that started less than an hour or a day ago has written all of its count |
 | `cache.prompt_tokens`, `reused_tokens`, `reused_disk_tokens`, `token_hit_rate`; `cache.hit_rate` | Since engine start, the prompt tokens of the requests that started and the tokens they resumed from the cache, of which `reused_disk_tokens` came back from the [SSD cache](server.md#ssd-cache); `token_hit_rate` is `reused_tokens / prompt_tokens`. `hit_rate` counts requests: those that resumed from any cached prefix over all that started |
 | `cache.reuse_ends.nothing_matched`, `prefix_end`, `kv_without_state`, `disk_read_failed` | The requests that started, by why their reuse stopped (each request's `reuse_end` in its usage) |
-| `cache.reply_pages_uncaptured` | Since engine start, the pages replies' decodes stored with no state captured there, on a target that captures states in decode: each lane captures its reply's states in buffers it reserved as it started, so only a cycle that could not reach a page's end keeps none ([reply states](internals.md#memory-rules)) |
+| `cache.reply_pages_uncaptured` | Since engine start, the pages replies' decodes stored with no state captured there, on a target that captures states in decode: a cycle that could not reach a page's end, or whose capture memory gave no buffers ([reply states](internals.md#memory-rules)) |
 | `disk.quota_given_up.window_parts`, `kv_copies`, `state_copies`, `states`, `states_in_use` | The copies the [SSD cache](server.md#ssd-cache)'s quota gave up to make room since engine start, by kind: window parts no point needs, KV copies, copies of states RAM still holds, a state's only copy (the KV on the SSD its point alone needed goes after it as KV copies), and the only copy of a state in use |
 | `disk.written_by.states`, `kv_demotions`, `kv_copies`, `kv_window_parts`; `disk.kv_rewrites`, `kv_rewritten_bytes` | What the [SSD cache](server.md#ssd-cache) wrote since engine start by class: states (evicted ones and restore points' alike), KV pages demoted as they left memory, and KV pages copied ahead, each the parts of a block's copy it wrote, and of those two the window parts of a model with a sliding window; a spilling request's writes through are under `kv_spill`. States count as each write starts, at the state's size, failed writes too; the KV classes as each write lands, at what each part's slot counts; so the classes do not sum to `written_bytes`, which counts each write's host pages as it is submitted. `kv_rewrites` counts the KV pages written again after a full cache gave their copy up while memory still held them, and `kv_rewritten_bytes` their bytes |
 | `disk.damage.checksum_failures`, `cut_copies` | Damage the persistent cache's files showed since the engine started: copies taken back whose first read failed their checksums, each given up and recomputed by the request that needed it, and records that lay past the end of a file found cut short at the start, left behind. The log says each: a damaged copy once with its file and slot, a file cut short once with how short it is and how many of the restore points its records describe the start took back |

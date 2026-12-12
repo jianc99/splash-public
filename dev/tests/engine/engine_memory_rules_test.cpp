@@ -234,7 +234,7 @@ void testALaneOfACommandTakenOutsidePreparationEndsAtTheNextTick() {
   passes.submit(2, 129, RequestPriority::Background, 64);
   passes.runUntil([&] { return !passes.prefills.empty() && !passes.engine.commandInFlight(); },
                   "the Background prompts did not run a pass");
-  require(passes.prefills.back().second == 0 && passes.model.heldStateBytes == 2 * (Executor::kLaneSlotBytes + 64),
+  require(passes.prefills.back().second == 0 && passes.model.heldStateBytes == 128,
           "the Background prompts' command is not between its passes");
   passes.engine.cancel(2, 0.0);
   require(!passes.events.usage.contains(2), "the lane cancelled between passes ended before its command did");
@@ -896,9 +896,7 @@ void testARestoredStateIsPromotedInAClaim() {
     harness.engine.submit(harness.request(2, prompt));
     harness.runUntilIdle();
     const StateCacheSnapshot states = harness.cache.snapshot().stateCache;
-    // The promoted copy, and the slots a lane's start takes, pooled once it ended.
-    require(harness.model.diskReads == 1 && states.promotions == 1 &&
-                harness.model.heldStateBytes == 64 + Executor::kLaneSlotBytes &&
+    require(harness.model.diskReads == 1 && states.promotions == 1 && harness.model.heldStateBytes == 64 &&
                 harness.events.completedCount == 2 && harness.events.failedCount == 0,
             "a restored state was not promoted into memory its claim was admitted: disk reads " +
                 std::to_string(harness.model.diskReads) + ", promotions " + std::to_string(states.promotions) +
@@ -984,7 +982,7 @@ void testAReplayPointBesideACheckpointIsReservedInAClaim() {
   require(test::capturedStates(passes.model, 1) ==
                   std::vector<std::pair<uint32_t, uint64_t>>{{4096, 6145}, {6144, 6145}} &&
               counts.checkpointPublications == 1 && counts.replayStatePublications == 1 &&
-              passes.model.heldStateBytes == Executor::kLaneSlotBytes + 64 && passes.events.usage.contains(1) &&
+              passes.model.heldStateBytes == 128 && passes.events.usage.contains(1) &&
               passes.events.failedCount == 0,
           "the command did not capture the checkpoint and the replay point in buffers of their own: "
           "checkpoints " + std::to_string(counts.checkpointPublications) + ", replay points " +
@@ -1082,9 +1080,8 @@ struct LeftOutLane final {
     harness.engine.submit(std::move(first));
     harness.runUntil([&] { return harness.commands().size() == 1 && !harness.engine.commandInFlight(); },
                      "the first prompt did not run its first command");
-    // The second prompt's start takes its lane's slots first.
     harness.model.beginObserver = [this] {
-      harness.memory->hold("limit", harness.governor->snapshot().headroomBytes - 32 - Executor::kLaneSlotBytes);
+      harness.memory->hold("limit", harness.governor->snapshot().headroomBytes - 32);
       ledger.addSource(landing);
     };
     EngineRequest second = harness.request(2, std::vector<uint32_t>(2900, 2));
@@ -1185,7 +1182,7 @@ void testTheRequestAfterAWholeContextLaneTakesItsCachedPages() {
                                .extentPages = kExtentPages,
                                .engine = {.maxContext = kPages * kv::kPageTokens - 7},
                                .memory = test::FakeMemory::Config{},
-                               .limits = {.limitBytes = kLane + Executor::kLaneSlotBytes + kPages * kPageBytes}});
+                               .limits = {.limitBytes = kLane + kPages * kPageBytes}});
   harness.model.laneFootprintBytes = kLane;
   uint64_t completed = 0;
   for (const auto &[id, tokens] : {std::pair<uint64_t, uint32_t>{1, 8100}, {2, 2000}}) {
@@ -1215,8 +1212,7 @@ void testRequestsNearTheWholeContextOnASharedPrefixAllComplete() {
                                  .extentPages = shape.extentPages,
                                  .engine = {.maxContext = kPages * kv::kPageTokens - 7},
                                  .memory = test::FakeMemory::Config{},
-                                 .limits = {.limitBytes =
-                                                shape.laneBytes + Executor::kLaneSlotBytes + kPages * kPageBytes}});
+                                 .limits = {.limitBytes = shape.laneBytes + kPages * kPageBytes}});
     harness.model.laneFootprintBytes = shape.laneBytes;
     uint64_t id = 1;
     for (const uint32_t tokens : {7800U, 3000U, 6000U, 8100U, 2000U, 7000U, 5000U, 7900U}) {

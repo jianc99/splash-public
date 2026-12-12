@@ -1707,7 +1707,7 @@ void testOpportunisticReplyGoesWithoutAWrite() {
   // A pool's growth by one state's buffers.
   engine::MemoryLedger ledger;
   ledger.addSource(fixture.cache);
-  ledger.setBufferBytes([&control](uint32_t states, bool, bool, bool) { return control->poolBytes(states); });
+  ledger.setBufferBytes([&control](uint32_t states, bool, bool) { return control->poolBytes(states); });
   const auto grow = [&] {
     const engine::ClaimId claim = ledger.open({.cls = ClaimClass::Growth, .timing = NeedTiming::Immediate});
     const FreeResult freed = ledger.free(claim, {.bytes = 100}, 0, MemoryPressure::Normal);
@@ -10078,7 +10078,7 @@ void testGrowthCountsNoStateThatWaitsForAWrite() {
   static_cast<void>(cache.releaseEmptyExtents(false));
   engine::MemoryLedger ledger;
   ledger.addSource(cache);
-  ledger.setBufferBytes([&control](uint32_t states, bool, bool, bool) { return control->poolBytes(states); });
+  ledger.setBufferBytes([&control](uint32_t states, bool, bool) { return control->poolBytes(states); });
   const engine::ClaimId claim = ledger.open({.cls = ClaimClass::Growth, .timing = NeedTiming::Immediate});
   const FreeResult freed = ledger.free(claim, {.bytes = 200}, 0, MemoryPressure::Normal);
   ledger.close(claim);
@@ -10123,7 +10123,7 @@ void testStagedStateFreesItsCopiedChain() {
   static_cast<void>(cache.releaseEmptyExtents(false));
   engine::MemoryLedger ledger;
   ledger.addSource(cache);
-  ledger.setBufferBytes([&control](uint32_t states, bool, bool, bool) { return control->poolBytes(states); });
+  ledger.setBufferBytes([&control](uint32_t states, bool, bool) { return control->poolBytes(states); });
   const engine::ClaimId claim = ledger.open({.cls = ClaimClass::Growth, .timing = NeedTiming::Immediate});
   // Both states' buffers and two of the chain's three extents, the third
   // the runway growth keeps.

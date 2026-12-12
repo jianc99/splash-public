@@ -722,9 +722,9 @@ uint32_t Engine::reserveCaptures(Request &active, const BatchItem &item,
   // The lane goes on from its checkpoints and the prompt's replay point; the
   // head's state and the junctions are other conversations'.
   const auto laneGoesOn = [&](size_t index) { return stateClass(index) != StateClass::Ordinary; };
-  // Takes the buffers of the state at boundaries[index]: one its lane goes
-  // on from in a slot of the lane's (reserveState); another best effort,
-  // passed without where refused.
+  // Takes the buffers of the state at boundaries[index] (reserveState); the
+  // command passes the boundary without it where refused, and a lane goes
+  // on from the state it had.
   const auto reserve = [&](size_t index, bool lane) {
     const uint32_t tokens = boundaries[index].tokens;
     Reservation reservation = reserveState(active, stateClass(index), tokens, lane, supersedes);
@@ -796,7 +796,7 @@ void Engine::reserveReplyCapture(Request &active, std::vector<StateCapture> &sta
     return;
   // A cycle retains rows from the tokens the lane holds on, a verify block's
   // most at most and none past its output limit: one reserved for a page they
-  // cannot reach would hold a slot for nothing.
+  // cannot reach would hold a state's buffers, 153 MiB for 27B, for nothing.
   const auto held = static_cast<uint32_t>(active.exactTokens.size());
   const uint32_t page = (held / KvCache::pageTokens + 1) * KvCache::pageTokens;
   const uint32_t output = active.outputLimit - (held - active.promptTokens);
@@ -832,8 +832,7 @@ Engine::Reservation Engine::reserveState(Request &active, StateClass kind, uint3
   Reservation result;
   const auto attempt = [&] {
     metal::AllocationFailure refusal = metal::AllocationFailure::None;
-    result.buffers = lane ? model_.reserveLaneState(active.request.id, tokens, refusal)
-                          : model_.reserveState(active.request.id, tokens, refusal);
+    result.buffers = model_.reserveState(active.request.id, tokens, refusal);
     return StateBuffers{.ok = result.buffers != nullptr, .allocationFailure = refusal};
   };
   const auto taken = allocate(attempt, stateClaim(active, kind, lane, supersedes), Refusal::Settled);
@@ -1105,12 +1104,10 @@ std::vector<Victim> Engine::EngineVictims::conversions(const VictimQuery &query)
 
 std::optional<Victim> Engine::EngineVictims::peek(const VictimQuery &query, const Victim *after) const {
   // The idle state buffers, taken as they go, of at least the bytes the
-  // pool releases short of critical pressure, the lanes' free slots among
-  // them for the host's pass under it.
+  // pool releases short of critical pressure.
   const Engine &engine = engine_;
   if (!after)
-    return Victim{.bytes = engine.model_.idleBufferBytes(0, query.need.afterStart, true, query.rights.laneStates),
-                  .sized = false};
+    return Victim{.bytes = engine.model_.idleBufferBytes(0, query.need.afterStart, true), .sized = false};
   if (after->kind == VictimKind::LaneStart)
     return std::nullopt;
   // Then, for work that supersedes it, the command between its passes with
@@ -1153,14 +1150,14 @@ FreeResult Engine::EngineVictims::take(const VictimQuery &query, const Victim &v
   // or takes them as the unit of their own.
   const auto releaseIdle = [&](bool keepLane) {
     uint64_t bytes = 0;
-    while (const uint64_t buffer = engine.model_.releaseIdleBuffer(keepLane, query.rights.laneStates))
+    while (const uint64_t buffer = engine.model_.releaseIdleBuffer(keepLane))
       bytes += buffer;
     return bytes;
   };
   const bool keepLaneStart = query.rights.laneStart != TakeRights::LaneStart::First;
   switch (victim.kind) {
   case VictimKind::Memory:
-    if (const uint64_t bytes = engine.model_.releaseIdleBuffer(keepLaneStart, query.rights.laneStates))
+    if (const uint64_t bytes = engine.model_.releaseIdleBuffer(keepLaneStart))
       return {FreeOutcome::Met, bytes};
     return {};
   case VictimKind::Conversion: {

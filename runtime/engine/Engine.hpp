@@ -220,8 +220,8 @@ struct EngineSnapshot final {
   // Publications completed after reclaiming a cached state.
   uint64_t recycledStatePublications = 0;
   // Pages a reply passed without publishing its state there
-  // (Model::capturesInDecode): a cycle that retained no rows to it, or a
-  // slot its lane could not refill (Model::reserveLaneState).
+  // (Model::capturesInDecode): a cycle that retained no rows to it, or
+  // buffers its capture was refused (Engine::reserveReplyCapture).
   uint64_t replyPagesUncaptured = 0;
   // States prefill commands captured at a boundary short of their end, for
   // lanes that committed.
@@ -568,11 +568,12 @@ private:
     std::vector<StateBoundary> stateBoundaries;
     size_t stateBoundaryCursor = 0;
     // The block of the state its lane goes on from, its lane's own
-    // (Cache::stateOwner) in a slot of the lane's (Model::reserveLaneState):
-    // its newest rolling checkpoint, the prompt's replay point or its
-    // reply's newest state. The next one retires it once published
-    // (retireLaneState), and the lane's end gives it to the cache
-    // (leaveLane). 0 for none: one the lane restored is the cache's.
+    // (Cache::stateOwner): its newest rolling checkpoint, the prompt's
+    // replay point or its reply's newest state. The next one retires it once
+    // published (retireLaneState), but the replay point, which stays the
+    // lane's too, and the lane's end gives both to the cache (leaveLane). 0
+    // for none: one the lane restored is the cache's, but a resumed lane's
+    // replay point.
     uint64_t laneState = 0;
     // Where it kept the last checkpoint its command captured below the
     // head's state or the replay point beside them (reserveCaptures); 0 for
@@ -880,10 +881,9 @@ private:
   pendingDraftStatePlan(const Request &request, uint32_t stateBoundary) const;
   void discardPendingStateBoundaries(Request &request) noexcept;
   // The lane's state before its newest (Request::laneState), still its
-  // own, retires: it leaves, its buffers back in its lane's slot; one in
-  // use, as the prompt's replay point, or that a reader pins goes to the
-  // cache (handOver), and the lane refills its slot at its next capture
-  // (Model::reserveLaneState).
+  // own, retires: it leaves, its buffers back in the model's pool; one in
+  // use or that a reader pins goes to the cache; the prompt's replay point
+  // stays the lane's.
   void retireLaneState(Request &request, uint64_t block, uint32_t next);
   // The lane's checkpoint at `tokens`, which its state at `next` retires,
   // is the last below the head's state or the prompt's replay point
@@ -892,11 +892,10 @@ private:
   // state resumes there, as a conversation's head often ends in text of its
   // own, an agent's environment block, inside the head's last page.
   [[nodiscard]] static bool keptBeside(const Request &request, uint32_t tokens, uint32_t next) noexcept;
-  // The cache's from now: the newest of its class, its buffers the model's
-  // pool's once it goes.
-  void handOver(uint64_t block);
-  // As its lane leaves service, the state the lane goes on from becomes the
-  // cache's (handOver): ordinary where the request resumes from it
+  // As its lane leaves service, its states become the cache's, each the
+  // newest of its class (Cache::disownState): the prompt's replay point,
+  // whose use ends with the request, then the state the lane goes on from,
+  // ordinary where the request resumes from it
   // (`resumes`), or its prompt rendered an earlier reply back past the
   // block the reply shares with its prompt; else a reply's opportunistic
   // (Cache::markReply) and a prefill's checkpoint a checkpoint.
@@ -929,34 +928,32 @@ private:
   // Reserves the buffers of the states a prefill lane's command reaches,
   // boundary by boundary, and the KV up to the next one; returns the rows
   // the command keeps. It ends at the first boundary whose following KV is
-  // refused, and at one a request waiting for a prefix starts from. The
+  // refused, and at one a request waiting for a prefix starts from. Of the
   // states its lane goes on from, its checkpoints and the prompt's replay
-  // point, take its slots: of those the command reaches only its last, a
-  // checkpoint it passes not captured, but the one before the replay point,
-  // which stays cached beside it, best effort. The other conversations'
-  // states, the head's and the junctions, are best effort too: an Optional
-  // claim, and refused the command passes the boundary without it. Refused
-  // the KV past a boundary, an Optional claim, the command ends there, its
+  // point, the command captures only the last it reaches, a checkpoint it
+  // passes not, but the one before the replay point, which stays cached
+  // beside it, best effort. The other conversations' states, the head's and
+  // the junctions, are best effort too: an Optional claim. Refused its
+  // buffers, the command passes a boundary without its state. Refused the
+  // KV past a boundary, an Optional claim, the command ends there, its
   // state the lane's, and the rows past it run in a second command.
   [[nodiscard]] uint32_t reserveCaptures(Request &request, const BatchItem &item,
                                          std::vector<StateCapture> &states,
                                          std::vector<LaneCapture> &captures, bool supersedes);
   // Takes the buffers of the state of class `kind` the lane's command
-  // captures at `tokens`: for a state its lane goes on from (`lane`) a free
-  // slot of the lane's, which needs no memory, else under its claim
-  // (stateClaim) what the model's pool and one admission give and what the
-  // ledger frees: another conversation's state, or the refill of a slot its
-  // lane gave to the cache (retireLaneState) or the host took under macOS's
-  // critical pressure. Null buffers when refused.
+  // captures at `tokens`, one its lane goes on from with `lane`: under its
+  // claim (stateClaim), what the model's pool and one admission give and
+  // what the ledger frees, idle cache in its order of giving up. Null
+  // buffers when refused.
   [[nodiscard]] Reservation reserveState(Request &request, StateClass kind, uint32_t tokens, bool lane,
                                          bool supersedes);
   // Reserves the buffers of the state a decoding lane captures in its next
-  // cycle (Model::capturesInDecode), in its slot: at the next page past the
-  // tokens it holds, when the rows it may retain reach it.
+  // cycle (Model::capturesInDecode), as its lane's: at the next page past
+  // the tokens it holds, when the rows it may retain reach it.
   void reserveReplyCapture(Request &request, std::vector<StateCapture> &states,
                            std::vector<LaneCapture> &captures, bool supersedes);
-  // The claim of a state's buffers of class `kind`: the refill of its lane's
-  // slot (`lane`) is work in service, another conversation's state Optional.
+  // The claim of a state's buffers of class `kind`: one its lane goes on
+  // from (`lane`) is work in service, another conversation's Optional.
   // The prompt's replay point, the state the request's next turn resumes
   // from, may wait for memory on its way back and reaches what is in use;
   // any other takes what frees memory at once.

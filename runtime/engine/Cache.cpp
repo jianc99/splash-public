@@ -651,8 +651,6 @@ bool Cache::retireState(uint64_t kvBlock) noexcept {
   return checkpoint && states_.retireCheckpointState(checkpoint);
 }
 
-const CompositeState *Cache::ramState(uint64_t kvBlock) const noexcept { return states_.ram(kvBlock); }
-
 // Page admission: pages come from the pool, which grows by an extent when
 // the governor admits one. Making room is the caller's reclaim; a page that
 // must be written first comes back when its copy lands.

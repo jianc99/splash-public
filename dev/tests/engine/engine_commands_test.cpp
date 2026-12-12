@@ -563,9 +563,8 @@ void testAHigherPriorityTakesWhatACommandBetweenPassesHolds() {
     passing.submit(id, 300, RequestPriority::Background, 64);
   passing.tickUntil([&] { return passing.prefills() == 1 && !passing.engine.commandInFlight(); },
                     "the Background prompts did not run a pass");
-  // Room for the Foreground prompt's slots alone.
   blocked = true;
-  passing.host.leaveRoom(Executor::kLaneSlotBytes);
+  passing.host.leaveRoom(0);
   passing.submit(3, 100, RequestPriority::Foreground);
   const size_t arrived = passing.commands.size();
   passing.tickUntil([&] { return idle(passing.engine); }, "the requests did not end");

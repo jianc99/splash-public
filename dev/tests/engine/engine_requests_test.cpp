@@ -1418,9 +1418,8 @@ struct AtTheWall final {
     return prompt;
   }
 
-  // Room for two lanes' slots beside what the replies and the cache take.
   test::EngineHarness h{{.pages = 1024, .pageBytes = 16, .extentPages = 4, .memory = test::FakeMemory::Config{},
-                         .limits = {.limitBytes = 1280 + 2 * Executor::kLaneSlotBytes}}};
+                         .limits = {.limitBytes = 1280}}};
 };
 
 // `count` tokens from `first` on.
@@ -1843,7 +1842,7 @@ void testALongReplyKeepsItsEndStateAtTheWall() {
 // captured at every page, none of them taken for its growth.
 void testALoneLaneDecodesItsWholeReplyBesideItsSlots() {
   test::EngineHarness h({.pages = 1024, .pageBytes = 16, .extentPages = 4, .memory = test::FakeMemory::Config{},
-                         .limits = {.limitBytes = 1100 + Executor::kLaneSlotBytes}});
+                         .limits = {.limitBytes = 1100}});
   h.model.offloadTier = std::make_shared<OffloadControl>();
   h.model.offloadTier->ready = true;
   h.model.decodeFinishes = false;

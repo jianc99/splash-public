@@ -996,11 +996,10 @@ void testALoneStartWithinTheResidentContextStarts() {
   for (const uint64_t slack : {uint64_t{0}, extent / 2, extent - 1})
     for (const Unspillable way : kUnspillable) {
       Spilling spill{1'000, false, 0, 65'521, Spilling::Extent{256}, {}, {}, true, FlashNextLanes::kPages};
-      // The lane's buffers and its slots, which a start takes with them.
       spill.model.laneFootprintBytes = lane;
-      spill.host.memory.hold("states", spill.model.laneBytes());
-      spill.model.heldStateBytes = spill.model.laneBytes();
-      spill.model.pooledLaneBytes = spill.model.laneBytes();
+      spill.host.memory.hold("states", lane);
+      spill.model.heldStateBytes = lane;
+      spill.model.pooledLaneBytes = lane;
       const uint64_t limit = test::GovernorLimits{}.limitBytes;
       spill.host.memory.hold("limit", limit - std::min(limit, spill.host.memory.total() + 8 * extent + slack));
       cannotSpill(spill, way);
@@ -4708,9 +4707,8 @@ void testPlacementCountsANextTurnsStartAtWhatItAllocates() {
 // both take, and runs Resident in room for them. Counted in pages beside the
 // prompt's extents, the lane's growth fit the first room.
 void testPlacementCountsTheLanesGrowthInTheSameExtents() {
-  // The prompt's start takes its lane's slots beside its extents.
-  constexpr uint64_t shortRoom = 4'600 + Executor::kLaneSlotBytes;
-  for (const uint64_t room : {shortRoom, 4'800 + Executor::kLaneSlotBytes}) {
+  constexpr uint64_t shortRoom = 4'600;
+  for (const uint64_t room : {shortRoom, uint64_t{4'800}}) {
     Spilling spill(Spilling::Governed{}, 1024, false);
     spill.model.time(test::passingTarget());
     EngineRequest lane = Spilling::prompt(3, 3, 7, 200);
