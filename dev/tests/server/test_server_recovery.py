@@ -892,6 +892,9 @@ class ServerRecoveryTests(HarnessTestCase):
             )(process, frame)
         )
         finalize = backend._finalize
+        # Whether each finalization waited for the relaunch to take the
+        # parked requests, or gave up after 2 s.
+        behind = []
 
         def behind_the_relaunch(state, call):
             deadline = time.monotonic() + 2
@@ -899,11 +902,15 @@ class ServerRecoveryTests(HarnessTestCase):
                 runtime.restart_count == 1 and backend.restart_due is None
             ):
                 time.sleep(0.005)
+            behind.append(runtime.restart_count == 1 and backend.restart_due is None)
             finalize(state, call)
 
         self.enterContext(mock.patch.object(backend, "_finalize", behind_the_relaunch))
         self.assertEqual(self.outcome_of(backend, runtime, poison)[0], "done")
         self.assertEqual(len(factory.processes), 2)
+        # The failed run's finalization came after the relaunch, or this
+        # tested the order of the test above.
+        self.assertTrue(behind and behind[0], behind)
 
     def test_requests_started_at_two_kills_are_not_quarantined(self):
         """A kill (jetsam's, the user's, the server's own fence) says nothing
