@@ -404,8 +404,11 @@ QUANT_FORMATS(GGUF_DECODE_GATE_UP_FORMAT)
 // Fused projections (kernels/common/gguf_segments.h) on the staged tile: the threadgroup's column tile picks its
 // segment, and the segment's format picks the decode; every segment takes the same K splits, and its tiles walk as its
 // projection alone would, from the step staged_first_step gives the tile's index within the segment. The fused and
-// prefill kernels stay plain kernels: as template instantiations (weak_odr) the compiler infers fewer parameter
-// attributes and inlines differently.
+// prefill kernels stay plain kernels, not template instantiations (weak_odr), of which the compiler infers fewer
+// parameter attributes and which it inlines differently. The fused kernels' body is a template their _lora kernels
+// share (gguf_decode_fused_tile), and their parameters lose nocapture and readonly in AIR; a staged fused projection
+// ran as fast as with the body in the kernel (-0.07% +- 0.19% on an M5 Pro), and Qwen3.8-27B's 8-row decode step, on
+// an M4's staged tiles, within 0.2%.
 // A fused pipeline decodes its dispatch's segment formats alone (fused_formats, kernels/common/gguf_segments.h): the
 // GPU compiler builds a staged loop for each format a pipeline decodes, and a cold 16-row fused pipeline took 18 s to
 // build with all 44 on the 16-core M5 Pro, 0.5 s with three.
