@@ -3583,7 +3583,11 @@ it holds the next plan back for all they owe, so that the GPU idles that long.
 Every lane shares the rule, as the engine runs one command at a time. A
 command's time runs from its plan, or the end of the pause before it, to its
 retirement: counted from the previous retirement instead, each pause would
-hold the one before it, and the pauses would grow without bound. The pause
+hold the one before it, and the pauses would grow without bound. That time is
+the engine's, not the GPU's: it holds what the host does in the command, such
+as a constrained decode's waits for the server's masks
+(`ConstrainedDecodeTicket`) and a spilled history's SSD reads, so that the GPU
+works at most the share. The pause
 holds admission and planning off, before the model's submission, where its cost
 samples start (`StepCosts::observeContext`, `CostLine::observe`), so a cost
 sample never spans a pause; the start's warmup, which measures the decode steps'
