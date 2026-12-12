@@ -1001,7 +1001,9 @@ every projection
   captures (Flash-Next's PLE history, `QwenTarget::addInsideCapture`);
 - a decode of each width the memory plan holds beside the state a restore
   caches, and that restore where the plan holds a lane beside its state (it
-  takes a lane the decodes left idle). Each decode also creates, without
+  takes a lane the decodes left idle), both beside what the start holds from
+  its outset, the KV runway and a spilling target's Index runway and readers'
+  tables (`EngineMemoryPlan::warmup`). Each decode also creates, without
   running it, its verify after the longest history the target serves: each
   choice a verify's history makes has one threshold, whose other side the
   decodes' short history does not take, INT8 queries past 7.2K tokens on
@@ -1021,8 +1023,9 @@ more, a wait its request notices, as a cold pipeline of every GGUF format's
 seconds were.
 
 The start counts its warm-up in steps, a command each: the prefill of the most
-rows, each row class's, each decode width a batch may take (one the plan does
-not hold, or memory keeps from running, ends at once) and the state restore.
+rows, each row class's, each decode width a batch may take and the state
+restore (one the plan does not hold, or memory keeps from running, ends at
+once).
 Warming says how many of all have ended, as the warm-up begins and as each
 step ends ([Native protocol](#native-protocol)); the server prints each
 (`Warming up · 3 of 11 steps`) and writes it to its serve record, from which

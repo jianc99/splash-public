@@ -490,9 +490,13 @@ NOTE_ALLOWANCE: dict[str, int] = {
 # 35,875 adds 13 for the state the start's restore warmup caches, which the
 # decode widths warmed before it leave room for, and the restore memory keeps
 # from its warmup where a lane and that state do not fit, so that the warmup
-# allocates only what the plan counts (ModelMemoryFootprint::cachedStateBytes,
-# ServingRuntime::requireWarmup).
-ENGINE_LINE_BUDGET = 35_875
+# allocates only what the plan counts (ModelMemoryFootprint::restoreStateBytes,
+# ServingRuntime::requireWarmup). 35,892 adds 17 for the start's warmup taken
+# from the memory plan, which counts beside the KV runway what a target that
+# spills holds from its start, its Index runway and readers' tables, as the
+# audit does, so that no start reckons the warmup's room apart from the plan
+# (EngineMemoryPlan::warmup, KvSpillPlan::heldBytes).
+ENGINE_LINE_BUDGET = 35_892
 C_LIKE_SUFFIXES = SOURCE_SUFFIXES | {".swift"}
 HASH_COMMENT_SUFFIXES = {"", ".sh", ".bash", ".fish", ".mk", ".yml", ".yaml", ".toml"}
 C_LIKE_COMMENT = re.compile(

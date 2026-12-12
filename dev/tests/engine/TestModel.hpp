@@ -18,7 +18,7 @@ modelMemoryFootprint(uint64_t targetWeightsBytes,
           .draftWeightsBytes = draftWeightsBytes,
           .visionWeightsBytes = visionWeightsBytes,
           .runtime = {350'224'384, 734'396'416, 160'669'696},
-          .cachedStateBytes = 43'253'760 + 5'898'240};
+          .restoreStateBytes = 43'253'760 + 5'898'240};
 }
 
 [[nodiscard]] inline engine::ModelMemoryProfile
