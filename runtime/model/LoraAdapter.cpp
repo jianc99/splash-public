@@ -14,7 +14,6 @@
 #include <cstring>
 #include <map>
 #include <optional>
-#include <regex>
 #include <string>
 #include <string_view>
 
@@ -70,17 +69,31 @@ ops::Projection sharedProjection(const ops::QuantizedSegment &segment) {
   return ops::Projection(segment.outputSize, segment.inputSize, ops::BlockWeights{{segment}});
 }
 
-// The value of the pattern key that matches `name` as PEFT's get_pattern_key
-// matches one, re.match(r"(.*\.)?(key)$", name); none where no key does. Keys
-// that match with different values refuse the adapter: PEFT takes the first
-// in the file's order, which the config's dictionary does not keep.
+// Whether `key` matches `name` as PEFT's get_pattern_key matches one,
+// re.match(r"(.*\.)?(key)$", name): a key holds letters, digits, '_' and
+// '.' alone (describeLoraAdapter), so it matches the end of the name its
+// length long, each '.' of it any character, where that end is the whole
+// name or follows a '.'.
+bool patternMatches(std::string_view key, std::string_view name) {
+  if (key.size() > name.size()) return false;
+  const size_t at = name.size() - key.size();
+  if (at && name[at - 1] != '.') return false;
+  for (size_t i = 0; i < key.size(); ++i)
+    if (key[i] != '.' && key[i] != name[at + i]) return false;
+  return true;
+}
+
+// The value of the pattern key that matches `name` (patternMatches); none
+// where no key does. Keys that match with different values refuse the
+// adapter: PEFT takes the first in the file's order, which the config's
+// dictionary does not keep.
 template <class Value>
 std::optional<Value> patternValue(const std::map<std::string, Value> &pattern, const std::string &name,
                                   std::string_view what) {
   std::optional<Value> result;
   std::string first;
   for (const auto &[key, value] : pattern) {
-    if (!std::regex_match(name, std::regex("(.*\\.)?(" + key + ")"))) continue;
+    if (!patternMatches(key, name)) continue;
     if (result && *result != value)
       throw WeightStoreError("LoRA adapter's " + std::string(what) + " keys " + first + " and " + key +
                              " both match " + name + " with different values");
@@ -106,10 +119,11 @@ std::string strayNames(const std::vector<std::string> &names) {
       if (const size_t at = name.find(side); at != std::string::npos) name.replace(at, side.size(), ".lora_A|B.");
     const size_t layers = name.rfind("layers.");
     uint32_t layer = 0;
-    const char *digits = name.data() + layers + 7;
-    const auto parsed = layers == std::string::npos ? std::from_chars_result{digits, std::errc::invalid_argument}
-                                                    : std::from_chars(digits, name.data() + name.size(), layer);
-    if (layers != std::string::npos && (layers == 0 || std::string_view(name).substr(0, layers).ends_with("model.")) &&
+    // The layer's digits, past "layers." where the name has it.
+    const char *digits = layers == std::string::npos ? nullptr : name.data() + layers + 7;
+    const auto parsed = digits ? std::from_chars(digits, name.data() + name.size(), layer)
+                               : std::from_chars_result{nullptr, std::errc::invalid_argument};
+    if (digits && (layers == 0 || std::string_view(name).substr(0, layers).ends_with("model.")) &&
         parsed.ec == std::errc{} && parsed.ptr != digits && *parsed.ptr == '.') {
       std::vector<uint32_t> &of = grouped[name.substr(0, layers + 7) + "N" + std::string(parsed.ptr)];
       if (std::find(of.begin(), of.end(), layer) == of.end()) of.push_back(layer);
