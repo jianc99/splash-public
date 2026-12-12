@@ -25,6 +25,7 @@
 #include <cstring>
 #include <exception>
 #include <filesystem>
+#include <functional>
 #include <future>
 #include <iostream>
 #include <limits>
@@ -2594,7 +2595,8 @@ void commandInTwoParts(const std::string &metallibPath) {
 // completes first, nothing of the tail in flight to the gate. The next
 // command continues it, its time the tail's run and its own, only where no
 // other command came between; any other command, or a release of memory,
-// waits for it first. A tail that cannot be built is left out.
+// waits for it first. A tail that cannot be built, or that the backend
+// refuses, throws once its command ended.
 void commandTails(const std::string &metallibPath) {
     constexpr auto kHeld = std::chrono::milliseconds(20);
     constexpr uint32_t kTailDispatches = 256;
@@ -2700,44 +2702,47 @@ void commandTails(const std::string &metallibPath) {
     expected += 2 + kTailDispatches;
     backend.releaseMemory(released);
     require(backend.tailFollows() == 0 && *value == expected, "memory was released before the tail ended");
-    // A tail that cannot be built is left out; the command runs. The first
-    // left out is logged, with why.
-    const uint32_t beforeUnbuilt = *value;
-    const std::string leftOut = capturedStderr([&] {
-        for (int command = 0; command < 2; ++command)
-            (void)backend
-                .submitCommandPartsAsync(Command{part, {}}, [&] { return Command{part, {}}; }, {},
-                                         [&]() -> Command { throw std::runtime_error("no tail"); })
-                .wait();
-    });
-    require(backend.tailFollows() == 0 && *value == beforeUnbuilt + 4 && backend.healthy(),
-            "a tail that could not be built was kept, or failed its command");
-    const size_t logged = leftOut.find("Metal left a command's tail out (no tail)");
-    require(logged != std::string::npos && leftOut.find("Metal left a command's tail", logged + 1) == std::string::npos,
-            "a tail left out was not logged once, with why: " + leftOut);
-    // A tail built wrong (a std::logic_error), or with event steps, is a
-    // mistake, not left out: the submission throws it once the command,
-    // which went whole, ended, leaving no tail, nothing in flight and the
-    // backend healthy; the next command runs.
-    for (const bool withSteps : {false, true}) {
-        const uint32_t beforeMistake = *value;
-        const auto wrongTail = [&]() -> Command {
-            if (!withSteps) throw std::invalid_argument("a tail built wrong");
-            return Command{tail, check};
-        };
-        rejects(
-            [&] {
-                (void)backend.submitCommandPartsAsync(Command{part, {}}, [&] { return Command{part, {}}; }, {},
-                                                      wrongTail);
-            },
-            withSteps ? "a command's tail has no event steps" : "a tail built wrong",
-            "a tail built wrong was left out in silence");
-        require(*value == beforeMistake + 2 && backend.tailFollows() == 0 && backend.healthy() &&
-                    !backend.commandInFlight(),
-                "a tail built wrong left its command unfinished, a tail, or the backend unhealthy: " +
-                    backend.unhealthyReason());
+    // A tail that cannot be built, or that the backend refuses as it refuses
+    // a second part, is a mistake, never left out: the submission throws the
+    // reason once the command, which went whole, ended, leaving no tail,
+    // nothing in flight and the backend healthy, and logs nothing; the next
+    // command runs.
+    MetalBackend other(metallibPath);
+    const std::vector<ComputeDispatch> foreign(1, addition(sharedBuffer(other, sizeof(uint32_t)), count, one));
+    ComputeDispatch twice = addition(buffer, count, one);
+    twice.buffers.push_back(twice.buffers.front());
+    ComputeDispatch noBytes = addition(buffer, count, one);
+    noBytes.bytes.front().sizeBytes = 0;
+    const std::vector<ComputeDispatch> duplicated(1, twice), emptyBytes(1, noBytes);
+    MetalBuffer freed = sharedBuffer(backend, sizeof(uint32_t));
+    const std::vector<ComputeDispatch> unbacked(1, addition(freed, count, one));
+    backend.releaseMemory(freed);
+    const std::vector<std::pair<std::function<Command()>, std::string>> wrongTails{
+        {[]() -> Command { throw std::invalid_argument("a tail built wrong"); }, "a tail built wrong"},
+        {[]() -> Command { throw std::runtime_error("no tail"); }, "no tail"},
+        {[&] { return Command{tail, check}; }, "a command's tail has no event steps"},
+        {[] { return Command{}; }, "Metal command must contain a dispatch"},
+        {[&] { return Command{duplicated, {}}; }, "duplicate compute binding index"},
+        {[&] { return Command{foreign, {}}; }, "compute dispatch buffer belongs to another backend"},
+        {[&] { return Command{unbacked, {}}; }, "binds released memory"},
+        {[&] { return Command{emptyBytes, {}}; }, "compute byte binding is empty"}};
+    for (const auto &[wrongTail, reason] : wrongTails) {
+        const uint32_t before = *value;
+        const std::string log = capturedStderr([&] {
+            rejects(
+                [&] {
+                    (void)backend.submitCommandPartsAsync(Command{part, {}}, [&] { return Command{part, {}}; }, {},
+                                                          wrongTail);
+                },
+                reason, "a tail built wrong (" + reason + ") was left out");
+        });
+        require(*value == before + 2 && backend.tailFollows() == 0 && backend.healthy() &&
+                    !backend.commandInFlight() && log.find("Metal left a command's tail") == std::string::npos,
+                "a tail built wrong (" + reason +
+                    ") left its command unfinished, a tail, the backend unhealthy or a warning: " +
+                    backend.unhealthyReason() + log);
         (void)backend.submitCommandAsync(part).wait();
-        require(*value == beforeMistake + 3, "the command after a tail built wrong did not run");
+        require(*value == before + 3, "the command after a tail built wrong (" + reason + ") did not run");
     }
     std::cout << "PASS a command's tail runs after it, continued or waited for\n";
 }
@@ -2870,6 +2875,58 @@ void encodingFailureAfterACommit(const std::string &metallibPath) {
                     backend.unhealthyReason());
     }
     std::cout << "PASS an encoding failure keeps the submission only after a commit\n";
+}
+
+// A command's tail that Metal gives no command buffer, or no encoder, as it
+// may give none to a backend short of memory, is left out: the command ran
+// whole, its submission returns, no tail follows it and the backend stays
+// healthy; the next command runs. The first tail left out is logged, with
+// why, and no later one.
+void tailMetalCannotEncodeIsLeftOut(const std::string &metallibPath) {
+    MetalBackend backend(metallibPath);
+    MetalBuffer buffer = sharedBuffer(backend, sizeof(uint32_t));
+    auto *value = static_cast<volatile uint32_t *>(buffer.contents());
+    *value = 0;
+    const uint32_t count = 1, one = 1;
+    const std::vector<ComputeDispatch> part(1, addition(buffer, count, one));
+    const auto submit = [&] {
+        (void)backend
+            .submitCommandPartsAsync(Command{part, {}}, [&] { return Command{part, {}}; }, {},
+                                     [&] { return Command{part, {}}; })
+            .wait();
+    };
+    // A command in two parts takes two buffers and two encoders before its
+    // tail's.
+    id<MTLCommandBuffer> command = [[MTLCreateSystemDefaultDevice() newCommandQueue] commandBuffer];
+    const std::string log = capturedStderr([&] {
+        for (const bool noEncoder : {false, true}) {
+            const uint32_t before = *value;
+            if (noEncoder) {
+                encodersLeft = 2;
+                MethodReplacement encoders(command, @selector(computeCommandEncoder),
+                                           reinterpret_cast<IMP>(encoderUntilExhausted));
+                originalEncoderAfterCommit = encoders.original;
+                submit();
+            } else {
+                MethodReplacement buffers([MTLCreateSystemDefaultDevice() newCommandQueue], @selector(commandBuffer),
+                                          reinterpret_cast<IMP>(limitedCommandBuffer));
+                originalQueueCommandBuffer = buffers.original;
+                commandBuffersLeft = 2;
+                submit();
+                commandBuffersLeft = -1;
+            }
+            require(*value == before + 2 && backend.tailFollows() == 0 && backend.healthy() &&
+                        !backend.commandInFlight(),
+                    std::string("a tail Metal gave no ") + (noEncoder ? "encoder" : "buffer") +
+                        " was kept, or failed its command: " + backend.unhealthyReason());
+            (void)backend.submitCommandAsync(part).wait();
+            require(*value == before + 3, "the command after a tail left out did not run");
+        }
+    });
+    const size_t logged = log.find("Metal left a command's tail out (unable to create Metal command buffer)");
+    require(logged != std::string::npos && log.find("Metal left a command's tail", logged + 1) == std::string::npos,
+            "a tail left out was not logged once, with why: " + log);
+    std::cout << "PASS a tail Metal cannot encode is left out, logged once\n";
 }
 
 // A host step that throws fails its command with its message once the
@@ -3868,6 +3925,7 @@ std::span<const splash::test::TestCase> behaviourTests() {
         {"commandTails", [] { commandTails(metallib); }},
         {"unbuiltSecondPartLeavesTheFirstAlone", [] { unbuiltSecondPartLeavesTheFirstAlone(metallib); }},
         {"encodingFailureAfterACommit", [] { encodingFailureAfterACommit(metallib); }},
+        {"tailMetalCannotEncodeIsLeftOut", [] { tailMetalCannotEncodeIsLeftOut(metallib); }},
         {"throwingHostStepFailsItsCommand", [] { throwingHostStepFailsItsCommand(metallib); }},
         {"failedCommandRunsNoLaterHostStep", [] { failedCommandRunsNoLaterHostStep(metallib); }},
         {"hostStepThen", [] { hostStepThen(metallib); }},

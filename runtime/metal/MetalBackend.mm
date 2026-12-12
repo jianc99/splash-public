@@ -29,7 +29,6 @@
 #include <new>
 #include <optional>
 #include <sstream>
-#include <stdexcept>
 #include <string_view>
 #include <thread>
 #include <unordered_map>
@@ -2303,32 +2302,38 @@ struct MetalBackend::Impl {
                     }, commitEncoded);
                 // The tail, if any, after the command's last buffer, which
                 // the GPU then runs while the host takes the command's
-                // results. A tail that fails at run time (a backend short of
-                // memory or of a buffer) is left out: the next command finds
-                // none to continue. One built wrong (a std::logic_error) is
-                // a mistake, which the submission throws once the command,
-                // which went whole, ended.
+                // results. A tail that cannot be built, or that is refused
+                // as a command is before any of it is encoded, is a mistake,
+                // as a second part's is: the submission throws the reason
+                // once the command, which went whole, ended. One Metal gives
+                // no buffer or encoder (a backend short of memory) is left
+                // out: the next command finds none to continue.
+                std::optional<PreparedCommand> preparedTail;
                 if (tailPart && !unbuilt) {
                     try {
                         const Command built = tailPart();
-                        if (!built.events.empty()) throw std::invalid_argument("a command's tail has no event steps");
-                        PreparedCommand prepared = prepare(built.dispatches);
+                        if (!built.events.empty()) throw MetalBackendError("a command's tail has no event steps");
+                        preparedTail = prepare(built.dispatches);
+                    } catch (...) {
+                        unbuilt = std::current_exception();
+                    }
+                }
+                if (preparedTail) {
+                    try {
                         command = [queue commandBuffer];
                         if (!command) failEncoding("unable to create Metal command buffer");
-                        encode(prepared.dispatches, prepared.tables, {});
+                        encode(preparedTail->dispatches, preparedTail->tables, {});
                         auto made = std::make_shared<CommandTail>();
                         made->buffer = command;
                         made->after = ticketState->sequence;
                         made->end->backend = asyncState;
-                        made->end->retainedAllocations = std::move(prepared.retainedAllocations);
+                        made->end->retainedAllocations = std::move(preparedTail->retainedAllocations);
                         const std::shared_ptr<CommandTail::End> end = made->end;
                         [command addCompletedHandler:^(id<MTLCommandBuffer> ended) {
                             end->finish(ended);
                         }];
                         commitEncoded(command);
                         tail = std::move(made);
-                    } catch (const std::logic_error &) {
-                        unbuilt = std::current_exception();
                     } catch (...) {
                         if (!tailLeftOut) {
                             tailLeftOut = true;
