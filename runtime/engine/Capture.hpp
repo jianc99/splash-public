@@ -11,7 +11,7 @@ struct LaneCapture final {
   // publication counts as recycled (recycledStatePublications).
   bool recycled = false;
   // Its lane goes on from it: in a slot of the lane's, and once published
-  // the lane's own (Engine::Request::laneState).
+  // the lane's own (Engine::Request::laneState, laneReplay).
   bool lane = false;
 };
 

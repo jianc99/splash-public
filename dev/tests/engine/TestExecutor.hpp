@@ -709,6 +709,11 @@ public:
     ++slotRefills;
     return takeReservation(id, tokens, refusal, {.slots = entry.slots}, memory != nullptr);
   }
+  // A free slot more for the lane, refused as reserveState() refuses.
+  bool refillLaneSlot(uint64_t id, uint32_t tokens, metal::AllocationFailure &refusal) override {
+    ++slotRefills;
+    return takeReservation(id, tokens, refusal, {.slots = requests.at(id).slots}, memory != nullptr) != nullptr;
+  }
   void releaseLaneState(const CompositeState &state) override {
     // The pool takes the buffers of a lane whose slots cost memory.
     const auto rehome = [&](StateHome &home) {

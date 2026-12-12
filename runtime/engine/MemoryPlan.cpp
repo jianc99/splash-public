@@ -195,7 +195,7 @@ uint32_t kvWindowFloorBlocks(const kv::Layout &layout, uint32_t commandPages) no
     return 0;
   const uint32_t command =
       commandPages ? commandPages : model::ExecutionLimits::prefillTokenBudget / kv::kPageTokens;
-  return layout.windowPages() + command + 1;
+  return 2 * layout.windowPages() + command + 1;
 }
 
 uint64_t kvBlockPages(const kv::Layout &layout, uint64_t blocks, uint32_t floorBlocks) noexcept {

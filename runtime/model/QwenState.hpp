@@ -366,7 +366,8 @@ public:
   // (Model::reserveState): reserve() takes a cache slot, or returns nullptr
   // on capacity pressure with nothing allocated and the admission's cause
   // in `refusal`, and reserveLane() a free slot of the lane's, or without
-  // one refills it as reserve() takes a cache slot (Model::reserveLaneState);
+  // one refills it first (Model::reserveLaneState), as refillLane() gives
+  // the lane a free slot more (Model::refillLaneSlot);
   // storeState() stores the lane's committed state into it,
   // running a command of the codec for its recurrent layers, which no other
   // command may be in flight beside; copyBeside() copies the rest alone,
@@ -376,6 +377,7 @@ public:
   // cached state of `lengths`, which leaves the reservation empty.
   [[nodiscard]] std::shared_ptr<QwenStateReservation> reserve(metal::AllocationFailure &refusal);
   [[nodiscard]] std::shared_ptr<QwenStateReservation> reserveLane(uint32_t lane, metal::AllocationFailure &refusal);
+  [[nodiscard]] bool refillLane(uint32_t lane, metal::AllocationFailure &refusal);
   // A state sealed in a lane's slot is its lane's no more: its buffers
   // return to the pool once it goes, and the lane refills the slot at its
   // next reserveLane() (Model::releaseLaneState). Nothing for any other.

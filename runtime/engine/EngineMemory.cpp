@@ -776,13 +776,14 @@ uint32_t Engine::reserveCaptures(Request &active, const BatchItem &item,
         Refusal::Settled);
     if (!kv.admission.granted()) {
       // Ending here, the command's last state the lane goes on from is this
-      // one, which it captures as its lane's: passed, or kept beside a
-      // replay point the command no longer reaches.
-      if (followed && !kept)
-        reserve(index, true);
-      else if (kept && !captures.empty() && captures.back().tokens == tokens)
-        captures.back().lane = true;
-      else if (kept)
+      // one, which it captures in its lane's slot: passed, or kept beside a
+      // replay point the command no longer reaches, whose capture from the
+      // pool goes back.
+      if (kept && !captures.empty() && captures.back().tokens == tokens) {
+        states.pop_back();
+        captures.pop_back();
+      }
+      if (followed)
         reserve(index, true);
       return tokens - start;
     }

@@ -731,12 +731,12 @@ struct ExecutionLimits final {
   static constexpr uint32_t defaultLanes = SPLASH_DEFAULT_LANES;
   // The cached states' buffers a lane in service holds beside its own, its
   // slots, taken with them at its start (Model::reserveLaneState): the
-  // states it goes on from (its rolling checkpoints, the prompt's replay
-  // point, its reply's states) are captured in them, each published before
-  // the one it replaces retires, so that no capture of its own waits for
-  // memory. The memory plan counts them as the lane's
+  // prompt's replay point, its lane's until it leaves, and the states it
+  // goes on from (its rolling checkpoints, its reply's states), each
+  // published before the one it replaces retires, so that no capture of its
+  // own waits for memory. The memory plan counts them as the lane's
   // (CompositeStateLayout::reservedBytes).
-  static constexpr uint32_t laneSlots = 2;
+  static constexpr uint32_t laneSlots = 3;
   // The startup runway of a runtime of `lanes` lanes in extents of
   // `extentPages` pages: the whole extents that hold warmupKvPages, and 16
   // pages a lane past the default's four. A start measures each lane count's
@@ -1018,6 +1018,11 @@ public:
   // as it is.
   [[nodiscard]] virtual std::shared_ptr<StateReservation>
   reserveLaneState(uint64_t requestId, uint32_t tokens, metal::AllocationFailure &refusal) = 0;
+  // Gives the request's lane a free slot more: a cached state's buffers,
+  // taken as reserveState takes them, for a state sealed in one of its slots
+  // that goes to the cache (releaseLaneState) while its lane is in service.
+  // False when the governor refuses, which sets `refusal` to the cause.
+  [[nodiscard]] virtual bool refillLaneSlot(uint64_t requestId, uint32_t tokens, metal::AllocationFailure &refusal) = 0;
   // A state sealed in its lane's slot (reserveLaneState) is its lane's no
   // more: its buffers return to the pool once it goes. A lane's end lets
   // every such state go so, and its free slots. Nothing for any other.

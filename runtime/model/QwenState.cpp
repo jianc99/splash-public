@@ -656,24 +656,29 @@ QwenStateStorage::reserveLane(uint32_t index, metal::AllocationFailure &refusal)
   Lane &assigned = lane(index);
   requireAssigned(assigned);
   refusal = metal::AllocationFailure::None;
-  QwenBufferPool &slots = *assigned.slots;
-  if (!slots.windows.empty()) {
-    QwenCachedBuffers buffers{emptyCell_, std::move(slots.windows.back())};
-    slots.windows.pop_back();
-    if (!emptyCell_) {
-      buffers.gdn = std::move(slots.cachedCells.back());
-      slots.cachedCells.pop_back();
-    }
-    return std::shared_ptr<QwenStateReservation>(new QwenStateReservation(assigned.slots, std::move(buffers)));
-  }
   // A slot its lane let go of (releaseLaneState) or a reclaim took
-  // (releaseOneIdle) is refilled as a cache slot is reserved.
+  // (releaseOneIdle) is refilled first.
+  QwenBufferPool &slots = *assigned.slots;
+  if (slots.windows.empty() && !refillLane(index, refusal))
+    return nullptr;
+  QwenCachedBuffers buffers{emptyCell_, std::move(slots.windows.back())};
+  slots.windows.pop_back();
+  if (!emptyCell_) {
+    buffers.gdn = std::move(slots.cachedCells.back());
+    slots.cachedCells.pop_back();
+  }
+  return std::shared_ptr<QwenStateReservation>(new QwenStateReservation(assigned.slots, std::move(buffers)));
+}
+
+bool QwenStateStorage::refillLane(uint32_t index, metal::AllocationFailure &refusal) {
+  Lane &assigned = lane(index);
+  requireAssigned(assigned);
   Buffers buffers;
   refusal = acquire(kStateBuffers, "qwen-state-cache", buffers).failure;
   if (refusal != metal::AllocationFailure::None)
-    return nullptr;
-  return std::shared_ptr<QwenStateReservation>(new QwenStateReservation(
-      assigned.slots, {std::move(buffers.cached.front()), std::move(buffers.windows.front())}));
+    return false;
+  assigned.slots->give({std::move(buffers.cached.front()), std::move(buffers.windows.front())});
+  return true;
 }
 
 void QwenStateStorage::releaseLaneState(const CompositeState &state) const {

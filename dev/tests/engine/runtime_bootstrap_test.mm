@@ -146,6 +146,10 @@ public:
     refusal = metal::AllocationFailure::EngineBudget;
     return {};
   }
+  bool refillLaneSlot(uint64_t, uint32_t, metal::AllocationFailure &refusal) override {
+    refusal = metal::AllocationFailure::EngineBudget;
+    return false;
+  }
   void releaseLaneState(const CompositeState &) override {}
   std::shared_ptr<const CompositeState> snapshot(uint64_t) override { return {}; }
   uint64_t releaseIdleBuffer(bool, bool) noexcept override { return 0; }

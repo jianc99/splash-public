@@ -33,10 +33,13 @@ minimumRequiredBytes(uint64_t fixedBytes, uint64_t laneStateBytes,
 [[nodiscard]] uint64_t kvCapacityPagesFor(const kv::Layout &layout, uint64_t pages) noexcept;
 
 // The blocks a lane of a windowed layout holds whole at the most, each its
-// base page and its window unit: its window's, those its command's rows
-// write (`commandPages`, zero for a prefill chunk's) and one more, where its
-// window starts inside a page; past them a lane holds a block's base page
-// alone, its window having passed it. Zero without a window.
+// base page and its window unit: its window's, the tail of the one state of
+// its own its window may have passed (its newest rolling checkpoint, or the
+// prompt's replay point: Engine::Request::laneState, laneReplay), those its
+// command's rows write (`commandPages`, zero for a prefill chunk's) and one
+// more, where its window starts inside a page; past them a lane holds a
+// block's base page alone, its window having passed it. Zero without a
+// window.
 [[nodiscard]] uint32_t kvWindowFloorBlocks(const kv::Layout &layout, uint32_t commandPages) noexcept;
 // The pages one request's `blocks` blocks take, of which `floorBlocks`
 // (kvWindowFloorBlocks) whole; kvPageBlocks is the inverse.

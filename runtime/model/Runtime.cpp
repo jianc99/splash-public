@@ -4621,6 +4621,13 @@ std::shared_ptr<StateReservation> Runtime::reserveLaneState(uint64_t requestId, 
   return impl_->states.reserveLane(lane, refusal);
 }
 
+bool Runtime::refillLaneSlot(uint64_t requestId, uint32_t tokens, metal::AllocationFailure &refusal) {
+  const uint32_t lane = residentLane(requestId);
+  if (!tokens || tokens % kv::kPageTokens)
+    throw std::invalid_argument("a state boundary is page-aligned");
+  return impl_->states.refillLane(lane, refusal);
+}
+
 void Runtime::releaseLaneState(const CompositeState &state) { impl_->states.releaseLaneState(state); }
 
 bool Runtime::capturesInDecode() const noexcept { return impl_->capturesInDecode(); }

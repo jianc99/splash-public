@@ -569,11 +569,15 @@ private:
     size_t stateBoundaryCursor = 0;
     // The block of the state its lane goes on from, its lane's own
     // (Cache::stateOwner) in a slot of the lane's (Model::reserveLaneState):
-    // its newest rolling checkpoint, the prompt's replay point or its
-    // reply's newest state. The next one retires it once published
-    // (retireLaneState), and the lane's end gives it to the cache
-    // (leaveLane). 0 for none: one the lane restored is the cache's.
+    // its newest rolling checkpoint or its reply's newest state. The next
+    // one retires it once published (retireLaneState), and the lane's end
+    // gives it to the cache (leaveLane). 0 for none: one the lane restored
+    // is the cache's.
     uint64_t laneState = 0;
+    // The block of the prompt's replay point its lane captured, its lane's
+    // own in a slot of the lane's until the lane's end gives it to the cache
+    // (leaveLane); 0 for none.
+    uint64_t laneReplay = 0;
     // Where it kept the last checkpoint its command captured below the
     // head's state or the replay point beside them (reserveCaptures); 0 for
     // none in this residency. Its own last one below them stays cached as
@@ -881,9 +885,8 @@ private:
   void discardPendingStateBoundaries(Request &request) noexcept;
   // The lane's state before its newest (Request::laneState), still its
   // own, retires: it leaves, its buffers back in its lane's slot; one in
-  // use, as the prompt's replay point, or that a reader pins goes to the
-  // cache (handOver), and the lane refills its slot at its next capture
-  // (Model::reserveLaneState).
+  // use or that a reader pins goes to the cache (handOver), and the lane
+  // refills its slot at its next capture (Model::reserveLaneState).
   void retireLaneState(Request &request, uint64_t block, uint32_t next);
   // The lane's checkpoint at `tokens`, which its state at `next` retires,
   // is the last below the head's state or the prompt's replay point
@@ -895,8 +898,9 @@ private:
   // The cache's from now: the newest of its class, its buffers the model's
   // pool's once it goes.
   void handOver(uint64_t block);
-  // As its lane leaves service, the state the lane goes on from becomes the
-  // cache's (handOver): ordinary where the request resumes from it
+  // As its lane leaves service, the prompt's replay point and then the state
+  // the lane goes on from become the cache's (handOver): the latter ordinary
+  // where the request resumes from it
   // (`resumes`), or its prompt rendered an earlier reply back past the
   // block the reply shares with its prompt; else a reply's opportunistic
   // (Cache::markReply) and a prefill's checkpoint a checkpoint.
