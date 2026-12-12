@@ -1002,6 +1002,9 @@ void zero(MetalBackend &backend) {
     std::string first;                // the first value past a unit of its sums and one of its own
   };
   std::map<std::string, Count> counts;
+  // Each kind of plan's runs at decode and prefill rows: those it compared, and those whose projection without
+  // updates refused the rows, which compare nothing. Every kind must compare some.
+  std::map<std::string, std::pair<uint64_t, uint64_t>> runs;
   for (const uint32_t f : formats)
     for (const bool rotated : {false, true}) {
       if (rotated && f != Q4K) continue;
@@ -1022,13 +1025,16 @@ void zero(MetalBackend &backend) {
                                   const char *what, const std::vector<double> *ref = nullptr,
                                   const Projection *gate = nullptr, const Projection *up = nullptr,
                                   const Projection *baseGate = nullptr, const Projection *baseUp = nullptr) {
+              auto &[compared, refused] = runs[std::string(isDecode ? "decode " : "prefill ") + what];
               Run rb, ru;
               try {
                 rb = run(backend, linear, kind, b, x, r.residual, rows, 0, baseGate, baseUp);
               } catch (const std::exception &) {
+                ++refused;
                 return;
               }
               ru = run(backend, linear, kind, u, x, r.residual, rows, 0, gate, up);
+              ++compared;
               const bool tileAdds = std::any_of(ru.pipelines.begin(), ru.pipelines.end(), [](const std::string &p) {
                 return p.find("lora") != std::string::npos && p.find("lora_tile") == std::string::npos &&
                        p.find("lora_swiglu") == std::string::npos;
@@ -1072,6 +1078,13 @@ void zero(MetalBackend &backend) {
         fail(name + ": " + e.what());
       }
     }
+  for (const auto &[what, tally] : runs) {
+    const auto [compared, refused] = tally;
+    if (refused)
+      note(what + ": " + std::to_string(refused) + " of " + std::to_string(compared + refused) +
+           " runs refused by the projection without updates");
+    if (!compared) fail("B = 0 compares no run of " + what);
+  }
   for (const auto &[what, c] : counts) {
     const double rms = c.sums ? std::sqrt(c.difference / c.sums) : 0;
     note(what + ": " + std::to_string(c.values - c.differ) + " of " + std::to_string(c.values) +
