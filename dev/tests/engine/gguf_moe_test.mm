@@ -2156,16 +2156,44 @@ void partialExpertInput(MetalBackend &backend) {
   std::fill_n(rows.begin(), 3 * 64, 1.0f);
   const std::vector<float> weights(QUANT_TILE_ROWS * 64, 1.0f), scales(QUANT_TILE_ROWS, 1.0f);
   const std::vector<float> poison(8 * 32, -1.0f);
-  const MetalBuffer output = upload(backend, poison.data(), poison.size() * sizeof(float), "partial-output");
-  CommandGraph graph;
-  graph.add("gguf_moe_test_partial",
-            {bfloatBuffer(backend, rows, "partial-input"), bfloatBuffer(backend, weights, "partial-weights"),
-             upload(backend, scales.data(), scales.size() * sizeof(float), "partial-scales"), output},
-            {1, 1, 1}, {32, 1, 1});
-  static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
-  for (uint32_t i = 0; i < 8 * 32; ++i)
-    require(static_cast<const float *>(output.contents())[i] == (i < 3 * 32 ? 64.0f : 0.0f),
-            "a partial expert tile missed a live row or read its neighbor");
+  for (const char *kernel : {"gguf_moe_test_partial", "gguf_moe_test_partial_chained"}) {
+    const MetalBuffer output = upload(backend, poison.data(), poison.size() * sizeof(float), "partial-output");
+    CommandGraph graph;
+    graph.add(kernel,
+              {bfloatBuffer(backend, rows, "partial-input"), bfloatBuffer(backend, weights, "partial-weights"),
+               upload(backend, scales.data(), scales.size() * sizeof(float), "partial-scales"), output},
+              {1, 1, 1}, {32, 1, 1});
+    static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+    for (uint32_t i = 0; i < 8 * 32; ++i)
+      require(static_cast<const float *>(output.contents())[i] == (i < 3 * 32 ? 64.0f : 0.0f),
+              "a partial expert tile missed a live row or read its neighbor");
+  }
+}
+
+// Zero polls do not force a handoff: a down group can still start after its producer.
+// Model every down group giving up first, then dispatch only the producers. The
+// marks are kMoeChainedGivenUp and kMoeChainedReady in moe_gguf.metal.
+void forceTakeover(MetalBackend &backend, std::span<const ComputeDispatch> step, const MetalBuffer &counts) {
+  const auto pass = std::find_if(step.begin(), step.end(), [](const auto &d) { return chainedPass(d.pipelineName); });
+  const size_t first = pass - step.begin();
+  require(first && first < step.size(), "expected grouping before a chained pass");
+  static_cast<void>(backend.submitCommandAsync(step.first(first)).wait());
+
+  auto *count = static_cast<MoeTileCount *>(counts.contents());
+  const uint32_t gate = count->gate_up_grid[0], down = count->down_grid[0], words = moe_chained_tile_words(down);
+  require(count->tiles && gate && down && down <= MOE_CHAINED_MAX_DOWN_COLUMNS &&
+              sizeof(*count) + uint64_t{count->tiles} * words * sizeof(uint32_t) <= counts.sizeBytes(),
+          "invalid chained counter extent");
+  auto *base = reinterpret_cast<uint32_t *>(count + 1);
+  for (uint32_t t = 0; t < count->tiles; ++t)
+    std::fill_n(base + t * words + 1, down, 2u);
+  count->chained_grid[0] = count->tiles * gate;
+  static_cast<void>(backend.submitCommandAsync(step.subspan(first)).wait());
+  for (uint32_t t = 0; t < count->tiles; ++t) {
+    const auto *tile = base + t * words;
+    require(tile[0] == gate && std::all_of(tile + 1, tile + words, [](uint32_t x) { return x == 1; }),
+            "incomplete chained takeover");
+  }
 }
 
 // Compare chained and separate passes on fresh rows, from single-row columns
@@ -2197,7 +2225,7 @@ int chainedStress(MetalBackend &backend, int iterations) {
   Buffers b;
   b.moe.output = zeros(backend, uint64_t{kRows} * H * 2, "moe-output");
   // The output of `plan`'s step, its chained passes' down threadgroups making `polls` loads.
-  const auto run = [&](const Model &m, const MoePlan &plan, uint32_t polls) {
+  const auto run = [&](const Model &m, const MoePlan &plan, uint32_t polls, bool takeover = false) {
     allocate(backend, b, plan);
     // Stale intermediate reads must not pass merely because the previous
     // dispatch wrote the same rows. All-ones is a NaN in BF16.
@@ -2209,16 +2237,27 @@ int chainedStress(MetalBackend &backend, int iterations) {
     splash::test::addMoeStep(graph, b.moe, m.weights, plan);
     std::vector<ComputeDispatch> step(graph.dispatches().begin(), graph.dispatches().end());
     MoeGgufChainedParams chained{};
+    uint32_t chainedDispatches = 0;
     for (ComputeDispatch &dispatch : step)
       if (chainedPass(dispatch.pipelineName)) {
+        ++chainedDispatches;
         std::memcpy(&chained, dispatch.bytes[0].data, sizeof(chained));
         chained.polls = polls;
         dispatch.bytes[0].data = &chained;
       }
-    static_cast<void>(backend.submitCommandAsync(step).wait());
+    require(chainedDispatches == uint32_t(plan.configuration().chainedPasses),
+            "chained stress did not encode the requested passes");
+    if (takeover) {
+      const auto &down = b.moe.scratch.expertOutput;
+      std::memset(down.contents(), 0xff, down.sizeBytes());
+      forceTakeover(backend, step, b.moe.scratch.tileCount);
+    } else {
+      static_cast<void>(backend.submitCommandAsync(step).wait());
+    }
     const auto *values = static_cast<const __bf16 *>(b.moe.output.contents());
     for (uint64_t i = 0; i < uint64_t{plan.rows()} * H; ++i)
-      require(std::isfinite(float(values[i])), "non-finite MoE output after poisoning the intermediate");
+      require(std::isfinite(float(values[i])), chainedDispatches ? "non-finite MoE output after poisoning the intermediate"
+                                                               : "non-finite MoE reference with separate passes");
     const auto *bytes = static_cast<const uint8_t *>(b.moe.output.contents());
     return std::vector<uint8_t>(bytes, bytes + uint64_t{plan.rows()} * H * 2);
   };
@@ -2235,6 +2274,9 @@ int chainedStress(MetalBackend &backend, int iterations) {
         const std::vector<uint8_t> apart = run(m, MoE::plan(shape, rows, config), MOE_CHAINED_POLLS);
         MoeConfig chain = config;
         chain.chainedPasses = true;
+        // Once per format, cover split K and a partial 32-row tile outside the natural scheduling loop.
+        if (iteration == 0 && (rows == 7 || rows == 33))
+          require(run(m, MoE::plan(shape, rows, chain), 0, true) == apart, "chained takeover differs from passes apart");
         for (const uint32_t polls : {MOE_CHAINED_POLLS, 0u}) {
           if (run(m, MoE::plan(shape, rows, chain), polls) != apart) {
             printf("  chained-stress iteration %d: %s, %u rows on %u-row tiles in %u K partitions, %u polls: the "
