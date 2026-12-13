@@ -579,17 +579,18 @@ std::optional<Scheduler::Planned> Scheduler::planPrefill(std::vector<Lane> ready
   // A group command runs in passes, contended or not; any other runs whole,
   // cut while a lane of its priority or a higher one decodes.
   const bool group = groups(leader);
-  // A promotion should finish a prompt that fits a chunk, but cannot
-  // monopolize prefill for a multi-chunk group ahead of queued work.
-  const bool cut = (!group && contended(tier)) ||
-                   (tier < leader.request->own && leader.remaining() > kChunk);
+  // A promotion runs at most a chunk. Shorten an interrupted long
+  // command on retry: its first pass counted rows it did not commit.
+  const bool promoted = tier < leader.request->own;
+  const bool retry = leader.request->rowsCounted > leader.processed;
+  const bool cut = (!group && contended(tier)) || (promoted && retry && leader.remaining() > kChunk);
   Planned result;
   std::vector<model::PrefillLane> lanes{{leader.processed, ownRows(leader), leader.shape.indexPages}};
   // A layer's attention pairs bound the rows, which passes never lower.
   while (lanes.front().rows > kMinimumPrefillRows && !withinPairs(lanes))
     lanes.front().rows /= 2;
   // Joiners never take a unit past its rows: a cut's, a group's or a chunk.
-  const uint32_t unitRows = cut ? cutRows(leader) : groupRows(leader);
+  const uint32_t unitRows = cut ? cutRows(leader) : promoted ? kChunk : groupRows(leader);
   if (unitRows < lanes.front().rows) {
     lanes.front().rows = unitRows;
     ++result.boundCuts;
