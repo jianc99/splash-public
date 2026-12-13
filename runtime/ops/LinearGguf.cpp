@@ -365,10 +365,9 @@ void Linear::addGguf(metal::CommandGraph &graph, const LinearBuffers &b,
   }
   switch (plan.configuration().tile) {
   case LinearTile::Trellis:
-    for (const QuantizedSegment &s : segments)
-      addTrellis(graph, calibration_.projection, b.input, s, b.output, w.rows, w.matrix.outputSize,
-                 plan.destination(), w.epilogue == LinearEpilogue::Residual ? b.residual : metal::MetalBuffer{},
-                 b.scratch.rotated);
+    addTrellis(graph, calibration_.projection, b.input, segments, b.output, w.rows, w.matrix.outputSize,
+               plan.destination(), w.epilogue == LinearEpilogue::Residual ? b.residual : metal::MetalBuffer{},
+               b.scratch.rotated);
     break;
   case LinearTile::GgufRegister: addGgufRegister(graph, b, p, plan, gate); break;
   case LinearTile::GgufStaged: addGgufStaged(graph, b, p, plan, gate); break;

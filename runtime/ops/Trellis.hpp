@@ -5,6 +5,7 @@
 #include "ops/KernelCalibration.hpp"
 #include "ops/Weights.hpp"
 
+#include <span>
 #include <string_view>
 
 namespace splash::ops {
@@ -39,8 +40,12 @@ inline constexpr uint64_t trellisRotationBytes(uint32_t rows, uint32_t inputs, F
   return uint64_t{trellisPaddedRows(rows)} * inputs * sizeof(uint16_t);
 }
 
+// Like GGUF expert kernels, specialize for the formats present in this
+// projection. Only staged tiles select between register and memory loads.
+void specializeTrellis(metal::CommandGraph &graph, uint32_t code, uint32_t shared, bool matrix, bool registers);
+
 void addTrellis(metal::CommandGraph &graph, const ProjectionCalibration &projection,
-                metal::MetalBuffer input, const QuantizedSegment &segment,
+                metal::MetalBuffer input, std::span<const QuantizedSegment> segments,
                 metal::MetalBuffer output, uint32_t rows, uint32_t stride, FloatOutput type,
                 metal::MetalBuffer residual = {}, metal::MetalBuffer rotated = {});
 

@@ -183,7 +183,7 @@ void dense(MetalBackend &backend, const Vector &v, uint32_t count) {
   const auto bf = sharedBuffer(backend, guarded * 2), added = sharedBuffer(backend, guarded * 2);
   for (auto b : {out, bf, added}) std::memset(b.contents(), 0xda, b.sizeBytes());
   CommandGraph graph;
-  ops::addTrellis(graph, projection, input, segment, out, count, stride, ops::FloatOutput::Float32);
+  ops::addTrellis(graph, projection, input, {&segment, 1}, out, count, stride, ops::FloatOutput::Float32);
   if constexpr (k == 2048 && rotation == k && n == 128)
     require((graph.dispatches().front().pipelineName == "trellis_index_f32") ==
                 (v.code == TrellisT6 && projection.matrixSplits.has_value()),
@@ -196,8 +196,8 @@ void dense(MetalBackend &backend, const Vector &v, uint32_t count) {
     require(tile == (count <= 128 ? ops::TrellisTile::Matrix : ops::TrellisTile::Prefill),
             "wrong multi-tile projection");
   const auto rotated = bytes ? sharedBuffer(backend, bytes) : MetalBuffer{};
-  ops::addTrellis(graph, projection, input, segment, bf, count, stride, ops::FloatOutput::BFloat16, {}, rotated);
-  ops::addTrellis(graph, projection, input, segment, added, count, stride, ops::FloatOutput::BFloat16, aux, rotated);
+  ops::addTrellis(graph, projection, input, {&segment, 1}, bf, count, stride, ops::FloatOutput::BFloat16, {}, rotated);
+  ops::addTrellis(graph, projection, input, {&segment, 1}, added, count, stride, ops::FloatOutput::BFloat16, aux, rotated);
   static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
   const auto *tail = static_cast<const float *>(out.contents()) + count * stride;
   require(std::all_of(tail, tail + stride, [](float v) { return std::bit_cast<uint32_t>(v) == 0xdadadada; }),
@@ -213,7 +213,7 @@ void dense(MetalBackend &backend, const Vector &v, uint32_t count) {
                                           {2, count * stride * 2, 2, "trellis residual"},
                                           {3, ops::trellisPaddedRows(count) * k * 2, 2, "trellis rotated input"}};
     test::requireExtents(backend, extents, [&](CommandGraph &g, const auto &buffers) {
-      ops::addTrellis(g, projection, buffers[0], segment, buffers[1], count, stride, ops::FloatOutput::BFloat16,
+      ops::addTrellis(g, projection, buffers[0], {&segment, 1}, buffers[1], count, stride, ops::FloatOutput::BFloat16,
                       buffers[2], buffers[3]);
     });
   }
@@ -255,9 +255,12 @@ void dense(MetalBackend &backend, const Vector &v, uint32_t count) {
 
 // As in GDN, put two trellis projections and a short FP32 alpha/beta
 // segment into one padded destination. Exercise the production planner.
-void mixed(MetalBackend &backend) {
+void mixed(MetalBackend &backend, bool shared) {
   constexpr uint32_t k = 128, n = 128, tail = 16, stride = 320, rows = 513;
-  const Matrix a(backend, TrellisT4, k, n, k), b(backend, TrellisT6, k, n, k, 1, 0x78563412);
+  Matrix a(backend, TrellisT4, k, n, k), b(backend, TrellisT6, k, n, k, 1, 0x78563412);
+  std::copy_n(a.signs.begin(), k / 32, b.signs.begin());
+  if (!shared) b.signs[k / 32 - 1] ^= 1u << 31;
+  b.bits = upload(backend, b.signs);
   const auto tensor = [](const Matrix &m) {
     return ops::QuantizedSegment::trellis(m.code, m.rotation, 128, m.n, m.k, m.tiles, m.bits, m.rows);
   };
@@ -289,6 +292,12 @@ void mixed(MetalBackend &backend) {
       ops::LinearScratch scratch;
       if (bytes) scratch.rotated = sharedBuffer(backend, bytes);
       linear.addProjection(graph, input, p, output, count, scratch);
+      const bool staged = !fp32 && ops::trellisTile(count, n, linear.calibration().projection) !=
+                                        ops::TrellisTile::Linear;
+      const auto rotations = std::ranges::count_if(graph.dispatches(), [](const auto &dispatch) {
+        return dispatch.pipelineName == "trellis_rotate_bf16";
+      });
+      require(rotations == (staged ? (shared ? 1 : 2) : 0), "incorrect number of input rotations");
       static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
       for (uint32_t r = 0; r < count; ++r) {
         const auto read = [&](uint32_t column) {
@@ -298,8 +307,6 @@ void mixed(MetalBackend &backend) {
         };
         const auto *in = x.data() + r * k;
         for (const auto *m : {&a, &b}) {
-          const bool staged = !fp32 && ops::trellisTile(count, n, linear.calibration().projection) !=
-                                           ops::TrellisTile::Linear;
           const auto expected = project(*m, in, staged);
           for (uint32_t j = 0; j < n; ++j) {
             const float bound = 1e-4f + (fp32 ? 0.f : std::abs(expected[j]) / 256);
@@ -347,6 +354,7 @@ void routed(MetalBackend &backend, bool matrix) {
       graph.add("moe_trellis_matrix",
                 {rotated, tiles, map, scales, a.tiles, a.bits, a.rows, shared.tiles, shared.bits, shared.rows,
                  index == 2 ? out : mid}, p, {a.n / 128, 3, 1}, {256, 1, 1});
+      ops::specializeTrellis(graph, a.code, shared.code, true, false);
     };
     pass(g, sg, 0);
     pass(u, su, 1);
@@ -422,7 +430,8 @@ int main(int argc, char **argv) {
       for (uint32_t rows : {24u, 25u, 49u, 64u, 65u, 127u, 128u, 129u}) dense<128>(backend, kTiles[6], rows);
       dense<128, 2048, 2048>(backend, kTiles[6], 17);
       dense<128, 2048, 2048>(backend, kTiles[6], 129);
-      mixed(backend);
+      mixed(backend, false);
+      mixed(backend, true);
       routed(backend, false);
       if (ops::KernelCalibration::of(backend.capabilities()).projection.matrixSplits) routed(backend, true);
       std::cout << "trellis: seven codes, dense epilogues and routed projections PASS\n";

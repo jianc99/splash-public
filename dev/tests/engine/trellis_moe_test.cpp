@@ -188,7 +188,11 @@ void compare(metal::MetalBackend &backend, const BlockMoeWeights &weights, MoeBu
                       rotate.buffers[2].buffer.sameView(b.scratch.routeRows) &&
                       rotate.threadgroups.y == routes, "wrong trellis input transform");
         }
+        const auto &p = pass == 0 ? weights.gate : pass == 1 ? weights.up : weights.down;
+        std::vector<uint32_t> expected{p.routed.trellisCode, p.shared.trellisCode};
+        if (!matrix) expected.push_back(config.trellisRegisters);
         const auto &multiply = steps[index++];
+        require(multiply.constants == expected, "wrong trellis formats");
         require(multiply.buffers.size() == 11 && multiply.buffers[0].buffer.sameView(b.scratch.groupedInput),
                 "wrong trellis input binding");
         if (matrix)
@@ -197,9 +201,7 @@ void compare(metal::MetalBackend &backend, const BlockMoeWeights &weights, MoeBu
                       multiply.indirectThreadgroups.buffer.sameView(b.scratch.tileCount),
                   "wrong trellis matrix dispatch");
         else
-          require(multiply.pipelineName == "moe_trellis_staged" &&
-                      multiply.constants == std::vector<uint32_t>{uint32_t(config.trellisRegisters)},
-                  "wrong trellis weight specialization");
+          require(multiply.pipelineName == "moe_trellis_staged", "wrong trellis staged dispatch");
       }
     }
     for (const MoeScratchField &field : kMoeScratchFields) {

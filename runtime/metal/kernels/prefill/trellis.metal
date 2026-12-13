@@ -103,7 +103,7 @@ kernel void trellis_index_f32(device const bfloat *input, device const uint *til
     const uint4 bytes = trellis_bytes(tile, TrellisT6, row % 16, quad);
 #pragma unroll
     for (ushort t = 0; t < 4; ++t) {
-      const float4 w = float4(as_type<uchar4>(bytes[t])) - trellis_centre(TrellisT6);
+      const float4 w = float4(trellis_unpack(bytes[t], half(trellis_centre(TrellisT6))));
       sum += w * reinterpret_cast<threadgroup float4 *>(tmp)[(i + t) * 4 + quad];
     }
   }

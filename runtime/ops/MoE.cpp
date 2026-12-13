@@ -361,8 +361,7 @@ void addTrellisExperts(metal::CommandGraph &graph, const MoeBuffers &buffers, co
                 {scratch.groupedInput, scratch.tileDescriptors, weights.slotTable, weights.expertScales,
                  p.routed.plane0, p.routed.plane1, p.routed.meta, p.shared.plane0, p.shared.plane1, p.shared.meta, output},
                 args, groups, grid, {matrix ? 2 * TRELLIS_THREADS : TRELLIS_THREADS, 1, 1});
-      if (!matrix)
-        graph.specialize(std::array<uint32_t, 1>{uint32_t(plan.configuration().trellisRegisters)});
+      specializeTrellis(graph, p.routed.trellisCode, p.shared.trellisCode, matrix, plan.configuration().trellisRegisters);
     };
     pass(weights.gate, 0);
     pass(weights.up, 1);

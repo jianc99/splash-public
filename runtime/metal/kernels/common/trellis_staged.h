@@ -111,24 +111,36 @@ inline void trellis_stage(device const uint *tiles, uint code, uint k, uint colu
 
 // On the families with a calibrated GGUF matrix tile, the right operand
 // contains quads from Columns / 8 groups of columns per 16-input tile.
-constant uint kTrellisRegisterWeights [[function_constant(0)]];
+// A projection has one encoding or, for MoE, a routed and a shared encoding.
+constant uint kTrellisCode [[function_constant(0)]];
+constant uint kTrellisSharedCode [[function_constant(1)]];
+constant uint kTrellisRegisterWeights [[function_constant(2)]];
 constant bool kTrellisRegisters = kTrellisRegisterWeights != 0;
+
+// Like GGUF staged_linear, unpack two codes per half2. At 512 the
+// spacing is 0.5, so both 512 + q and 512 + centre are exact even for
+// half-integer centres. T2 through T3 use 126 and correct after the dot.
+inline half4 trellis_unpack(uint bytes, half centre) {
+  const auto even = as_type<half2>(((bytes << 1) & 0x01fe01feu) | 0x60006000u);
+  const auto odd = as_type<half2>(((bytes >> 7) & 0x01fe01feu) | 0x60006000u);
+  return half4(even, odd).xzyw - (512.0h + centre);
+}
 
 template <ushort Columns, ushort Step, class Right>
 __attribute__((always_inline)) inline void trellis_matrix_right(
-    thread Right &right, device const uint *tiles, uint k, uint format, uint column, uint pos, ushort2 coord) {
+    thread Right &right, device const uint *tiles, uint k, uint format, uint pos, ushort2 coord) {
   constexpr ushort groups = Columns / 8;
   const half centre = format <= TrellisT3 ? 126.0h : half(trellis_centre(format));
 #pragma unroll
   for (ushort j = 0; j < groups; ++j) {
-    const uint c = column + coord.y + 8 * j;
-    const auto index = ulong(c / 16) * (k / 16) + pos / 16;
+    const uint c = coord.y + 8 * j;
+    const auto index = ulong(j / 2) * (k / 16) + pos / 16;
     if constexpr (Step == 64) {
       const auto tile = reinterpret_cast<device const uint4 *>(tiles + index * format);
       const uint4 bytes = trellis_bytes(tile, format, c % 16, coord.x / 4);
 #pragma unroll
       for (ushort t = 0; t < 4; ++t) {
-        const half4 values = half4(as_type<uchar4>(bytes[t])) - centre;
+        const half4 values = trellis_unpack(bytes[t], centre);
 #pragma unroll
         for (ushort i = 0; i < 4; ++i) right[4 * (t * groups + j) + i] = values[i];
       }
@@ -137,7 +149,7 @@ __attribute__((always_inline)) inline void trellis_matrix_right(
       for (ushort t = 0; t < Step / 16; ++t) {
         const auto tile = trellis_tile(tiles, index + t, format, k);
         const uint bytes = trellis_bytes(tile, format, c % 16, coord.x / 4);
-        const half4 values = half4(as_type<uchar4>(bytes)) - centre;
+        const half4 values = trellis_unpack(bytes, centre);
 #pragma unroll
         for (ushort i = 0; i < 4; ++i) right[4 * (t * groups + j) + i] = values[i];
       }
@@ -150,21 +162,21 @@ template <ushort Columns, ushort Step, ushort Splits, class Op, class Input, cla
 __attribute__((always_inline)) inline void trellis_accumulate(
     thread Op &op, Input input, thread Right &right, thread Acc &acc, device const uint *tiles,
     uint k, uint code, uint column, ushort2 coord, uint part) {
-  // Specialize once per projection, outside the loop over K.
+  // Each simdgroup starts on a 16-column boundary. Address its first
+  // strip once, then walk the inputs with two 8-column groups per strip.
+  static_assert(Columns % 16 == 0);
+  tiles += ulong(column / 16) * (k / 16) * code;
   const auto accumulate = [&](uint format) __attribute__((always_inline)) {
     for (uint pos = part * Step; pos < k; pos += Splits * Step) {
-      trellis_matrix_right<Columns, Step>(right, tiles, k, format, column, pos, coord);
+      trellis_matrix_right<Columns, Step>(right, tiles, k, format, pos, coord);
       auto a = input(pos);
       op.run(a, right, acc);
     }
   };
-  switch (code) {
-  case TrellisT3: accumulate(TrellisT3); break;
-  case TrellisT3p5: accumulate(TrellisT3p5); break;
-  case TrellisT4: accumulate(TrellisT4); break;
-  case TrellisT6: accumulate(TrellisT6); break;
-  default: accumulate(code); break;
-  }
+  if (kTrellisSharedCode != kTrellisCode && code == kTrellisSharedCode)
+    accumulate(kTrellisSharedCode);
+  else
+    accumulate(kTrellisCode);
 }
 
 // Four simdgroups each own 32 columns. Once their K walks finish, reuse the
