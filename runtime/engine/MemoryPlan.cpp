@@ -548,6 +548,12 @@ evaluateEngineMemoryPlan(const DeviceCapabilities &device,
                                                   std::numeric_limits<uint32_t>::max());
   breakdown.kvExtentPages = kvLayout.extentPagesFor(budgetPages);
   breakdown.kvSmallestExtentPages = kvLayout.minimumExtentPages();
+  // Vision shares the pool budget with KV. If one alignment unit is
+  // a legal extent it divides every possible extent, so the same pool
+  // also holds the most whole pages at every smaller budget.
+  if (breakdown.visionWeightsBytes && breakdown.kvExtentPages &&
+      breakdown.kvSmallestExtentPages == kvLayout.extentAlignmentPages())
+    breakdown.kvExtentPages = breakdown.kvSmallestExtentPages;
   breakdown.kvCapacityPages = static_cast<uint32_t>(kvCapacityPagesFor(kvLayout, budgetPages));
   breakdown.kvCapacityBytes = kvPagesBytes(kvLayout, breakdown.kvCapacityPages, breakdown.kvExtentPages);
 

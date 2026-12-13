@@ -10,6 +10,7 @@
 #include <limits>
 #include <stdexcept>
 #include <tuple>
+#include <utility>
 
 using namespace splash;
 using namespace splash::engine;
@@ -476,6 +477,7 @@ void testWindowedKvCostsItsFloorWhole() {
 void testExtentSizeFollowsThePool() {
   ModelMemoryProfile compact = model();
   compact.targetKvLayout = {10, 2, 256};
+  compact.footprint.visionWeightsBytes = 0;
   const EngineMemoryBreakdown reference =
       test::requireMemoryPlan(device(), compact).breakdown();
   const auto planFor = [&](uint64_t pages) {
@@ -769,22 +771,40 @@ void testDense35BKeepsMainsPlan() {
   }
 }
 
-// What one request holds beside more than its lane's state, a lone one's
-// claims beside its images (Engine::imagesFit) and one beside the states of
-// the requests the plan runs at once (noteConcurrentRequests), is counted in
-// the extents the pool allocates, the most whole ones the room holds: the
-// 35B's pool on the M6 takes extents of 512 pages, of the 256 and 512 its
-// layout allows, and an extent size of the smaller room's own, 256 pages
-// beside 56 MiB of images, counted 221,169 tokens where the pool holds
-// 212,977, so an image prompt between the two took its images' memory, made
-// the governor reclaim every cached prefix and failed for its KV. A store of
-// streamed experts gives a lone request's claims what it holds above its
-// floor.
+// KV beside another charge always uses the extents of the actual pool.
+// With vision and a choice of 256 or 512 pages giving the same capacity,
+// growing from 1,023 to 1,024 affordable pages must not double the first
+// allocation. The image budget left for a small prompt cannot drop.
+void testVisionRetainsTheSmallerAllocationAtATie() {
+  ModelMemoryProfile profile = model();
+  profile.targetKvLayout = {10, 2, 256};
+  const auto page = profile.targetKvLayout.bytesPerModelPage() + 32 * model::kLookupIndexTokenBytes;
+  const auto fixed = profile.fixedRuntimeBytes() + profile.footprint.runtime.laneStatePlannedAllocatedBytes;
+  const auto smaller = test::requireMemoryPlan(device(), profile, fixed + 1024 * page - 1);
+  const auto larger = test::requireMemoryPlan(device(), profile, fixed + 1024 * page);
+  const uint64_t vision = 512 * page + 1;
+  require(smaller.breakdown().kvCapacityPages == 768 && larger.breakdown().kvCapacityPages == 1024 &&
+              smaller.residentTokensBeside(vision, true) > 1849 &&
+              larger.residentTokensBeside(vision, true) >= smaller.residentTokensBeside(vision, true),
+          "one more byte of memory made an image prompt stop fitting");
+}
+
+// The M6's 35B has room for 512-page extents. Without vision the pool takes
+// those; counting smaller extents for a reduced budget than the physical
+// pool takes used to over-admit a lone request, displacing cached prefixes
+// before its KV allocation failed. A visual plan now uses smaller extents
+// throughout. At either size count only whole extents beside other costs.
 void testWhatARequestHoldsBesideMoreIsCountedInThePoolsExtents() {
   const EngineMemoryPlan plan = test::requireMemoryPlan(deviceOf(kM6), k35BQ2.profile());
   const EngineMemoryBreakdown &budget = plan.breakdown();
-  require(budget.kvExtentPages == 512 && budget.kvSmallestExtentPages == 256 && !budget.hostHeldBackBytes,
-          "the 35B's pool on the M6 does not take extents of 512 pages where its layout allows 256");
+  auto text = k35BQ2.profile();
+  text.footprint.targetWeightsBytes += std::exchange(text.footprint.visionWeightsBytes, 0);
+  const EngineMemoryPlan original = test::requireMemoryPlan(deviceOf(kM6), text);
+  require(original.breakdown().kvExtentPages == 512 && original.residentTokensBeside(56 * kMiB, true) == 212'977 &&
+              original.maximumContextTokens() == plan.maximumContextTokens(),
+          "the 512-page pool counted a partial extent beside other memory");
+  require(budget.kvExtentPages == 256 && budget.kvSmallestExtentPages == 256 && !budget.hostHeldBackBytes,
+          "the visual plan did not use the finer extents of the same capacity");
   const uint64_t extent = uint64_t{budget.kvExtentPages} * (budget.kvPageBytes + 32 * model::kLookupIndexTokenBytes);
   const uint64_t room = budget.dynamicBudgetBytes - budget.laneStateBytes;
   const auto held = [&](uint64_t beside) {
@@ -793,9 +813,9 @@ void testWhatARequestHoldsBesideMoreIsCountedInThePoolsExtents() {
                ? tokens - model::ExecutionLimits::speculativeScratchTokens
                : 0;
   };
-  require(plan.residentTokensBeside(56 * kMiB, true) == 212'977,
+  require(plan.residentTokensBeside(56 * kMiB, true) == 221'169,
           "beside 56 MiB of images a lone request holds " + std::to_string(plan.residentTokensBeside(56 * kMiB, true)) +
-              " tokens, not the 212,977 the pool's extents hold");
+              " tokens, not the 221,169 the pool's extents hold");
   for (uint64_t beside = 0; beside <= room; beside += kMiB)
     for (const bool lone : {false, true})
       require(plan.residentTokensBeside(beside, lone) == held(beside),
@@ -1662,6 +1682,7 @@ int main() {
     testTheAutomaticBudgetLeavesATenthUnwired();
     testModelProvidedKvGeometry();
     testWindowedKvCostsItsFloorWhole();
+    testVisionRetainsTheSmallerAllocationAtATie();
     testExtentSizeFollowsThePool();
     testHotBlockCacheIsDefinedOnce();
     testFlashNextOnTheThreeMacs();

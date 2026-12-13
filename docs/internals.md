@@ -2319,7 +2319,11 @@ kernel may follow an address to the entries of the table it names.
 KV pages live in extents: ordinary shared Metal buffers of one size per pool,
 between half and one and a half times 128 MiB, in which every tensor region of
 each attention layer starts 64 KiB-aligned, sized to leave the fewest of the
-budget's pages unused (`Layout::extentPagesFor`). A page has a region for
+budget's pages unused (`Layout::extentPagesFor`). When vision is loaded
+and one alignment unit is itself a valid extent, the plan uses that unit.
+It divides every larger candidate, keeping the same total capacity and
+leaving the most whole pages available when an image takes memory.
+A page has a region for
 each of its slots (`Layout::pageSlots`): every layer's without a window. A
 layout with a sliding window (`Layout::windowTokens`, over the layers
 `windowedLayers` names) gives a page a slot for each layer no window bounds,
