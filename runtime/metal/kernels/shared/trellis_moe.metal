@@ -83,17 +83,22 @@ kernel void moe_trellis_down(
       segment.project(input + ulong(group.y) * p.input_size, p.input_size, first, tid, scratch, scale);
 }
 
-// Large prompt chunks. The two rotations of the gate and up each gather
-// through the grouped routes, so their signs may differ. Down reads the
-// intermediate in grouped order. All three project the same live tiles.
+// Matrix and staged experts use the same grouped rows. Gate and up
+// share the input transform if their input signs match.
 #pragma clang fp reassociate(off)
 #include "metal/kernels/common/trellis_staged.h"
 
-inline void trellis_rotate_route(device const bfloat *input, device const uint *grouped_routes,
-                                 device const uint *selected, device const uint *slots,
-                                 device const uint *signs, device const uint *shared_signs,
-                                 device bfloat *hi, device bfloat *lo, constant TrellisMoeStagedParams &params,
-                                 uint2 group, uint tid, uint threads, threadgroup float *scratch) {
+kernel void moe_trellis_rotate_bf16(
+    device const bfloat *input [[buffer(0)]], device const uint *grouped_routes [[buffer(1)]],
+    device const uint *route_rows [[buffer(2)]], device const uint *selected [[buffer(3)]],
+    device const uint *slots [[buffer(4)]], device const uint *signs [[buffer(5)]],
+    device const uint *shared_signs [[buffer(6)]], device bfloat *rotated [[buffer(7)]],
+    constant TrellisMoeStagedParams &params [[buffer(8)]], uint2 group [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]], uint2 threads [[threads_per_threadgroup]]) {
+  // The shared expert's last route follows all valid verified routes.
+  if (group.y > route_rows[params.p.routes - 1]) return;
+  rotated += ulong(group.y) * params.p.input_size;
+  threadgroup float scratch[TRELLIS_SCRATCH];
   constant TrellisMoeParams &p = params.p;
   const uint route = grouped_routes[group.y];
   const uint expert = selected[route];
@@ -103,54 +108,27 @@ inline void trellis_rotate_route(device const bfloat *input, device const uint *
   if (base >= p.input_size) return;
   const uint row = params.projection == 2 ? group.y : route / p.routes_per_row;
   const auto bits = shared ? shared_signs : signs + trellis_sign_offset(slots[expert], p);
-  trellis_rotate_row(input + ulong(row) * p.input_size, bits, hi, lo, base, size, tid, threads, scratch);
+  trellis_rotate_row(input + ulong(row) * p.input_size, bits, rotated, base, size, tid, threads.x, scratch);
 }
 
-kernel void moe_trellis_rotate(
-    device const bfloat *input [[buffer(0)]], device const uint *grouped_routes [[buffer(1)]],
-    device const uint *selected [[buffer(2)]], device const uint *slots [[buffer(3)]],
-    device const uint *signs [[buffer(4)]], device const uint *shared_signs [[buffer(5)]],
-    device bfloat *hi [[buffer(6)]], device bfloat *lo [[buffer(7)]],
-    constant TrellisMoeStagedParams &params [[buffer(8)]], uint2 group [[threadgroup_position_in_grid]],
-    uint tid [[thread_index_in_threadgroup]], uint2 threads [[threads_per_threadgroup]]) {
-  constant TrellisMoeParams &p = params.p;
-  const ulong start = ulong(group.y) * p.input_size;
-  const ulong second = params.projection == 2 ? ulong(p.routes) * p.input_size : 0;
-  threadgroup float scratch[TRELLIS_SCRATCH];
-  trellis_rotate_route(input, grouped_routes, selected, slots, signs, shared_signs, hi + start, lo + second + start,
-                       params, group, tid, threads.x, scratch);
-}
-
-kernel void moe_trellis_matrix_rotate(
-    device const bfloat *input [[buffer(0)]], device const uint *grouped_routes [[buffer(1)]],
-    device const uint *route_rows [[buffer(2)]], device const uint *selected [[buffer(3)]],
-    device const uint *slots [[buffer(4)]], device const uint *signs [[buffer(5)]],
-    device const uint *shared_signs [[buffer(6)]], device bfloat *rotated [[buffer(7)]],
-    constant TrellisMoeStagedParams &params [[buffer(8)]], uint2 group [[threadgroup_position_in_grid]],
-    uint tid [[thread_index_in_threadgroup]], uint2 threads [[threads_per_threadgroup]]) {
-  if (group.y > route_rows[params.p.routes - 1]) return;
-  auto hi = rotated + ulong(group.y) * 2 * params.p.input_size;
-  threadgroup float scratch[TRELLIS_SCRATCH];
-  trellis_rotate_route(input, grouped_routes, selected, slots, signs, shared_signs, hi, hi + params.p.input_size,
-                       params, group, tid, threads.x, scratch);
-}
-
-kernel void moe_trellis_staged(
-    device bfloat *hi [[buffer(0)]], device bfloat *lo [[buffer(1)]],
-    device const MoeTileDescriptor *descriptors [[buffer(2)]], device const uint *slots [[buffer(3)]],
-    device const float *expert_scales [[buffer(4)]],
-    device const uint *tiles [[buffer(5)]], device const uint *signs [[buffer(6)]],
-    device const float *scales [[buffer(7)]], device const uint *shared_tiles [[buffer(8)]],
-    device const uint *shared_signs [[buffer(9)]], device const float *shared_scales [[buffer(10)]],
-    device bfloat *output [[buffer(11)]], constant TrellisMoeStagedParams &params [[buffer(12)]],
+// Both passes read the same grouped input and write the same expert epilogue.
+template <bool Matrix>
+kernel void moe_trellis_project(
+    device bfloat *rotated [[buffer(0)]], device const MoeTileDescriptor *descriptors [[buffer(1)]],
+    device const uint *slots [[buffer(2)]], device const float *expert_scales [[buffer(3)]],
+    device const uint *tiles [[buffer(4)]], device const uint *signs [[buffer(5)]],
+    device const float *scales [[buffer(6)]], device const uint *shared_tiles [[buffer(7)]],
+    device const uint *shared_signs [[buffer(8)]], device const float *shared_scales [[buffer(9)]],
+    device bfloat *output [[buffer(10)]], constant TrellisMoeStagedParams &params [[buffer(11)]],
     uint2 group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
   constant TrellisMoeParams &p = params.p;
   const MoeTileDescriptor tile = descriptors[group.y];
+  // Staged passes split a 64-row descriptor across two 32-row tiles.
   const uint columns = p.output_size / TRELLIS_THREADS;
-  const uint offset = (group.x / columns) * TRELLIS_PREFILL_ROWS;
-  if (offset >= tile.rows) return;
-  const uint rows = min(tile.rows - offset, TRELLIS_PREFILL_ROWS);
-  const uint first = (group.x % columns) * TRELLIS_THREADS;
+  const uint offset = Matrix ? 0 : (group.x / columns) * TRELLIS_PREFILL_ROWS;
+  if (!Matrix && offset >= tile.rows) return;
+  const uint rows = Matrix ? tile.rows : min(tile.rows - offset, TRELLIS_PREFILL_ROWS);
+  const uint first = (Matrix ? group.x : group.x % columns) * TRELLIS_THREADS;
   const uint row = tile.first_row + offset;
   const auto segment = moe_trellis_segment(p, p.projection, tile.expert, slots, tiles, signs, scales,
                                            shared_tiles, shared_signs, shared_scales);
@@ -160,42 +138,23 @@ kernel void moe_trellis_staged(
     const bfloat v = bfloat(value * factor);
     output[index] = params.projection == 1 ? bfloat(splash_silu(float(output[index])) * float(v)) : v;
   };
-  const ulong start = ulong(row) * p.input_size;
-  const ulong second = params.projection == 2 ? ulong(p.routes) * p.input_size : 0;
-  threadgroup half stage[kTrellisStages];
-  trellis_staged<TRELLIS_PREFILL_ROWS>(hi + start, lo + second + start, segment.tiles, segment.signs,
-                                        segment.scales, segment.code, p.input_size, first, rows, tid, stage, store);
+  const uint k = p.input_size;
+  rotated += ulong(row) * k;
+  if constexpr (Matrix) {
+    // The gate and down output widths are each other's input widths.
+    // Both fill 128-column tiles and therefore take 64-input steps.
+    threadgroup float sums[kMatrixFragmentRows * TRELLIS_THREADS];
+    trellis_matrix_sums<64, 1>(rotated, segment.tiles, k, segment.code, rows, first, tid, sums);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    trellis_finish<kMatrixFragmentRows, 1, TRELLIS_THREADS / TRELLIS_MATRIX_COLUMNS>(
+        rotated, segment.signs, segment.scales, segment.code, k, first, rows, tid, sums, store);
+  } else {
+    threadgroup half stage[kTrellisStages];
+    trellis_staged<TRELLIS_PREFILL_ROWS>(rotated, segment.tiles, segment.signs, segment.scales,
+                                        segment.code, k, first, rows, tid, stage, store);
+  }
 }
 
-// Eight grouped routes occupy one GGUF matrix fragment. Each route uses
-// adjacent rows for the BF16 input and its rounding remainder. Both rows
-// share every decoded weight and meet in FP32 before the output transform.
-kernel void moe_trellis_matrix(
-    device bfloat *rotated [[buffer(0)]], device const MoeTileDescriptor *descriptors [[buffer(1)]],
-    device const uint *slots [[buffer(2)]], device const float *expert_scales [[buffer(3)]],
-    device const uint *tiles [[buffer(4)]], device const uint *signs [[buffer(5)]],
-    device const float *scales [[buffer(6)]], device const uint *shared_tiles [[buffer(7)]],
-    device const uint *shared_signs [[buffer(8)]], device const float *shared_scales [[buffer(9)]],
-    device bfloat *output [[buffer(10)]], constant TrellisMoeStagedParams &params [[buffer(11)]],
-    uint2 group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
-  constexpr ushort rows = kMatrixFragmentRows / 2;
-  static_assert(TRELLIS_THREADS % 64 == 0);
-  constant TrellisMoeParams &p = params.p;
-  const auto tile = descriptors[group.y];
-  const auto weights = moe_trellis_segment(p, p.projection, tile.expert, slots, tiles, signs, scales,
-                                           shared_tiles, shared_signs, shared_scales);
-  const uint first = group.x * TRELLIS_THREADS, k = p.input_size;
-  auto hi = rotated + ulong(tile.first_row) * 2 * k;
-  threadgroup float sums[rows * TRELLIS_THREADS];
-  // The down and gate output widths are multiples of 128. Each is
-  // the other's input width, so both have whole 64-input steps.
-  trellis_matrix_sums<64, true>(hi, hi + k, weights.tiles, k, weights.code, tile.rows, first, tid, sums);
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  const float factor = moe_expert_scale(expert_scales, tile.expert, p.experts, params.projection);
-  trellis_finish<rows, 1, TRELLIS_THREADS / TRELLIS_MATRIX_COLUMNS, true>(
-      hi, hi + k, weights.signs, weights.scales, weights.code, k, first, tile.rows, tid, sums, [&](uint r, uint c, float value) {
-    const ulong index = ulong(tile.first_row + r) * p.output_size + first + c;
-    const bfloat v = bfloat(value * factor);
-    output[index] = params.projection == 1 ? bfloat(splash_silu(float(output[index])) * float(v)) : v;
-  });
-}
+using MoeTrellisKernel = decltype(moe_trellis_project<false>);
+template [[host_name("moe_trellis_staged")]] kernel MoeTrellisKernel moe_trellis_project<false>;
+template [[host_name("moe_trellis_matrix")]] kernel MoeTrellisKernel moe_trellis_project<true>;

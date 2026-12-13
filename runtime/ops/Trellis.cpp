@@ -48,12 +48,12 @@ void addTrellis(metal::CommandGraph &graph, const ProjectionCalibration &project
               {s.outputSize / TRELLIS_THREADS, rows, 1}, {1024, 1, 1});
   } else if (path != TrellisTile::Linear) {
     const bool matrix = path == TrellisTile::Matrix;
-    const auto planes = matrix ? trellisPlaneRows(rows) : rows;
-    const auto bytes = uint64_t{planes} * s.inputSize * 4;
+    const auto rotationRows = matrix ? trellisPaddedRows(rows) : rows;
+    const auto bytes = uint64_t{rotationRows} * s.inputSize * sizeof(uint16_t);
     requireBytes(rotated, bytes, "trellis rotated input");
     const TrellisPrefillParams tile{params, rows};
     const auto threads = projection.matrixSplits && s.rotIn >= 2048 ? 1024u : TRELLIS_THREADS;
-    graph.add("trellis_rotate_rows", {input, s.plane1, rotated}, tile, {s.inputSize / s.rotIn, planes, 1},
+    graph.add("trellis_rotate_bf16", {input, s.plane1, rotated}, tile, {s.inputSize / s.rotIn, rotationRows, 1},
               {threads, 1, 1});
     const auto height = matrix ? TRELLIS_MATRIX_ROWS : TRELLIS_PREFILL_ROWS;
     const auto blocks = (rows + height - 1) / height;

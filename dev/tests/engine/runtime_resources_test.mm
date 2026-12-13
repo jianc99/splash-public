@@ -543,6 +543,10 @@ void testPersistentCacheNamespace() {
   require(persistentCacheNamespace(identity('a', "another build", kv::Format::Int8),
                                    model.stateLayout) == name,
           "the build changed the cache namespace");
+  auto trellis = identity('a', "build", kv::Format::Int8);
+  trellis.trellisBf16 = true;
+  require(persistentCacheNamespace(trellis, model.stateLayout) != name,
+          "BF16 trellis rotations reused a cache from a different activation precision");
   model::CompositeStateLayout states = model.stateLayout, bfloatStates = model.stateLayout;
   ++states.draft.layers;
   bfloatStates.target.format = ops::GdnStateFormat::BFloat16;

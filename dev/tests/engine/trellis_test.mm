@@ -94,7 +94,7 @@ double h(uint32_t i, uint32_t j, uint32_t width) {
   return (std::popcount(i & j) % 2 ? -1.0 : 1.0) / std::sqrt(width);
 }
 
-std::vector<float> project(const Matrix &w, const uint16_t *input, uint32_t slot = 0,
+std::vector<float> project(const Matrix &w, const uint16_t *input, bool staged, uint32_t slot = 0,
                            double *blockMagnitude = nullptr) {
   std::vector<double> x(w.k), y(w.n);
   for (uint32_t i = 0; i < w.k; ++i) {
@@ -102,6 +102,10 @@ std::vector<float> project(const Matrix &w, const uint16_t *input, uint32_t slot
     for (uint32_t j = 0; j < w.rotation; ++j)
       x[i] += h(i % w.rotation, j, w.rotation) * w.sign(base + j, slot) * bf16ToFloat(input[base + j]);
   }
+  // Only the staged path stores H(Dx) as BF16. Round after the entire
+  // normalized rotation, before the dot, not its products or partial sums.
+  if (staged)
+    for (auto &value : x) value = bf16ToFloat(floatToBf16(float(value)));
   for (uint32_t i = 0; i < w.n; ++i) {
     for (uint32_t j = 0; j < w.k; j += 4) {
       const auto *tile = w.words.data() + (((slot * w.n + i) / 16) * (w.k / 16) + j / 16) * w.code;
@@ -127,11 +131,11 @@ std::vector<float> project(const Matrix &w, const uint16_t *input, uint32_t slot
 static_assert(ops::trellisPrefillRows(8192) == 8 && ops::trellisPrefillRows(2048) == 32);
 static_assert(ops::trellisPrefillRows(512) == 128 && ops::trellisPrefillRows(3072) == 22);
 
-static_assert(ops::trellisPlaneRows(1) == 8 && ops::trellisPlaneRows(8) == 8);
-static_assert(ops::trellisPlaneRows(9) == 16 && ops::trellisPlaneRows(16) == 16);
+static_assert(ops::trellisPaddedRows(1) == 16 && ops::trellisPaddedRows(8) == 16);
+static_assert(ops::trellisPaddedRows(9) == 16 && ops::trellisPaddedRows(16) == 16);
 
-static_assert(ops::trellisPlaneRows(17) == 32 && ops::trellisPlaneRows(33) == 48);
-static_assert(ops::trellisPlaneRows(127) == 128 && ops::trellisPlaneRows(129) == 129);
+static_assert(ops::trellisPaddedRows(17) == 32 && ops::trellisPaddedRows(33) == 48);
+static_assert(ops::trellisPaddedRows(127) == 128 && ops::trellisPaddedRows(129) == 129);
 
 template <uint32_t n, uint32_t k = 192, uint32_t rotation = 64>
 void dense(MetalBackend &backend, const Vector &v, uint32_t count) {
@@ -161,6 +165,14 @@ void dense(MetalBackend &backend, const Vector &v, uint32_t count) {
   }
   for (uint32_t i = (shortBatch ? 1 : 16) * k; i < count * k; ++i)
     x[i] = floatToBf16((int(i * 3 % 127) - 63) / 64.f);
+  // A rotation above the FP16 range with an inexact BF16 mantissa.
+  // Powers of two make the input and its signed sums exact in FP32.
+  if constexpr (k == 64 && rotation == 64) {
+    auto *last = x.data() + (count - 1) * k;
+    std::fill_n(last, k, uint16_t{0});
+    last[0] = floatToBf16(0x1p20f);
+    last[1] = floatToBf16(0x1p10f);
+  }
   for (uint32_t i = 0; i < residual.size(); ++i) residual[i] = floatToBf16((int(i % 17) - 8) / 16.f);
 
   auto segment = ops::QuantizedSegment::trellis(w.code, rotation, 128, n, k, w.tiles, w.bits, w.rows);
@@ -199,7 +211,7 @@ void dense(MetalBackend &backend, const Vector &v, uint32_t count) {
     const test::BufferExtent extents[] = {{0, count * k * 2, 2, "trellis input"},
                                           {1, count * stride * 2, 2, "trellis output"},
                                           {2, count * stride * 2, 2, "trellis residual"},
-                                          {3, ops::trellisPlaneRows(count) * k * 4, 2, "trellis rotated input"}};
+                                          {3, ops::trellisPaddedRows(count) * k * 2, 2, "trellis rotated input"}};
     test::requireExtents(backend, extents, [&](CommandGraph &g, const auto &buffers) {
       ops::addTrellis(g, projection, buffers[0], segment, buffers[1], count, stride, ops::FloatOutput::BFloat16,
                       buffers[2], buffers[3]);
@@ -207,7 +219,9 @@ void dense(MetalBackend &backend, const Vector &v, uint32_t count) {
   }
   for (uint32_t i = 0; i < count; ++i) {
     double magnitude[n / 128]{}, error2 = 0, norm2 = 0;
-    const auto expected = project(w, &x[i * k], 0, magnitude);
+    const auto expected = project(w, &x[i * k], false, 0, magnitude);
+    const bool staged = tile != ops::TrellisTile::Linear;
+    const auto rounded = staged ? project(w, &x[i * k], true) : std::vector<float>{};
     for (uint32_t j = 0; j < stride; ++j) {
       const auto at = i * stride + j;
       const auto f = static_cast<const float *>(out.contents())[at];
@@ -222,15 +236,16 @@ void dense(MetalBackend &backend, const Vector &v, uint32_t count) {
         require(std::abs(error) <= 2e-6 * std::abs(y) + rounding, "trellis projection differs from reference");
         error2 += error * error;
         norm2 += double(y) * y;
-        const float sum = f + bf16ToFloat(residual[at]);
-        if (tile == ops::TrellisTile::Linear) {
+        const float value = staged ? rounded[j - offset] : f;
+        const float sum = value + bf16ToFloat(residual[at]);
+        if (!staged) {
           require(b == floatToBf16(f) && r == floatToBf16(sum), "trellis epilogue mismatch");
         } else {
-          // Rounded BF16 output plus the error of the split input and tile sum.
-          const auto close = [&](uint16_t actual, float value) {
-            return std::abs(bf16ToFloat(actual) - value) <= std::abs(value) / 256 + 2e-5f * (1 + std::abs(f));
+          // BF16 output rounding plus the FP32 tile sum error.
+          const auto close = [&](uint16_t actual, float target) {
+            return std::abs(bf16ToFloat(actual) - target) <= std::abs(target) / 256 + 2e-5f * (1 + std::abs(value));
           };
-          require(close(b, f) && close(r, sum), "trellis prefill epilogue mismatch");
+          require(close(b, value) && close(r, sum), "trellis prefill epilogue mismatch");
         }
       }
     }
@@ -265,7 +280,7 @@ void mixed(MetalBackend &backend) {
       const auto output = sharedBuffer(backend, count * stride * ops::elementBytes(destination));
       require(linear.storageRows(count, p.shape()) == count, "trellis row padding");
       const auto bytes = linear.scratchSize(p.shape(), count).rotated;
-      require(bytes == (fp32 ? 0u : std::max(count, 8u) * k * 4), "trellis scratch size");
+      require(bytes == (fp32 ? 0u : std::max(count, 16u) * k * 2), "trellis scratch size");
       if (step == ops::StepKind::Prefill) {
         const auto full = linear.plan(p, SPLASH_PREFILL_TOKEN_BUDGET, ops::LinearEpilogue::None);
         require(full.storageRows() == SPLASH_PREFILL_TOKEN_BUDGET, "full prefill chunk plan");
@@ -283,7 +298,9 @@ void mixed(MetalBackend &backend) {
         };
         const auto *in = x.data() + r * k;
         for (const auto *m : {&a, &b}) {
-          const auto expected = project(*m, in);
+          const bool staged = !fp32 && ops::trellisTile(count, n, linear.calibration().projection) !=
+                                           ops::TrellisTile::Linear;
+          const auto expected = project(*m, in, staged);
           for (uint32_t j = 0; j < n; ++j) {
             const float bound = 1e-4f + (fp32 ? 0.f : std::abs(expected[j]) / 256);
             require(std::abs(read((m == &a ? 0 : n) + j) - expected[j]) < bound, "mixed trellis projection");
@@ -321,10 +338,10 @@ void routed(MetalBackend &backend, bool matrix) {
     // In grouped order the two routed experts take one row each, then
     // the shared expert takes two. Leave the other route ids poisoned.
     const auto tiles = upload<MoeTileDescriptor>(backend, {{0, 1, 0}, {1, 1, 1}, {2, 2, 2}});
-    const auto rotated = sharedBuffer(backend, (routes + 7) * n * 4);
+    const auto rotated = sharedBuffer(backend, (routes + 15) * n * 2);
     const auto pass = [&](const Matrix &a, const Matrix &shared, uint32_t index) {
       const TrellisMoeStagedParams p{{a.k, a.n, experts, 2, routes, pair(a, shared)}, index};
-      graph.add("moe_trellis_matrix_rotate",
+      graph.add("moe_trellis_rotate_bf16",
                 {index == 2 ? mid : inputRows, order, indices, ids, map, a.bits, shared.bits, rotated}, p,
                 {a.k / std::min(a.rotation, shared.rotation), routes, 1}, {128, 1, 1});
       graph.add("moe_trellis_matrix",
@@ -353,8 +370,9 @@ void routed(MetalBackend &backend, bool matrix) {
     const uint32_t slot = shared ? 0 : slots[e];
     const auto factor = [&](uint32_t p) { return shared ? 1.f : factors[experts * p + e]; };
     const auto *input = &x[grouped[i] / 2 * k];
-    const auto gate = project(shared ? sg : g, input, slot), up = project(shared ? su : u, input, slot);
-    const auto down = project(shared ? sd : d, &hidden[i * n], slot);
+    const auto gate = project(shared ? sg : g, input, matrix, slot);
+    const auto up = project(shared ? su : u, input, matrix, slot);
+    const auto down = project(shared ? sd : d, &hidden[i * n], matrix, slot);
     const auto round = [](float value) { return bf16ToFloat(floatToBf16(value)); };
     for (uint32_t j = 0; j < n; ++j) {
       const float a = round(gate[j] * factor(0)), b = round(up[j] * factor(1));

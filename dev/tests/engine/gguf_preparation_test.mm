@@ -1233,8 +1233,7 @@ void checkOqhImage(MetalBackend &backend, const std::filesystem::path &directory
   check(starts.count() == 2 && starts[64] && starts[128],
         "decode calibration follows the 1024 and 512 column segments independently of their packed stride");
   const auto matrixStarts = geometry.projectionStarts(ops::kApple10Projection);
-  check(matrixStarts.count() == 4 && matrixStarts[9] && matrixStarts[17] && matrixStarts[64] && matrixStarts[128],
-        "matrix calibration covers the short tile and both long projection boundaries");
+  check(matrixStarts.none(), "one trellis matrix kernel covers every decode row count");
   static_cast<void>(format.norm(firstLayer, g.hiddenSize, "post-attention-norm"));
   check(!model::readMoeBlock(firstLayer, g, experts, 0).chunks.empty(), "ordinary MLX experts keep GGUF chunks");
   firstLayer.finish();

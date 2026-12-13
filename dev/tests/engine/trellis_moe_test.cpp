@@ -2,6 +2,7 @@
 #include "MoeStep.hpp"
 #include "TestBuffers.hpp"
 #include "metal/abi/TrellisMoe.h"
+#include "metal/kernels/common/trellis.h"
 #include "ops/ExecutionPlans.hpp"
 #include "ops/KernelSelection.hpp"
 
@@ -25,7 +26,90 @@ template <typename Params> Params paramsOf(const metal::ComputeDispatch &dispatc
   return params;
 }
 
-// Compare complete routing, expert passes and combine with the single-row kernels.
+// The single-row kernels rotate in FP32. For a staged projection, store
+// the normalized row in BF16 once, then keep the dot and output transform
+// in FP32. Read one logical expert, without the GPU's grouped row mapping.
+void hadamard(std::vector<float> &v, uint32_t size) {
+  for (uint32_t step = 1; step < size; step *= 2)
+    for (size_t i = 0; i < v.size(); i += 2 * step)
+      for (uint32_t j = 0; j < step; ++j) {
+        const float a = v[i + j], b = v[i + j + step];
+        v[i + j] = a + b;
+        v[i + j + step] = a - b;
+      }
+  for (auto &x : v) x *= 1.f / std::sqrt(float(size));
+}
+
+std::vector<uint16_t> project(const QuantizedSegment &w, uint32_t slot, uint32_t n, const uint16_t *in,
+                              float factor, bool staged) {
+  const uint32_t k = w.inputSize, code = w.trellisCode;
+  const auto *signs = static_cast<const uint32_t *>(w.plane1.contents()) + slot * ((k + n) / 32);
+  const auto *scales = static_cast<const float *>(w.meta.contents()) + slot * n;
+  const auto *words = static_cast<const uint32_t *>(w.plane0.contents()) + slot * (k / 16) * (n / 16) * code;
+  const auto sign = [&](uint32_t i) { return (signs[i / 32] >> (i % 32)) & 1u ? -1.f : 1.f; };
+  std::vector<float> x(k), y(n);
+  for (uint32_t i = 0; i < k; ++i) x[i] = sign(i) * test::bf16ToFloat(in[i]);
+  hadamard(x, w.rotIn);
+  if (staged)
+    for (auto &value : x) value = test::bf16ToFloat(test::floatToBf16(value));
+  // These experts have whole 64-input groups. Unpack the four-way
+  // interleave into a canonical FITQ tile before decoding its rows.
+  require(k % 64 == 0, "unexpected test expert width");
+  for (uint32_t i = 0; i < n; i += 16)
+    for (uint32_t j = 0; j < k; j += 16) {
+      uint32_t tile[TrellisT6];
+      const auto *base = words + ((i / 16) * (k / 16) + j / 64 * 4) * code + j / 16 % 4;
+      for (uint32_t t = 0; t < code; ++t) tile[t] = base[4 * t];
+      for (uint32_t r = 0; r < 16; ++r)
+        for (uint32_t q = 0; q < 4; ++q) {
+          const auto values = trellis_quad(tile, code, r, q);
+          for (uint32_t v = 0; v < 4; ++v) y[i + r] += x[j + 4 * q + v] * values[v];
+        }
+    }
+  for (uint32_t i = 0; i < n; ++i) y[i] *= scales[i];
+  hadamard(y, 128);
+  std::vector<uint16_t> result(n);
+  for (uint32_t i = 0; i < n; ++i) result[i] = test::floatToBf16(sign(k + i) * y[i] * factor);
+  return result;
+}
+
+std::vector<uint16_t> reference(const BlockMoeWeights &w, const MoeBuffers &b, const MoePlan &plan, bool staged) {
+  const auto shape = plan.shape();
+  const auto *input = static_cast<const uint16_t *>(b.input.contents());
+  const auto *residual = static_cast<const uint16_t *>(b.residual.contents());
+  const auto *selected = static_cast<const uint32_t *>(b.scratch.selectedExperts.contents());
+  const auto *weights = static_cast<const float *>(b.scratch.routingWeights.contents());
+  const auto *slots = static_cast<const uint32_t *>(w.slotTable.contents());
+  const auto *scales = static_cast<const float *>(w.expertScales.contents());
+  std::vector<uint16_t> output(plan.rows() * shape.hiddenSize);
+  for (uint32_t r = 0; r < plan.rows(); ++r) {
+    const uint32_t start = r * shape.hiddenSize;
+    std::vector<float> sum(shape.hiddenSize);
+    for (uint32_t j = 0; j < shape.hiddenSize; ++j) sum[j] = test::bf16ToFloat(residual[start + j]);
+    for (uint32_t i = 0; i < shape.routesPerToken(); ++i) {
+      if (plan.configuration().trellisMatrix && b.lanes && (r % 16 == 0 || r % 16 == 15) && i < shape.expertsPerToken) continue;
+      const auto at = r * shape.routesPerToken() + i, e = selected[at];
+      const bool shared = i == shape.expertsPerToken;
+      require(shared ? e == shape.experts : e < shape.experts, "invalid expert selection");
+      const auto apply = [&](const BlockExpertProjection &p, uint32_t part, const uint16_t *x) {
+        return project(shared ? p.shared : p.routed, shared ? 0 : slots[e], p.shared.outputSize, x,
+                       shared ? 1.f : scales[part * shape.experts + e], staged);
+      };
+      auto gate = apply(w.gate, 0, input + start);
+      const auto up = apply(w.up, 1, input + start);
+      for (uint32_t j = 0; j < gate.size(); ++j) {
+        const float g = test::bf16ToFloat(gate[j]);
+        gate[j] = test::floatToBf16(g / (1.f + std::exp(-g)) * test::bf16ToFloat(up[j]));
+      }
+      const auto out = apply(w.down, 2, gate.data());
+      for (uint32_t j = 0; j < shape.hiddenSize; ++j) sum[j] += weights[at] * test::bf16ToFloat(out[j]);
+    }
+    for (uint32_t j = 0; j < shape.hiddenSize; ++j) output[start + j] = test::floatToBf16(sum[j]);
+  }
+  return output;
+}
+
+// Check grouped expert passes and combine against a token-order CPU reference.
 // Exercise both independent projections and a split gate/up input.
 void compare(metal::MetalBackend &backend, const BlockMoeWeights &weights, MoeBuffers b, const MoePlan &plan) {
   std::mt19937 random(42);
@@ -65,9 +149,9 @@ void compare(metal::MetalBackend &backend, const BlockMoeWeights &weights, MoeBu
   const uint32_t rows = plan.rows(), routes = rows * shape.routesPerToken();
   if (matrix) {
     require(plan.tileRows() == 8 && !plan.configuration().narrowRows &&
-                plan.workspace().groupedInputBytes >= 4ull * (routes + 7) *
+                plan.workspace().groupedInputBytes >= 2ull * (routes + 15) *
                     std::max(shape.hiddenSize, shape.expertIntermediateSize),
-            "short trellis step lacks padded input planes");
+            "short trellis step lacks a padded input plane");
     // Each 16-row verify lane drops its first and last row. Shared
     // routes remain live, so the packed route list ends before capacity.
     for (uint32_t lane = 0; lane < b.lanes; ++lane)
@@ -79,10 +163,10 @@ void compare(metal::MetalBackend &backend, const BlockMoeWeights &weights, MoeBu
                           test::addMoeStep(g, shortened, weights, plan);
                         });
   }
-  const auto run = [&](bool reference) {
+  const auto run = [&](bool direct) {
     auto config = plan.configuration();
-    if (reference) config.trellisMatrix = false;
-    if (reference && !matrix) {
+    if (direct) config.trellisMatrix = false;
+    if (direct && !matrix) {
       b.lanes = 1;
       b.laneRows = test::sharedBuffer(backend, sizeof(SplashLaneRows));
       *static_cast<SplashLaneRows *>(b.laneRows.contents()) = {0, plan.rows()};
@@ -90,7 +174,7 @@ void compare(metal::MetalBackend &backend, const BlockMoeWeights &weights, MoeBu
     metal::CommandGraph graph;
     test::addMoeStep(graph, b, weights, MoE::plan(shape, rows, config));
     const auto steps = graph.dispatches();
-    if (reference) {
+    if (direct) {
       require(steps.size() == 6 && steps[3].pipelineName == "moe_trellis_gate_up", "wrong expert reference");
     } else {
       require(steps.size() == (weights.fusedTrellisGateUp ? 9 : 10), "wrong trellis expert dispatch count");
@@ -100,10 +184,13 @@ void compare(metal::MetalBackend &backend, const BlockMoeWeights &weights, MoeBu
           const auto &rotate = steps[index++];
           const bool large = (matrix || config.trellisRegisters) && shape.hiddenSize == 2048 && pass < 2;
           require(rotate.threadsPerThreadgroup.x == (large ? 1024u : TRELLIS_THREADS), "wrong rotation width");
-          require(rotate.pipelineName == (matrix ? "moe_trellis_matrix_rotate" : "moe_trellis_rotate") &&
+          require(rotate.pipelineName == "moe_trellis_rotate_bf16" && rotate.buffers.size() == 8 &&
+                      rotate.buffers[2].buffer.sameView(b.scratch.routeRows) &&
                       rotate.threadgroups.y == routes, "wrong trellis input transform");
         }
         const auto &multiply = steps[index++];
+        require(multiply.buffers.size() == 11 && multiply.buffers[0].buffer.sameView(b.scratch.groupedInput),
+                "wrong trellis input binding");
         if (matrix)
           require(multiply.pipelineName == "moe_trellis_matrix" && multiply.threadsPerThreadgroup.x == 256 &&
                       multiply.threadgroups.y == plan.maximumTiles() &&
@@ -132,16 +219,17 @@ void compare(metal::MetalBackend &backend, const BlockMoeWeights &weights, MoeBu
       }
     }
     const auto *out = static_cast<const uint16_t *>(b.output.contents());
-    return std::vector<uint16_t>(out, out + b.output.sizeBytes() / sizeof(*out));
+    const auto expected = reference(weights, b, plan, !direct);
+    double error = 0, norm = 0;
+    for (size_t i = 0; i < expected.size(); ++i) {
+      const double y = test::bf16ToFloat(expected[i]), diff = test::bf16ToFloat(out[i]) - y;
+      error += diff * diff;
+      norm += y * y;
+    }
+    require(norm > 0 && std::sqrt(error / norm) < .003, "Trellis MoE differs from CPU reference");
   };
-  const auto actual = run(false), reference = run(true);
-  double error = 0, norm = 0;
-  for (size_t i = 0; i < reference.size(); ++i) {
-    const double y = test::bf16ToFloat(reference[i]), diff = test::bf16ToFloat(actual[i]) - y;
-    error += diff * diff;
-    norm += y * y;
-  }
-  require(norm > 0 && std::sqrt(error / norm) < .003, "staged Trellis MoE differs from the single-row path");
+  run(false);
+  run(true);
 }
 
 // Qwen4-35B, eight full verify lanes. The matrix pass can handle holes in

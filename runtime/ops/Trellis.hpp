@@ -21,9 +21,8 @@ inline constexpr uint32_t trellisPrefillRows(uint32_t columns) noexcept {
 // that, the larger prefill tile amortizes more weight decodes.
 inline constexpr uint32_t kTrellisMatrixLimit = 8 * TRELLIS_MATRIX_ROWS;
 
-inline constexpr uint32_t trellisPlaneRows(uint32_t rows) noexcept {
+inline constexpr uint32_t trellisPaddedRows(uint32_t rows) noexcept {
   if (!rows || rows > kTrellisMatrixLimit) return rows;
-  if (rows <= TRELLIS_MATRIX_ROWS / 2) return TRELLIS_MATRIX_ROWS / 2;
   return (rows + TRELLIS_MATRIX_ROWS - 1) / TRELLIS_MATRIX_ROWS * TRELLIS_MATRIX_ROWS;
 }
 
@@ -37,7 +36,7 @@ inline TrellisTile trellisTile(uint32_t rows, uint32_t columns, const Projection
 // needs a full left operand even when the batch occupies only one row.
 inline constexpr uint64_t trellisRotationBytes(uint32_t rows, uint32_t inputs, FloatOutput output) noexcept {
   if (!rows || output == FloatOutput::Float32) return 0;
-  return uint64_t{trellisPlaneRows(rows)} * inputs * 4;
+  return uint64_t{trellisPaddedRows(rows)} * inputs * sizeof(uint16_t);
 }
 
 void addTrellis(metal::CommandGraph &graph, const ProjectionCalibration &projection,

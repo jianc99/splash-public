@@ -52,7 +52,6 @@ void QwenTargetGeometry::include(const ops::Projection &projection) {
 
 ops::ProjectionRowStarts QwenTargetGeometry::projectionStarts(const ops::ProjectionCalibration &projection) const {
   ops::ProjectionRowStarts starts;
-  if (!trellisWidths.empty() && projection.matrixSplits) starts.set(TRELLIS_MATRIX_ROWS / 2 + 1);
   for (const uint32_t width : trellisWidths) {
     auto previous = ops::trellisTile(1, width, projection);
     for (uint32_t rows = 2; rows < starts.size(); ++rows) {

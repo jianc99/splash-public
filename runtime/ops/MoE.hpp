@@ -101,8 +101,8 @@ struct MoeShape final {
   // All layers are resident and at least one uses trellis experts.
   bool trellisExperts = false;
 
-  // Staging pays for a quarter tile per routed expert. Both rotated
-  // planes of the down input must fit the grouped input buffer.
+  // Stage narrow experts once the routed work averages a quarter tile.
+  // Their rotated down input fits in the grouped input buffer.
   [[nodiscard]] constexpr bool canStageTrellis(uint32_t rows) const noexcept {
     return rows >= TRELLIS_PREFILL_ROWS && expertIntermediateSize <= hiddenSize / 2 &&
            uint64_t{rows} * expertsPerToken >= uint64_t{experts} * (TRELLIS_PREFILL_ROWS / 4);
@@ -350,9 +350,10 @@ struct MoeScratch final {
   // the route at each grouped row, each route's grouped row, and the grouped
   // rows' inputs, intermediates and outputs, whatever the tile; the inputs
   // and intermediates hold tileRows - 1 rows more, which a last tile's matmul
-  // may read past its live rows (moe_expert_slab.h). The router parks its
-  // fp32 scores in groupedInput until the gather claims it; a narrow step's
-  // holds the scores alone, its gate/up pass reading its rows in place.
+  // may read past its live rows (moe_expert_slab.h). Trellis matrix passes
+  // instead pad the grouped input for 16 rows even on an M8 plan.
+  // The router parks its fp32 scores in groupedInput until the gather
+  // claims it. A narrow step stores only scores and reads inputs in place.
   metal::MetalBuffer tileDescriptors;
   metal::MetalBuffer tileCount;
   metal::MetalBuffer groupedRoutes;
@@ -404,7 +405,7 @@ inline constexpr auto kMoeWorkspaceFields = [] {
   return fields;
 }();
 
-// The tile applies to grouping, gather and the expert passes together;
+// GGUF uses the same tile for grouping, gather and the expert passes;
 // changing it never changes the physical rows in a command. Plans run their
 // passes on M8 tiles, on M32 tiles where their routes average more than a row
 // per expert, and on M64 tiles where a prefill chunk's average the device's
@@ -439,8 +440,7 @@ struct MoeConfig final {
   // one K partition count for both passes and at most
   // MOE_CHAINED_MAX_DOWN_COLUMNS down column tiles (selectMoe).
   bool chainedPasses = false;
-  // Two interleaved bf16 rows per route in groupedInput. An eight-row
-  // expert tile supplies the 16 rows of a register matmul.
+  // Trellis layers gather one BF16 row per route and use 16-row register tiles.
   bool trellisMatrix = false;
   // The long 32-row pass can keep the GGUF right operand in registers.
   bool trellisRegisters = false;

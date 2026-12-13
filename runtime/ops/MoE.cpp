@@ -92,10 +92,10 @@ MoeWorkspace workspaceFor(MoeShape shape, uint32_t rows, uint32_t tileRows, cons
   // live in the grouped input until the gather overwrites them; a narrow
   // step's passes read its rows in place, its grouped input the scores alone.
   const uint64_t scoreBytes = uint64_t{rows} * shape.routerWidth() * sizeof(float);
-  // An eight-route matrix tile reads 16 rows, high and low parts
-  // interleaved. The same buffer holds the inputs to all three passes.
+  // A trellis matrix reads a full 16-row fragment even at the tail.
+  // Mixed layers share this buffer with the ordinary M8 plan.
   const uint32_t widest = std::max(shape.hiddenSize, shape.expertIntermediateSize);
-  const uint64_t groupedBytes = config.trellisMatrix ? 2 * tableBytes(widest, matmulRows)
+  const uint64_t groupedBytes = config.trellisMatrix ? tableBytes(widest, routes + TRELLIS_MATRIX_ROWS - 1)
                                 : narrow ? 0 : tableBytes(shape.hiddenSize, matmulRows);
   // The int8 passes' codes and scales (addGgufPrefillInt8Quantize): the
   // chunk's rows of the hidden size, and a grouped row per route of the
@@ -294,6 +294,7 @@ MoeGroupParams groupParams(const MoePlan &plan, const BlockMoeWeights &weights, 
                        weights.stream != nullptr, buffers.lanes,
                        plan.configuration().chainedPasses && !weights.stream && !trellis};
   if (trellis && plan.configuration().trellisMatrix) {
+    group.tile_rows = TRELLIS_MATRIX_ROWS;
     group.gate_up_columns = shape.expertIntermediateSize / TRELLIS_THREADS;
     group.down_columns = shape.hiddenSize / TRELLIS_THREADS;
   } else if (trellis && stagedTrellis(plan, buffers)) {
@@ -351,29 +352,17 @@ void addTrellisExperts(metal::CommandGraph &graph, const MoeBuffers &buffers, co
       const metal::DispatchSize groups{down ? group.down_columns : group.gate_up_columns, plan.maximumTiles(), 1};
       const metal::IndirectGrid grid{scratch.tileCount, down ? offsetof(MoeTileCount, down_grid)
                                                             : offsetof(MoeTileCount, gate_up_grid)};
-      if (matrix) {
-        if (rotate)
-          graph.add("moe_trellis_matrix_rotate",
-                    {input, scratch.groupedRoutes, scratch.routeRows, scratch.selectedExperts, weights.slotTable,
-                     p.routed.plane1, p.shared.plane1, scratch.groupedInput},
-                    args, {blocks, routes, 1}, {threads, 1, 1});
-        graph.add("moe_trellis_matrix",
-                  {scratch.groupedInput, scratch.tileDescriptors, weights.slotTable, weights.expertScales,
-                   p.routed.plane0, p.routed.plane1, p.routed.meta, p.shared.plane0, p.shared.plane1, p.shared.meta, output},
-                  args, groups, grid, {2 * TRELLIS_THREADS, 1, 1});
-      } else {
-        const auto &lo = down ? scratch.groupedInput : scratch.expertOutput;
-        if (rotate)
-          graph.add("moe_trellis_rotate",
-                    {input, scratch.groupedRoutes, scratch.selectedExperts, weights.slotTable,
-                     p.routed.plane1, p.shared.plane1, scratch.groupedInput, lo},
-                    args, {blocks, routes, 1}, {threads, 1, 1});
-        graph.add("moe_trellis_staged",
-                  {scratch.groupedInput, lo, scratch.tileDescriptors, weights.slotTable, weights.expertScales,
-                   p.routed.plane0, p.routed.plane1, p.routed.meta, p.shared.plane0, p.shared.plane1, p.shared.meta, output},
-                  args, groups, grid, {TRELLIS_THREADS, 1, 1});
+      if (rotate)
+        graph.add("moe_trellis_rotate_bf16",
+                  {input, scratch.groupedRoutes, scratch.routeRows, scratch.selectedExperts, weights.slotTable,
+                   p.routed.plane1, p.shared.plane1, scratch.groupedInput},
+                  args, {blocks, routes, 1}, {threads, 1, 1});
+      graph.add(matrix ? "moe_trellis_matrix" : "moe_trellis_staged",
+                {scratch.groupedInput, scratch.tileDescriptors, weights.slotTable, weights.expertScales,
+                 p.routed.plane0, p.routed.plane1, p.routed.meta, p.shared.plane0, p.shared.plane1, p.shared.meta, output},
+                args, groups, grid, {matrix ? 2 * TRELLIS_THREADS : TRELLIS_THREADS, 1, 1});
+      if (!matrix)
         graph.specialize(std::array<uint32_t, 1>{uint32_t(plan.configuration().trellisRegisters)});
-      }
     };
     pass(weights.gate, 0);
     pass(weights.up, 1);

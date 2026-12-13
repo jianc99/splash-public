@@ -34,16 +34,11 @@ inline void trellis_rotate_large(device const bfloat *input, device const uint *
   }
 }
 
-// Store the transformed row once for all its output blocks. A second bf16
-// plane keeps the rounding error of the first, so both matmuls use the same
-// staged weights and accumulate into one fp32 result.
-inline void trellis_rotate_row(device const bfloat *input, device const uint *signs, device bfloat *hi,
-                               device bfloat *lo, uint base, uint size, uint tid, uint threads, threadgroup float *tmp) {
-  const auto store = [&](uint i, float value) {
-    const bfloat rounded = bfloat(value);
-    hi[base + i] = rounded;
-    lo[base + i] = bfloat(value - float(rounded));
-  };
+// Round the normalized rotation to BF16 once, as in gguf_rotate.
+// Both matrix paths accumulate the products in FP32.
+inline void trellis_rotate_row(device const bfloat *input, device const uint *signs, device bfloat *rotated,
+                               uint base, uint size, uint tid, uint threads, threadgroup float *tmp) {
+  const auto store = [&](uint i, float value) { rotated[base + i] = bfloat(value); };
   if (threads == 1024) {
     if (size == 2048) trellis_rotate_large<2>(input + base, signs + base / 32, tid, tmp, store);
     else trellis_rotate_large<4>(input + base, signs + base / 32, tid, tmp, store);
@@ -68,8 +63,8 @@ inline half4 trellis_weights(TrellisTile t, uint code, uint row, uint quad) {
 }
 
 // The output transform spans the full 128 columns, after all K partitions are combined.
-template <ushort Rows, ushort Parts, ushort Groups, bool Interleaved = false, class Store>
-inline void trellis_finish(device bfloat *hi, device bfloat *lo, device const uint *signs, device const float *scales,
+template <ushort Rows, ushort Parts, ushort Groups, class Store>
+inline void trellis_finish(device bfloat *rotated, device const uint *signs, device const float *scales,
                            uint code, uint k, uint first, uint rows, uint tid, threadgroup float *sums, Store store) {
   const uint sg = tid / 32, lane = tid % 32;
   constexpr uint N = 32;
@@ -77,9 +72,9 @@ inline void trellis_finish(device bfloat *hi, device bfloat *lo, device const ui
     float correction = 0;
     if (code <= TrellisT3) {
       float sum = 0;
-      const uint offset = r * k * (Interleaved ? 2 : 1);
+      const uint offset = r * k;
 #pragma unroll 8
-      for (uint i = lane; i < k; i += 32) sum += float(hi[offset + i]) + float(lo[offset + i]);
+      for (uint i = lane; i < k; i += 32) sum += float(rotated[offset + i]);
       correction = kTrellisCentreDelta * simd_sum(sum);
     }
     float4 v;
@@ -150,13 +145,35 @@ __attribute__((always_inline)) inline void trellis_matrix_right(
   }
 }
 
+// Both the register and staged tiles consume the same packed weights.
+template <ushort Columns, ushort Step, ushort Splits, class Op, class Input, class Right, class Acc>
+__attribute__((always_inline)) inline void trellis_accumulate(
+    thread Op &op, Input input, thread Right &right, thread Acc &acc, device const uint *tiles,
+    uint k, uint code, uint column, ushort2 coord, uint part) {
+  // Specialize once per projection, outside the loop over K.
+  const auto accumulate = [&](uint format) __attribute__((always_inline)) {
+    for (uint pos = part * Step; pos < k; pos += Splits * Step) {
+      trellis_matrix_right<Columns, Step>(right, tiles, k, format, column, pos, coord);
+      auto a = input(pos);
+      op.run(a, right, acc);
+    }
+  };
+  switch (code) {
+  case TrellisT3: accumulate(TrellisT3); break;
+  case TrellisT3p5: accumulate(TrellisT3p5); break;
+  case TrellisT4: accumulate(TrellisT4); break;
+  case TrellisT6: accumulate(TrellisT6); break;
+  default: accumulate(code); break;
+  }
+}
+
 // Four simdgroups each own 32 columns. Once their K walks finish, reuse the
 // stages for all 128 columns and let one simdgroup finish each live row.
-// hi and lo start at the tile's first input row. store receives tile-relative
+// rotated starts at the tile's first input row. store receives tile-relative
 // coordinates. Both rotation and matrix multiplication use 128 threads.
 template <ushort Rows, ushort K, class Store>
 __attribute__((always_inline)) inline void trellis_staged_tile(
-    device bfloat *hi, device bfloat *lo, device const uint *tiles, device const uint *signs,
+    device bfloat *rotated, device const uint *tiles, device const uint *signs,
     device const float *scales, uint code, uint k, uint first, uint rows, uint tid, threadgroup half *stage, Store store) {
   constexpr ushort N = GGUF_STAGED_COLUMNS;
   static_assert(N == 32 && GGUF_STAGED_STEP == 32 && TRELLIS_THREADS == 4 * N);
@@ -164,121 +181,66 @@ __attribute__((always_inline)) inline void trellis_staged_tile(
   StagedMatmul<Rows, N, K> op;
   const uint lane = tid % 32, sg = tid / 32, column = first + sg * N;
   auto my = stage + sg * kStagedSimdgroupStage;
-  auto acc = staged_accumulator<Rows, N, K>(hi, k, my);
+  auto acc = staged_accumulator<Rows, N, K>(rotated, k, my);
   gguf_zero(acc);
   // Each K step is complete. Only the row count can be short, so bound
   // its view to this expert even on the last partial tile.
-  const auto input = [&](device bfloat *x, uint pos) {
-    return tensor(x + pos, extents<int, K, dynamic_extent>{int(rows)}, array<int, 2>{1, int(k)});
+  const auto input = [&](uint pos) {
+    return tensor(rotated + pos, extents<int, K, dynamic_extent>{int(rows)}, array<int, 2>{1, int(k)});
   };
   if (K == 64 || kTrellisRegisters) {
-    const auto coord = matrix_coord(lane);
     auto right = op.template get_right_input_cooperative_tensor<bfloat, half, float>();
-    const auto run = [&](uint format) __attribute__((always_inline)) {
-      for (uint pos = 0; pos < k; pos += K) {
-        trellis_matrix_right<N, K>(right, tiles, k, format, column, pos, coord);
-        auto a0 = input(hi, pos), a1 = input(lo, pos);
-        op.run(a0, right, acc);
-        op.run(a1, right, acc);
-      }
-    };
-    switch (code) {
-    case TrellisT3: run(TrellisT3); break;
-    case TrellisT3p5: run(TrellisT3p5); break;
-    case TrellisT4: run(TrellisT4); break;
-    case TrellisT6: run(TrellisT6); break;
-    default: run(code); break;
-    }
+    trellis_accumulate<N, K, 1>(op, input, right, acc, tiles, k, code, column, matrix_coord(lane), 0);
   } else {
     for (uint pos = 0; pos < k; pos += K) {
       auto s = my + ((pos / K) & 1) * K * N;
       trellis_stage(tiles, code, k, column, pos, lane, s);
       simdgroup_barrier(mem_flags::mem_threadgroup);
       auto b = staged_right<N, K>(s);
-      auto a0 = input(hi, pos), a1 = input(lo, pos);
-      op.run(a0, b, acc);
-      op.run(a1, b, acc);
+      auto a = input(pos);
+      op.run(a, b, acc);
     }
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   auto sums = reinterpret_cast<threadgroup float *>(stage);
   gguf_elements(acc, [&](uint r, uint c, float v) { sums[r * TRELLIS_THREADS + sg * N + c] = v; });
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  trellis_finish<Rows, 1, TRELLIS_THREADS / 32>(hi, lo, signs, scales, code, k, first, rows, tid, sums, store);
+  trellis_finish<Rows, 1, TRELLIS_THREADS / 32>(rotated, signs, scales, code, k, first, rows, tid, sums, store);
   threadgroup_barrier(mem_flags::mem_threadgroup);
 }
 
 template <ushort Rows, class Store>
-inline void trellis_staged(device bfloat *hi, device bfloat *lo, device const uint *tiles, device const uint *signs,
+inline void trellis_staged(device bfloat *rotated, device const uint *tiles, device const uint *signs,
                            device const float *scales, uint code, uint k, uint first, uint rows, uint tid,
                            threadgroup half *stage, Store store) {
   // Sparse experts and the last prompt tile often fill at most half
   // the rows. Keep the same weight operand and shrink the accumulator.
   if (!kTrellisRegisters || k % 64)
-    trellis_staged_tile<Rows, 32>(hi, lo, tiles, signs, scales, code, k, first, rows, tid, stage, store);
+    trellis_staged_tile<Rows, 32>(rotated, tiles, signs, scales, code, k, first, rows, tid, stage, store);
   else if (rows <= 16)
-    trellis_staged_tile<16, 64>(hi, lo, tiles, signs, scales, code, k, first, rows, tid, stage, store);
+    trellis_staged_tile<16, 64>(rotated, tiles, signs, scales, code, k, first, rows, tid, stage, store);
   else
-    trellis_staged_tile<Rows, 64>(hi, lo, tiles, signs, scales, code, k, first, rows, tid, stage, store);
+    trellis_staged_tile<Rows, 64>(rotated, tiles, signs, scales, code, k, first, rows, tid, stage, store);
 }
 
 // The GGUF decode fragment keeps the weights in registers for up to 16 rows.
-// Eight 16-column fragments meet after K for the output rotation. Up to
-// 8 rows, one matmul consumes both planes. Each lane owns the sums for
-// both rows r and r+8 and combines them in FP32 before the K reduction.
-template <ushort Step, bool Interleaved = false>
+// Eight 16-column fragments meet after K for the output rotation.
+template <ushort Step, ushort Splits = TRELLIS_MATRIX_SPLITS>
 __attribute__((always_inline)) inline void trellis_matrix_sums(
-    device bfloat *hi, device bfloat *lo, device const uint *tiles, uint k, uint code, uint rows, uint first,
+    device bfloat *rotated, device const uint *tiles, uint k, uint code, uint rows, uint first,
     uint tid, threadgroup float *parts) {
   constexpr uint columns = TRELLIS_MATRIX_COLUMNS, groups = TRELLIS_THREADS / columns;
   static_assert(TRELLIS_MATRIX_ROWS == kMatrixFragmentRows && columns == 16);
-  constexpr uint splits = Interleaved ? 1 : TRELLIS_MATRIX_SPLITS;
   const uint part = tid / (32 * groups), sg = tid / 32 % groups;
   const auto coord = matrix_coord(tid % 32);
-  const bool paired = rows <= kMatrixFragmentRows / 2;
-  const auto input = [&](device bfloat *x, uint pos) {
-    return tensor(x + pos, extents<int, Step, kMatrixFragmentRows>(), array<int, 2>{1, int(k)});
+  const auto input = [&](uint pos) {
+    return tensor(rotated + pos, extents<int, Step, kMatrixFragmentRows>(), array<int, 2>{1, int(k)});
   };
   StagedMatmul<kMatrixFragmentRows, columns, Step> op;
   auto right = op.template get_right_input_cooperative_tensor<bfloat, half, float>();
-  auto acc = op.template get_destination_cooperative_tensor<decltype(input(hi, 0)), decltype(right), float>();
+  auto acc = op.template get_destination_cooperative_tensor<decltype(input(0)), decltype(right), float>();
   gguf_zero(acc);
-  // Specialize once per projection, outside the loop over K.
-  const auto accumulate = [&](uint format, bool pair) __attribute__((always_inline)) {
-    for (uint pos = part * Step; pos < k; pos += splits * Step) {
-      trellis_matrix_right<columns, Step>(right, tiles, k, format, first + sg * columns, pos, coord);
-      auto a = input(hi, pos);
-      op.run(a, right, acc);
-      if (!pair) {
-        auto b = input(lo, pos);
-        op.run(b, right, acc);
-      }
-    }
-  };
-  if constexpr (Interleaved) {
-    // In a grouped expert tile each high row is immediately followed by
-    // its low row. Bit 1 of the SIMD lane selects the row within a pair.
-    switch (code) {
-    case TrellisT3: accumulate(TrellisT3, true); break;
-    case TrellisT3p5: accumulate(TrellisT3p5, true); break;
-    case TrellisT4: accumulate(TrellisT4, true); break;
-    case TrellisT6: accumulate(TrellisT6, true); break;
-    default: accumulate(code, true); break;
-    }
-    gguf_elements(acc, [&](uint r, uint c, float v) {
-      const float value = v + simd_shuffle_xor(v, 2);
-      if (!(r & 1)) parts[(r / 2) * TRELLIS_THREADS + sg * columns + c] = value;
-    });
-    return;
-  }
-  if (code != TrellisT6) accumulate(code, paired);
-  else if (paired) accumulate(TrellisT6, true);
-  else accumulate(TrellisT6, false);
-  if (paired) {
-    // The GGUF register tile layout assigns row r+8 to element i+4.
-#pragma unroll
-    for (ushort i = 0; i < 4; ++i) acc[i] += acc[i + 4];
-  }
+  trellis_accumulate<columns, Step, Splits>(op, input, right, acc, tiles, k, code, first + sg * columns, coord, part);
   gguf_elements(acc, [&](uint r, uint c, float value) {
     if (r < rows) parts[(part * kMatrixFragmentRows + r) * TRELLIS_THREADS + sg * columns + c] = value;
   });

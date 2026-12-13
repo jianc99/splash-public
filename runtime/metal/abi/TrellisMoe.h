@@ -29,8 +29,8 @@ struct TrellisMoeGateUpParams {
 static_assert(sizeof(TrellisMoeParams) == 36);
 static_assert(sizeof(TrellisMoeGateUpParams) == 52);
 
-// Staged passes rotate the grouped inputs independently for gate, up and
-// down. Down stores both rotated planes in the old grouped-input buffer.
+// Matrix and staged passes reuse one BF16 plane in the grouped-input
+// buffer. A fused gate/up projection shares the gate input rotation.
 struct TrellisMoeStagedParams {
   TrellisMoeParams p;
   uint32_t projection; // 0 gate, 1 up with gate, 2 down

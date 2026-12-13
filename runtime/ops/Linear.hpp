@@ -263,8 +263,8 @@ struct LinearScratch final {
   metal::MetalBuffer sums;
   metal::MetalBuffer partials;
   metal::MetalBuffer counters;
-  // Rotated BF16 rows for InputRotation, or high and low BF16 parts for
-  // trellis matrix tiles. Sized by scratchSize(shape, rows).rotated.
+  // Rotated BF16 rows for InputRotation or trellis matrix tiles.
+  // Sized by scratchSize(shape, rows).rotated.
   metal::MetalBuffer rotated{};
   // An updated projection's t = A x and base sums before the epilogue.
   metal::MetalBuffer loraDown{};

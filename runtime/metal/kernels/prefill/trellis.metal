@@ -1,21 +1,19 @@
 #pragma clang fp reassociate(off)
 #include "metal/kernels/common/trellis_staged.h"
 
-// Two planes, high then low. Matrix tiles pad each plane to a multiple of
-// 16 rows, or 8 when both planes fit in one fragment. Prefill dispatches exactly the live rows.
-kernel void trellis_rotate_rows(device const bfloat *input [[buffer(0)]], device const uint *signs [[buffer(1)]],
+// Pad register tiles to a full matrix fragment. Prefill uses only live rows.
+kernel void trellis_rotate_bf16(device const bfloat *input [[buffer(0)]], device const uint *signs [[buffer(1)]],
                                 device bfloat *rotated [[buffer(2)]], constant TrellisPrefillParams &p [[buffer(3)]],
                                 uint2 group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
-                                uint2 grid [[threadgroups_per_grid]], uint2 threads [[threads_per_threadgroup]]) {
+                                uint2 threads [[threads_per_threadgroup]]) {
   threadgroup float tmp[TRELLIS_SCRATCH];
   const uint size = p.projection.rot_in, k = p.projection.input_size, base = group.x * size;
-  auto hi = rotated + ulong(group.y) * k;
-  auto lo = hi + ulong(grid.y) * k;
+  rotated += ulong(group.y) * k;
   if (group.y >= p.rows) {
-    for (uint i = tid; i < size; i += threads.x) hi[base + i] = lo[base + i] = 0;
+    for (uint i = tid; i < size; i += threads.x) rotated[base + i] = 0;
     return;
   }
-  trellis_rotate_row(input + ulong(group.y) * k, signs, hi, lo, base, size, tid, threads.x, tmp);
+  trellis_rotate_row(input + ulong(group.y) * k, signs, rotated, base, size, tid, threads.x, tmp);
 }
 
 template <bool Residual>
@@ -24,8 +22,8 @@ inline void trellis_prefill_tile(device bfloat *rotated, device const uint *tile
                                  constant TrellisPrefillParams &p, uint2 group, uint tid, threadgroup half *stage) {
   const uint first = group.x * TRELLIS_THREADS, row = group.y * TRELLIS_PREFILL_ROWS;
   const uint k = p.projection.input_size, rows = min(p.rows - row, TRELLIS_PREFILL_ROWS);
-  auto hi = rotated + ulong(row) * k;
-  trellis_staged<TRELLIS_PREFILL_ROWS>(hi, hi + ulong(p.rows) * k, tiles, signs, scales, p.projection.code, k,
+  rotated += ulong(row) * k;
+  trellis_staged<TRELLIS_PREFILL_ROWS>(rotated, tiles, signs, scales, p.projection.code, k,
                                        first, rows, tid, stage, [&](uint r, uint c, float v) {
     const ulong at = ulong(row + r) * p.projection.out_stride + p.projection.out_offset + first + c;
     if constexpr (Residual) v += float(residual[at]);
@@ -50,24 +48,18 @@ kernel void trellis_prefill_r(TRELLIS_PREFILL_ARGS, device const bfloat *residua
 }
 
 template <bool Residual>
-inline void trellis_matrix_tile(device bfloat *hi, device const uint *tiles, device const uint *signs,
+inline void trellis_matrix_tile(device bfloat *rotated, device const uint *tiles, device const uint *signs,
                                 device const float *scales, device bfloat *out, device const bfloat *residual,
                                 constant TrellisPrefillParams &p, uint2 group, uint tid, threadgroup float *parts) {
   const uint k = p.projection.input_size, code = p.projection.code;
   const uint first = group.x * TRELLIS_THREADS, row = group.y * kMatrixFragmentRows;
   const uint live = min(p.rows - row, TRELLIS_MATRIX_ROWS);
-  // Only a batch of at most eight rows places both planes in one
-  // fragment. A short tail of a larger batch still uses two fragments.
-  const uint rows = min(p.rows, TRELLIS_MATRIX_ROWS);
-  const uint blocks = (p.rows + kMatrixFragmentRows - 1) / kMatrixFragmentRows;
-  const uint stride = p.rows <= kMatrixFragmentRows / 2 ? kMatrixFragmentRows / 2 : blocks * kMatrixFragmentRows;
-  hi += ulong(row) * k;
-  auto lo = hi + ulong(stride) * k;
-  if (k % 64) trellis_matrix_sums<32>(hi, lo, tiles, k, code, rows, first, tid, parts);
-  else trellis_matrix_sums<64>(hi, lo, tiles, k, code, rows, first, tid, parts);
+  rotated += ulong(row) * k;
+  if (k % 64) trellis_matrix_sums<32>(rotated, tiles, k, code, live, first, tid, parts);
+  else trellis_matrix_sums<64>(rotated, tiles, k, code, live, first, tid, parts);
   threadgroup_barrier(mem_flags::mem_threadgroup);
   trellis_finish<kMatrixFragmentRows, TRELLIS_MATRIX_SPLITS, TRELLIS_MATRIX_THREADS / 32>(
-      hi, lo, signs, scales, code, k, first, live, tid, parts, [&](uint r, uint c, float v) {
+      rotated, signs, scales, code, k, first, live, tid, parts, [&](uint r, uint c, float v) {
     const ulong at = ulong(row + r) * p.projection.out_stride + p.projection.out_offset + first + c;
     if constexpr (Residual) v += float(residual[at]);
     out[at] = bfloat(v);

@@ -513,8 +513,8 @@ MoeConfig selectMoe(const KernelCalibration &calibration, Int8Activations int8Ac
   MoeConfig config;
   config.ggufRouterTile = selectFloatTile(calibration, rows, shape.experts, routerFormat);
   if (shape.trellisExperts && calibration.projection.matrixSplits) {
-    // Only the matrix pass checks the live end of a verified route list.
-    // Keep it for prefill until the longer pass has enough work.
+    // Use register tiles for verified steps and for prefill until
+    // the larger staged tiles have enough work.
     if (step == StepKind::Decode || rows <= kMaximumDecodeTileRows || !shape.canStageTrellis(rows)) {
       config.trellisMatrix = true;
       config.narrowRows = 0;
