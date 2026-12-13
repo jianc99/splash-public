@@ -111,10 +111,8 @@ class ClientRequestTests(unittest.TestCase):
                 self.usage = {"completion_tokens": 3, "prompt_tokens": 300}
 
         def sampled(directory, label):
-            return [
-                json.loads(line)["status"]["n"]
-                for line in (Path(directory) / f"{label}.status.jsonl").open()
-            ]
+            with (Path(directory) / f"{label}.status.jsonl").open() as records:
+                return [json.loads(line)["status"]["n"] for line in records]
 
         with (
             tempfile.TemporaryDirectory() as directory,
@@ -1115,6 +1113,35 @@ class CheckTests(unittest.TestCase):
         self.assertTrue(check.compare(runs)[0])
         runs[1].meta["minutes"] = 30
         self.assertTrue(check.check_run(runs[1])["failures"])
+
+    def test_compare_requires_decode_for_multi_token_answers(self):
+        runs = [
+            self.served(f"round{i}", meta={"build_id": build})
+            for i, build in enumerate("abba")
+        ]
+        request = runs[1].done[0]
+        for tps in (None, 0, True):
+            request["decode_tps"] = tps
+            self.assertIn(
+                "churn_decode_ms_per_token: invalid timing sample",
+                check.compare(runs)[0],
+            )
+        request.update(out=1, decode_tps=None)
+        self.assertEqual(check.compare(runs)[0], [])
+
+        for sample in runs:
+            sample.meta["scenario"] = "serve1"
+            sample.done = []
+            sample.events = [
+                dict(kind="request", size=2048, sample=0, out=100, ttft_ms=120)
+            ]
+        problems, _ = check.compare(runs)
+        self.assertIn(
+            "serve1_2048_decode_ms_per_token: invalid timing sample", problems
+        )
+        for sample in runs:
+            sample.events[0]["out"] = 1
+        self.assertEqual(check.compare(runs)[0], [])
 
     def test_compare_uses_actual_settings_and_distinct_runs(self):
         runs = [
