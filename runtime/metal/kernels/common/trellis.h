@@ -4,7 +4,22 @@
 
 #ifdef __METAL_VERSION__
 #include "metal/kernels/common/hadamard.h"
-using TrellisTile = device const uint32_t *;
+struct TrellisTile {
+  device const uint32_t *data;
+  // Packed groups have four adjacent words in one aligned load. A
+  // single-tile group (K not divisible by 64) uses scalar reads.
+  uint32_t stride, lane;
+
+  uint32_t operator[](uint32_t i) const {
+    return stride == 4 ? reinterpret_cast<device const metal::uint4 *>(data)[i][lane] : data[i];
+  }
+  TrellisTile operator+(uint32_t i) const { return {data + i * stride, stride, lane}; }
+};
+
+inline TrellisTile trellis_tile(device const uint32_t *data, uint64_t index, uint32_t words, uint32_t inputs) {
+  if (trellis_tile_stride(inputs) == 1) return {data + index * words, 1, 0};
+  return {data + (index & ~uint64_t(3)) * words, 4, uint32_t(index & 3)};
+}
 using TrellisQuad = metal::float4;
 #define TRELLIS_CONSTANT constant constexpr
 #else
@@ -32,8 +47,9 @@ inline constexpr uint32_t trellis_ring_words(uint32_t code) {
 // Restore one oQh v2 tile to FITQ word order without expanding the weights.
 // blocks points to this tile's first four words. Adjacent blocks of the same
 // tile are blockStride words apart (four times the actual group width).
-// The caller supplies a separate tile of trellis_words(code) words.
-inline void trellis_unpack_tile(uint32_t *tile, const uint32_t *blocks, uint32_t code, uint32_t blockStride) {
+// tileStride interleaves corresponding words when the input spans 64-column blocks.
+inline void trellis_unpack_tile(uint32_t *tile, const uint32_t *blocks, uint32_t code, uint32_t blockStride,
+                                uint32_t tileStride = 1) {
   const uint32_t group = trellis_words(code) / 4;
   const uint32_t coarse = trellis_ring_words(code) / 4;
   const uint32_t fine = group - coarse;
@@ -43,7 +59,7 @@ inline void trellis_unpack_tile(uint32_t *tile, const uint32_t *blocks, uint32_t
     for (uint32_t i = 0; i < group; ++i) {
       const uint32_t index = i < 4 ? 4 * part + i : 16 + (group - 4) * part + (i - 4);
       const uint32_t dest = i < fine ? 4 * coarse + part * fine + i : part * coarse + (i - fine);
-      tile[dest] = blocks[(index / 4) * blockStride + index % 4];
+      tile[dest * tileStride] = blocks[(index / 4) * blockStride + index % 4];
     }
   }
 }
@@ -51,18 +67,20 @@ inline void trellis_unpack_tile(uint32_t *tile, const uint32_t *blocks, uint32_t
 
 // Align the step's last bit to the low bit. The preceding word wraps
 // within the coarse ring, never into the fine bits of a split code.
-inline uint32_t trellis_state(TrellisTile tile, uint32_t words, uint32_t step) {
+template <class Tile>
+inline auto trellis_state(Tile tile, uint32_t words, uint32_t step) {
   const uint32_t last = (step + 1) * (words / 2) - 1;
   const uint32_t word = last / 32;
   const uint32_t shift = 31 - (last % 32);
-  uint32_t state = tile[word] >> shift;
-  if (shift) state |= tile[word ? word - 1 : words - 1] << (32 - shift);
-  return state;
+  const auto previous = tile[word ? word - 1 : words - 1];
+  // Splitting the left shift avoids shifting by 32 when shift is zero.
+  return (tile[word] >> shift) | ((previous << (31 - shift)) << 1);
 }
 
 // T5 packs eight triples per byte lane of three words. Six are contiguous,
 // the final two occupy the top two bits of each byte in the three words.
-inline uint32_t trellis_fine3(TrellisTile fine, uint32_t step) {
+template <class Tile>
+inline auto trellis_fine3(Tile fine, uint32_t step) {
   const uint32_t slot = step % 8;
   const auto group = fine + 3 * (step / 8);
   if (slot < 6) return (group[slot / 2] >> (3 * (slot % 2))) & 0x07070707u;
@@ -72,35 +90,42 @@ inline uint32_t trellis_fine3(TrellisTile fine, uint32_t step) {
 
 // Four consecutive columns at (row, 4 * quad), for a validated code and
 // a complete 16 x 16 FITQ tile. Scaling and rotations belong to the caller.
-inline TrellisQuad trellis_quad(TrellisTile tile, uint32_t code, uint32_t row, uint32_t quad) {
+template <class Tile>
+inline auto trellis_bytes(Tile tile, uint32_t code, uint32_t row, uint32_t quad) {
   const uint32_t step = 4 * row + quad;
   const uint32_t words = trellis_ring_words(code);
-  const uint32_t state = trellis_state(tile, words, step);
-  uint32_t values;
-  float centre;
+  auto state = trellis_state(tile, words, step);
+  decltype(state) values;
   if (code <= TrellisT3) {
-    const uint32_t mix = state * kTrellisSyAv[quad];
+    const auto mix = state * kTrellisSyAv[quad];
     values = mix + (mix & 0x87878787u) * 17u;
-    centre = 32347.0f / 256.0f;
   } else {
     const auto fine = tile + words;
-    const uint32_t x = code == TrellisT3p5 ? state & 0x00FFFFFFu : state;
-    const uint32_t mix = x * kTrellisQ0[quad];
+    const auto x = code == TrellisT3p5 ? state & 0x00FFFFFFu : state;
+    const auto mix = x * kTrellisQ0[quad];
     constexpr uint32_t mask = 0x0F0F0F0Fu;
-    uint32_t coarse = (mix & mask) + ((mix >> 4) & mask);
+    auto coarse = (mix & mask) + ((mix >> 4) & mask);
     if (code != TrellisT3p5) coarse += (x * kTrellisQ1[quad]) & mask;
     // The largest result is 229, so these sums never carry across bytes.
     if (code <= TrellisT4) {
       values = coarse + 4 * ((fine[row] >> (2 * quad)) & 0x03030303u);
-      centre = code == TrellisT3p5 ? 21.0f : 28.5f;
     } else if (code == TrellisT5) {
       values = 4 * coarse + 7 * trellis_fine3(fine, step);
-      centre = 114.5f;
     } else {
       values = 4 * coarse + 3 * ((fine[step / 2] >> (4 * (step % 2))) & mask);
-      centre = 112.5f;
     }
   }
+  return values;
+}
+
+inline constexpr float trellis_centre(uint32_t code) {
+  return code <= TrellisT3 ? 32347.0f / 256.0f : code == TrellisT3p5 ? 21.0f : code == TrellisT4 ? 28.5f
+                                              : code == TrellisT5 ? 114.5f : 112.5f;
+}
+
+inline TrellisQuad trellis_quad(TrellisTile tile, uint32_t code, uint32_t row, uint32_t quad) {
+  const uint32_t values = trellis_bytes(tile, code, row, quad);
+  const float centre = trellis_centre(code);
   return {float(values & 255u) - centre, float((values >> 8) & 255u) - centre,
           float((values >> 16) & 255u) - centre, float(values >> 24) - centre};
 }
@@ -137,7 +162,7 @@ inline float trellis_project128(device const bfloat *input, device const uint *t
     // are constant for the entire strip. Every thread takes the same case.
     const auto accumulate = [&](uint format) __attribute__((always_inline)) {
       for (uint k = 0; k < rot_in; k += 16) {
-        const auto tile = strip + ((base + k) / 16) * words;
+        const auto tile = trellis_tile(strip, (base + k) / 16, words, input_size);
 #pragma unroll
         for (uint q = 0; q < 4; ++q) {
           const uint i = k + 4 * q;

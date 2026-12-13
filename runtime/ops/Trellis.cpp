@@ -42,20 +42,27 @@ void addTrellis(metal::CommandGraph &graph, const ProjectionCalibration &project
   const TrellisParams params{s.trellisCode, s.inputSize, s.rotIn, stride, s.columnOffset};
   if (residual) requireBytes(residual, uint64_t{rows} * stride * 2, "trellis residual");
   const auto path = type == FloatOutput::Float32 ? TrellisTile::Linear : trellisTile(rows, s.outputSize, projection);
-  if (path != TrellisTile::Linear) {
+  if (type == FloatOutput::Float32 && projection.matrixSplits && s.trellisCode == TrellisT6 &&
+      s.inputSize == s.rotIn && s.rotIn >= 2048) {
+    graph.add("trellis_index_f32", {input, s.plane0, s.plane1, s.meta, output}, params,
+              {s.outputSize / TRELLIS_THREADS, rows, 1}, {1024, 1, 1});
+  } else if (path != TrellisTile::Linear) {
     const bool matrix = path == TrellisTile::Matrix;
-    const auto bytes = trellisRotationBytes(rows, s.inputSize, s.outputSize, type);
+    const auto planes = matrix ? trellisPlaneRows(rows) : rows;
+    const auto bytes = uint64_t{planes} * s.inputSize * 4;
     requireBytes(rotated, bytes, "trellis rotated input");
     const TrellisPrefillParams tile{params, rows};
-    graph.add("trellis_rotate_rows", {input, s.plane1, rotated}, tile, {s.inputSize / s.rotIn, rows, 1},
-              {TRELLIS_THREADS, 1, 1});
+    const auto threads = matrix && s.rotIn >= 2048 ? 1024u : TRELLIS_THREADS;
+    graph.add("trellis_rotate_rows", {input, s.plane1, rotated}, tile, {s.inputSize / s.rotIn, planes, 1},
+              {threads, 1, 1});
     const uint32_t blocks = (rows + TRELLIS_PREFILL_ROWS - 1) / TRELLIS_PREFILL_ROWS;
     std::vector<metal::MetalBuffer> buffers{rotated, s.plane0, s.plane1, s.meta, output};
     if (residual) buffers.push_back(residual);
     const auto kernel = matrix ? (residual ? "trellis_matrix_r" : "trellis_matrix")
                                : (residual ? "trellis_prefill_r" : "trellis_prefill");
     graph.add(kernel, std::move(buffers), tile, {s.outputSize / TRELLIS_THREADS, blocks, 1},
-              {TRELLIS_THREADS * (matrix ? TRELLIS_MATRIX_SPLITS : 1), 1, 1});
+              {matrix ? TRELLIS_MATRIX_THREADS : TRELLIS_THREADS, 1, 1});
+    if (!matrix) graph.specialize(std::array<uint32_t, 1>{uint32_t(projection.matrixSplits.has_value())});
   } else if (residual) {
     graph.add("trellis_linear_r", {input, s.plane0, s.plane1, s.meta, output, residual}, params,
               {s.outputSize / TRELLIS_THREADS, rows, 1}, {TRELLIS_THREADS, 1, 1});

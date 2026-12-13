@@ -14,12 +14,12 @@ namespace splash::model {
 
 struct OqhProjection;
 
-// An image-only tag ("OQH2"), outside the GGUF type and kernel format tables.
+// An image-only tag ("OQH3"), outside the GGUF type and kernel format tables.
 // Keep the descriptor footprint of every other projection. For this tag the
 // four layout words are code, expert count, input and output rotation sizes.
 // Each expert owns [input signs, output signs], even when all the experts'
 // input signs on disk are shared. Row scales already include the code's unit.
-inline constexpr uint32_t kOqhImageType = 0x3248514f;
+inline constexpr uint32_t kOqhImageType = 0x3348514f;
 
 [[nodiscard]] inline std::optional<GgufTensorDescriptor>
 oqhDescriptor(uint32_t code, uint32_t outputs, uint32_t inputs, uint32_t experts, uint32_t rotIn, uint32_t rotOut) {

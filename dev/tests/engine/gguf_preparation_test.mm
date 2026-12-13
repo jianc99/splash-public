@@ -1233,7 +1233,7 @@ void checkOqhImage(MetalBackend &backend, const std::filesystem::path &directory
   check(starts.count() == 2 && starts[64] && starts[128],
         "decode calibration follows the 1024 and 512 column segments independently of their packed stride");
   const auto matrixStarts = geometry.projectionStarts(ops::kApple10Projection);
-  check(matrixStarts.count() == 4 && matrixStarts[16] && matrixStarts[17] && matrixStarts[64] && matrixStarts[128],
+  check(matrixStarts.count() == 4 && matrixStarts[9] && matrixStarts[17] && matrixStarts[64] && matrixStarts[128],
         "matrix calibration covers the short tile and both long projection boundaries");
   static_cast<void>(format.norm(firstLayer, g.hiddenSize, "post-attention-norm"));
   check(!model::readMoeBlock(firstLayer, g, experts, 0).chunks.empty(), "ordinary MLX experts keep GGUF chunks");
@@ -1257,10 +1257,16 @@ void checkOqhImage(MetalBackend &backend, const std::filesystem::path &directory
     const auto *scales = static_cast<const float *>(s.meta.contents());
     for (uint32_t i = 0; i < count; ++i) {
       const uint32_t at = i * n + first, base = i * (k + rows) / 32;
-      check(words[i * rows * k / 256 * code] == at * k / 256 * code + firstWord * (k / 16) &&
-                signs[base] == (shared ? 0 : i * k / 32) && signs[base + k / 32] == at / 32 &&
-                scales[i * rows] == at + 1 && scales[(i + 1) * rows - 1] == at + rows,
-            "oQh tile order, per-matrix signs and folded scales");
+      // The first two FITQ words of each tile are adjacent in the source
+      // uint4 and four words apart in the prepared image for both widths.
+      for (uint32_t tile = 0; tile < k / 16; ++tile) {
+        const auto *group = words + i * rows * k / 256 * code + tile / 4 * 4 * code;
+        const uint32_t word = at * k / 256 * code + firstWord * (k / 16) + tile * 4;
+        check(group[tile % 4] == word && group[4 + tile % 4] == word + 1, "oQh interleaved K tiles");
+      }
+      check(signs[base] == (shared ? 0 : i * k / 32) && signs[base + k / 32] == at / 32 &&
+              scales[i * rows] == at + 1 && scales[(i + 1) * rows - 1] == at + rows,
+            "oQh per-matrix signs and folded scales");
     }
   };
   verify(query, 1, 512, 0, 640, 512, TrellisT6, 20, true);
@@ -1269,7 +1275,7 @@ void checkOqhImage(MetalBackend &backend, const std::filesystem::path &directory
   verify(ffn.up.routed, 4, 256, 256, 512, 512, TrellisT3, 0, true);
   verify(ffn.down.routed, 4, 512, 0, 512, 256, TrellisT4, 16, false);
   verify(ffn.up.shared, 1, 256, 256, 512, 512, TrellisT6, 20, true);
-  check(ffn.chunks.empty() && file.record().formats.find("oqh2/24") != std::string::npos,
+  check(ffn.chunks.empty() && file.record().formats.find("oqh3/24") != std::string::npos,
         "oQh loads without GGUF chunks and identifies the code in the weight manifest");
   const auto loaded = bytesOf(images);
   images.release();

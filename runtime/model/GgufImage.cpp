@@ -1020,7 +1020,7 @@ std::string imageFormats(const Image &image) {
   for (const Repack &r : image.repacks) repack(r);
   for (const OqhSection &part : image.trellis) {
     const OqhProjection &source = *part.source;
-    lines.push_back(part.name + " oqh2/" + std::to_string(source.code) + " " + std::to_string(part.first) +
+    lines.push_back(part.name + " oqh3/" + std::to_string(source.code) + " " + std::to_string(part.first) +
                     "+" + std::to_string(part.rows) + "x" + std::to_string(source.columns) + "x" +
                     std::to_string(source.experts) + " rot=" + std::to_string(source.rotIn) + "/" +
                     std::to_string(source.rotOut));

@@ -20,13 +20,17 @@ namespace {
 template <uint32_t Code>
 void orderTiles(uint32_t *data, uint32_t columns, uint64_t tileRows) {
   constexpr uint32_t width = 32;
+  // Adjacent K tiles share each word index in groups of four when the
+  // entire row fits that layout. Stripe boundaries always align to a group.
+  const uint32_t stride = trellis_tile_stride(columns);
   std::array<uint32_t, width * Code> stripe;
   for (uint64_t row = 0; row < tileRows; ++row) {
     for (uint32_t col = 0; col < columns / 16; col += width) {
       const uint32_t count = std::min(width, columns / 16 - col);
       std::memcpy(stripe.data(), data, count * Code * sizeof(uint32_t));
-      for (uint32_t tile = 0; tile < count; ++tile)
-        trellis_unpack_tile(data + tile * Code, stripe.data() + 4 * tile, Code, 4 * count);
+      for (uint32_t tile = 0; tile < count; tile += stride)
+        for (uint32_t j = 0; j < stride; ++j)
+          trellis_unpack_tile(data + tile * Code + j, stripe.data() + 4 * (tile + j), Code, 4 * count, stride);
       data += count * Code;
     }
   }

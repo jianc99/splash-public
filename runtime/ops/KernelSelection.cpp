@@ -512,6 +512,12 @@ MoeConfig selectMoe(const KernelCalibration &calibration, Int8Activations int8Ac
   const uint64_t routes = uint64_t{rows} * shape.expertsPerToken;
   MoeConfig config;
   config.ggufRouterTile = selectFloatTile(calibration, rows, shape.experts, routerFormat);
+  if (shape.trellisExperts && calibration.projection.matrixSplits && rows <= kMaximumDecodeTileRows) {
+    config.trellisMatrix = true;
+    config.narrowRows = 0;
+    return config;
+  }
+  config.trellisRegisters = shape.trellisExperts && calibration.projection.matrixSplits.has_value();
   config.int8Passes = shape.int8Experts && int8PrefillPaths(calibration, int8Activations, step) &&
                       rows > kMaximumDecodeTileRows && routes >= uint64_t{kInt8PassRoutesPerExpert} * shape.experts;
   // A step of at most the device's narrow rows reads its rows in place

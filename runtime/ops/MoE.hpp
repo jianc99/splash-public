@@ -97,6 +97,8 @@ struct MoeShape final {
   // (kernels/common/softcapped_swiglu.h); 0 for silu(gate) * up.
   uint32_t gateSoftcap = 0;
   uint32_t upSoftcap = 0;
+  // All layers can use the same resident trellis expert plan.
+  bool trellisExperts = false;
 
   [[nodiscard]] constexpr bool valid() const noexcept {
     // Experts of an intermediate width that fills 64-column tiles, and a
@@ -427,6 +429,11 @@ struct MoeConfig final {
   // one K partition count for both passes and at most
   // MOE_CHAINED_MAX_DOWN_COLUMNS down column tiles (selectMoe).
   bool chainedPasses = false;
+  // Two interleaved bf16 rows per route in groupedInput. An eight-row
+  // expert tile supplies the 16 rows of a register matmul.
+  bool trellisMatrix = false;
+  // The long 32-row pass can keep the GGUF right operand in registers.
+  bool trellisRegisters = false;
   bool operator==(const MoeConfig &) const = default;
 };
 

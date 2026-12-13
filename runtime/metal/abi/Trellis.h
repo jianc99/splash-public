@@ -33,6 +33,12 @@ inline constexpr uint32_t trellis_words(uint32_t code) {
   }
 }
 
+// A 64-input matrix step reads the same word of four adjacent 16x16
+// tiles. Store those words together. No padding for shorter input blocks.
+inline constexpr uint32_t trellis_tile_stride(uint32_t inputs) {
+  return inputs % 64 == 0 ? 4 : 1;
+}
+
 #define TRELLIS_THREADS 128u
 #define TRELLIS_SCRATCH 4096u
 
@@ -49,7 +55,9 @@ static_assert(sizeof(TrellisParams) == 20, "trellis projection parameters are 20
 
 // Short steps split K within the same 128 output columns.
 #define TRELLIS_MATRIX_ROWS 16u
-#define TRELLIS_MATRIX_SPLITS 4u
+#define TRELLIS_MATRIX_COLUMNS 16u
+#define TRELLIS_MATRIX_SPLITS 2u
+#define TRELLIS_MATRIX_THREADS (TRELLIS_THREADS / TRELLIS_MATRIX_COLUMNS * 32u * TRELLIS_MATRIX_SPLITS)
 
 // Each prefill tile decodes one set of weights for 32 input rows.
 #define TRELLIS_PREFILL_ROWS 32u
