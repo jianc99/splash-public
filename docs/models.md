@@ -206,9 +206,11 @@ splash serve --model Jundot/Qwen4-35B-A3B-oQ3h-mtp
 ```
 
 Splash uses its usual DFlash2 draft. Its Metal kernels read the packed
-trellis weights alongside ordinary MLX layers. Expert weights must fit in
-memory. The PLE table can still stream from disk. LoRA adapters and oQh v1
-checkpoints are currently unsupported with this format.
+trellis weights alongside ordinary MLX layers. Routed experts can
+[stream from disk](server.md#streamed-experts) under the usual
+`--expert-memory` settings. The shared expert stays in memory. PLE table
+streaming is independent. Splash does not support LoRA on an oQh base or
+oQh v1 checkpoints.
 
 ## Model Optimizer targets
 

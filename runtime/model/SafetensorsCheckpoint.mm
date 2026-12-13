@@ -252,9 +252,6 @@ const OqhProjection *SafetensorsCheckpoint::oqh(std::string_view module) const n
   const auto found = impl_->projections.find(module);
   return found == impl_->projections.end() ? nullptr : &found->second;
 }
-bool SafetensorsCheckpoint::hasOqhExperts() const noexcept {
-  return std::ranges::any_of(impl_->projections, [](const auto &entry) { return entry.second.experts > 1; });
-}
 std::vector<std::string> SafetensorsCheckpoint::names(std::string_view prefix) const {
   std::vector<std::string> result;
   for (auto it = impl_->tensors.lower_bound(prefix); it != impl_->tensors.end() && it->first.starts_with(prefix); ++it)

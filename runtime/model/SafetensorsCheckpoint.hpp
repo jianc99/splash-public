@@ -48,7 +48,6 @@ public:
   [[nodiscard]] const SourceTensor &require(std::string_view name) const;
   // Module names omit the tensor suffix, e.g. ".tq_words".
   [[nodiscard]] const OqhProjection *oqh(std::string_view module) const noexcept;
-  [[nodiscard]] bool hasOqhExperts() const noexcept;
   // The names of its tensors that start with prefix, in order.
   [[nodiscard]] std::vector<std::string> names(std::string_view prefix) const;
   void checkUnchanged() const;

@@ -542,19 +542,21 @@ void checkMixedTrellisExperts() {
   check(&trellis, &plain, true);
   const auto mixed = check(&plain, &trellis, true);
   metal::CommandGraph graph;
-  ops::MoE::addExpertOutputs(graph, {}, trellis, mixed);
-  require(graph.dispatches().back().pipelineName == "moe_trellis_matrix", "mixed plan lost trellis experts");
-  // This CPU fixture holds no GPU buffers. Only ordinary expert kernels
-  // bind a chunk address table, so a trellis misdispatch would pass.
+  // Both paths bind expert chunks. This fixture has no GPU buffers, so
+  // check the dispatch each one entered before binding the missing table.
+  rejects([&] { ops::MoE::addExpertOutputs(graph, {}, trellis, mixed); }, "an address table needs a buffer",
+          "a trellis layer skipped its expert chunks under a mixed plan");
+  require(graph.dispatches().back().pipelineName == "moe_trellis_rotate_bf16", "mixed plan lost trellis experts");
   rejects([&] { ops::MoE::addExpertOutputs(graph, {}, plain, mixed); }, "an address table needs a buffer",
           "an affine layer skipped its expert chunks under a mixed plan");
+  require(graph.dispatches().back().pipelineName.starts_with("moe_expert_gguf"), "mixed plan lost affine experts");
   struct Stream final : ops::MoeExpertStream {
     void addLoad(metal::CommandGraph &, std::span<const ops::MoeLoadPart>, uint32_t,
                  const std::function<void()> &) const override {}
   } stream;
   plain.stream = &stream;
-  check(&trellis, &plain, false);
-  check(&plain, &trellis, false);
+  check(&trellis, &plain, true);
+  check(&plain, &trellis, true);
 }
 
 // A MoE plan runs its experts' int8 passes only where the block's experts

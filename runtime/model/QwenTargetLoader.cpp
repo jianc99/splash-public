@@ -86,7 +86,7 @@ ops::BlockMoeWeights readMoeBlock(WeightFile &file, const QwenTargetDimensions &
     const bool trellis = ffn.gate.routed.isTrellis();
     if (trellis != ffn.up.routed.isTrellis() || trellis != ffn.down.routed.isTrellis())
       throw WeightStoreError("mixed trellis and GGUF routed experts");
-    if (!trellis) ffn.chunks = ops::residentExpertChunks(ffn);
+    ffn.chunks = ops::residentExpertChunks(ffn);
   }
   ffn.expertScales = file.section(
       checkedMultiply<WeightStoreError>(3 * target.experts, kFloat32Bytes, "expert scale bytes"), "expert-scales");
@@ -94,13 +94,6 @@ ops::BlockMoeWeights readMoeBlock(WeightFile &file, const QwenTargetDimensions &
     ffn.gate.shared = readQuantizedSegment(file, "shared-expert-gate");
     ffn.up.shared = readQuantizedSegment(file, "shared-expert-up");
     ffn.down.shared = readQuantizedSegment(file, "shared-expert-down");
-    const bool trellis = ffn.gate.routed.isTrellis();
-    if (trellis != ffn.gate.shared.isTrellis() || trellis != ffn.up.shared.isTrellis() ||
-        trellis != ffn.down.shared.isTrellis())
-      throw WeightStoreError("mixed trellis and GGUF shared experts");
-    // The oQh loader splits gate_up_proj by output row for both the
-    // routed and the shared experts. Each pair has one input sign tensor.
-    ffn.fusedTrellisGateUp = trellis;
   }
   if (target.sharedExpertGate) ffn.sharedScalarGate = readQuantizedSegment(file, "shared-expert-scalar-gate");
   if (target.expertSelectionBias)
@@ -109,6 +102,14 @@ ops::BlockMoeWeights readMoeBlock(WeightFile &file, const QwenTargetDimensions &
   // The store keeps the block's router, scalar gate and selection bias, which
   // predict its routes: it binds once they are read.
   if (experts.store) experts.store->bind(block, ffn);
+  if (target.sharedExpertSlices) {
+    const bool trellis = ffn.gate.routed.isTrellis();
+    if (trellis != ffn.gate.shared.isTrellis() || trellis != ffn.up.shared.isTrellis() ||
+        trellis != ffn.down.shared.isTrellis())
+      throw WeightStoreError("mixed trellis and GGUF shared experts");
+    // The two halves of each oQh gate_up_proj share the same input signs.
+    ffn.fusedTrellisGateUp = trellis;
+  }
   return ffn;
 }
 

@@ -98,7 +98,7 @@ struct MoeShape final {
   // (kernels/common/softcapped_swiglu.h); 0 for silu(gate) * up.
   uint32_t gateSoftcap = 0;
   uint32_t upSoftcap = 0;
-  // All layers are resident and at least one uses trellis experts.
+  // At least one layer uses trellis experts.
   bool trellisExperts = false;
 
   // Stage narrow experts once the routed work averages a quarter tile.
@@ -172,7 +172,7 @@ public:
   ExpertChunks() = default;
   // The chunks `planes`, a floor chunk of floorSlots slots and elastic
   // chunks of chunkSlots slots each, which hold `slots` slots of the routed
-  // segments gate, up and down: each planes of a GGUF_FMT_* format, slots * N
+  // segments gate, up and down: GGUF or trellis planes, slots * N
   // rows of K inputs. Throws unless there are 1 to MOE_EXPERT_MAX_CHUNKS
   // chunks, together `slots` slots or more, and each view of a chunk holds
   // its slots' planes (the floor chunk min(floorSlots, slots) slots, each
@@ -210,15 +210,17 @@ public:
                                 const QuantizedSegment &down) const noexcept;
 
 private:
+  friend struct MoE;
   // A routed segment's format and size, which a check of the views reads.
   struct Routed final {
     uint32_t formatId = 0;
     uint32_t outputSize = 0;
     uint32_t inputSize = 0;
+    uint32_t trellisCode = 0, rotIn = 0, rotOut = 0;
     bool operator==(const Routed &) const = default;
   };
   [[nodiscard]] static Routed routedOf(const QuantizedSegment &segment) noexcept {
-    return {segment.formatId, segment.outputSize, segment.inputSize};
+    return {segment.formatId, segment.outputSize, segment.inputSize, segment.trellisCode, segment.rotIn, segment.rotOut};
   }
 
   // The views of the first k chunks (planes[k - 1]), and k of the live

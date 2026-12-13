@@ -49,6 +49,8 @@ struct OqhSection final {
   uint64_t words, signs, scales;
 };
 
+// The same per-expert signs and scales in an image or in expert staging.
+void writeOqhMetadata(uint8_t *image, const OqhSection &section);
 void addOqhTasks(uint8_t *image, const OqhSection &section, std::vector<std::function<void()>> &tasks);
 
 } // namespace splash::model

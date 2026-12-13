@@ -48,7 +48,7 @@ void testOqh() {
     const auto *x = source.oqh("x");
     require(x && !source.oqh("y") && x->code == TrellisT3p5 &&
                 x->rotIn == 64 && x->rotOut == 128 &&
-                x->rows == 128 && x->columns == 576 && x->experts == 1 && !source.hasOqhExperts() &&
+                x->rows == 128 && x->columns == 576 && x->experts == 1 &&
                 x->words == source.find("x.tq_words") && x->rowScales == source.find("x.tq_rscale") &&
                 x->inputSigns == source.find("x.tq_isign") && x->outputSigns == source.find("x.tq_osign"),
             "oQh projection metadata differs");
@@ -81,7 +81,7 @@ void testOqh() {
   const OqhManifest experts{{"a.mlp.switch_mlp.gate_up_proj", TrellisT4}};
   SafetensorsCheckpoint source(root, SourceContents::Headers, &experts);
   const auto *pair = source.oqh(experts.begin()->first);
-  require(pair && source.hasOqhExperts() && pair->experts == 2 && pair->columns == 512 &&
+  require(pair && pair->experts == 2 && pair->columns == 512 &&
               pair->rotIn == 512 && pair->inputSigns->shape.size() == 2,
           "stacked oQh projection metadata differs");
   auto down = stack;

@@ -16,6 +16,7 @@
 #include <cstring>
 #include <iostream>
 #include <limits>
+#include <memory>
 #include <vector>
 
 namespace {
@@ -341,19 +342,23 @@ void routed(MetalBackend &backend, bool matrix) {
   };
   CommandGraph graph;
   const auto inputRows = upload(backend, x);
+  const auto chunks = std::make_shared<const std::vector<MetalBuffer>>(
+      std::vector<MetalBuffer>{g.tiles, g.bits, g.rows, u.tiles, u.bits, u.rows, d.tiles, d.bits, d.rows});
   if (matrix) {
     // In grouped order the two routed experts take one row each, then
     // the shared expert takes two. Leave the other route ids poisoned.
     const auto tiles = upload<MoeTileDescriptor>(backend, {{0, 1, 0}, {1, 1, 1}, {2, 2, 2}});
     const auto rotated = sharedBuffer(backend, (routes + 15) * n * 2);
     const auto pass = [&](const Matrix &a, const Matrix &shared, uint32_t index) {
-      const TrellisMoeStagedParams p{{a.k, a.n, experts, 2, routes, pair(a, shared)}, index};
+      const TrellisMoeStagedParams p{{a.k, a.n, experts, 2, routes, pair(a, shared), experts, experts}, index};
       graph.add("moe_trellis_rotate_bf16",
-                {index == 2 ? mid : inputRows, order, indices, ids, map, a.bits, shared.bits, rotated}, p,
+                {index == 2 ? mid : inputRows, order, indices, ids, map, shared.bits, rotated}, p,
                 {a.k / std::min(a.rotation, shared.rotation), routes, 1}, {128, 1, 1});
+      graph.addresses(chunks);
       graph.add("moe_trellis_matrix",
-                {rotated, tiles, map, scales, a.tiles, a.bits, a.rows, shared.tiles, shared.bits, shared.rows,
-                 index == 2 ? out : mid}, p, {a.n / 128, 3, 1}, {256, 1, 1});
+                {rotated, tiles, map, scales, shared.tiles, shared.bits, shared.rows, index == 2 ? out : mid},
+                p, {a.n / 128, 3, 1}, {256, 1, 1});
+      graph.addresses(chunks);
       ops::specializeTrellis(graph, a.code, shared.code, true, false);
     };
     pass(g, sg, 0);
@@ -361,13 +366,15 @@ void routed(MetalBackend &backend, bool matrix) {
     pass(d, sd, 2);
   } else {
     graph.add("moe_trellis_gate_up",
-              {inputRows, order, indices, ids, map, scales, g.tiles, g.bits, g.rows, sg.tiles, sg.bits, sg.rows,
-               u.tiles, u.bits, u.rows, su.tiles, su.bits, su.rows, mid},
-              TrellisMoeGateUpParams{{k, n, experts, 2, routes, pair(g, sg)}, pair(u, su)},
+              {inputRows, order, indices, ids, map, scales, sg.tiles, sg.bits, sg.rows, su.tiles, su.bits, su.rows, mid},
+              TrellisMoeGateUpParams{{k, n, experts, 2, routes, pair(g, sg), experts, experts}, pair(u, su)},
               {n / 128, routes, 1}, {128, 1, 1});
+    graph.addresses(chunks);
     graph.add("moe_trellis_down",
-              {mid, order, indices, ids, map, scales, d.tiles, d.bits, d.rows, sd.tiles, sd.bits, sd.rows, out},
-              TrellisMoeParams{n, k, experts, 2, routes, pair(d, sd)}, {k / 128, routes, 1}, {128, 1, 1});
+              {mid, order, indices, ids, map, scales, sd.tiles, sd.bits, sd.rows, out},
+              TrellisMoeParams{n, k, experts, 2, routes, pair(d, sd), experts, experts},
+              {k / 128, routes, 1}, {128, 1, 1});
+    graph.addresses(chunks);
   }
   static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
   const auto *hidden = static_cast<const uint16_t *>(mid.contents());

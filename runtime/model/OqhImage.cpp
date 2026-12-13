@@ -51,10 +51,15 @@ void writeWords(uint8_t *to, const OqhProjection &source, uint64_t offset, uint6
   throw WeightStoreError("unsupported oQh code in weight image");
 }
 
+} // namespace
+
 // Keep the input signs once per expert and repeat the common ones of a
 // gate/up stack. Read these small tensors in bulk, not once per expert.
-void writeMetadata(uint8_t *image, const OqhSection &part) {
+void writeOqhMetadata(uint8_t *image, const OqhSection &part) {
   const OqhProjection &source = *part.source;
+  if (source.rowScales->bytes > kLoadStepBytes || source.inputSigns->bytes > kLoadStepBytes ||
+      source.outputSigns->bytes > kLoadStepBytes)
+    throw WeightStoreError("oQh metadata exceeds one load step: " + part.name);
   const uint64_t in = source.columns / 8, out = part.rows / 8;
   const bool common = source.inputSigns->bytes == in;
   std::vector<uint8_t> input(common ? in : in * source.experts);
@@ -75,15 +80,11 @@ void writeMetadata(uint8_t *image, const OqhSection &part) {
   }
 }
 
-} // namespace
-
 void addOqhTasks(uint8_t *image, const OqhSection &part, std::vector<std::function<void()>> &tasks) {
   const OqhProjection &source = *part.source;
   const uint64_t rowBytes = uint64_t{source.columns / 16} * source.code * sizeof(uint32_t);
   const uint64_t batch = kLoadStepBytes / rowBytes;
-  if (!batch || source.rowScales->bytes > kLoadStepBytes || source.inputSigns->bytes > kLoadStepBytes ||
-      source.outputSigns->bytes > kLoadStepBytes)
-    throw WeightStoreError("oQh tile row or metadata exceeds one load step: " + part.name);
+  if (!batch) throw WeightStoreError("oQh tile row exceeds one load step: " + part.name);
   // A split gate/up needs separate reads for each expert. An unsplit down
   // projection is one range, chunked on the same tile-row boundaries.
   const uint32_t ranges = source.rows == part.rows ? 1 : source.experts;
@@ -98,7 +99,7 @@ void addOqhTasks(uint8_t *image, const OqhSection &part, std::vector<std::functi
       });
     }
   }
-  tasks.emplace_back([image, &part] { writeMetadata(image, part); });
+  tasks.emplace_back([image, &part] { writeOqhMetadata(image, part); });
 }
 
 } // namespace splash::model

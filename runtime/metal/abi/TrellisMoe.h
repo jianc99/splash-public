@@ -2,8 +2,7 @@
 
 #include "metal/abi/Trellis.h"
 
-// Each projection has one packed matrix per resident expert, followed in
-// the argument list by separate planes for a single shared expert. The
+// Each routed projection uses the slot layout of MoeExpertChunk. The
 // shared projection can use its own quantization and input rotation.
 struct TrellisMoeProjection {
   uint32_t code;
@@ -19,6 +18,7 @@ struct TrellisMoeParams {
   uint32_t routes_per_row;
   uint32_t routes;
   TrellisMoeProjection projection;
+  uint32_t floor_slots, chunk_slots;
 };
 
 struct TrellisMoeGateUpParams {
@@ -26,8 +26,8 @@ struct TrellisMoeGateUpParams {
   TrellisMoeProjection up;
 };
 
-static_assert(sizeof(TrellisMoeParams) == 36);
-static_assert(sizeof(TrellisMoeGateUpParams) == 52);
+static_assert(sizeof(TrellisMoeParams) == 44);
+static_assert(sizeof(TrellisMoeGateUpParams) == 60);
 
 // Matrix and staged passes reuse one BF16 plane in the grouped-input
 // buffer. A fused gate/up projection shares the gate input rotation.
@@ -35,4 +35,4 @@ struct TrellisMoeStagedParams {
   TrellisMoeParams p;
   uint32_t projection; // 0 gate, 1 up with gate, 2 down
 };
-static_assert(sizeof(TrellisMoeStagedParams) == 40);
+static_assert(sizeof(TrellisMoeStagedParams) == 48);

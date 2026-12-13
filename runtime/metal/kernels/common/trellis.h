@@ -43,12 +43,12 @@ inline constexpr uint32_t trellis_ring_words(uint32_t code) {
   return code <= TrellisT3 ? code : code == TrellisT3p5 ? 12u : 16u;
 }
 
-#ifndef __METAL_VERSION__
 // Restore one oQh v2 tile to FITQ word order without expanding the weights.
 // blocks points to this tile's first four words. Adjacent blocks of the same
 // tile are blockStride words apart (four times the actual group width).
 // tileStride interleaves corresponding words when the input spans 64-column blocks.
-inline void trellis_unpack_tile(uint32_t *tile, const uint32_t *blocks, uint32_t code, uint32_t blockStride,
+template <class Output, class Input>
+inline void trellis_unpack_tile(Output tile, Input blocks, uint32_t code, uint32_t blockStride,
                                 uint32_t tileStride = 1) {
   const uint32_t group = trellis_words(code) / 4;
   const uint32_t coarse = trellis_ring_words(code) / 4;
@@ -63,7 +63,6 @@ inline void trellis_unpack_tile(uint32_t *tile, const uint32_t *blocks, uint32_t
     }
   }
 }
-#endif
 
 // Align the step's last bit to the low bit. The preceding word wraps
 // within the coarse ring, never into the fine bits of a split code.

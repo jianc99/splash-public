@@ -131,14 +131,15 @@ public:
 
   // A checkpoint may fuse rows, but never rotation blocks. Slice on the
   // original matrix shape before stacking experts. Its words remain packed.
-  bool trellis(const Source &module, uint64_t rows, uint64_t columns, uint64_t experts = 1) {
+  bool trellis(const Source &module, uint64_t rows, uint64_t columns, uint64_t routedExperts = 0) {
     const OqhProjection *source = checkpoint_.oqh(module.module);
     if (!source) return false;
-    if (source->experts != experts || source->columns != columns ||
+    if (source->experts != (routedExperts ? routedExperts : 1) || source->columns != columns ||
         source->rows != (module.moduleRows ? module.moduleRows : rows) ||
         module.first > source->rows || rows > source->rows - module.first)
       throw WeightStoreError("oQh projection does not match model geometry: " + module.module);
-    image_.trellis(module.module, *source, static_cast<uint32_t>(module.first), static_cast<uint32_t>(rows));
+    image_.trellis(module.module, *source, static_cast<uint32_t>(module.first), static_cast<uint32_t>(rows),
+                   routedExperts != 0);
     return true;
   }
 
@@ -153,13 +154,11 @@ public:
   }
 
   // Routed and shared experts use the same pass. A trellis block has both
-  // gate/up stacks and both down projections, all resident. The router,
+  // gate/up stacks and both down projections. The router,
   // shared scalar gate and scales still use their ordinary sections.
   bool trellisExperts(const std::string &mlp) const {
     const bool selected = trellisGroup(mlp, {"switch_mlp.gate_up_proj", "switch_mlp.down_proj",
                                              "shared_expert.gate_up_proj", "shared_expert.down_proj"});
-    if (selected && options_.streamExperts)
-      throw WeightStoreError("oQh v2 requires resident experts, disable expert streaming: " + mlp);
     if (selected && geometry_.sharedExpertSlices != 1)
       throw WeightStoreError("oQh v2 requires one shared expert: " + mlp);
     return selected;

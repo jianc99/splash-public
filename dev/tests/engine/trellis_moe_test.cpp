@@ -184,7 +184,8 @@ void compare(metal::MetalBackend &backend, const BlockMoeWeights &weights, MoeBu
           const auto &rotate = steps[index++];
           const bool large = (matrix || config.trellisRegisters) && shape.hiddenSize == 2048 && pass < 2;
           require(rotate.threadsPerThreadgroup.x == (large ? 1024u : TRELLIS_THREADS), "wrong rotation width");
-          require(rotate.pipelineName == "moe_trellis_rotate_bf16" && rotate.buffers.size() == 8 &&
+          require(rotate.pipelineName == "moe_trellis_rotate_bf16" && rotate.buffers.size() == 7 &&
+                      rotate.addresses.buffers == weights.chunks.planes() &&
                       rotate.buffers[2].buffer.sameView(b.scratch.routeRows) &&
                       rotate.threadgroups.y == routes, "wrong trellis input transform");
         }
@@ -193,7 +194,8 @@ void compare(metal::MetalBackend &backend, const BlockMoeWeights &weights, MoeBu
         if (!matrix) expected.push_back(config.trellisRegisters);
         const auto &multiply = steps[index++];
         require(multiply.constants == expected, "wrong trellis formats");
-        require(multiply.buffers.size() == 11 && multiply.buffers[0].buffer.sameView(b.scratch.groupedInput),
+        require(multiply.buffers.size() == 8 && multiply.buffers[0].buffer.sameView(b.scratch.groupedInput) &&
+                    multiply.addresses.buffers == weights.chunks.planes(),
                 "wrong trellis input binding");
         if (matrix)
           require(multiply.pipelineName == "moe_trellis_matrix" && multiply.threadsPerThreadgroup.x == 256 &&
@@ -298,6 +300,7 @@ void check(metal::MetalBackend &backend, uint32_t rows, bool verified, MoeExpert
 
   weights.fusedTrellisGateUp = fused;
   if (fused) weights.up.shared.rotIn = weights.gate.shared.rotIn;
+  weights.chunks = residentExpertChunks(weights);
   MoeConfig config;
   config.expertTile = tile;
   config.chainedPasses = verified;
@@ -337,12 +340,13 @@ void check(metal::MetalBackend &backend, uint32_t rows, bool verified, MoeExpert
               gate.threadgroups.x == 1 && down.threadgroups.x == 2 && gate.threadgroups.y == routes &&
               down.threadgroups.y == routes && gate.threadsPerThreadgroup.x == 128 && down.threadsPerThreadgroup.x == 128,
           "wrong Trellis MoE grid");
-  require(gate.buffers.size() == 19 && down.buffers.size() == 13 &&
-              gate.buffers[0].buffer.sameView(b.input) && gate.buffers[10].buffer.sameView(weights.gate.shared.plane1) &&
-              gate.buffers[14].buffer.sameView(weights.up.routed.meta) &&
-              gate.buffers[18].buffer.sameView(b.scratch.expertIntermediate) &&
+  require(gate.buffers.size() == 13 && down.buffers.size() == 10 &&
+              gate.buffers[0].buffer.sameView(b.input) && gate.buffers[7].buffer.sameView(weights.gate.shared.plane1) &&
+              gate.addresses.buffers == weights.chunks.planes() && down.addresses.buffers == gate.addresses.buffers &&
+              gate.addresses.buffers->at(5).sameView(weights.up.routed.meta) &&
+              gate.buffers[12].buffer.sameView(b.scratch.expertIntermediate) &&
               down.buffers[0].buffer.sameView(b.scratch.expertIntermediate) &&
-              down.buffers[12].buffer.sameView(b.scratch.expertOutput),
+              down.buffers[9].buffer.sameView(b.scratch.expertOutput),
           "wrong Trellis MoE buffer binding");
   const auto gu = paramsOf<TrellisMoeGateUpParams>(gate);
   const auto d = paramsOf<TrellisMoeParams>(down);
@@ -356,6 +360,7 @@ void check(metal::MetalBackend &backend, uint32_t rows, bool verified, MoeExpert
       [&](metal::CommandGraph &g, const metal::MetalBuffer &view) {
         auto changed = weights;
         changed.down.routed.plane1 = view;
+        changed.chunks = residentExpertChunks(changed);
         test::addMoeStep(g, b, changed, plan);
       });
   weights.up.shared = {};
