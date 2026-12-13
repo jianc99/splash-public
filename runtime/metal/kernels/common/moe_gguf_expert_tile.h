@@ -107,7 +107,7 @@ inline void moe_gguf_expert_tile(Input input, device const MoeTileDescriptor *ti
     constexpr ushort R = decltype(rows)::value;
     auto acc = staged_accumulator<R, GGUF_STAGED_COLUMNS, GGUF_STAGED_STEP>(x, p.input_size, my);
     gguf_zero(acc);
-    staged_accumulate_any<R, GGUF_STAGED_COLUMNS, GGUF_STAGED_STEP>(
+    staged_accumulate_any<R, GGUF_STAGED_COLUMNS, GGUF_STAGED_STEP, Partitions>(
         s.format, x, s.w0, s.w1, s.meta, p.input_size, origin, my, tl, simd_group * 32 + simd_lane, simd_lane,
         first, last, first, acc, formats, moe_tile_input_rows<R, Chained>(tile.rows));
     if constexpr (Partitions > 1) {
