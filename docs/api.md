@@ -51,14 +51,15 @@ Completions, text completions, Responses and Messages share these fields:
 
   If a higher-priority prompt interrupts a prefill, the time spent on rows
   that must be recomputed also counts. Requests still sharing a partially
-  executed command move up together. Committing prompt rows or a decode step
-  restores each request's original priority.
+  executed command move up together. A promoted request can keep its lane
+  through a prefill command or a decode step. If restoring its history takes
+  it back to decode, it keeps the turn for one decode step.
 
-  Promotion sets no deadline for the first token. Even a `foreground` request
-  can wait several seconds for a promoted prefill to finish. Memory and lanes
-  still follow the original priority. Higher-priority work can suspend a
-  promoted request or keep it waiting while it occupies the resources that
-  request needs. See [admission and eviction](internals.md#admission-and-eviction).
+  Promotion sets no deadline for the first token. A foreground request can
+  wait several seconds for a promoted command. Promotion cannot reserve a
+  free lane or override the memory limit. Memory pressure can still suspend
+  a request according to its original priority.
+  See [admission and eviction](internals.md#admission-and-eviction).
 - `timeout`: the seconds a request may take from its arrival; it can only
   shorten `--request-timeout`. A request that runs out returns 504
   `request_timeout`.

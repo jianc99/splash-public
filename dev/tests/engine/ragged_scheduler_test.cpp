@@ -1956,6 +1956,16 @@ void testPassesYieldToAHigherPriority() {
 // own priority after its first pass, the command would be abandoned for that
 // prompt and run its passes again from the first at its next promotion.
 void testAPromotedCommandKeepsItsPriorityThroughItsPasses() {
+  {
+    Sim joined(test::kM6FlashNextQ2, limits(8192, 48));
+    joined.lane(1, 0, kChunk / 2, RequestPriority::Foreground);
+    joined.lane(2, 0, 3 * kChunk + kChunk / 4);
+    joined.scheduler.promoteStarved(0, nullptr);
+    joined.scheduler.promoteStarved(10'001.0, nullptr);
+    const auto plan = joined.plan();
+    require(plan.width() == 1 && plan.items.front().requestId == 1,
+            "a promoted joiner held a short prompt behind a multi-chunk group");
+  }
   Sim sim(test::kM6FlashNextQ2, limits(8192, 48));
   sim.decoder(1, RequestPriority::Foreground);
   sim.lane(2, 0, 4096);
@@ -1983,6 +1993,34 @@ void testAPromotedCommandKeepsItsPriorityThroughItsPasses() {
               sim.scheduler.priority(2) == RequestPriority::Normal,
           "a prompt of the priority the lane was promoted to abandoned its command, or the lane kept its "
           "promotion past its rows");
+}
+
+// A promoted streamed lane can finish a chunk. Beyond a chunk, its
+// turn is just one contended unit. A normal turn keeps full groups.
+void testPromotionBoundsLongGroups() {
+  for (const uint32_t rows : {kChunk, kChunk + 1, 8 * kChunk}) {
+    Sim sim(test::kM6FlashNextQ2, limits(8192, 48));
+    sim.lane(1, 0, rows);
+    const uint32_t ordinary = sim.plan().items.front().tokenCount;
+    if (rows > kChunk)
+      require(ordinary > kChunk, "the unpromoted lane did not use a group");
+    sim.decoder(2, RequestPriority::Foreground);
+    sim.scheduler.promoteStarved(0, nullptr);
+    sim.now = 10'001.0;
+    sim.scheduler.promoteStarved(sim.now, nullptr);
+    sim.excluded = {2};
+    const auto plan = sim.plan();
+    const auto count = plan.items.front().tokenCount;
+    require(sim.scheduler.priority(1) == RequestPriority::Foreground && plan.passes > 1 &&
+                (rows == kChunk ? count == rows : count <= kChunk),
+            "a promotion split a short prompt or protected multiple chunks");
+    while (!sim.scheduler.promptProcessed(1))
+      sim.step();
+    require(sim.scheduler.promptProcessed(1) == count && sim.scheduler.priority(1) == RequestPriority::Normal,
+            "the promotion lasted past its first committed command");
+    if (rows == 8 * kChunk)
+      require(sim.plan().items.front().tokenCount > kChunk, "ordinary prefill stayed cut after the promotion");
+  }
 }
 
 // A pass before the last commits no rows. A prompt one millisecond short
@@ -2095,6 +2133,7 @@ constexpr test::TestCase kTests[] = {
     {"testAnAbandonedCommandsRowsCountOnce", testAnAbandonedCommandsRowsCountOnce},
     {"testPassesYieldToAHigherPriority", testPassesYieldToAHigherPriority},
     {"testAFirstPassDoesNotEndStarvation", testAFirstPassDoesNotEndStarvation},
+    {"testPromotionBoundsLongGroups", testPromotionBoundsLongGroups},
     {"testAPromotedCommandKeepsItsPriorityThroughItsPasses", testAPromotedCommandKeepsItsPriorityThroughItsPasses},
 };
 
