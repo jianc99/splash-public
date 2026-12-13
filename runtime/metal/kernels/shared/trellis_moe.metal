@@ -93,7 +93,7 @@ inline void trellis_rotate_route(device const bfloat *input, device const uint *
                                  device const uint *selected, device const uint *slots,
                                  device const uint *signs, device const uint *shared_signs,
                                  device bfloat *hi, device bfloat *lo, constant TrellisMoeStagedParams &params,
-                                 uint2 group, uint tid, threadgroup float *scratch) {
+                                 uint2 group, uint tid, uint threads, threadgroup float *scratch) {
   constant TrellisMoeParams &p = params.p;
   const uint route = grouped_routes[group.y];
   const uint expert = selected[route];
@@ -103,7 +103,7 @@ inline void trellis_rotate_route(device const bfloat *input, device const uint *
   if (base >= p.input_size) return;
   const uint row = params.projection == 2 ? group.y : route / p.routes_per_row;
   const auto bits = shared ? shared_signs : signs + trellis_sign_offset(slots[expert], p);
-  trellis_rotate_row(input + ulong(row) * p.input_size, bits, hi, lo, base, size, tid, scratch);
+  trellis_rotate_row(input + ulong(row) * p.input_size, bits, hi, lo, base, size, tid, threads, scratch);
 }
 
 kernel void moe_trellis_rotate(
@@ -112,13 +112,13 @@ kernel void moe_trellis_rotate(
     device const uint *signs [[buffer(4)]], device const uint *shared_signs [[buffer(5)]],
     device bfloat *hi [[buffer(6)]], device bfloat *lo [[buffer(7)]],
     constant TrellisMoeStagedParams &params [[buffer(8)]], uint2 group [[threadgroup_position_in_grid]],
-    uint tid [[thread_index_in_threadgroup]]) {
+    uint tid [[thread_index_in_threadgroup]], uint2 threads [[threads_per_threadgroup]]) {
   constant TrellisMoeParams &p = params.p;
   const ulong start = ulong(group.y) * p.input_size;
   const ulong second = params.projection == 2 ? ulong(p.routes) * p.input_size : 0;
   threadgroup float scratch[TRELLIS_SCRATCH];
   trellis_rotate_route(input, grouped_routes, selected, slots, signs, shared_signs, hi + start, lo + second + start,
-                       params, group, tid, scratch);
+                       params, group, tid, threads.x, scratch);
 }
 
 kernel void moe_trellis_matrix_rotate(
@@ -127,12 +127,12 @@ kernel void moe_trellis_matrix_rotate(
     device const uint *slots [[buffer(4)]], device const uint *signs [[buffer(5)]],
     device const uint *shared_signs [[buffer(6)]], device bfloat *rotated [[buffer(7)]],
     constant TrellisMoeStagedParams &params [[buffer(8)]], uint2 group [[threadgroup_position_in_grid]],
-    uint tid [[thread_index_in_threadgroup]]) {
+    uint tid [[thread_index_in_threadgroup]], uint2 threads [[threads_per_threadgroup]]) {
   if (group.y > route_rows[params.p.routes - 1]) return;
   auto hi = rotated + ulong(group.y) * 2 * params.p.input_size;
   threadgroup float scratch[TRELLIS_SCRATCH];
   trellis_rotate_route(input, grouped_routes, selected, slots, signs, shared_signs, hi, hi + params.p.input_size,
-                       params, group, tid, scratch);
+                       params, group, tid, threads.x, scratch);
 }
 
 kernel void moe_trellis_staged(

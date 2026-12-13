@@ -98,6 +98,9 @@ ops::BlockMoeWeights readMoeBlock(WeightFile &file, const QwenTargetDimensions &
     if (trellis != ffn.gate.shared.isTrellis() || trellis != ffn.up.shared.isTrellis() ||
         trellis != ffn.down.shared.isTrellis())
       throw WeightStoreError("mixed trellis and GGUF shared experts");
+    // The oQh loader splits gate_up_proj by output row for both the
+    // routed and the shared experts. Each pair has one input sign tensor.
+    ffn.fusedTrellisGateUp = trellis;
   }
   if (target.sharedExpertGate) ffn.sharedScalarGate = readQuantizedSegment(file, "shared-expert-scalar-gate");
   if (target.expertSelectionBias)

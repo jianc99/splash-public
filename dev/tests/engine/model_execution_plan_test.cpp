@@ -10,6 +10,7 @@
 
 #include "metal/abi/Gguf.h"
 #include "metal/abi/QuantFormat.h"
+#include "metal/abi/Trellis.h"
 
 #include <algorithm>
 #include <array>
@@ -507,6 +508,53 @@ void checkDecodeStepRows(const model::LoadedModel &loaded) {
                                    " lanes' plans on Apple" + std::to_string(family));
     }
   }
+}
+
+// Qwen4 oQ6h has both affine and trellis blocks. They share a plan, but
+// only the trellis block may dispatch the matrix kernels.
+void checkMixedTrellisExperts() {
+  const auto &layout = model::kQwen4_35BLayout;
+  const ops::Projection head(layout.vocabularySize, layout.hiddenSize,
+      ops::BlockWeights{{ops::QuantizedSegment::floats(layout.vocabularySize, layout.hiddenSize, {})}});
+  const ops::ExecutionPlans plans({.appleGpuFamily = 10, .gpuCoreCount = 20}, ops::Int8Activations::On);
+  ops::BlockMoeWeights plain, trellis;
+  for (auto *block : {&plain, &trellis}) {
+    const auto projection = [&](uint32_t n, uint32_t k, bool shared) {
+      const uint32_t rows = shared ? n : n * layout.experts;
+      if (block == &plain)
+        return ops::QuantizedSegment::planes(shared ? GGUF_FMT_AF8G128 : GGUF_FMT_AF8G64, rows, k, {}, {}, {});
+      return ops::QuantizedSegment{.outputSize = rows, .inputSize = k, .formatId = GGUF_FMT_COUNT,
+          .layout = ops::QuantizedSegment::Layout::Trellis, .trellisCode = TrellisT6, .rotIn = k, .rotOut = 128};
+    };
+    block->gate = block->up = {projection(512, 2048, false), projection(512, 2048, true)};
+    block->down = {projection(2048, 512, false), projection(2048, 512, true)};
+  }
+  const auto check = [&](const auto *first, const auto *second, bool matrix) {
+    const ops::BlockMoeWeights *blocks[]{first, second};
+    model::QwenTargetGeometry geometry(layout, {});
+    geometry.finish(blocks, head);
+    const auto plan = plans.moe(geometry.moeShape(), geometry.moeRouterFormat, 8, ops::StepKind::Decode);
+    require(plan.configuration().trellisMatrix == matrix, "wrong shared plan for Qwen4 experts");
+    return plan;
+  };
+  check(&plain, &plain, false);
+  check(&trellis, &trellis, true);
+  check(&trellis, &plain, true);
+  const auto mixed = check(&plain, &trellis, true);
+  metal::CommandGraph graph;
+  ops::MoE::addExpertOutputs(graph, {}, trellis, mixed);
+  require(graph.dispatches().back().pipelineName == "moe_trellis_matrix", "mixed plan lost trellis experts");
+  // This CPU fixture holds no GPU buffers. Only ordinary expert kernels
+  // bind a chunk address table, so a trellis misdispatch would pass.
+  rejects([&] { ops::MoE::addExpertOutputs(graph, {}, plain, mixed); }, "an address table needs a buffer",
+          "an affine layer skipped its expert chunks under a mixed plan");
+  struct Stream final : ops::MoeExpertStream {
+    void addLoad(metal::CommandGraph &, std::span<const ops::MoeLoadPart>, uint32_t,
+                 const std::function<void()> &) const override {}
+  } stream;
+  plain.stream = &stream;
+  check(&trellis, &plain, false);
+  check(&plain, &trellis, false);
 }
 
 // A MoE plan runs its experts' int8 passes only where the block's experts
@@ -1112,6 +1160,7 @@ int main() {
     checkNarrowDraftArenas<model::Qwen4ExpWeights>("Qwen3.8-Flash-Next", {}, test::flashNextDraft());
     checkNarrowDraftArenas<model::Qwen4ExpWeights>("Qwen4-35B-A3B", model::kQwen4_35BLayout, test::qwen4_35bDraft());
     checkGateUpLayers();
+    checkMixedTrellisExperts();
     checkDraftGateScratch(loadedModel<model::Qwen3_8Weights>());
     checkDraftGateScratch(loadedModel<model::Qwen3_6MoeWeights>());
     checkDraftGateScratch(loadedModel<model::Qwen3_6MoeWeights>(model::kQwen3_5_122BLayout, test::qwen3_5_122BDraft()));

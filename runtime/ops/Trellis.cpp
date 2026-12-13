@@ -52,10 +52,11 @@ void addTrellis(metal::CommandGraph &graph, const ProjectionCalibration &project
     const auto bytes = uint64_t{planes} * s.inputSize * 4;
     requireBytes(rotated, bytes, "trellis rotated input");
     const TrellisPrefillParams tile{params, rows};
-    const auto threads = matrix && s.rotIn >= 2048 ? 1024u : TRELLIS_THREADS;
+    const auto threads = projection.matrixSplits && s.rotIn >= 2048 ? 1024u : TRELLIS_THREADS;
     graph.add("trellis_rotate_rows", {input, s.plane1, rotated}, tile, {s.inputSize / s.rotIn, planes, 1},
               {threads, 1, 1});
-    const uint32_t blocks = (rows + TRELLIS_PREFILL_ROWS - 1) / TRELLIS_PREFILL_ROWS;
+    const auto height = matrix ? TRELLIS_MATRIX_ROWS : TRELLIS_PREFILL_ROWS;
+    const auto blocks = (rows + height - 1) / height;
     std::vector<metal::MetalBuffer> buffers{rotated, s.plane0, s.plane1, s.meta, output};
     if (residual) buffers.push_back(residual);
     const auto kernel = matrix ? (residual ? "trellis_matrix_r" : "trellis_matrix")

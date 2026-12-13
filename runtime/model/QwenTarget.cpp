@@ -68,10 +68,10 @@ void QwenTargetGeometry::finish(std::span<const ops::BlockMoeWeights *const> moe
                                 const ops::Projection &logits) {
   moeRouterFormat = ops::moeRouterFormat(moeBlocks);
   moeInt8Experts = ops::moeInt8Experts(moeBlockShape(), moeBlocks);
-  moeTrellisExperts = !moeBlocks.empty() && std::ranges::all_of(moeBlocks, [](const ops::BlockMoeWeights *block) {
-    const auto takes = [](const ops::BlockExpertProjection &p) { return p.routed.isTrellis() && p.shared.isTrellis(); };
-    return !block->stream && takes(block->gate) && takes(block->up) && takes(block->down);
-  });
+  // A single workspace serves every layer. Ordinary resident experts
+  // can use the same grouping, with their own gather and weight kernels.
+  moeTrellisExperts = std::ranges::none_of(moeBlocks, [](const auto *block) { return block->stream; }) &&
+                      std::ranges::any_of(moeBlocks, [](const auto *block) { return block->gate.routed.isTrellis(); });
   prefillProjections = decodeProjections;
   include(logits);
   // The draft's head over its subset of the vocabulary: a view of the head's

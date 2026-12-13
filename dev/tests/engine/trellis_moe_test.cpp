@@ -26,7 +26,7 @@ template <typename Params> Params paramsOf(const metal::ComputeDispatch &dispatc
 }
 
 // Compare complete routing, expert passes and combine with the single-row kernels.
-// Each projection has independent signs, including both shared gate and up.
+// Exercise both independent projections and a split gate/up input.
 void compare(metal::MetalBackend &backend, const BlockMoeWeights &weights, MoeBuffers b, const MoePlan &plan) {
   std::mt19937 random(42);
   const auto fill = [](const metal::MetalBuffer &buffer, auto value) {
@@ -48,6 +48,17 @@ void compare(metal::MetalBackend &backend, const BlockMoeWeights &weights, MoeBu
       fill(part->plane1, word);
       fill(part->meta, [&] { return (1.0f + number()) * .001f; });
     }
+  }
+  if (weights.fusedTrellisGateUp) {
+    const auto copyInput = [](const QuantizedSegment &gate, const QuantizedSegment &up, uint32_t count) {
+      const auto input = gate.inputSize / 8;
+      const auto stride = input + gate.outputSize / count / 8;
+      for (uint32_t i = 0; i < count; ++i)
+        std::memcpy(static_cast<uint8_t *>(up.plane1.contents()) + i * stride,
+                    static_cast<const uint8_t *>(gate.plane1.contents()) + i * stride, input);
+    };
+    copyInput(weights.gate.routed, weights.up.routed, weights.slots);
+    copyInput(weights.gate.shared, weights.up.shared, 1);
   }
   const bool matrix = plan.configuration().trellisMatrix;
   const auto shape = plan.shape();
@@ -79,24 +90,31 @@ void compare(metal::MetalBackend &backend, const BlockMoeWeights &weights, MoeBu
     metal::CommandGraph graph;
     test::addMoeStep(graph, b, weights, MoE::plan(shape, rows, config));
     const auto steps = graph.dispatches();
-    require(steps.size() == (reference ? 6 : 10), "wrong trellis expert dispatch count");
-    if (reference || !matrix)
-      require(steps[3].pipelineName == (reference ? "moe_trellis_gate_up" : "moe_trellis_rotate"),
-              "wrong trellis expert path");
-    if (!matrix && !reference)
-      for (uint32_t i : {4u, 6u, 8u})
-        require(steps[i].pipelineName == "moe_trellis_staged" &&
-                    steps[i].constants == std::vector<uint32_t>{uint32_t(config.trellisRegisters)},
-                "wrong trellis weight specialization");
-    if (matrix && !reference)
-      for (uint32_t i : {3u, 5u, 7u}) {
-        const auto &rotate = steps[i], &multiply = steps[i + 1];
-        require(rotate.pipelineName == "moe_trellis_matrix_rotate" && rotate.threadgroups.y == routes &&
-                    multiply.pipelineName == "moe_trellis_matrix" && multiply.threadsPerThreadgroup.x == 256 &&
-                    multiply.threadgroups.y == plan.maximumTiles() &&
-                    multiply.indirectThreadgroups.buffer.sameView(b.scratch.tileCount),
-                "wrong trellis matrix dispatch");
+    if (reference) {
+      require(steps.size() == 6 && steps[3].pipelineName == "moe_trellis_gate_up", "wrong expert reference");
+    } else {
+      require(steps.size() == (weights.fusedTrellisGateUp ? 9 : 10), "wrong trellis expert dispatch count");
+      uint32_t index = 3;
+      for (uint32_t pass = 0; pass < 3; ++pass) {
+        if (pass != 1 || !weights.fusedTrellisGateUp) {
+          const auto &rotate = steps[index++];
+          const bool large = (matrix || config.trellisRegisters) && shape.hiddenSize == 2048 && pass < 2;
+          require(rotate.threadsPerThreadgroup.x == (large ? 1024u : TRELLIS_THREADS), "wrong rotation width");
+          require(rotate.pipelineName == (matrix ? "moe_trellis_matrix_rotate" : "moe_trellis_rotate") &&
+                      rotate.threadgroups.y == routes, "wrong trellis input transform");
+        }
+        const auto &multiply = steps[index++];
+        if (matrix)
+          require(multiply.pipelineName == "moe_trellis_matrix" && multiply.threadsPerThreadgroup.x == 256 &&
+                      multiply.threadgroups.y == plan.maximumTiles() &&
+                      multiply.indirectThreadgroups.buffer.sameView(b.scratch.tileCount),
+                  "wrong trellis matrix dispatch");
+        else
+          require(multiply.pipelineName == "moe_trellis_staged" &&
+                      multiply.constants == std::vector<uint32_t>{uint32_t(config.trellisRegisters)},
+                  "wrong trellis weight specialization");
       }
+    }
     for (const MoeScratchField &field : kMoeScratchFields) {
       const auto &buffer = b.scratch.*field.buffer;
       if (buffer) std::memset(buffer.contents(), 0xff, buffer.sizeBytes());
@@ -126,8 +144,8 @@ void compare(metal::MetalBackend &backend, const BlockMoeWeights &weights, MoeBu
   require(norm > 0 && std::sqrt(error / norm) < .003, "staged Trellis MoE differs from the single-row path");
 }
 
-// Qwen4-35B, eight full verify lanes. A smaller matrix step may need
-// more scratch than the longest step, which uses the ordinary kernels.
+// Qwen4-35B, eight full verify lanes. The matrix pass can handle holes in
+// the verified route list. Only a sufficiently full prefill uses staging.
 void checkArena(const metal::MetalBackend &backend) {
   const ExecutionPlans plans(backend.capabilities(), Int8Activations::On);
   constexpr uint32_t maximum = SPLASH_MAXIMUM_BATCH_WIDTH * SPLASH_TARGET_VERIFY_ROWS;
@@ -138,21 +156,35 @@ void checkArena(const metal::MetalBackend &backend) {
   const bool matrix = plans.calibration().projection.matrixSplits.has_value();
   for (uint32_t rows = 1; rows <= maximum; ++rows) {
     const auto plan = plans.moe(shape, router, rows, StepKind::Decode);
-    require(plan.configuration().trellisMatrix == (matrix && rows <= 64), "wrong trellis matrix boundary");
+    require(plan.configuration().trellisMatrix == matrix, "wrong trellis verify path");
     for (auto field : kMoeWorkspaceFields)
       require(plan.workspace().*field <= arena.*field, "trellis step exceeds the eight-lane arena");
   }
+  const auto prefill = plans.moeWorkspace(shape, router, SPLASH_PREFILL_TOKEN_BUDGET, StepKind::Prefill);
+  const auto warm = plans.prefillRowClasses(std::pair{shape, router}, {}, {}, true);
+  require(!matrix || std::ranges::find(warm, 256u) != warm.end(), "long trellis prefill not warmed");
+  for (uint32_t rows : {64u, 65u, 128u, 255u, 256u, 257u}) {
+    const auto plan = plans.moe(shape, router, rows, StepKind::Prefill);
+    require(plan.configuration().trellisMatrix == (matrix && rows < 256) &&
+                plan.configuration().trellisRegisters == (matrix && rows >= 256),
+            "wrong trellis prefill boundary");
+    for (auto field : kMoeWorkspaceFields)
+      require(plan.workspace().*field <= prefill.*field, "trellis step exceeds the prefill arena");
+  }
   shape.trellisExperts = false;
   require(!plans.moe(shape, router, 64, StepKind::Decode).configuration().trellisMatrix,
-          "trellis matrix selected for mixed layers");
+          "trellis matrix selected without trellis experts");
 }
 
 // Encode at the exact plane extents. A large prompt ends in a partial
 // shared tile and exercises both halves of a 64-row grouping.
 void check(metal::MetalBackend &backend, uint32_t rows, bool verified, MoeExpertTile tile = MoeExpertTile::M8,
-           bool calibrated = false) {
+           bool calibrated = false, bool fused = false) {
   const bool large = calibrated && rows == 9;
-  const uint32_t hidden = large ? 2048 : 256, width = large ? 512 : 128, experts = 8;
+  // 2 of 64 has the production ratio of 8 of 256, without large weights.
+  const uint32_t hidden = large || (fused && rows == 256) ? 2048 : 256;
+  const uint32_t width = large ? 512 : 128;
+  const uint32_t experts = calibrated && rows >= 65 ? 64 : 8;
   MoeShape shape{hidden, experts, large ? 8u : 2u, width};
   shape.trellisExperts = calibrated;
   const auto buffer = [&](uint64_t bytes) { return test::sharedBuffer(backend, bytes); };
@@ -168,12 +200,14 @@ void check(metal::MetalBackend &backend, uint32_t rows, bool verified, MoeExpert
   weights.slotTable = buffer(experts * 4);
   weights.expertScales = buffer(3 * experts * 4);
   weights.gate = {segment(width, hidden, experts, calibrated ? TrellisT2 : TrellisT3, hidden),
-                  segment(width, hidden, 1, TrellisT4, 64)};
+                  segment(width, hidden, 1, TrellisT4, hidden == 2048 ? hidden : 64)};
   weights.up = {segment(width, hidden, experts, TrellisT3, hidden),
-                segment(width, hidden, 1, calibrated ? TrellisT2p5 : TrellisT5, 128)};
+                segment(width, hidden, 1, calibrated ? TrellisT2p5 : TrellisT5, hidden == 2048 ? hidden : 128)};
   weights.down = {segment(hidden, width, experts, calibrated ? (rows % 2 ? TrellisT3p5 : TrellisT5) : TrellisT4, width),
                   segment(hidden, width, 1, TrellisT6, 32)};
 
+  weights.fusedTrellisGateUp = fused;
+  if (fused) weights.up.shared.rotIn = weights.gate.shared.rotIn;
   MoeConfig config;
   config.expertTile = tile;
   config.chainedPasses = verified;
@@ -182,10 +216,10 @@ void check(metal::MetalBackend &backend, uint32_t rows, bool verified, MoeExpert
     config = selectMoe(calibration, Int8Activations::On, verified ? StepKind::Decode : StepKind::Prefill,
                        shape, weights.router.formatId, rows);
     const bool registers = calibration.projection.matrixSplits.has_value();
-    require(config.trellisMatrix == (registers && rows <= 64) &&
-                config.trellisRegisters == (registers && rows > 64),
+    require(config.trellisMatrix == (registers && rows < 256) &&
+                config.trellisRegisters == (registers && rows >= 256),
             "wrong trellis expert selection");
-    if (!registers && rows <= 64) return;
+    if (!registers && rows < 256) return;
   }
   const MoePlan plan = MoE::plan(shape, rows, config);
   MoeBuffers b;
@@ -250,8 +284,11 @@ int main(int argc, char **argv) {
     check(backend, 17, false);
     check(backend, 129, false);
     check(backend, 113, false, MoeExpertTile::M64);
-    for (uint32_t rows : {1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u, 9u, 16u, 64u, 65u, 129u})
-      check(backend, rows, rows == 16 || rows == 64, MoeExpertTile::M8, true);
+    for (uint32_t rows : {1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u, 9u, 65u, 129u, 255u, 256u})
+      check(backend, rows, false, MoeExpertTile::M8, true);
+    for (uint32_t rows : {16u, 64u, 80u, 128u}) check(backend, rows, true, MoeExpertTile::M8, true);
+    check(backend, 80, true, MoeExpertTile::M8, true, true);
+    check(backend, 256, false, MoeExpertTile::M8, true, true);
     std::cout << "trellis_moe_test: PASS\n";
     return 0;
   } catch (const std::exception &error) {

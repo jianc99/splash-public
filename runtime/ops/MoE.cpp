@@ -277,15 +277,10 @@ MoePlan::MoePlan(MoeShape shape, uint32_t rows, MoeConfig config)
 
 namespace {
 
-// A staged pass amortizes its 32-row matmul once the routed experts
-// average a quarter tile each. A verified grouping can leave holes at
-// the end of groupedRoutes, and a narrow step has no grouped input.
-// The two down input planes must fit in that same grouped input.
+// A verified grouping can leave holes at the end of groupedRoutes,
+// and a narrow step has no grouped input.
 bool stagedTrellis(const MoePlan &plan, const MoeBuffers &buffers) {
-  const MoeShape shape = plan.shape();
-  return !buffers.lanes && !plan.narrow() && plan.rows() >= TRELLIS_PREFILL_ROWS &&
-         plan.rows() * shape.expertsPerToken >= shape.experts * (TRELLIS_PREFILL_ROWS / 4) &&
-         shape.expertIntermediateSize <= shape.hiddenSize / 2;
+  return !buffers.lanes && !plan.narrow() && plan.shape().canStageTrellis(plan.rows());
 }
 
 // A step's grouping into tiles, which its expert passes read: the gate/up
@@ -342,32 +337,37 @@ void addTrellisExperts(metal::CommandGraph &graph, const MoeBuffers &buffers, co
   };
   const bool matrix = plan.configuration().trellisMatrix;
   if (matrix || stagedTrellis(plan, buffers)) {
-    // Both tiles rotate each projection separately. Up overwrites
-    // gate with SwiGLU. Only the staged tile borrows the final output.
+    // The up pass can keep the gate input. Each expert still uses its
+    // own output signs and scales. Down always rotates the SwiGLU rows.
     const auto pass = [&](const BlockExpertProjection &p, uint32_t index) {
       const bool down = index == 2;
+      const bool rotate = index != 1 || !weights.fusedTrellisGateUp;
       const TrellisMoeStagedParams args{params(p), index};
-      const uint32_t blocks = p.routed.inputSize / std::min(p.routed.rotIn, p.shared.rotIn);
+      const auto rotation = std::min(p.routed.rotIn, p.shared.rotIn);
+      const auto blocks = p.routed.inputSize / rotation;
+      const auto threads = (matrix || plan.configuration().trellisRegisters) && rotation >= 2048 ? 1024u : TRELLIS_THREADS;
       const auto &input = down ? scratch.expertIntermediate : buffers.input;
       const auto &output = down ? scratch.expertOutput : scratch.expertIntermediate;
       const metal::DispatchSize groups{down ? group.down_columns : group.gate_up_columns, plan.maximumTiles(), 1};
       const metal::IndirectGrid grid{scratch.tileCount, down ? offsetof(MoeTileCount, down_grid)
                                                             : offsetof(MoeTileCount, gate_up_grid)};
       if (matrix) {
-        graph.add("moe_trellis_matrix_rotate",
-                  {input, scratch.groupedRoutes, scratch.routeRows, scratch.selectedExperts, weights.slotTable,
-                   p.routed.plane1, p.shared.plane1, scratch.groupedInput},
-                  args, {blocks, routes, 1}, {TRELLIS_THREADS, 1, 1});
+        if (rotate)
+          graph.add("moe_trellis_matrix_rotate",
+                    {input, scratch.groupedRoutes, scratch.routeRows, scratch.selectedExperts, weights.slotTable,
+                     p.routed.plane1, p.shared.plane1, scratch.groupedInput},
+                    args, {blocks, routes, 1}, {threads, 1, 1});
         graph.add("moe_trellis_matrix",
                   {scratch.groupedInput, scratch.tileDescriptors, weights.slotTable, weights.expertScales,
                    p.routed.plane0, p.routed.plane1, p.routed.meta, p.shared.plane0, p.shared.plane1, p.shared.meta, output},
                   args, groups, grid, {2 * TRELLIS_THREADS, 1, 1});
       } else {
         const auto &lo = down ? scratch.groupedInput : scratch.expertOutput;
-        graph.add("moe_trellis_rotate",
-                  {input, scratch.groupedRoutes, scratch.selectedExperts, weights.slotTable,
-                   p.routed.plane1, p.shared.plane1, scratch.groupedInput, lo},
-                  args, {blocks, routes, 1}, {TRELLIS_THREADS, 1, 1});
+        if (rotate)
+          graph.add("moe_trellis_rotate",
+                    {input, scratch.groupedRoutes, scratch.selectedExperts, weights.slotTable,
+                     p.routed.plane1, p.shared.plane1, scratch.groupedInput, lo},
+                    args, {blocks, routes, 1}, {threads, 1, 1});
         graph.add("moe_trellis_staged",
                   {scratch.groupedInput, lo, scratch.tileDescriptors, weights.slotTable, weights.expertScales,
                    p.routed.plane0, p.routed.plane1, p.routed.meta, p.shared.plane0, p.shared.plane1, p.shared.meta, output},

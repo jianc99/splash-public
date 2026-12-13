@@ -130,6 +130,9 @@ static_assert(ops::trellisPrefillRows(512) == 128 && ops::trellisPrefillRows(307
 static_assert(ops::trellisPlaneRows(1) == 8 && ops::trellisPlaneRows(8) == 8);
 static_assert(ops::trellisPlaneRows(9) == 16 && ops::trellisPlaneRows(16) == 16);
 
+static_assert(ops::trellisPlaneRows(17) == 32 && ops::trellisPlaneRows(33) == 48);
+static_assert(ops::trellisPlaneRows(127) == 128 && ops::trellisPlaneRows(129) == 129);
+
 template <uint32_t n, uint32_t k = 192, uint32_t rotation = 64>
 void dense(MetalBackend &backend, const Vector &v, uint32_t count) {
   const ops::Linear linear(backend.capabilities(), ops::Int8Activations::On, ops::StepKind::Decode);
@@ -178,7 +181,8 @@ void dense(MetalBackend &backend, const Vector &v, uint32_t count) {
   if (shortBatch)
     require((tile == ops::TrellisTile::Matrix) == projection.matrixSplits.has_value(), "wrong device matrix tile");
   if (!shortBatch && projection.matrixSplits)
-    require(tile == ops::TrellisTile::Prefill, "trellis batch reverted to one dot per row");
+    require(tile == (count <= 128 ? ops::TrellisTile::Matrix : ops::TrellisTile::Prefill),
+            "wrong multi-tile projection");
   const auto rotated = bytes ? sharedBuffer(backend, bytes) : MetalBuffer{};
   ops::addTrellis(graph, projection, input, segment, bf, count, stride, ops::FloatOutput::BFloat16, {}, rotated);
   ops::addTrellis(graph, projection, input, segment, added, count, stride, ops::FloatOutput::BFloat16, aux, rotated);
@@ -191,7 +195,7 @@ void dense(MetalBackend &backend, const Vector &v, uint32_t count) {
     require(std::all_of(data + count * stride, data + guarded, [](uint16_t v) { return v == 0xdada; }),
             "trellis wrote past the last live row");
   }
-  if ((count == 3 || count == 9) && tile == ops::TrellisTile::Matrix) {
+  if ((count == 3 || count == 9 || count == 17 || count == 33) && tile == ops::TrellisTile::Matrix) {
     const test::BufferExtent extents[] = {{0, count * k * 2, 2, "trellis input"},
                                           {1, count * stride * 2, 2, "trellis output"},
                                           {2, count * stride * 2, 2, "trellis residual"},
@@ -385,14 +389,21 @@ int main(int argc, char **argv) {
         dense<128, 96, 32>(backend, v, 8);
         dense<128, 96, 32>(backend, v, 9);
         for (uint32_t rows : {17u, 31u, 32u, 33u}) dense<256>(backend, v, rows);
+        dense<128, 96, 32>(backend, v, 17);
         dense<256>(backend, v, 257);
         dense<256, 96, 32>(backend, v, 257);
       }
+      // Nine steps per lane leave a tail after the T3 correction loop's unroll.
+      dense<128, 288, 32>(backend, kTiles[2], 17);
+      dense<256, 288, 32>(backend, kTiles[2], 257);
       // The last prefill tile crosses the 16-row register boundary.
       for (uint32_t tail : {15u, 16u, 17u}) dense<256>(backend, kTiles[6], 256 + tail);
       dense<128, 2048, 2048>(backend, kTiles[6], 2);
       dense<128, 4096, 2048>(backend, kTiles[6], 3);
       dense<128, 4096, 4096>(backend, kTiles[6], 2);
+      for (uint32_t rows : {24u, 25u, 49u, 64u, 65u, 127u, 128u, 129u}) dense<128>(backend, kTiles[6], rows);
+      dense<128, 2048, 2048>(backend, kTiles[6], 17);
+      dense<128, 2048, 2048>(backend, kTiles[6], 129);
       mixed(backend);
       routed(backend, false);
       if (ops::KernelCalibration::of(backend.capabilities()).projection.matrixSplits) routed(backend, true);

@@ -5,7 +5,6 @@
 #include "ops/KernelCalibration.hpp"
 #include "ops/Weights.hpp"
 
-#include <algorithm>
 #include <string_view>
 
 namespace splash::ops {
@@ -18,15 +17,19 @@ inline constexpr uint32_t trellisPrefillRows(uint32_t columns) noexcept {
   return 1 + (16 * TRELLIS_PREFILL_ROWS * TRELLIS_THREADS - 1) / columns;
 }
 
+// Eight register tiles expose enough parallel work across M. Beyond
+// that, the larger prefill tile amortizes more weight decodes.
+inline constexpr uint32_t kTrellisMatrixLimit = 8 * TRELLIS_MATRIX_ROWS;
+
 inline constexpr uint32_t trellisPlaneRows(uint32_t rows) noexcept {
-  return rows <= TRELLIS_MATRIX_ROWS / 2 ? TRELLIS_MATRIX_ROWS / 2 : TRELLIS_MATRIX_ROWS;
+  if (!rows || rows > kTrellisMatrixLimit) return rows;
+  if (rows <= TRELLIS_MATRIX_ROWS / 2) return TRELLIS_MATRIX_ROWS / 2;
+  return (rows + TRELLIS_MATRIX_ROWS - 1) / TRELLIS_MATRIX_ROWS * TRELLIS_MATRIX_ROWS;
 }
 
 inline TrellisTile trellisTile(uint32_t rows, uint32_t columns, const ProjectionCalibration &projection) {
-  // Once the short tile fills, keep sharing weights across rows. The
-  // column threshold only applies to devices that stage through memory.
   if (projection.matrixSplits)
-    return rows <= TRELLIS_MATRIX_ROWS ? TrellisTile::Matrix : TrellisTile::Prefill;
+    return rows <= kTrellisMatrixLimit ? TrellisTile::Matrix : TrellisTile::Prefill;
   return rows >= trellisPrefillRows(columns) ? TrellisTile::Prefill : TrellisTile::Linear;
 }
 
@@ -34,7 +37,7 @@ inline TrellisTile trellisTile(uint32_t rows, uint32_t columns, const Projection
 // needs a full left operand even when the batch occupies only one row.
 inline constexpr uint64_t trellisRotationBytes(uint32_t rows, uint32_t inputs, FloatOutput output) noexcept {
   if (!rows || output == FloatOutput::Float32) return 0;
-  return uint64_t{std::max(rows, trellisPlaneRows(rows))} * inputs * 4;
+  return uint64_t{trellisPlaneRows(rows)} * inputs * 4;
 }
 
 void addTrellis(metal::CommandGraph &graph, const ProjectionCalibration &projection,

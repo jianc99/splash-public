@@ -5,18 +5,52 @@
 #include "metal/kernels/common/gguf_staged_tile.h"
 #include "metal/kernels/common/trellis.h"
 
+// A 1024-point Walsh-Hadamard transform is two 32-point transforms
+// separated by a transpose. Swizzle the low five address bits so both
+// traversals use distinct banks. Finish the remaining 2 or 4 blocks in
+// registers, in the same butterfly order as trellis_rotate_input.
+template <ushort Blocks, bool InPlace = false, class Store>
+inline void trellis_rotate_large(device const bfloat *input, device const uint *signs, uint tid,
+                                 threadgroup float *tmp, Store store) {
+  const uint lane = tid % 32, row = tid / 32;
+#pragma unroll
+  for (ushort j = 0; j < Blocks; ++j) {
+    const uint i = tid + j * 1024;
+    tmp[i ^ row] = hadamard32(trellis_signed(float(input[i]), signs, i), lane);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const uint transposed = lane * 32 + row;
+  float4 v = 0;
+#pragma unroll
+  for (ushort j = 0; j < Blocks; ++j) v[j] = tmp[(transposed ^ lane) + j * 1024];
+  if constexpr (InPlace) threadgroup_barrier(mem_flags::mem_threadgroup);
+  v = hadamard32(v, lane);
+  if constexpr (Blocks == 4) v = hadamard4(v);
+  else v.xy = float2(v.x + v.y, v.x - v.y);
+#pragma unroll
+  for (ushort j = 0; j < Blocks; ++j) {
+    const float x = v[j] * rsqrt(float(Blocks * 1024));
+    store(transposed + j * 1024, x);
+  }
+}
+
 // Store the transformed row once for all its output blocks. A second bf16
 // plane keeps the rounding error of the first, so both matmuls use the same
 // staged weights and accumulate into one fp32 result.
 inline void trellis_rotate_row(device const bfloat *input, device const uint *signs, device bfloat *hi,
-                               device bfloat *lo, uint base, uint size, uint tid, threadgroup float *tmp) {
-  trellis_rotate_input(input, signs, base, size, tid, tmp);
-  const float unit = rsqrt(float(size));
-  for (uint i = tid; i < size; i += TRELLIS_THREADS) {
-    const float v = tmp[i] * unit;
-    const bfloat rounded = bfloat(v);
+                               device bfloat *lo, uint base, uint size, uint tid, uint threads, threadgroup float *tmp) {
+  const auto store = [&](uint i, float value) {
+    const bfloat rounded = bfloat(value);
     hi[base + i] = rounded;
-    lo[base + i] = bfloat(v - float(rounded));
+    lo[base + i] = bfloat(value - float(rounded));
+  };
+  if (threads == 1024) {
+    if (size == 2048) trellis_rotate_large<2>(input + base, signs + base / 32, tid, tmp, store);
+    else trellis_rotate_large<4>(input + base, signs + base / 32, tid, tmp, store);
+  } else {
+    trellis_rotate_input(input, signs, base, size, tid, tmp);
+    const float unit = rsqrt(float(size));
+    for (uint i = tid; i < size; i += TRELLIS_THREADS) store(i, tmp[i] * unit);
   }
 }
 
@@ -44,6 +78,7 @@ inline void trellis_finish(device bfloat *hi, device bfloat *lo, device const ui
     if (code <= TrellisT3) {
       float sum = 0;
       const uint offset = r * k * (Interleaved ? 2 : 1);
+#pragma unroll 8
       for (uint i = lane; i < k; i += 32) sum += float(hi[offset + i]) + float(lo[offset + i]);
       correction = kTrellisCentreDelta * simd_sum(sum);
     }
@@ -131,11 +166,10 @@ __attribute__((always_inline)) inline void trellis_staged_tile(
   auto my = stage + sg * kStagedSimdgroupStage;
   auto acc = staged_accumulator<Rows, N, K>(hi, k, my);
   gguf_zero(acc);
-  // Dynamic slice heights prevent even the last partial tile from reading
-  // another expert or past the end of either rotated plane.
+  // Each K step is complete. Only the row count can be short, so bound
+  // its view to this expert even on the last partial tile.
   const auto input = [&](device bfloat *x, uint pos) {
-    auto a = tensor(x, dextents<int, 2>{int(k), int(rows)}, array<int, 2>{1, int(k)});
-    return a.template slice<K, dynamic_extent>(pos, 0);
+    return tensor(x + pos, extents<int, K, dynamic_extent>{int(rows)}, array<int, 2>{1, int(k)});
   };
   if (K == 64 || kTrellisRegisters) {
     const auto coord = matrix_coord(lane);

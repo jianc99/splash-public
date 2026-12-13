@@ -3,6 +3,7 @@
 #include "metal/CommandGraph.hpp"
 #include "metal/abi/ExecutionGeometry.h"
 #include "metal/abi/MoE.h"
+#include "metal/abi/Trellis.h"
 #include "ops/LaneRows.hpp"
 #include "ops/Linear.hpp"
 #include "ops/ShortConvolution.hpp"
@@ -97,8 +98,15 @@ struct MoeShape final {
   // (kernels/common/softcapped_swiglu.h); 0 for silu(gate) * up.
   uint32_t gateSoftcap = 0;
   uint32_t upSoftcap = 0;
-  // All layers can use the same resident trellis expert plan.
+  // All layers are resident and at least one uses trellis experts.
   bool trellisExperts = false;
+
+  // Staging pays for a quarter tile per routed expert. Both rotated
+  // planes of the down input must fit the grouped input buffer.
+  [[nodiscard]] constexpr bool canStageTrellis(uint32_t rows) const noexcept {
+    return rows >= TRELLIS_PREFILL_ROWS && expertIntermediateSize <= hiddenSize / 2 &&
+           uint64_t{rows} * expertsPerToken >= uint64_t{experts} * (TRELLIS_PREFILL_ROWS / 4);
+  }
 
   [[nodiscard]] constexpr bool valid() const noexcept {
     // Experts of an intermediate width that fills 64-column tiles, and a
@@ -269,6 +277,8 @@ struct BlockMoeWeights final {
   // Views of the shared expert for a layer whose adapter updates it.
   Projection sharedGateProjection = {}, sharedUpProjection = {}, sharedDownProjection = {};
   bool sharedLora = false;
+  // Both halves of an oQh gate_up_proj share the input transform.
+  bool fusedTrellisGateUp = false;
 };
 // The one chunk of a block whose routed segments hold all its `slots`
 // experts, slot e expert e: its floor chunk, of floorSlots = chunkSlots =
