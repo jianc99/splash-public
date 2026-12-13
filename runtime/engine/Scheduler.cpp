@@ -579,7 +579,10 @@ std::optional<Scheduler::Planned> Scheduler::planPrefill(std::vector<Lane> ready
   // A group command runs in passes, contended or not; any other runs whole,
   // cut while a lane of its priority or a higher one decodes.
   const bool group = groups(leader);
-  const bool cut = !group && contended(tier);
+  // A promotion should finish a prompt that fits a chunk, but cannot
+  // monopolize prefill for a multi-chunk group ahead of queued work.
+  const bool cut = (!group && contended(tier)) ||
+                   (tier < leader.request->own && leader.remaining() > kChunk);
   Planned result;
   std::vector<model::PrefillLane> lanes{{leader.processed, ownRows(leader), leader.shape.indexPages}};
   // A layer's attention pairs bound the rows, which passes never lower.
@@ -613,8 +616,10 @@ std::optional<Scheduler::Planned> Scheduler::planPrefill(std::vector<Lane> ready
     const uint32_t rows = (view->remaining() - 1) % std::min(groupRows(*view), view->shape.rowCap) + 1;
     // A first token waits for every lane in the command. If the leader
     // finishes its prompt here, take multiple chunks from a joiner only
-    // when they finish its prompt too.
-    if (lanes.front().rows == leader.remaining() && rows > kChunk && rows < view->remaining())
+    // when they finish its prompt too. A promotion never brings multiple
+    // chunks into another lane's command.
+    if (rows > kChunk && (tier < view->request->own ||
+                          (lanes.front().rows == leader.remaining() && rows < view->remaining())))
       continue;
     std::vector<model::PrefillLane> with = lanes;
     with.push_back({view->processed, rows, view->shape.indexPages});
@@ -845,8 +850,12 @@ void Scheduler::complete(const BatchPlan &plan, std::span<const StepResult> resu
   // An intermediate pass can still be discarded. Reset the wait and
   // restore the original priority only when the command commits work.
   if (!prefill || plan.pass + 1 == plan.passes) {
-    for (const BatchItem &item : plan.items) {
-      Request &request = get(item.requestId);
+    for (const StepResult &result : results) {
+      Request &request = get(result.requestId);
+      // A restore handing back to decode has no new output yet. Keep
+      // its turn through one decode, never across another prefill unit.
+      if (result.replayOnly && request.phase == Phase::Decode)
+        continue;
       request.starved = 0.0;
       if (request.spec.priority != request.own) {
         request.spec.priority = request.own;

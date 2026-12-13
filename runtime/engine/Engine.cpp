@@ -829,8 +829,17 @@ bool Engine::admitQueued(double now) {
   // reaching preemptBelow: a Normal prompt behind a Background start promoted
   // to Normal waited for a lane to end while Background lanes decoded.
   const Request *const yielding = lanesFull ? laneToYield() : nullptr;
+  // Lane contention respects the promotion that scheduled this turn.
+  // A memory refusal still takes the lane at its original priority.
+  const auto takesLane = [&](const Request &start) {
+    if (!yielding || yielding->request.priority <= start.request.priority)
+      return false;
+    const uint64_t id = yielding->request.id;
+    return scheduler_.priority(id) > start.request.priority ||
+           (passCommand_.holds(id) && passCommand_.anyEnded());
+  };
   const auto takesNone = [&](const PrefillAdmission &candidate) {
-    return yielding->request.priority <= request(candidate.requestId).request.priority;
+    return !takesLane(request(candidate.requestId));
   };
   if (yielding && !std::ranges::all_of(candidates, takesNone))
     std::erase_if(candidates, takesNone);
@@ -895,12 +904,12 @@ bool Engine::admitQueued(double now) {
     if (resourceRetryReady(active, now)) {
       if (lanesFull) {
         // A start waiting for its pixels cannot use a lane it preempts.
-        if (yielding && yielding->request.priority > active.request.priority && !active.request.images.empty() &&
+        if (takesLane(active) && !active.request.images.empty() &&
             awaitsPixels(active, cachedTokens(active, true))) {
           progressed |= active.finalized;
           continue;
         }
-        if (preemptBelow(active.request.priority, now)) {
+        if (takesLane(active) && preemptBelow(active.request.priority, now)) {
           // The suspension is this pass's progress, whatever the next admits.
           static_cast<void>(admitQueued(now));
           return true;
@@ -2152,7 +2161,9 @@ void Engine::apply(const Pending &command, std::span<const ModelStepResult> resu
     }
     schedulerResults.push_back({active.request.id, result.consumedPromptTokens,
                                 complete, result.nextDecodeStage,
-                                static_cast<uint32_t>(result.outputTokens.size())});
+                                static_cast<uint32_t>(result.outputTokens.size()),
+                                plan.kind == WorkKind::Prefill &&
+                                    item.promptOffset + result.consumedPromptTokens <= active.replayCountEnd});
     if (waitsForMask(result.nextDecodeStage)) {
       events_.maskRequested({active.request.id, {}, {}});
       active.maskRequestedMilliseconds = now;

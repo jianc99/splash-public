@@ -2985,11 +2985,12 @@ or below, one at a time, higher priority first and then in the order they
 arrived; the suspended requests a refused one holds back keep their resource
 waits from running out. An unstarted request of a higher priority than every
 suspended one starts first, by the same rule as outside recovery; while one is
-refused, or waits for scheduling, no suspended request resumes. When every
-lane is taken, or a new request's start is refused memory that no copy being
-written to disk is about to free, the resident of the lowest priority below it
-is suspended for it (`cache.priority_suspensions` in `/status`) and resumes
-once a lane and its memory are free. A request that takes a lane starts in it
+refused, or waits for scheduling, no suspended request resumes. When all lanes are taken, the lowest-ranked resident can yield to
+a new request of higher priority (`cache.priority_suspensions` in
+`/status`). A promotion can let that resident keep its turn, as described
+below. If memory is refused and no pending disk write can help, the
+lowest-ranked resident can still be suspended at its original priority.
+It resumes once a lane and memory are free. A request that takes a lane starts in it
 at once: the next command is its prompt's, before any more work of the lanes
 that remain, and a command between its passes that the suspension gave up runs
 again only after it (on a 32-core M5 Max a Foreground prompt under four
@@ -3009,29 +3010,28 @@ Foreground (`Scheduler::promoteStarved`). A tick with no higher-priority
 work preserves the wait. Waiting among peers for a lane, memory, a mask or
 a prefix earns no promotion. The threshold does not bound first-token time.
 
-Only committed prompt rows or a decode step clear the wait and restore the
-request's original priority. While a prefill command is between passes,
-promoting a single lane could make it displace its own command. The lanes
-still sharing that command therefore rise together. Once the command has
-been abandoned each request accumulates its own wait independently.
-A promotion orders admission, prefill and decode. Memory, lanes and waits
-for a shared prefix go by the request's own priority. A higher-priority
-start that lacks memory or a lane can still suspend a promoted request
-whose original priority was lower. That request also waits for a producer
-of its own priority or above to avoid computing their shared prefix twice.
-Each promotion buys one command of the work above, the time it takes:
-a lane more in its decode, a prefill unit cut to G or the 512-row floor, or a
-command in passes whole. Beside a Foreground lane that decodes without end
-and a Foreground prompt every 8 s, a starved Normal and Background request
-cost the Foreground lane 0.4% of its decode on Flint, 6% on the Studio's
-Flash-Next, 10% on the M6's 27B and 16% on the M6's Flash-Next, whose
-commands in passes take seconds (engine-sim). Where memory does not hold the
-requests together, a promoted lane, or a lane of its priority or lower that it
-ranks above, is the one that yields as it runs short (`Engine::laneToYield`):
-over 16 of engine-sim's random schedules at a 17G limit, lanes yielded 61
-times outside critical pressure, 59 of them promoted lanes and 2 Normal lanes
-a promoted Normal lane ranked above, and their replays took 348K prefill rows,
-against 2.7K at twice the limit.
+A promotion normally ends when a command commits prompt rows or runs a
+decode step. While a command is between passes, the lanes still sharing it
+rise together. Once the command has been abandoned each request accumulates
+its own wait independently.
+
+When all lanes are occupied, the engine selects a resident by its original
+rank. A new start waits if that resident's scheduled priority now matches
+or exceeds the start's original priority. A command holding an ended lane
+can still yield to release it. A promotion changes neither memory reclamation
+nor which producer a request waits for to reuse a shared prefix.
+
+A promoted leader with more than a chunk left uses the existing contended
+prefill size (`Scheduler::cutRows`). A promoted request joining another
+command can contribute at most one chunk. This limits the new work planned
+on promotion without changing a command already in flight. If a prefill
+only rebuilds old rows and hands the lane back to decode, it keeps its
+turn for one decode step. It has to compete again for another prefill.
+
+The engine simulation measures progress by new prompt positions and
+generated tokens. A dispatched pass can be discarded or repeat old rows.
+Under sustained load a request can still wait for a free lane, and a
+foreground request can wait through several passes of a slower command.
 
 ### Expert store and regrowth
 
