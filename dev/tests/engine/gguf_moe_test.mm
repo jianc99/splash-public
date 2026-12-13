@@ -2168,17 +2168,17 @@ void partialExpertInput(MetalBackend &backend) {
             "a partial expert tile missed a live row or read its neighbor");
 }
 
-// A decode step's chained passes (MoeConfig::chainedPasses) against its passes apart, bitwise, `iterations` times on
-// fresh rows: 8-row tiles in one and two K partitions at 8 rows (read in place) and 16 (gathered), in one at 32,
-// 16-row tiles at 12 and 16 rows and 32-row tiles at 40 and 64, each with down threadgroups that poll for their tile
-// and with ones that hand it at once to the tile's last gate/up threadgroup, over the 35B UD-Q4_K_M's formats (as
-// they fit the test's shape) and MLX affine 4-bit experts. Returns the iterations that failed.
+// Compare chained and separate passes on fresh rows, from single-row columns
+// through partial and full staged tiles. Exercise both polling and handoff,
+// one and two K partitions, and mixed codebooks as well as affine experts.
 int chainedStress(MetalBackend &backend, int iterations) {
   const MoeShape shape = kShape;
   const uint32_t H = kHidden, I = kIntermediate;
-  const std::array<std::array<Fmt, 6>, 2> formatSets{
+  const std::array<std::array<Fmt, 6>, 3> formatSets{
       std::array<Fmt, 6>{fitting(fmtNamed("q4k"), H), fitting(fmtNamed("q4k"), H), fitting(fmtNamed("q5k"), I),
                          fitting(fmtNamed("q80"), H), fitting(fmtNamed("q80"), H), fitting(fmtNamed("q80"), I)},
+      std::array<Fmt, 6>{fitting(fmtNamed("q4k"), H), fitting(fmtNamed("iq4xs"), H), fitting(fmtNamed("iq4nl"), I),
+                         fitting(fmtNamed("q80"), H), fitting(fmtNamed("q80"), H), fitting(fmtNamed("iq4nl"), I)},
       std::array<Fmt, 6>{fitting(fmtNamed("af4g64"), H), fitting(fmtNamed("af4g64"), H),
                          fitting(fmtNamed("af4g64"), I), fitting(fmtNamed("af4g64"), H),
                          fitting(fmtNamed("af4g64"), H), fitting(fmtNamed("af4g64"), I)}};
@@ -2187,7 +2187,9 @@ int chainedStress(MetalBackend &backend, int iterations) {
   MoeConfig split{MoeExpertTile::M8};
   split.gateUpPartitions = split.downPartitions = 2;
   const MoeConfig eight{MoeExpertTile::M8}, sixteen{MoeExpertTile::M16}, thirtyTwo{MoeExpertTile::M32};
-  const std::array<std::pair<uint32_t, MoeConfig>, 9> steps{
+  const std::array<std::pair<uint32_t, MoeConfig>, 14> steps{
+      std::pair{1u, eight},    std::pair{2u, eight},     std::pair{3u, eight},
+      std::pair{7u, split},    std::pair{33u, thirtyTwo},
       std::pair{8u, eight},    std::pair{16u, eight},    std::pair{32u, eight},
       std::pair{8u, split},    std::pair{16u, split},    std::pair{12u, sixteen},
       std::pair{16u, sixteen}, std::pair{40u, thirtyTwo}, std::pair{64u, thirtyTwo}};
@@ -2197,6 +2199,10 @@ int chainedStress(MetalBackend &backend, int iterations) {
   // The output of `plan`'s step, its chained passes' down threadgroups making `polls` loads.
   const auto run = [&](const Model &m, const MoePlan &plan, uint32_t polls) {
     allocate(backend, b, plan);
+    // Stale intermediate reads must not pass merely because the previous
+    // dispatch wrote the same rows. All-ones is a NaN in BF16.
+    const auto &intermediate = b.moe.scratch.expertIntermediate;
+    std::memset(intermediate.contents(), 0xff, intermediate.sizeBytes());
     std::memset(b.moe.scratch.tileCount.contents(), 0xff, b.moe.scratch.tileCount.sizeBytes());
     std::memset(b.moe.output.contents(), 0, b.moe.output.sizeBytes());
     CommandGraph graph;
@@ -2210,6 +2216,9 @@ int chainedStress(MetalBackend &backend, int iterations) {
         dispatch.bytes[0].data = &chained;
       }
     static_cast<void>(backend.submitCommandAsync(step).wait());
+    const auto *values = static_cast<const __bf16 *>(b.moe.output.contents());
+    for (uint64_t i = 0; i < uint64_t{plan.rows()} * H; ++i)
+      require(std::isfinite(float(values[i])), "non-finite MoE output after poisoning the intermediate");
     const auto *bytes = static_cast<const uint8_t *>(b.moe.output.contents());
     return std::vector<uint8_t>(bytes, bytes + uint64_t{plan.rows()} * H * 2);
   };
