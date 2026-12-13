@@ -708,18 +708,18 @@ def metrics(run: Run) -> dict[str, list[float]]:
     for record in run.done:
         add("churn_ttft_s", record.get("ttft"))
         add("churn_latency_s", record["t"] - record["start"])
-        if record.get("decode_tps"):
-            add("churn_decode_ms_per_token", 1000 / record["decode_tps"])
+        # With fewer than two output tokens there is no decode interval.
+        tps = record.get("decode_tps")
+        if tps is not None or record.get("out") not in (0, 1):
+            add("churn_decode_ms_per_token", 1000 / tps if abba.positive(tps) else None)
     for record in run.events:
         if record.get("kind") == "request" and scenario == "ttft":
             add(f"ttft_n{record['n']}_ttft_ms", record.get("ttft_ms"))
         elif record.get("kind") == "request" and scenario == "serve1":
             add(f"serve1_{record['size']}_ttft_ms", record.get("ttft_ms"))
-            if record.get("decode_ms_per_token") is not None:
-                add(
-                    f"serve1_{record['size']}_decode_ms_per_token",
-                    record["decode_ms_per_token"],
-                )
+            decode = record.get("decode_ms_per_token")
+            if decode is not None or record.get("out") not in (0, 1):
+                add(f"serve1_{record['size']}_decode_ms_per_token", decode)
         elif record.get("kind") == "request" and scenario in CONVERSATION_SCENARIOS:
             add(f"{scenario}_{record['turn_kind']}_ttft_ms", record.get("ttft_ms"))
         elif record.get("kind") == "warm" and not record.get("discarded"):
