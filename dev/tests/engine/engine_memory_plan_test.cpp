@@ -2,6 +2,7 @@
 #include "TestJson.hpp"
 #include "engine/MemoryPlan.hpp"
 #include "engine/StreamedMemoryPlan.hpp"
+#include "model/KvBlockCache.hpp"
 #include "TestModel.hpp"
 
 #include <array>
@@ -787,6 +788,42 @@ void testVisionRetainsTheSmallerAllocationAtATie() {
               smaller.residentTokensBeside(vision, true) > 1849 &&
               larger.residentTokensBeside(vision, true) >= smaller.residentTokensBeside(vision, true),
           "one more byte of memory made an image prompt stop fitting");
+}
+
+// The best whole extents beside an image can be smaller than the ones
+// giving the text capacity. Both must fit the same physical pool.
+void testIndexedVisionKeepsTheTextCapacityAndTheImageFit() {
+  auto profile = model();
+  auto &layout = profile.targetKvLayout;
+  layout = test::sparseKvLayout();
+  layout.attentionLayers = 10;
+  const auto fixed = profile.fixedRuntimeBytes() + profile.footprint.runtime.laneStatePlannedAllocatedBytes;
+  for (auto format : {kv::Format::BFloat16, kv::Format::Nvfp4}) {
+    layout.format = format;
+    const auto page = layout.bytesPerModelPage() + kv::kPageTokens * model::kLookupIndexTokenBytes;
+    const auto pages = format == kv::Format::BFloat16 ? 1120 : 3200;
+    const auto plan = test::requireMemoryPlan(device(), profile, fixed + pages * page);
+    const auto &budget = plan.breakdown();
+    const auto minimum = layout.minimumExtentPages(), unit = layout.extentAlignmentPages();
+    require(budget.kvExtentPages == unit && !layout.capacityPages(minimum - 1) &&
+                layout.capacityPages(minimum - 1, unit) == minimum - unit &&
+                layout.capacityPages(minimum, unit) == minimum,
+            "the smaller allocation changed the startup minimum or lost a whole unit beside an image");
+    const auto held = kvCapacityPagesFor(layout, (pages * page - 512 * kMiB) / page);
+    require(budget.kvCapacityPages == kvCapacityPagesFor(layout, pages) &&
+                !(budget.kvCapacityPages % budget.kvExtentPages) && !(held % budget.kvExtentPages) &&
+                plan.residentTokensBeside(512 * kMiB, true) + model::ExecutionLimits::speculativeScratchTokens ==
+                    held * kv::kPageTokens,
+            "the indexed vision pool lost whole pages beside the image or in the text capacity");
+  }
+  // A 2,580 MiB target buys 4,128 BF16 pages. The best ordinary fit
+  // leaves exactly one unit out, keeping the hot cache's table unchanged.
+  layout.format = kv::Format::BFloat16;
+  const auto target = 2580 * kMiB;
+  const auto hot = layout.capacityPages(target / layout.kvBytesPerModelPage(), layout.extentAlignmentPages());
+  require(hot == 4096 && model::KvBlockCache::tableBytes(layout, test::sparseKvShape(), target, 1) ==
+                             hot * sizeof(SplashKvPage),
+          "the hot cache in indexed vision extents departed from the planned page table");
 }
 
 // The M6's 35B has room for 512-page extents. Without vision the pool takes
@@ -1683,6 +1720,7 @@ int main() {
     testModelProvidedKvGeometry();
     testWindowedKvCostsItsFloorWhole();
     testVisionRetainsTheSmallerAllocationAtATie();
+    testIndexedVisionKeepsTheTextCapacityAndTheImageFit();
     testExtentSizeFollowsThePool();
     testHotBlockCacheIsDefinedOnce();
     testFlashNextOnTheThreeMacs();

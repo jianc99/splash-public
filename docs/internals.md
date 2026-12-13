@@ -2316,13 +2316,13 @@ cycle ten times longer. Whatever an encoder makes resident brings what its bytes
 reach as a table, listed or reached through another table as well as bound: a
 kernel may follow an address to the entries of the table it names.
 
-KV pages live in extents: ordinary shared Metal buffers of one size per pool,
-between half and one and a half times 128 MiB, in which every tensor region of
-each attention layer starts 64 KiB-aligned, sized to leave the fewest of the
-budget's pages unused (`Layout::extentPagesFor`). When vision is loaded
-and one alignment unit is itself a valid extent, the plan uses that unit.
-It divides every larger candidate, keeping the same total capacity and
-leaving the most whole pages available when an image takes memory.
+KV pages live in extents, shared Metal buffers of one size per pool. Each
+layer's tensor regions start on 64 KiB boundaries. The planner chooses the
+size near 128 MiB that wastes the fewest pages (`Layout::extentPagesFor`).
+With vision, the pool allocates one alignment unit at a time when the layout
+has a block index or the unit is already a candidate. This unit divides
+every candidate, so the pool can fit both the original text capacity and
+the best whole extents of the smaller budget beside an image.
 A page has a region for
 each of its slots (`Layout::pageSlots`): every layer's without a window. A
 layout with a sliding window (`Layout::windowTokens`, over the layers

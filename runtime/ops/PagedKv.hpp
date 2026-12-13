@@ -453,6 +453,16 @@ struct Layout final {
     }
     return static_cast<uint32_t>(best);
   }
+  // Whole pages the pool holds, or the best fit when planning it (zero
+  // extentPages). A pool allocated in single alignment units can also
+  // realize every ordinary fit. Keep its capacity within that plan,
+  // including the hot cache whose page table is sized over ordinary fits.
+  // Below the first such fit, only an existing pool can use the remainder.
+  [[nodiscard]] constexpr uint64_t capacityPages(uint64_t pages, uint32_t extentPages = 0) const noexcept {
+    if (!extentPages || (extentPages == extentAlignmentPages() && pages >= minimumExtentPages()))
+      extentPages = extentPagesFor(pages);
+    return extentPages ? pages - pages % extentPages : 0;
+  }
   // The most `bytes(extentPages)` gives over every extent size above, for
   // memory sized before a pool's extent is known: allocated at that most, or
   // within it in the pool's extents, it holds whichever the pool takes. In

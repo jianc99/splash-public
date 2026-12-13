@@ -326,11 +326,11 @@ struct EngineMemoryBreakdown {
 
   uint32_t kvPageTokens = 0;
   uint64_t kvPageBytes = 0;
-  // The pool grows and shrinks in extents of kvExtentPages pages, a size
-  // chosen for this pool (kv::Layout::extentPagesFor). This is allocation
-  // geometry, never the cache block size.
+  // The pool grows and shrinks in extents of kvExtentPages pages, one
+  // alignment unit for indexed vision. This is allocation geometry, never
+  // the cache block size.
   uint32_t kvExtentPages = 0;
-  // The layout's smallest extent, which the startup runway rounds up to.
+  // The minimum allocation size. Startup still budgets the ordinary minimum.
   uint32_t kvSmallestExtentPages = 0;
   uint64_t kvExtentBytes = 0;
   // One request's KV capacity: the whole extents of the budget's pages left

@@ -186,8 +186,7 @@ std::optional<uint64_t> minimumRequiredBytes(uint64_t fixedBytes,
 }
 
 uint64_t kvCapacityPagesFor(const kv::Layout &layout, uint64_t pages) noexcept {
-  const uint32_t extentPages = layout.extentPagesFor(pages);
-  return extentPages ? pages - pages % extentPages : 0;
+  return layout.capacityPages(pages);
 }
 
 uint64_t kvPageBlocks(const kv::Layout &layout, uint64_t pages, uint32_t floorBlocks) noexcept {
@@ -370,7 +369,7 @@ uint64_t EngineMemoryPlan::residentTokensBeside(uint64_t besideBytes, bool lone)
                                            beside + besideBytes);
   const uint64_t pages =
       std::min<uint64_t>(kvPagesWithin(layout, room, floorBlocks, 1), std::numeric_limits<uint32_t>::max());
-  const uint64_t held = pages - pages % breakdown_.kvExtentPages;
+  const uint64_t held = layout.capacityPages(pages, breakdown_.kvExtentPages);
   return saturatingSubtract(uint64_t{kv::kPageTokens} * kvPageBlocks(layout, held, floorBlocks),
                             model::ExecutionLimits::speculativeScratchTokens);
 }
@@ -548,12 +547,12 @@ evaluateEngineMemoryPlan(const DeviceCapabilities &device,
                                                   std::numeric_limits<uint32_t>::max());
   breakdown.kvExtentPages = kvLayout.extentPagesFor(budgetPages);
   breakdown.kvSmallestExtentPages = kvLayout.minimumExtentPages();
-  // Vision shares the pool budget with KV. If one alignment unit is
-  // a legal extent it divides every possible extent, so the same pool
-  // also holds the most whole pages at every smaller budget.
+  // An alignment unit divides every candidate, including the best fit
+  // beside images. The block index keeps units large even in BF16.
+  const uint32_t unit = kvLayout.extentAlignmentPages();
   if (breakdown.visionWeightsBytes && breakdown.kvExtentPages &&
-      breakdown.kvSmallestExtentPages == kvLayout.extentAlignmentPages())
-    breakdown.kvExtentPages = breakdown.kvSmallestExtentPages;
+      (kvLayout.indexDimension || breakdown.kvSmallestExtentPages == unit))
+    breakdown.kvExtentPages = breakdown.kvSmallestExtentPages = unit;
   breakdown.kvCapacityPages = static_cast<uint32_t>(kvCapacityPagesFor(kvLayout, budgetPages));
   breakdown.kvCapacityBytes = kvPagesBytes(kvLayout, breakdown.kvCapacityPages, breakdown.kvExtentPages);
 
