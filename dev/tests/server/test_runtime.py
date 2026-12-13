@@ -149,6 +149,32 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual(environment["SPLASH_ENGINE_STOPPED_BY_PARENT"], "1")
         self.assertEqual(environment.get("PATH"), os.environ.get("PATH"))
 
+    def test_failed_startup_thread_does_not_block_the_next_launch(self):
+        start = threading.Thread.start
+        for name in ("splash-native-startup", "splash-native-reader-1"):
+            with self.subTest(name=name):
+                factory = FakeFactory()
+                runtime = engine_runtime.MultiplexedRuntime(
+                    process_factory=factory, startup_timeout=1
+                )
+                self.addCleanup(runtime.close)
+
+                def reject(thread):
+                    if thread.name == name:
+                        raise RuntimeError("cannot start thread")
+                    start(thread)
+
+                with mock.patch.object(threading.Thread, "start", reject):
+                    with self.assertRaisesRegex(
+                        engine_runtime.EngineUnhealthy, "cannot start thread"
+                    ):
+                        runtime.wait_ready(timeout=0.5)
+                self.assertTrue(runtime.wait_ready(timeout=0.5))
+                self.assertTrue(
+                    all(p.poll() is not None for p in factory.processes[:-1])
+                )
+                runtime.close()
+
     def test_start_spawns_the_engine_and_returns_before_its_ready(self):
         """The server starts the engine and loads its tokenizer meanwhile:
         start() spawns it without waiting for Ready, and wait_ready() then
@@ -1532,6 +1558,67 @@ class RuntimeTests(unittest.TestCase):
                 runtime.set_gpu_share(50, timeout=0.5)
         self.assertEqual(runtime.gpu_share, 60)
         self.check_relaunched_share(runtime, factory, launches, 60)
+
+    @fast_liveness_probe
+    def test_liveness_start_failure_leaves_the_next_submission_monitored(self):
+        factory = FakeFactory()
+        runtime = engine_runtime.MultiplexedRuntime(
+            process_factory=factory, pending_limit=1, eager_start=True
+        )
+        self.addCleanup(runtime.close)
+        with mock.patch.object(threading.Thread, "start", side_effect=RuntimeError):
+            with self.assertRaisesRegex(engine_runtime.EngineUnhealthy, "monitor"):
+                runtime.submit(request(1))
+        self.assertEqual(factory.processes[0].stdin.messages(wire.RequestFrame), [])
+        self.assertEqual(runtime.pending_count, 0)
+        self.assertTrue(runtime.ready)
+
+        # One thread must cover the next probe too, even if no more start.
+        call = runtime.submit(request(2))
+        stream = factory.processes[0].stdin
+        first = stream.wait_for(wire.StatusRequestFrame)[0]
+        with mock.patch.object(threading.Thread, "start", side_effect=RuntimeError):
+            answer_status(factory.processes[0], first)
+            stream.wait_for(wire.StatusRequestFrame, count=2, timeout=1)
+        with self.assertRaisesRegex(engine_runtime.EngineUnhealthy, "did not answer"):
+            call.result(2)
+        self.assertTrue(runtime.wait_ready(2))
+        replacement = runtime.submit(request(3))
+        with self.assertRaisesRegex(engine_runtime.EngineUnhealthy, "did not answer"):
+            replacement.result(2)
+
+    @fast_liveness_probe
+    def test_end_timer_failure_keeps_the_grace_and_checks_for_an_answer(self):
+        def handler(process, message):
+            if isinstance(message, wire.StatusRequestFrame):
+                answer_status(process, message)
+
+        factory = FakeFactory(handler)
+        with thresholds(end_acknowledgement=0.2):
+            runtime = engine_runtime.MultiplexedRuntime(
+                process_factory=factory, eager_start=True
+            )
+        self.addCleanup(runtime.close)
+        process = factory.processes[0]
+        first, second = runtime.submit(request(1)), runtime.submit(request(2))
+        with mock.patch.object(threading, "Timer", side_effect=RuntimeError):
+            self.assertTrue(first.cancel())
+        process.send(
+            wire.DoneEvent(
+                first.request_id, wire.FinishReason.CANCELLED, 2, 0, 0, 0, 10, ()
+            )
+        )
+        self.assertEqual(first.result(1).reason, wire.FinishReason.CANCELLED)
+        send_success(process, second)
+        self.assertEqual(second.result(1).completion_tokens, 3)
+
+        # Even a loop still answering status must acknowledge the stop.
+        lost = runtime.submit(request(3))
+        with mock.patch.object(threading.Timer, "start", side_effect=RuntimeError):
+            self.assertTrue(lost.stop())
+        with self.assertRaisesRegex(engine_runtime.EngineUnhealthy, "acknowledge"):
+            lost.result(2)
+        self.assertEqual(runtime.pending_count, 0)
 
     @fast_liveness_probe
     def test_liveness_probe_fails_a_generation_whose_loop_stops_answering(self):

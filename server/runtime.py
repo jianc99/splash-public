@@ -290,6 +290,9 @@ class RuntimeCall:
         self._callback_error: BaseException | None = None
         self._end_requested = False
         self._end_timer = None
+        # Only when the acknowledgement timer cannot start. The liveness
+        # probe checks it under the runtime's state lock.
+        self._end_deadline = math.inf
 
     @property
     def done(self) -> bool:
@@ -630,7 +633,7 @@ class MultiplexedRuntime:
         self._generation_failed = threading.Event()
         self._pending: dict[int, RuntimeCall] = {}
         self._status_waiters: dict[int, _StatusWaiter] = {}
-        self._liveness_timer: threading.Timer | None = None
+        self._probing = False
         self._last_status_id = 0
         self._last_status: wire.StatusJsonEvent | None = None
         self._request_ids = itertools.count(1)
@@ -817,6 +820,7 @@ class MultiplexedRuntime:
                 if not self.ready:
                     raise EngineUnhealthy("native process is not ready")
                 generation = self._generation
+                self._arm_liveness_probe_locked(generation)
                 # Created under the lock so that a call exists exactly when
                 # _pending owns its admission slot; the release below relies
                 # on that.
@@ -829,7 +833,6 @@ class MultiplexedRuntime:
                     on_complete,
                 )
                 self._pending[request_id] = call
-                self._arm_liveness_probe_locked(generation)
             self._write_bytes(encoded, generation, call=call, deadline=deadline)
             return call
         except BaseException:
@@ -1047,12 +1050,16 @@ class MultiplexedRuntime:
             if owner:
                 # A caller can leave without cancelling the shared startup.
                 # The control thread ends on Ready, failure or the startup deadline.
-                threading.Thread(
-                    target=self._run_startup_attempt,
-                    args=(attempt, old_process, old_reader),
-                    name="splash-native-startup",
-                    daemon=True,
-                ).start()
+                try:
+                    threading.Thread(
+                        target=self._run_startup_attempt,
+                        args=(attempt, old_process, old_reader),
+                        name="splash-native-startup",
+                        daemon=True,
+                    ).start()
+                except RuntimeError as error:
+                    # No thread owns this attempt. Wake every waiter now.
+                    self._complete_startup_attempt(attempt, EngineUnhealthy(str(error)))
             if not wait:
                 return
             deadline = min(attempt.deadline, caller_deadline or attempt.deadline)
@@ -1201,21 +1208,29 @@ class MultiplexedRuntime:
                 self._last_status = None
                 attempt.generation = generation
                 self._crash_trace.start_generation(generation, process.pid, command)
-                reader = threading.Thread(
-                    target=self._reader_loop,
-                    args=(process, generation),
-                    name=f"splash-native-reader-{generation}",
-                    daemon=True,
-                )
-                self._reader_thread = reader
-                reader.start()
+                try:
+                    reader = threading.Thread(
+                        target=self._reader_loop,
+                        args=(process, generation),
+                        name=f"splash-native-reader-{generation}",
+                        daemon=True,
+                    )
+                    reader.start()
+                except RuntimeError as error:
+                    # The process is ours, but an unstarted thread cannot be joined.
+                    self._reader_thread = None
+                    reader_error = EngineUnhealthy(str(error))
+                else:
+                    self._reader_thread = reader
+                    return
         if reject:
             self._stop_process(process, None)
             self._complete_startup_attempt(
                 attempt,
                 RuntimeClosed("runtime is closed"),
             )
-            return
+        else:
+            self._fail_generation(generation, reader_error)
 
     def _require_generation_ready_locked(self, generation: int) -> None:
         if self._closed:
@@ -1352,6 +1367,17 @@ class MultiplexedRuntime:
         try:
             encoded = wire.serialize_message(frame)
             self._write_bytes(encoded, call.generation, call=call)
+        except TimeoutError:
+            # Unlike a request that has not been sent, a cancel or stop cannot
+            # be dropped while leaving the generation healthy and doing work.
+            self._fail_generation(
+                call.generation, EngineUnhealthy("native end write timed out")
+            )
+            return
+        except EngineRuntimeError:
+            # Generation failure is already delivered to every in-flight call.
+            return
+        try:
             with call._lock:
                 if not call.done:
                     timer = threading.Timer(
@@ -1360,17 +1386,15 @@ class MultiplexedRuntime:
                         (call,),
                     )
                     timer.daemon = True
-                    call._end_timer = timer
                     timer.start()
-        except TimeoutError:
-            # Unlike a request that has not been sent, a cancel or stop cannot
-            # be dropped while leaving the generation healthy and doing work.
-            self._fail_generation(
-                call.generation, EngineUnhealthy("native end write timed out")
-            )
-        except EngineRuntimeError:
-            # Generation failure is already delivered to every in-flight call.
-            return
+                    call._end_timer = timer
+        except RuntimeError:
+            # The liveness probe can check the deadline on its next
+            # round without ending unrelated requests over a thread limit.
+            with self._state_lock:
+                call._end_deadline = (
+                    time.monotonic() + self._thresholds.end_acknowledgement
+                )
 
     def _end_unacknowledged(self, call):
         with self._state_lock:
@@ -1384,32 +1408,40 @@ class MultiplexedRuntime:
             finish()
 
     def _arm_liveness_probe_locked(self, generation: int) -> None:
-        if self._liveness_timer is None:
-            timer = threading.Timer(
-                supervision.LIVENESS_INTERVAL_SECONDS,
-                self._probe_liveness,
-                (generation,),
-            )
-            timer.daemon = True
-            self._liveness_timer = timer
-            timer.start()
+        if self._probing:
+            return
+        try:
+            threading.Thread(
+                target=self._probe_liveness,
+                args=(generation, self._generation_failed),
+                name="splash-native-liveness",
+                daemon=True,
+            ).start()
+        except RuntimeError as error:
+            # The request has not been sent. The next submit may retry.
+            raise EngineUnhealthy("could not monitor native engine") from error
+        self._probing = True
 
-    def _liveness_wanted_locked(self, generation: int) -> bool:
-        return (
-            not self._closed
-            and generation == self._generation
-            and self._terminal_error is None
-            and bool(self._pending)
-        )
-
-    def _probe_liveness(self, generation: int) -> None:
+    def _probe_liveness(self, generation: int, failed: threading.Event) -> None:
         """The engine's reader thread drains stdin even while its loop is
         stuck, so writes keep progressing; only an answer from the loop shows
         it runs."""
-        try:
+        while not failed.wait(supervision.LIVENESS_INTERVAL_SECONDS):
             with self._state_lock:
-                if not self._liveness_wanted_locked(generation):
+                if failed.is_set():
                     return
+                # Give up ownership under the same lock submit uses to
+                # decide whether to start a probe.
+                if not self._pending:
+                    self._probing = False
+                    return
+                now = time.monotonic()
+                overdue = next(
+                    (c for c in self._pending.values() if c._end_deadline <= now), None
+                )
+            if overdue is not None:
+                self._end_unacknowledged(overdue)
+                continue
             try:
                 self._status(
                     self._thresholds.status_answer, generation, fail_unanswered=True
@@ -1419,14 +1451,13 @@ class MultiplexedRuntime:
                 # failed meanwhile, or the write lock stayed taken;
                 # _write_bytes fences a started write that stalls.
                 pass
-        finally:
-            with self._state_lock:
-                # A failure cancels this timer, and the next generation may
-                # then arm its own: only the armed timer arms the next one.
-                if self._liveness_timer is threading.current_thread():
-                    self._liveness_timer = None
-                    if self._liveness_wanted_locked(generation):
-                        self._arm_liveness_probe_locked(generation)
+            except Exception as error:
+                # Do not leave pending calls with no probe.
+                self._fail_generation(
+                    generation,
+                    EngineUnhealthy(f"native liveness probe failed: {error}"),
+                )
+                return
 
     def _reader_loop(self, process: ProcessLike, generation: int) -> None:
         parser = wire.FrameParser()
@@ -1776,9 +1807,7 @@ class MultiplexedRuntime:
             # A queued request was in no command: only the started may have
             # caused the failure (supervision.Quarantine).
             started = frozenset(call.fingerprint for call in calls if call.started)
-            if self._liveness_timer is not None:
-                self._liveness_timer.cancel()
-                self._liveness_timer = None
+            self._probing = False
             waiters = tuple(self._status_waiters.values())
             self._status_waiters.clear()
             for waiter in waiters:

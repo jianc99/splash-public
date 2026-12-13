@@ -637,8 +637,8 @@ class NativeBackend:
         # waiting under self.lock for the relaunch that resubmits them, by
         # request id; they stay in self.active.
         self.parked = {}
-        # A late terminal from an engine whose stop timed out must not
-        # re-park its job after recovery has already released the waiters.
+        # Once recovery abandons a generation, a late terminal must
+        # not park its job for a later relaunch.
         self.last_abandoned_generation = -1
         self.closing = False
         # Set by drain(): no request is admitted any more, and those running
@@ -890,16 +890,21 @@ class NativeBackend:
             or (self.recovery is not None and self.recovery.is_alive())
         ):
             return
-        self.recovery = threading.Thread(
-            target=self._recover,
-            name="splash-engine-recovery",
-            daemon=True,
-        )
         try:
-            self.recovery.start()
-        except BaseException:
-            self.recovery = None
-            raise
+            worker = threading.Thread(
+                target=self._recover,
+                name="splash-engine-recovery",
+                daemon=True,
+            )
+            worker.start()
+        except RuntimeError:
+            # A later probe can retry. A refresh still returns stale status.
+            # Without a worker to relaunch a failed engine, no request from
+            # this generation may park for a retry.
+            if self.restart_due is not None:
+                self.last_abandoned_generation = self.runtime.restart_count
+        else:
+            self.recovery = worker
 
     def _recover(self):
         """Run owed relaunches, then owed status refreshes, until none is

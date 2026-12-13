@@ -195,6 +195,73 @@ class ServerRecoveryTests(HarnessTestCase):
             self.assertEqual(len(factory.processes), 1)
             self.assertFalse(factory.processes[0].stdin.messages(wire.RequestFrame))
 
+    def test_a_missing_recovery_worker_cannot_strand_a_request(self):
+        factory = FakeFactory(handler=answer_status)
+        runtime = engine_runtime.MultiplexedRuntime(
+            process_factory=factory, eager_start=True
+        )
+        harness = self.harness(runtime, vision=False)
+        start = threading.Thread.start
+
+        def reject(thread):
+            if thread.name == "splash-engine-recovery":
+                raise RuntimeError("cannot start thread")
+            start(thread)
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+            client = pool.submit(
+                harness.request, "POST", "/v1/chat/completions", self.body()
+            )
+            old = factory.processes[0]
+            old.stdin.wait_for(wire.RequestFrame)
+            try:
+                with mock.patch.object(threading.Thread, "start", reject):
+                    old.close_stdout()
+                    status, _, body = client.result(timeout=1)
+                    # Probes may arrive while the system still cannot start a worker.
+                    self.assertEqual(harness.request("GET", "/ready")[0], 503)
+                    self.assertEqual(harness.request("GET", "/status")[0], 200)
+                self.assertEqual(status, 503)
+                self.assertEqual(
+                    json.loads(body)["error"]["code"], "runtime_unavailable"
+                )
+                self.assertFalse(harness.backend.active)
+                self.assertFalse(harness.backend.parked)
+            finally:
+                # Once threads are available, a probe can start the owed relaunch.
+                harness.request("GET", "/ready")
+                if not client.done():
+                    harness.backend.close()
+        self.wait_until(lambda: runtime.ready)
+        self.assertEqual(harness.request("GET", "/ready")[0], 200)
+        self.assertEqual(len(factory.processes), 2)
+        self.assertFalse(factory.processes[1].stdin.messages(wire.RequestFrame))
+
+    def test_probes_still_answer_when_the_refresh_worker_cannot_start(self):
+        factory = FakeFactory()
+        runtime = engine_runtime.MultiplexedRuntime(
+            process_factory=factory, eager_start=True
+        )
+        harness = self.harness(runtime, vision=False)
+        start = threading.Thread.start
+
+        def reject(thread):
+            if thread.name == "splash-engine-recovery":
+                raise RuntimeError("cannot start thread")
+            start(thread)
+
+        with mock.patch.object(threading.Thread, "start", reject):
+            self.assertEqual(harness.request("GET", "/ready")[0], 503)
+            code, _, payload = harness.request("GET", "/status")
+            self.assertEqual(code, 200)
+            status = json.loads(payload)
+            self.assertFalse(status["ready"])
+            self.assertTrue(status["transport"]["status_stale"])
+            self.assertEqual(harness.request("GET", "/health")[0], 200)
+        factory.processes[0].input_handler = answer_status
+        self.assertEqual(harness.request("GET", "/ready")[0], 200)
+        self.assertEqual(runtime.restart_count, 0)
+
     def test_probes_share_one_relaunch_without_waiting_for_it(self):
         for first_path in ("/ready", "/status"):
             with self.subTest(first_path=first_path):
