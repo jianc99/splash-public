@@ -88,6 +88,8 @@ struct ProjectionShape final {
   uint32_t loraValues = 0;
   // The vocabulary head can receive an update in place in its FP32 output.
   bool float32Output = false;
+  // Trellis reads unpadded BF16 rows directly, without a GGUF scratch table.
+  bool trellis = false;
   auto operator<=>(const ProjectionShape &) const = default;
 };
 
@@ -109,7 +111,7 @@ enum class FloatOutput : uint8_t { BFloat16, Float32 };
 }
 
 // A prepared tensor occupying a projection's output columns
-// [columnOffset, columnOffset + outputSize), in one of two layouts. Planes:
+// [columnOffset, columnOffset + outputSize), in one of three layouts. Planes:
 // repacked planes in the GGUF_FMT_* format formatId (metal/abi/QuantFormat.h),
 // which the block tiles read. Rows: the tensor's rows as stored, a row of
 // inputSize values per output column in plane0, which the float projection
@@ -118,12 +120,18 @@ enum class FloatOutput : uint8_t { BFloat16, Float32 };
 // (GGUF_FMT_BF16), as a GGUF keeps a tensor unquantized, or a quantized
 // format's native blocks, each value the fp32 its decode gives, as the token
 // gather decodes it. A segment of rows is a float segment (isFloat); the MoE
-// router is one, in the format its checkpoint holds it. The source container
-// is not part of it.
+// router is one, in the format its checkpoint holds it. Trellis keeps packed
+// FITQ tiles, sign bits and row scales. The source container is not part of it.
 struct QuantizedSegment final {
   // The formatId of F32 rows.
   static constexpr uint32_t kFloat32 = 0xffffffff;
-  enum class Layout : uint8_t { Planes, Rows };
+  enum class Layout : uint8_t { Planes, Rows, Trellis };
+
+  // FITQ tiles stay packed. Each matrix has its own input and output signs
+  // and a scale per output row. Expert matrices are concatenated by plane.
+  [[nodiscard]] static QuantizedSegment trellis(uint32_t code, uint32_t rotIn, uint32_t rotOut,
+                                                uint32_t outputSize, uint32_t inputSize, metal::MetalBuffer words,
+                                                metal::MetalBuffer signs, metal::MetalBuffer scales);
 
   [[nodiscard]] static QuantizedSegment planes(uint32_t formatId, uint32_t outputSize, uint32_t inputSize,
                                                metal::MetalBuffer plane0, metal::MetalBuffer plane1,
@@ -148,6 +156,9 @@ struct QuantizedSegment final {
   uint32_t columnOffset = 0;
   uint32_t formatId = kFloat32;
   Layout layout = Layout::Rows;
+  uint32_t trellisCode = 0, rotIn = 0, rotOut = 0;
+
+  [[nodiscard]] bool isTrellis() const noexcept { return layout == Layout::Trellis; }
 
   [[nodiscard]] bool isFloat() const noexcept { return layout == Layout::Rows; }
   // Rows of a quantized format, which the float projection decodes.
@@ -205,12 +216,20 @@ public:
     for (const QuantizedSegment &s : weights_.segments) {
       if (s.inputSize != input || s.columnOffset != covered || !s.outputSize || s.outputSize > output - covered)
         throw std::invalid_argument("block segments do not tile the projection");
+      if (!s.isFloat() && s.isTrellis() != weights_.segments.front().isTrellis())
+        throw std::invalid_argument("a projection cannot mix trellis and GGUF planes");
       covered += s.outputSize;
     }
   }
 
   [[nodiscard]] const BlockWeights &blocks() const noexcept { return weights_; }
+  [[nodiscard]] bool isTrellis() const noexcept {
+    return !weights_.segments.empty() && weights_.segments.front().isTrellis();
+  }
   [[nodiscard]] ProjectionShape shape() const noexcept {
+    if (isTrellis())
+      return {.outputSize = outputSize, .inputSize = inputSize, .registerFormats = false, .prefillInt8Formats = false,
+              .float32Output = destination == FloatOutput::Float32, .trellis = true};
     bool registerFormats = true, prefillInt8Formats = true, decodeInt8Formats = true;
     FormatClassifier classes;
     // The quantized segments' weights and the bytes of their native blocks.

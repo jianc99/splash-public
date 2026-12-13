@@ -1778,7 +1778,7 @@ void prefillInt8Edges(MetalBackend &backend, const Linear &linear) {
                      [](const std::string &s) { return s.starts_with("gguf_prefill_int8_q80_"); }))
       fail(what + ": did not run the Q8_0 int8 tile");
     std::vector<double> err2(kinds), base2(kinds), ref2(kinds), rounded2(kinds);
-    std::vector<uint64_t> nonfinite(kinds);
+    std::vector<uint64_t> nonfinite(kinds), mismatches(kinds);
     for (uint32_t r = 0; r < rows; ++r)
       for (uint32_t c = 0; c < N; ++c) {
         const uint64_t i = uint64_t{r} * N + c;
@@ -1796,6 +1796,7 @@ void prefillInt8Edges(MetalBackend &backend, const Linear &linear) {
           continue;
         }
         err2[k] += (got - want) * (got - want);
+        mismatches[k] += got != bf16(roundedDots[i].value);
         rounded2[k] += (got - roundedDots[i].value) * (got - roundedDots[i].value);
         base2[k] += (tile - want) * (tile - want);
         ref2[k] += want * want;
@@ -1815,7 +1816,11 @@ void prefillInt8Edges(MetalBackend &backend, const Linear &linear) {
         if (total > kBound) fail(label + ": relative RMS error " + digits(total) + " from the exact products");
         if (added > kBound) fail(label + ": adds relative RMS error " + digits(added));
       }
-      if (fromRounded > kRoundedBound)
+      // The two tiles round different exact products. With identical
+      // saturated columns even the correctly rounded int8 results can
+      // exceed the ratio. Apply the bound whenever any result differs
+      // from the rounded reference, and keep both total checks above.
+      if (mismatches[k] && fromRounded > kRoundedBound)
         fail(label + ": differs from the products of its inputs rounded per row and group by " + digits(fromRounded) +
              "x the bf16 tile's error");
     }

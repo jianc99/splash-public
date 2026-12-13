@@ -3,6 +3,7 @@
 #include "metal/abi/ExecutionGeometry.h"
 #include "metal/abi/QuantFormat.h"
 #include "model/GgufImageLayout.hpp"
+#include "model/SafetensorsCheckpoint.hpp"
 #include "model/StateLayout.hpp"
 #include "model/WeightLayout.hpp"
 
@@ -1017,6 +1018,13 @@ std::string imageFormats(const Image &image) {
                     std::to_string(r.columns));
   };
   for (const Repack &r : image.repacks) repack(r);
+  for (const OqhSection &part : image.trellis) {
+    const OqhProjection &source = *part.source;
+    lines.push_back(part.name + " oqh2/" + std::to_string(source.code) + " " + std::to_string(part.first) +
+                    "+" + std::to_string(part.rows) + "x" + std::to_string(source.columns) + "x" +
+                    std::to_string(source.experts) + " rot=" + std::to_string(source.rotIn) + "/" +
+                    std::to_string(source.rotOut));
+  }
   if (image.experts)
     for (const Repack &r : image.experts->projections) repack(r);
   for (const Copy &copy : image.copies) {
@@ -1168,6 +1176,19 @@ Repack ImageBuilder::planes(uint32_t format, uint64_t rows, uint64_t columns, co
 }
 
 void ImageBuilder::repack(Repack repack) { image_.repacks.push_back(std::move(repack)); }
+
+void ImageBuilder::trellis(const std::string &name, const OqhProjection &source, uint32_t first, uint32_t rows) {
+  if (!rows || first > source.rows || rows > source.rows - first || source.experts > UINT32_MAX / rows)
+    throw GgufError("invalid oQh projection slice: " + name);
+  const auto d = oqhDescriptor(source.code, rows * source.experts, source.columns, source.experts, source.rotIn,
+                               source.rotOut);
+  if (!d || first % source.rotOut)
+    throw GgufError("oQh projection must contain whole rotation blocks: " + name);
+  const auto bytes = d->encode();
+  image_.fills.push_back({section(bytes.size()), {bytes.begin(), bytes.end()}});
+  image_.trellis.push_back({name, &source, first, rows, *d,
+                            section(d->plane0Bytes), section(d->plane1Bytes), section(d->metaTotalBytes)});
+}
 
 Repack ImageBuilder::expertPlanes(uint32_t format, uint64_t rows, uint64_t columns, const std::string &name) {
   if (!streamExperts_) return planes(format, rows, columns, name);

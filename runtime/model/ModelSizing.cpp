@@ -96,12 +96,18 @@ StreamableWeights streamableWeights(const std::filesystem::path &root, const Mod
               [&](gguf::PlanOptions options) { return plan.images(target.file(), readingValues(options)); },
               streams, plan.layerImages, plan.firstMoeLayer);
         }
-        const SafetensorsCheckpoint checkpoint(directory);
+        const SafetensorsCheckpoint checkpoint(directory, SourceContents::Files, &descriptor.oqh);
+        // A trellis expert has no streamed slot layout. Count the whole
+        // stack as resident in every plan, independently of PLE streaming.
+        const bool residentExperts = checkpoint.hasOqhExperts();
+        if (residentExperts) streams.streamExperts = false;
         const SafetensorsTargetPlan plan = safetensorsTargetPlan(layout, descriptor.integerSchemes);
-        return targetWeights(
+        auto target = targetWeights(
             layout,
             [&](gguf::PlanOptions options) { return plan.images(checkpoint, readingValues(options)).images; },
             streams, plan.layerImages, plan.firstMoeLayer);
+        if (residentExperts) target.loadedBytes += residentExpertSlotsBytes(layout.experts);
+        return target;
       },
       descriptor.target);
   result.loadedBytes += draftImageBytes(root / "draft", descriptor.draft);

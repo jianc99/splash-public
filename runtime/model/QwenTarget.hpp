@@ -164,7 +164,8 @@ struct QwenTargetGeometry final : QwenTargetDimensions {
   std::vector<ops::ProjectionShape> decodeProjections;
   std::vector<ops::ProjectionShape> gateUpProjections;
 
-  void include(const ops::Projection &projection) { decodeProjections.push_back(projection.shape()); }
+  ops::ProjectionRowStarts projectionStarts{};
+  void include(const ops::Projection &projection);
   void finish(std::span<const ops::BlockMoeWeights *const> moeBlocks, const ops::Projection &logits);
 
   // The window the target serves with its RoPE scaling, which everything

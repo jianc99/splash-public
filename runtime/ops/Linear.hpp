@@ -115,7 +115,7 @@ enum class LinearEpilogue : uint8_t { None, Residual, GateUp, UpWithGate, HyperL
 // tile's grid whose simdgroups run matmul2d on 16-row fragments from registers
 // (kernels/decode/linear_gguf_matrix.metal), in one or two row groups
 // (matrixRowGroups), split across threadgroups as the column tile is.
-enum class LinearTile : uint8_t { GgufStaged, GgufPrefill, GgufRegister, GgufPrefillInt8, GgufColumn, GgufMatrix };
+enum class LinearTile : uint8_t { GgufStaged, GgufPrefill, GgufRegister, GgufPrefillInt8, GgufColumn, GgufMatrix, Trellis };
 // One staged tile's most rows, and the register and column tiles' (the
 // decode tiles): a plan of more runs a decode step's two row groups of the
 // staged tile up to kMaximumStagedRows, a step of eight lanes, and a prefill
@@ -263,8 +263,8 @@ struct LinearScratch final {
   metal::MetalBuffer sums;
   metal::MetalBuffer partials;
   metal::MetalBuffer counters;
-  // The bf16 input rows a rotated projection's quantized segments read
-  // (ProjectionShape::rotated), sized by scratchSize(shape, rows).rotated.
+  // Rotated BF16 rows for InputRotation, or high and low BF16 parts for
+  // trellis matrix tiles. Sized by scratchSize(shape, rows).rotated.
   metal::MetalBuffer rotated{};
   // An updated projection's t = A x and base sums before the epilogue.
   metal::MetalBuffer loraDown{};

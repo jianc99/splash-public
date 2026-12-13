@@ -2,6 +2,7 @@
 // kernels/prefill/gguf_prefill_int8.metal, kernels/decode/linear_gguf_sgmatrix.metal,
 // kernels/decode/linear_gguf_column.metal); KernelSelection.cpp picks the plans.
 #include "Linear.hpp"
+#include "ops/Trellis.hpp"
 
 #include "metal/abi/ExecutionGeometry.h"
 #include "metal/abi/Gguf.h"
@@ -43,13 +44,15 @@ std::string prefillKernel(const char *format, char epilogue) {
 // the last segment are padding no kernel writes. A fused projection keeps the
 // layout's sizes: the 35B GGUF's packed GDN row is the layout's 12544
 // columns, its qkv|z|alpha-beta segments 12352.
-void requireSegments(const Projection &p, LinearMatrix matrix) {
+void requireSegments(const Projection &p, LinearMatrix matrix, bool trellis = false) {
   if (p.outputSize != matrix.outputSize || p.inputSize != matrix.inputSize)
     throw std::invalid_argument("block projection does not match plan");
   for (const QuantizedSegment &s : p.blocks().segments) {
     if (s.outputSize % (s.isFloat() ? 8u : GGUF_TILE_COLUMNS))
       throw std::invalid_argument("block segments do not fill whole column tiles");
-    if (!s.isFloat()) requireSegmentPlanes(s, "projection", p.planeInputs());
+    if (s.isFloat()) continue;
+    if (trellis != s.isTrellis()) throw std::invalid_argument("projection layout does not match plan");
+    if (!trellis) requireSegmentPlanes(s, "projection", p.planeInputs());
   }
 }
 
@@ -170,6 +173,12 @@ void LinearPlan::requireConfiguration() const {
   const uint32_t k = workload_.matrix.inputSize;
   const LinearConfig &c = config_;
   const bool decodeTiles = workload_.rows <= kMaximumStagedRows;
+  if (c.tile == LinearTile::Trellis) {
+    if (c != LinearConfig{.tile = LinearTile::Trellis} ||
+        (workload_.epilogue != LinearEpilogue::None && workload_.epilogue != LinearEpilogue::Residual))
+      throw std::invalid_argument("trellis takes one pass with an optional residual");
+    return;
+  }
   if (c.spread && c.tile != LinearTile::GgufStaged)
     throw std::invalid_argument("only the staged block tile spreads its walks");
   if (workload_.epilogue == LinearEpilogue::HyperLow && c.tile != LinearTile::GgufColumn &&
@@ -226,7 +235,7 @@ void LinearPlan::requireConfiguration() const {
 }
 
 uint32_t LinearPlan::storageRows() const noexcept {
-  if (config_.tile == LinearTile::GgufColumn) return workload_.rows;
+  if (config_.tile == LinearTile::GgufColumn || config_.tile == LinearTile::Trellis) return workload_.rows;
   if (config_.tile == LinearTile::GgufMatrix) return matrixStorageRows(workload_.rows);
   if (config_.tile == LinearTile::GgufRegister) return tableTiles(workload_.rows) * GGUF_TABLE16_ROWS;
   if (config_.tile == LinearTile::GgufPrefill || config_.tile == LinearTile::GgufPrefillInt8)
@@ -236,6 +245,8 @@ uint32_t LinearPlan::storageRows() const noexcept {
 
 LinearScratchSize LinearPlan::scratchSize() const noexcept {
   const auto [n, k] = workload_.matrix;
+  if (config_.tile == LinearTile::Trellis)
+    return {.rotated = trellisRotationBytes(workload_.rows, k, n, destination_)};
   // Column tile: split, [split][row][column] fp32 partials of its rows, a
   // one-pass gate/up's of both tensors, and one counter per column tile.
   // Matrix tile: split, [split][row][column] fp32 partials of its rows and
@@ -300,7 +311,9 @@ void Linear::addGguf(metal::CommandGraph &graph, const LinearBuffers &b,
                        const Projection *gate) const {
   const LinearWorkload w = plan.workload();
   const uint32_t k = w.matrix.inputSize;
-  requireSegments(p, w.matrix);
+  const bool trellis = plan.configuration().tile == LinearTile::Trellis;
+  if (trellis && p.rotation) throw std::invalid_argument("trellis has its own input rotation");
+  requireSegments(p, w.matrix, trellis);
   if (gate) requireSegments(*gate, w.matrix);
   if (plan.configuration().decodeInt8 &&
       !unitFormats(std::array<const Projection *, 2>{&p, gate}).decodeInt8Takes)
@@ -351,6 +364,11 @@ void Linear::addGguf(metal::CommandGraph &graph, const LinearBuffers &b,
     return;
   }
   switch (plan.configuration().tile) {
+  case LinearTile::Trellis:
+    for (const QuantizedSegment &s : segments)
+      addTrellis(graph, b.input, s, b.output, w.rows, w.matrix.outputSize, plan.destination(),
+                 w.epilogue == LinearEpilogue::Residual ? b.residual : metal::MetalBuffer{}, b.scratch.rotated);
+    break;
   case LinearTile::GgufRegister: addGgufRegister(graph, b, p, plan, gate); break;
   case LinearTile::GgufStaged: addGgufStaged(graph, b, p, plan, gate); break;
   case LinearTile::GgufPrefill: addGgufPrefill(graph, b, p, plan); break;
@@ -870,6 +888,9 @@ uint64_t QuantizedSegment::rowBytes(uint32_t formatId, uint32_t inputSize) noexc
   return formatId == GGUF_FMT_F16 ? 0 : quant_stored_row_bytes(formatId, inputSize);
 }
 const QuantFormat &QuantizedSegment::format() const noexcept { return kQuantFormats[formatId]; }
-const char *QuantizedSegment::name() const noexcept { return formatId == kFloat32 ? "f32" : format().name; }
+const char *QuantizedSegment::name() const noexcept {
+  if (isTrellis()) return "trellis";
+  return formatId == kFloat32 ? "f32" : format().name;
+}
 
 } // namespace splash::ops

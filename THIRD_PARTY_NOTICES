@@ -481,3 +481,13 @@ HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT,
 STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING
 IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
 POSSIBILITY OF SUCH DAMAGE.
+
+FITQ 1.0 format specification (https://github.com/Morrowmake/fitq)
+Copyright 2026 Morrowmake
+Creative Commons Attribution 4.0 International (CC BY 4.0)
+https://creativecommons.org/licenses/by/4.0/
+
+The phase constants and code parameters in runtime/metal/kernels/common/trellis.h
+and tile checks in dev/tests/engine/trellis_test.mm come from sections 6 and 7
+of the specification, adapted to C++ and Metal for Splash.
+https://github.com/Morrowmake/fitq/blob/794c838a678cc720d5cd69ebc80cf7ae52c1b2d7/FORMAT.md

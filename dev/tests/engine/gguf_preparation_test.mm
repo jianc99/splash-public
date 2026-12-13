@@ -30,6 +30,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstring>
 #include <fstream>
@@ -1161,6 +1162,121 @@ void checkFailedLoad(MetalBackend &backend, const std::filesystem::path &directo
   check(error.find("truncated") != std::string::npos, "a source truncated inside the second chunk fails the load");
   check(images.contents().empty(), "a load that failed keeps no image");
   check(backend.memoryStats().allocatedBytes == before, "a load that failed gives back its image and stagings");
+}
+
+// Split a fused projection for every expert and a QSA projection for the
+// float path. Ordinal source words distinguish stripes, matrices and slices.
+void checkOqhImage(MetalBackend &backend, const std::filesystem::path &directory) {
+  auto g = smallTarget(true).geometry;
+  g.layers = 2;
+  g.packedGdnWidth = g.convolutionDimension + g.attentionWidth + 2 * g.gdnValueHeads;
+  g.attentionNormMean = 1.5F;
+  g.packedFullWidth = 2 * g.attentionWidth + 2 * g.attentionKvHeads * g.attentionHeadDimension;
+  g.indexerHeads = 4;
+  g.indexerHeadDimension = 128;
+  auto shard = splash::test::mlxTargetTensors(g, [](const auto &) { return std::pair{4, 64}; });
+  const std::string gdn = "language_model.model.layers.0.linear_attn.";
+  const std::string layer = "language_model.model.layers.1.";
+  const std::string mlp = layer + "mlp.", index = layer + "self_attn.indexer.";
+  std::erase_if(shard, [&](const auto &t) {
+    return t.name.starts_with(mlp + "switch_mlp.") || t.name.starts_with(mlp + "shared_expert.") ||
+           t.name.starts_with(gdn + "in_proj_qkv.") || t.name.starts_with(gdn + "in_proj_z.");
+  });
+  model::OqhManifest manifest;
+  const auto matrix = [&](const std::string &name, uint64_t count, uint64_t n, uint64_t k, TrellisCode code) {
+    manifest.emplace(name, code);
+    const auto part = [&](const std::string &suffix, std::vector<uint64_t> shape, bool shared = false) {
+      if (count > 1 && !shared) shape.insert(shape.begin(), count);
+      const uint64_t words = std::accumulate(shape.begin(), shape.end(), uint64_t{1}, std::multiplies<>{});
+      const bool scales = suffix == "rscale";
+      std::vector<uint8_t> data(words * 4);
+      for (uint32_t word = 0; word < words; ++word) {
+        const uint32_t value = scales ? std::bit_cast<uint32_t>(float(word + 1)) : word;
+        std::memcpy(data.data() + word * 4, &value, 4);
+      }
+      shard.push_back({name + ".tq_" + suffix, scales ? "F32" : "U32", std::move(shape), std::move(data)});
+    };
+    part("words", {n, k * code / 256});
+    part("isign", {1, k / 32}, name.ends_with("gate_up_proj"));
+    part("osign", {n / 128, 4});
+    part("rscale", {n});
+  };
+  matrix(gdn + "in_proj_qkv", 1, 1024, 512, TrellisT6);
+  matrix(gdn + "in_proj_z", 1, 512, 512, TrellisT6);
+  matrix(mlp + "switch_mlp.gate_up_proj", 4, 512, 512, TrellisT3);
+  matrix(mlp + "switch_mlp.down_proj", 4, 512, 256, TrellisT4);
+  matrix(mlp + "shared_expert.gate_up_proj", 1, 512, 512, TrellisT6);
+  matrix(mlp + "shared_expert.down_proj", 1, 512, 256, TrellisT6);
+  matrix(index + "index_qk_proj", 1, 640, 512, TrellisT6);
+  for (const char *norm : {"q_layernorm", "k_layernorm"})
+    shard.push_back({index + norm + ".weight", "BF16", {128}});
+  const auto root = directory / "oqh";
+  splash::test::writeSyntheticShard(root / "model.safetensors", shard);
+  const auto planner = model::safetensorsTargetPlan(g);
+  model::WeightImages images(backend, "fixture");
+  model::SafetensorsTargetLoader loader(backend, images, root, planner, {}, {},
+                                        model::gguf::Float16Weights::Published, manifest);
+  const model::BlockTargetFormat format{.float32Norms = loader.float32Norms()};
+  const model::MoeExperts experts{.resident = model::residentExpertSlots(backend, g.experts), .experts = g.experts};
+  auto firstLayer = loader.layer(0);
+  static_cast<void>(format.norm(firstLayer, g.hiddenSize, "input-norm"));
+  const auto mixer = model::readQwenMixer(firstLayer, format, g, false);
+  const auto &input = std::get<model::QwenGdnWeights>(mixer).inputProjection;
+  const auto &segments = input.blocks().segments;
+  check(segments.size() == 3 && segments[0].isTrellis() && segments[1].isTrellis() &&
+            segments[2].isFloat() && segments[2].formatId == ops::QuantizedSegment::kFloat32 &&
+            segments[2].columnOffset == 1536 && segments[2].outputSize == 16,
+        "a trellis GDN keeps matching affine beta and alpha as one float segment");
+  model::QwenTargetGeometry geometry;
+  geometry.include(input);
+  const auto &starts = geometry.projectionStarts;
+  check(starts.count() == 2 && starts[64] && starts[128],
+        "decode calibration follows the 1024 and 512 column segments independently of their packed stride");
+  static_cast<void>(format.norm(firstLayer, g.hiddenSize, "post-attention-norm"));
+  check(!model::readMoeBlock(firstLayer, g, experts, 0).chunks.empty(), "ordinary MLX experts keep GGUF chunks");
+  firstLayer.finish();
+  auto file = loader.layer(1);
+  static_cast<void>(format.norm(file, g.hiddenSize, "input-norm"));
+  static_cast<void>(model::readQwenAttention(file, format, g));
+  const auto query = model::readFloatSegment(file, "query"), key = model::readFloatSegment(file, "key");
+  for (const char *norm : {"q-norm", "k-norm"}) static_cast<void>(format.norm(file, 128, norm));
+  static_cast<void>(format.norm(file, g.hiddenSize, "post-attention-norm"));
+  const auto ffn = model::readMoeBlock(file, g, experts, 1);
+  file.finish();
+  const auto verify = [](const ops::QuantizedSegment &s, uint32_t count, uint32_t rows, uint32_t first,
+                         uint32_t n, uint32_t k, TrellisCode code, uint32_t firstWord, bool shared) {
+    check(s.isTrellis() && s.trellisCode == code && s.inputSize == k && s.outputSize == count * rows &&
+              s.rotIn == k && s.rotOut == 128 && s.plane0.sizeBytes() == count * rows * k / 256 * code * 4 &&
+              s.plane1.sizeBytes() == count * (k + rows) / 8 && s.meta.sizeBytes() == count * rows * 4,
+          "oQh descriptor and compact plane sizes");
+    const auto *words = static_cast<const uint32_t *>(s.plane0.contents());
+    const auto *signs = static_cast<const uint32_t *>(s.plane1.contents());
+    const auto *scales = static_cast<const float *>(s.meta.contents());
+    for (uint32_t i = 0; i < count; ++i) {
+      const uint32_t at = i * n + first, base = i * (k + rows) / 32;
+      check(words[i * rows * k / 256 * code] == at * k / 256 * code + firstWord * (k / 16) &&
+                signs[base] == (shared ? 0 : i * k / 32) && signs[base + k / 32] == at / 32 &&
+                scales[i * rows] == at + 1 && scales[(i + 1) * rows - 1] == at + rows,
+            "oQh tile order, per-matrix signs and folded scales");
+    }
+  };
+  verify(query, 1, 512, 0, 640, 512, TrellisT6, 20, true);
+  verify(key, 1, 128, 512, 640, 512, TrellisT6, 20, true);
+  verify(ffn.gate.routed, 4, 256, 0, 512, 512, TrellisT3, 0, true);
+  verify(ffn.up.routed, 4, 256, 256, 512, 512, TrellisT3, 0, true);
+  verify(ffn.down.routed, 4, 512, 0, 512, 256, TrellisT4, 16, false);
+  verify(ffn.up.shared, 1, 256, 256, 512, 512, TrellisT6, 20, true);
+  check(ffn.chunks.empty() && file.record().formats.find("oqh2/24") != std::string::npos,
+        "oQh loads without GGUF chunks and identifies the code in the weight manifest");
+  const auto loaded = bytesOf(images);
+  images.release();
+  splash::test::restoreWeights(images);
+  check(loaded == bytesOf(images), "oQh image restore reproduces compact bytes");
+  splash::test::rejects([&] { planner.images(loader.checkpoint(), {.streamExperts = true}); },
+                        "resident experts", "oQh streaming rejected at planning");
+  g.indexerHeads = 3;
+  splash::test::rejects([&] { model::safetensorsTargetPlan(g).images(loader.checkpoint(), {}); },
+                        "model geometry", "oQh indexer with a different number of heads");
 }
 
 // Each MLX fixture tensor through the production writer, read from a
@@ -2406,6 +2522,7 @@ int main(int argc, char **argv) {
     guarded("preparation of quantized alpha/beta", [&] { checkQuantizedAlphaBeta(backend, directory.path()); });
     guarded("llama.cpp NVFP4", [&] { checkGgufNvfp4(backend, directory.path()); });
     guarded("the target loader", [&] { checkDenseTarget(backend, directory.path()); });
+    guarded("oQh compact images", [&] { checkOqhImage(backend, directory.path()); });
     guarded("MLX sources", [&] { checkMlxSources(backend, directory.path(), argv[3]); });
     guarded("NVFP4 and FP8 sources", [&] { checkFloatSources(backend, directory.path()); });
     guarded("block-scaled FP8 sources", [&] { checkBlockFp8Sources(backend, directory.path()); });

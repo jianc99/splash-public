@@ -6,6 +6,7 @@
 #include "ops/BufferExtent.hpp"
 #include "ops/KernelSelection.hpp"
 #include "ops/Lora.hpp"
+#include "ops/Trellis.hpp"
 
 #include <algorithm>
 #include <array>
@@ -94,7 +95,7 @@ std::optional<Projection> Projection::sideBySide(std::span<const Projection *con
 
 bool Projection::takesPlaneViews() const noexcept {
   const std::vector<QuantizedSegment> &segments = weights_.segments;
-  return !planeInputs_ && segments.size() == 1 && !segments.front().isFloat() && !rotation;
+  return !planeInputs_ && segments.size() == 1 && segments.front().layout == QuantizedSegment::Layout::Planes && !rotation;
 }
 
 // Every plane holds its rows in tiles of QUANT_TILE_ROWS rows, each tile's
@@ -104,6 +105,7 @@ Projection Projection::rows(const metal::MetalBackend &backend, std::initializer
   if (weights_.segments.size() != 1 || planeInputs_)
     throw std::invalid_argument("a view of rows takes a projection of one tensor, not a view of its inputs");
   const QuantizedSegment &tensor = weights_.segments.front();
+  if (tensor.isTrellis()) throw std::invalid_argument("trellis rotations require complete projections");
   // Rows `range` of a plane of `rowBytes` bytes a row.
   const auto view = [&](const metal::MetalBuffer &plane, uint64_t rowBytes, RowRange range) {
     return rowBytes ? backend.view(plane, range.first * rowBytes, range.count * rowBytes) : metal::MetalBuffer{};
@@ -216,6 +218,7 @@ uint32_t Linear::storageRows(uint32_t rows, ProjectionShape shape) const {
   // Past the decode tiles a pair runs as its tensors' own plans, and so does
   // a pair with a LoRA update (addSwiGlu):
   // its up plan, whose tile may stage where the pair's does not.
+  if (shape.trellis) return rows;
   UnitFormats unit = unitFormats(shape);
   uint32_t storage = 0;
   for (const auto epilogue : {LinearEpilogue::None, LinearEpilogue::GateUp, LinearEpilogue::UpWithGate}) {
@@ -241,6 +244,8 @@ LinearPlan Linear::plan(LinearWorkload workload, LinearConfig config, FloatOutpu
 }
 LinearPlan Linear::plan(LinearWorkload w, const Projection &p, const Projection *gate) const {
   validate(w);
+  if (p.isTrellis())
+    return LinearPlan(w, {.tile = LinearTile::Trellis}, p.destination);
   const LinearWorkload selected = selectedWorkload(w, p.planOutputs());
   validate(selected);
   const std::array<const Projection *, 2> projections{&p, gate};
@@ -273,6 +278,9 @@ LinearPlan Linear::plan(const Projection &p, uint32_t rows, LinearEpilogue epilo
 
 LinearScratchSize Linear::scratchSize(ProjectionShape shape, uint32_t rows) const {
   if (!rows || rows > SPLASH_PREFILL_TOKEN_BUDGET) throw std::invalid_argument("invalid linear scratch rows");
+  if (shape.trellis)
+    return {.rotated = trellisRotationBytes(rows, shape.inputSize, shape.outputSize,
+                                             shape.float32Output ? FloatOutput::Float32 : FloatOutput::BFloat16)};
   LinearScratchSize bound;
   // Split scratch and tables grow with the rows of the decode tiles, each
   // count of rows any tile the device may run it on, an updated pair's up

@@ -10,6 +10,7 @@
 #include "ops/Normalization.hpp"
 #include "ops/PageStorage.hpp"
 #include "ops/RowCopy.hpp"
+#include "ops/Trellis.hpp"
 
 #include <algorithm>
 #include <optional>
@@ -38,6 +39,16 @@ void requirePrefillStates(const QwenTargetGeometry &geometry, const QwenTargetPr
 }
 
 } // namespace
+
+void QwenTargetGeometry::include(const ops::Projection &projection) {
+  decodeProjections.push_back(projection.shape());
+  if (!projection.isTrellis() || projection.destination == ops::FloatOutput::Float32) return;
+  for (const auto &segment : projection.blocks().segments) {
+    if (!segment.isTrellis()) continue;
+    const auto rows = ops::trellisMatrixRows(segment.outputSize);
+    if (rows < projectionStarts.size()) projectionStarts.set(rows);
+  }
+}
 
 void QwenTargetGeometry::finish(std::span<const ops::BlockMoeWeights *const> moeBlocks,
                                 const ops::Projection &logits) {

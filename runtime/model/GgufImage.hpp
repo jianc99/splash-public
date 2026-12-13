@@ -21,6 +21,7 @@
 #include "model/Bfloat16.hpp"
 #include "model/GgufFile.hpp"
 #include "model/GgufImageLayout.hpp"
+#include "model/OqhImage.hpp"
 #include "model/QwenHybridLayout.hpp"
 
 namespace splash::model::gguf {
@@ -247,6 +248,7 @@ struct Image {
   std::vector<Fill> fills;
   std::vector<Copy> copies;
   std::vector<Repack> repacks;
+  std::vector<OqhSection> trellis;
   // A MoE layer's routed experts, when they stream: then not in the image.
   std::optional<StreamedExperts> experts;
   // Its bytes with its routed experts in it, which its record declares
@@ -436,6 +438,8 @@ public:
   // sources the caller adds before repack() takes it.
   [[nodiscard]] Repack planes(uint32_t format, uint64_t rows, uint64_t columns, const std::string &name);
   void repack(Repack repack);
+  // The same rows of each expert, in 16 x 16 FITQ tiles, without a GGUF repack.
+  void trellis(const std::string &name, const OqhProjection &source, uint32_t first, uint32_t rows);
   // A layer's routed experts' projection of experts * N rows, gate, up and
   // down in this order: as planes() and repack() lay out a tensor, or, when
   // the builder streams experts, a repack of no image section, which

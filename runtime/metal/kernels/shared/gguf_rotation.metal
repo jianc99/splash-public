@@ -3,6 +3,7 @@
 // butterfly stages of strides below 32 pair values of one simdgroup, the others pass through threadgroup memory.
 #pragma clang fp reassociate(off)
 #include "metal/abi/Gguf.h"
+#include "metal/kernels/common/hadamard.h"
 #include "metal/kernels/common/gguf_embedding_formats.h"
 #include "metal/kernels/common/int8_activations.h"
 #include <metal_stdlib>
@@ -17,21 +18,9 @@ static_assert(GGUF_ROTATION_BLOCK == 1024, "kRotationScale is 1 / sqrt(GGUF_ROTA
 // The unnormalized transform of a block, v[i] being value tid + 256 i: each stage maps the pair (x, y) of values
 // `stride` apart to (x + y, x - y). The transformed block is left in `values`.
 inline void rotation_butterflies(float4 v, threadgroup float *values, uint tid) {
-  for (ushort stride = 1; stride < 32; stride *= 2) {
-    const float4 peer = simd_shuffle_xor(v, stride);
-    v = (tid & stride) ? peer - v : v + peer;
-  }
+  v = hadamard32(v, tid);
   for (uint i = 0; i < 4; ++i) values[tid + i * GGUF_ROTATION_THREADS] = v[i];
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  for (uint stride = 32; stride < GGUF_ROTATION_BLOCK; stride *= 2) {
-    for (uint pair = tid; pair < GGUF_ROTATION_BLOCK / 2; pair += GGUF_ROTATION_THREADS) {
-      const uint a = (pair / stride) * (2 * stride) + pair % stride;
-      const float x = values[a], y = values[a + stride];
-      values[a] = x + y;
-      values[a + stride] = x - y;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-  }
+  hadamard_finish<GGUF_ROTATION_THREADS>(values, GGUF_ROTATION_BLOCK, tid);
 }
 
 // The rotated input of a projection whose weights were stored for it: output = H (D input) per block of each row.

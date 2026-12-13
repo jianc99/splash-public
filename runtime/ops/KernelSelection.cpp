@@ -322,7 +322,7 @@ UnitFormats unitFormats(std::span<const Projection *const> projections) noexcept
     for (const QuantizedSegment &s : p->blocks().segments) {
       if (s.isFloat()) continue;
       unit.registerTakes &= quant_register_tensor(s.formatId, s.inputSize);
-      classes.add(s.formatId);
+      if (!s.isTrellis()) classes.add(s.formatId);
       decodeInt8 &= static_cast<bool>(p->rotation) && quant_decode_int8_format(s.formatId);
       prefillInt8 &= quant_prefill_int8_format(s.formatId);
       quantized = true;

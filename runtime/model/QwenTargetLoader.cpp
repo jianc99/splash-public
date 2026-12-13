@@ -78,12 +78,15 @@ ops::BlockMoeWeights readMoeBlock(WeightFile &file, const QwenTargetDimensions &
   ops::BlockMoeWeights ffn;
   ffn.router = readFloatSegment(file, "router");
   if (!experts.store) {
-    ffn.gate.routed = readQuantizedSegment(file, "experts-gate");
-    ffn.up.routed = readQuantizedSegment(file, "experts-up");
-    ffn.down.routed = readQuantizedSegment(file, "experts-down");
+    ffn.gate.routed = readQuantizedSegment(file, "experts-gate", experts.experts);
+    ffn.up.routed = readQuantizedSegment(file, "experts-up", experts.experts);
+    ffn.down.routed = readQuantizedSegment(file, "experts-down", experts.experts);
     ffn.slotTable = experts.resident;
     ffn.slots = experts.experts;
-    ffn.chunks = ops::residentExpertChunks(ffn);
+    const bool trellis = ffn.gate.routed.isTrellis();
+    if (trellis != ffn.up.routed.isTrellis() || trellis != ffn.down.routed.isTrellis())
+      throw WeightStoreError("mixed trellis and GGUF routed experts");
+    if (!trellis) ffn.chunks = ops::residentExpertChunks(ffn);
   }
   ffn.expertScales = file.section(
       checkedMultiply<WeightStoreError>(3 * target.experts, kFloat32Bytes, "expert scale bytes"), "expert-scales");
@@ -91,6 +94,10 @@ ops::BlockMoeWeights readMoeBlock(WeightFile &file, const QwenTargetDimensions &
     ffn.gate.shared = readQuantizedSegment(file, "shared-expert-gate");
     ffn.up.shared = readQuantizedSegment(file, "shared-expert-up");
     ffn.down.shared = readQuantizedSegment(file, "shared-expert-down");
+    const bool trellis = ffn.gate.routed.isTrellis();
+    if (trellis != ffn.gate.shared.isTrellis() || trellis != ffn.up.shared.isTrellis() ||
+        trellis != ffn.down.shared.isTrellis())
+      throw WeightStoreError("mixed trellis and GGUF shared experts");
   }
   if (target.sharedExpertGate) ffn.sharedScalarGate = readQuantizedSegment(file, "shared-expert-scalar-gate");
   if (target.expertSelectionBias)
