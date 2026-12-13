@@ -3021,12 +3021,14 @@ or exceeds the start's original priority. A command holding an ended lane
 can still yield to release it. A promotion changes neither memory reclamation
 nor which producer a request waits for to reuse a shared prefix.
 
-A promoted leader with more than a chunk left uses the existing contended
-prefill size (`Scheduler::cutRows`). A promoted request joining another
-command can contribute at most one chunk. This limits the new work planned
-on promotion without changing a command already in flight. If a prefill
-only rebuilds old rows and hands the lane back to decode, it keeps its
-turn for one decode step. It has to compete again for another prefill.
+A promoted leader gets at most one chunk, including any joiners. If an
+earlier command counted rows it never committed and more than a chunk
+remains, the retry uses the usual contended size (`Scheduler::cutRows`).
+This avoids repeatedly dropping a long command under intermittent traffic.
+A promoted joiner cannot bring multiple chunks into another command. A
+command already in flight keeps its shape. If a prefill only rebuilds
+old rows and hands the lane back to decode, it keeps its turn for one
+decode step. It has to compete again for another prefill.
 
 The engine simulation measures progress by new prompt positions and
 generated tokens. A dispatched pass can be discarded or repeat old rows.
