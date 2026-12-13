@@ -279,7 +279,7 @@ LinearPlan Linear::plan(const Projection &p, uint32_t rows, LinearEpilogue epilo
 LinearScratchSize Linear::scratchSize(ProjectionShape shape, uint32_t rows) const {
   if (!rows || rows > SPLASH_PREFILL_TOKEN_BUDGET) throw std::invalid_argument("invalid linear scratch rows");
   if (shape.trellis)
-    return {.rotated = trellisRotationBytes(rows, shape.inputSize, shape.outputSize,
+    return {.rotated = trellisRotationBytes(rows, shape.inputSize,
                                              shape.float32Output ? FloatOutput::Float32 : FloatOutput::BFloat16)};
   LinearScratchSize bound;
   // Split scratch and tables grow with the rows of the decode tiles, each

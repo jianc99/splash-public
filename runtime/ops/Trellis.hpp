@@ -23,20 +23,18 @@ inline constexpr uint32_t trellisPlaneRows(uint32_t rows) noexcept {
 }
 
 inline TrellisTile trellisTile(uint32_t rows, uint32_t columns, const ProjectionCalibration &projection) {
-  // The GGUF register layout is valid only on families with a matrix law.
-  if (projection.matrixSplits && rows <= TRELLIS_MATRIX_ROWS)
-    return TrellisTile::Matrix;
+  // Once the short tile fills, keep sharing weights across rows. The
+  // column threshold only applies to devices that stage through memory.
+  if (projection.matrixSplits)
+    return rows <= TRELLIS_MATRIX_ROWS ? TrellisTile::Matrix : TrellisTile::Prefill;
   return rows >= trellisPrefillRows(columns) ? TrellisTile::Prefill : TrellisTile::Linear;
 }
 
 // Bound all devices and row counts up to rows. A single matrix tile
 // needs a full left operand even when the batch occupies only one row.
-inline constexpr uint64_t trellisRotationBytes(uint32_t rows, uint32_t inputs, uint32_t columns,
-                                                FloatOutput output) noexcept {
+inline constexpr uint64_t trellisRotationBytes(uint32_t rows, uint32_t inputs, FloatOutput output) noexcept {
   if (!rows || output == FloatOutput::Float32) return 0;
-  const auto extent = rows >= trellisPrefillRows(columns) ? std::max(rows, trellisPlaneRows(rows))
-                                                          : trellisPlaneRows(rows);
-  return uint64_t{extent} * inputs * 4;
+  return uint64_t{std::max(rows, trellisPlaneRows(rows))} * inputs * 4;
 }
 
 void addTrellis(metal::CommandGraph &graph, const ProjectionCalibration &projection,

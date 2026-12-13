@@ -173,10 +173,12 @@ void dense(MetalBackend &backend, const Vector &v, uint32_t count) {
     require((graph.dispatches().front().pipelineName == "trellis_index_f32") ==
                 (v.code == TrellisT6 && projection.matrixSplits.has_value()),
             "wrong FP32 indexer path");
-  const uint64_t bytes = ops::trellisRotationBytes(count, k, n, ops::FloatOutput::BFloat16);
+  const uint64_t bytes = ops::trellisRotationBytes(count, k, ops::FloatOutput::BFloat16);
   const auto tile = ops::trellisTile(count, n, projection);
   if (shortBatch)
     require((tile == ops::TrellisTile::Matrix) == projection.matrixSplits.has_value(), "wrong device matrix tile");
+  if (!shortBatch && projection.matrixSplits)
+    require(tile == ops::TrellisTile::Prefill, "trellis batch reverted to one dot per row");
   const auto rotated = bytes ? sharedBuffer(backend, bytes) : MetalBuffer{};
   ops::addTrellis(graph, projection, input, segment, bf, count, stride, ops::FloatOutput::BFloat16, {}, rotated);
   ops::addTrellis(graph, projection, input, segment, added, count, stride, ops::FloatOutput::BFloat16, aux, rotated);
@@ -382,7 +384,7 @@ int main(int argc, char **argv) {
         dense<128, 64, 64>(backend, v, 8);
         dense<128, 96, 32>(backend, v, 8);
         dense<128, 96, 32>(backend, v, 9);
-        dense<256>(backend, v, 17);
+        for (uint32_t rows : {17u, 31u, 32u, 33u}) dense<256>(backend, v, rows);
         dense<256>(backend, v, 257);
         dense<256, 96, 32>(backend, v, 257);
       }

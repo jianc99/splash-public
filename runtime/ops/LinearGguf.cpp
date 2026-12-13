@@ -246,7 +246,7 @@ uint32_t LinearPlan::storageRows() const noexcept {
 LinearScratchSize LinearPlan::scratchSize() const noexcept {
   const auto [n, k] = workload_.matrix;
   if (config_.tile == LinearTile::Trellis)
-    return {.rotated = trellisRotationBytes(workload_.rows, k, n, destination_)};
+    return {.rotated = trellisRotationBytes(workload_.rows, k, destination_)};
   // Column tile: split, [split][row][column] fp32 partials of its rows, a
   // one-pass gate/up's of both tensors, and one counter per column tile.
   // Matrix tile: split, [split][row][column] fp32 partials of its rows and
