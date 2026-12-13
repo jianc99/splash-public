@@ -1371,6 +1371,41 @@ void testALongLaneSparesACommandWithTheRowsPastItsWholeCommands() {
   }
 }
 
+// A cached turn should not carry several chunks for a prompt that will
+// still be waiting. The older prompt still leads once it is overdue.
+void testATurnDoesNotWaitForAPartialGroup() {
+  Sim sim(test::kM6FlashNextQ2, limits(8192, 48));
+  sim.lane(1, 0, 8192 + 7000);
+  for (uint32_t turn = 0; turn < kOvertakes; ++turn) {
+    const uint64_t id = 10 + turn;
+    sim.lane(id, 32768, 24);
+    require(sim.plan().items == std::vector<BatchItem>{{id, 24, 32768}}, "a turn took on a partial group");
+    while (sim.scheduler.phase(id) == Phase::Prefill)
+      sim.step();
+    sim.scheduler.cancel(id);
+  }
+  sim.lane(20, 0, 24);
+  require(sim.plan().items.front() == BatchItem{1, 8192, 0}, "the older group did not lead once overdue");
+}
+
+// Keep the shared weight reads where both prompts finish or a capture
+// boundary leaves the leader short of its first token anyway.
+void testFinishingPeersAndACutStillShareAGroup() {
+  for (auto [first, second] : {std::pair{24u, 7000u}, std::pair{kChunk, kChunk + 1}}) {
+    Sim sim(test::kM6FlashNextQ2, limits(8192, 48));
+    sim.lane(1, 0, first);
+    sim.lane(2, 0, second);
+    require(sim.plan().items == std::vector<BatchItem>{{1, first, 0}, {2, second, 0}},
+            "two finishing prompts did not share their weight reads");
+  }
+  Sim cut(test::kM6FlashNextQ2, limits(8192, 48));
+  cut.lane(1, 0, 1024);
+  cut.lane(2, 0, 8192 + 7000);
+  cut.shapes.push_back({.requestId = 1, .rowCap = 512});
+  require(cut.plan().items == std::vector<BatchItem>{{1, 512, 0}, {2, 7000, 0}},
+          "a leader cut before its prompt's end held back a joiner");
+}
+
 // A lane that streams its history shares a command: a Spill lane's last
 // rows join a short turn's command, which runs in passes.
 void testAStreamingLaneSharesACommand() {
@@ -1996,6 +2031,8 @@ constexpr test::TestCase kTests[] = {
     {"testTurnsTtftAloneTogetherAndApart", testTurnsTtftAloneTogetherAndApart},
     {"testALongLaneSparesACommandWithTheRowsPastItsWholeCommands",
      testALongLaneSparesACommandWithTheRowsPastItsWholeCommands},
+    {"testATurnDoesNotWaitForAPartialGroup", testATurnDoesNotWaitForAPartialGroup},
+    {"testFinishingPeersAndACutStillShareAGroup", testFinishingPeersAndACutStillShareAGroup},
     {"testAStreamingLaneSharesACommand", testAStreamingLaneSharesACommand},
     {"testTwoSpillLanesNeverShareAMultiPassCommand", testTwoSpillLanesNeverShareAMultiPassCommand},
     {"testTheCountersAreThoseOfThePlanCommitted", testTheCountersAreThoseOfThePlanCommitted},

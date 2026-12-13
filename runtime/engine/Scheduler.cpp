@@ -599,6 +599,11 @@ std::optional<Scheduler::Planned> Scheduler::planPrefill(std::vector<Lane> ready
     // not past ownRows' even split of them (8492 rows alone run as 6144 and
     // 2348; 300 of them spare one).
     const uint32_t rows = (view->remaining() - 1) % std::min(groupRows(*view), view->shape.rowCap) + 1;
+    // A first token waits for every lane in the command. If the leader
+    // finishes its prompt here, take multiple chunks from a joiner only
+    // when they finish its prompt too.
+    if (lanes.front().rows == leader.remaining() && rows > kChunk && rows < view->remaining())
+      continue;
     std::vector<model::PrefillLane> with = lanes;
     with.push_back({view->processed, rows, view->shape.indexPages});
     if (rowsOf(with) > unitRows || lanesPastChunk(with) > config_.limits.lanesPastChunk || !withinPairs(with))

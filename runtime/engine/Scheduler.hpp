@@ -143,8 +143,9 @@ struct SchedulerSnapshot final {
 // the last command ran in G, never fewer than max(512, the model's least rows)
 // but where a layer's attention pairs bound them (cutRows). A lane joins with
 // the rows that spare it a command of its own where the command's rows, lanes
-// past a chunk, Index-page lanes and attention pairs allow. The command between
-// its passes runs its later passes before any other prefill but one of a higher
+// past a chunk, Index-page lanes and attention pairs allow. If the leader
+// finishes its prompt, a joiner needs to finish too to take more than a chunk.
+// The command between its passes runs before any other prefill but one of a higher
 // priority. Decode takes the ready lanes of one priority and stage, constrained
 // or not, without waiting for more, so it runs only the real shapes of its
 // lanes, M8 to M64, between a command's passes too.

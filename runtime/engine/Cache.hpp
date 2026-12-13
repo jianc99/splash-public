@@ -896,11 +896,24 @@ public:
   void noteHead(uint64_t kvBlock) { kv_.noteHead(kvBlock); }
   // The tokens of the state at this block: its chain's.
   [[nodiscard]] uint32_t stateDepth(uint64_t kvBlock) const { return kv_.chainLength(kvBlock) * KvCache::pageTokens; }
+  // Is the first checkpoint available for reclaim on this request's
+  // prefix before its prompt state?
+  [[nodiscard]] bool checkpointBeforePrompt(uint64_t requestId, uint32_t prompt) const {
+    const auto point = states_.checkpointCandidate();
+    if (!point)
+      return false;
+    const auto &chain = request(requestId).cachedBlocks;
+    const size_t depth = kv_.chainLength(point->id);
+    return depth && depth < prompt / KvCache::pageTokens && depth <= chain.size() && chain[depth - 1] == point->id;
+  }
   // Pins the state at this block, out of every victim choice, while the lease lives.
   [[nodiscard]] std::optional<CompositeStateLease> pinState(uint64_t block) { return states_.acquireDeepest({&block, 1}); }
   [[nodiscard]] StateCheckpoint checkpointState(uint64_t kvBlock) const noexcept;
   // The state at this block has a RAM copy.
   [[nodiscard]] bool stateResident(uint64_t kvBlock) const noexcept;
+  // The oldest idle point if losing it costs less than losing the
+  // first checkpoint and the latter is on this request's own chain.
+  [[nodiscard]] std::optional<CacheEvictionCandidate> cheaperIdlePoint(uint64_t requestId, uint64_t point) const;
   // False only while this exact disposable publication is pinned.
   bool retireCheckpointState(StateCheckpoint checkpoint) noexcept;
   // Notes the request's published blocks from its `first` on as its reply's (KvCache::noteReply).
@@ -1353,6 +1366,7 @@ private:
     const RestoredChains *reused = nullptr;
     std::optional<Shortfall> refused;
     bool keepRunway = false;
+    uint64_t requestId = 0;
     bool device = false;
     // A device need that lacks pages too: its reclaims take KV for those
     // pages in place as well as for whole extents (Cache::formsInReach,
@@ -1487,7 +1501,8 @@ private:
   // the wall no longer evicts each reply checkpoint it just captured (62
   // published and 61 evicted over a 2,000-token reply, #818); where nothing
   // is written, a lane's rolling checkpoint, which its next supersedes, goes
-  // before an idle conversation's newest state, as 1.7.3 took checkpoints.
+  // before an idle conversation's newest state unless work in use at
+  // the device limit can trade a cheaper idle point (cheaperIdlePoint).
   [[nodiscard]] bool recoveryPoint(uint64_t block) const;
   // The walk's phase after `phase`.
   [[nodiscard]] WalkCursor::Phase phaseAfter(const Walk &walk, WalkCursor::Phase phase) const;

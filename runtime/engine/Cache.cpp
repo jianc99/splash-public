@@ -909,6 +909,8 @@ Cache::Walk Cache::walkFor(const VictimQuery &query) const {
     // Memory the engine's limit refused, whatever pages it was for: an
     // extent released covers it.
     walk.device = true;
+    if (rights.inUse && (need.pages || need.stateBuffers))
+      walk.requestId = query.requestId;
     walk.inPlace = need.pages != 0;
     walk.bytes = need.bytes;
     walk.inPlacePages = need.pages;
@@ -1110,6 +1112,11 @@ std::optional<Cache::WalkUnit> Cache::nextUnit(const Walk &walk, WalkCursor &cur
       }
       if (cursor.statesHeld)
         cursor.state.reset();
+      // Compare only the two heads, after the units leaving at no loss.
+      // A passed-over state does not hold the checkpoint back.
+      if (pass == Pass::Recovery && walk.requestId && cursor.state && last != Unit::State)
+        if (auto idle = cheaperIdlePoint(walk.requestId, cursor.state->id))
+          return give(Unit::State, *idle);
       if (cursor.state && (!cursor.leaf || cursor.state->lastUsed <= cursor.leaf->lastUsed))
         return give(stateUnit, *cursor.state);
       if (cursor.leaf)
@@ -1264,6 +1271,27 @@ bool Cache::ordinaryTakes(const Walk &walk, uint64_t block, bool history, const 
 
 bool Cache::freeHistory(uint64_t block, const std::unordered_set<uint64_t> &gone) const {
   return superseded(block, gone) && !releaseMode(block, gone).writes;
+}
+
+std::optional<CacheEvictionCandidate> Cache::cheaperIdlePoint(uint64_t requestId, uint64_t point) const {
+  const auto first = states_.checkpointCandidate();
+  const auto idle = states_.ordinaryCandidate();
+  const auto lane = requests_.find(requestId);
+  if (!first || first->id != point || !idle || lane == requests_.end() ||
+      pool_.pageActive(kv_.page(idle->id)) || kv_.stateBelow(idle->id) ||
+      kv_.head(idle->id) || !lostOnLeaving(idle->id) ||
+      idle->id == states_.resumePoint() || wanted_.holds(idle->id))
+    return std::nullopt;
+  const auto &chain = lane->second.cachedBlocks;
+  const size_t depth = kv_.chainLength(point);
+  const size_t cost = kv_.chainLength(idle->id);
+  if (depth > chain.size() || depth <= cost || chain[depth - 1] != point)
+    return std::nullopt;
+  // Losing the idle point costs at most its full prefix. Give it up if
+  // the lane would lose more, even allowing for an earlier point.
+  if (stateTokens(std::span(chain).subspan(depth - cost - 1, cost)))
+    return std::nullopt;
+  return idle;
 }
 
 bool Cache::recoveryPoint(uint64_t block) const {

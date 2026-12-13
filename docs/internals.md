@@ -3086,11 +3086,14 @@ walk and its count both read:
 5. the units of points on the SSD alone, which a reclaim writes;
 6. by use, ordinary states and KV leaves in one recency order, in three
    passes: what leaves at no loss (an SSD copy stays, or a write makes one),
-   the running lanes' recovery points, then what is lost. With nothing
-   written a lane's rolling checkpoint, which its next one supersedes, goes
-   before an idle conversation's newest state; where the tier writes the
-   ordinary class, that leaves first, at no loss, and a decoding lane no
-   longer evicts each reply checkpoint it has just captured;
+   the running lanes' recovery points, then what is lost. At the device
+   limit, a running lane that needs pages or state buffers can evict the
+   oldest idle state to keep its own checkpoint
+   (`Cache::cheaperIdlePoint`). The idle state must have no state below it
+   and no waiting request may need it. Its whole prefix must be shorter
+   than the work saved by the checkpoint since the preceding state. Each
+   choice compares the two oldest candidates again. Revisiting several
+   old conversations can therefore cost more prefill.
 7. what is in use, at no loss before lost, which only the claims
    [above](#memory-rules) may take.
 
@@ -3308,6 +3311,12 @@ optional claim, but no running lane's recovery point, which each lane's next
 capture replaces only once published: those are pinned while the claim runs.
 After a refusal, later cycles at that page try the lane's pool and the room
 alone, so a reply walks the take order once a page.
+There is one case where the first attempt also uses only available space.
+If the next page is just one page beyond a resident prompt state and the
+first checkpoint up for eviction covers an earlier part of this same
+prompt, keep that checkpoint. The new state would save at most one page
+on a continuation, while an edit near the end could otherwise force a
+full prefill. Later pages can still claim memory as usual.
 No claim of a Spill lane's request, its capture's included, takes the free
 Index pages its own next page moves into (`EngineVictims::movesInto`). A decode step leaves the rows it retains on the lane's tape
 for the lane's next step to fold into the GDN state, so the cycle folds the rows
@@ -3531,7 +3540,12 @@ of its own, all of a short prompt's, where the command's rows (a cut's, a
 group's or a chunk), its lanes past a chunk and its attention pairs allow, and
 a command holds at most `CommandLimits::indexPageLanes` lanes whose history
 may hold Index pages (`scheduler.index_page_conflicts` counts the plans that
-left one out for it). A lane whose history holds Index pages reads that
+left one out for it). When the leader will finish its prompt in this
+command, a joining lane can take more than one chunk only if it will
+finish too. This lets short turns share the weight reads of a finishing
+prompt without waiting for several chunks of an unfinished one. The rule
+applies when planning the next command. It never interrupts a pass.
+A lane whose history holds Index pages reads that
 history in each command, whatever its rows, and holds the history's staging
 while it does. Every pass runs all its lanes, decode commands of any priority
 run between passes as priority and the decode share order them, and only the

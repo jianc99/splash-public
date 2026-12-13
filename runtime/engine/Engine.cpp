@@ -1623,9 +1623,16 @@ bool Engine::publishStateBoundary(Request &active, Request::StateBoundary object
       recycled = allocate(
                      [&] {
                        state = model_.snapshot(active.request.id);
-                       if (!state && std::exchange(first, false) && keeps && resident &&
-                           !checkpointShared(active) && retireCheckpoint(active))
-                         state = model_.snapshot(active.request.id);
+                       if (!state && std::exchange(first, false) && keeps && resident && !checkpointShared(active)) {
+                         // An uncontended replay claim at the device limit
+                         // can let the ledger choose a cheaper state instead.
+                         const Need refusal = governor().need(active.claim.id);
+                         const bool compare = replay && refusal.bytes && !refusal.hostRefused &&
+                                              uncontended(active.request.id) &&
+                                              cache_.cheaperIdlePoint(active.request.id, active.latestCheckpoint.kvBlock);
+                         if (!compare && retireCheckpoint(active))
+                           state = model_.snapshot(active.request.id);
+                       }
                        return StateBuffers{.ok = state != nullptr};
                      },
                      stateClaim(active,
@@ -2426,7 +2433,7 @@ bool Engine::saveStagedReply(Request &active) {
   const uint64_t id = active.request.id;
   const uint32_t at = model_.stagedReply(id);
   if (!at || !active.lane || at > active.publishedTokens ||
-      at < uint64_t{active.promptTokens} + KvCache::pageTokens || !canBorrowPrefill(id) || checkpointPinned(active) ||
+      at < uint64_t{active.promptTokens} + KvCache::pageTokens || !uncontended(id) || checkpointPinned(active) ||
       cache_.stateResident(cache_.blockAt(id, at)) || governor().evaluate().pressure == MemoryPressure::Critical)
     return false;
 
@@ -2473,7 +2480,7 @@ void Engine::finish(Request &active, EngineFinishReason reason,
       cache_.reuseStoredState(reply.kvBlock))
     writeBehind_.published(reply.kvBlock, at, *active.lastTokenMilliseconds);
 
-  if (reason != EngineFinishReason::Cancelled && active.kvMode == KvMode::Resident && canBorrowPrefill(active.request.id))
+  if (reason != EngineFinishReason::Cancelled && active.kvMode == KvMode::Resident && uncontended(active.request.id))
     idleReply_ = cache_.idleAlternative(prompt, reply.kvBlock);
 }
 
