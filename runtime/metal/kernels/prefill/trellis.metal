@@ -1,4 +1,5 @@
 #pragma clang fp reassociate(off)
+#include "metal/kernels/common/gguf_matrix_tile.h"
 #include "metal/kernels/common/trellis_staged.h"
 
 // One rotation block of one row. The scratch holds the high plane followed
@@ -43,8 +44,6 @@ kernel void trellis_prefill_r(TRELLIS_PREFILL_ARGS, device const bfloat *residua
   trellis_prefill_tile<true>(rotated, tiles, signs, scales, out, residual, p, group, tid, stage);
 }
 
-#include "metal/kernels/common/gguf_matrix_tile.h"
-
 // The GGUF decode fragment keeps the weights in registers for up to 16 rows.
 // Four 32-column fragments meet after K for the output rotation. Each row
 // plane is tightly packed, so the left operand must stop at the live row count.
@@ -62,7 +61,7 @@ inline void trellis_matrix_tile(device bfloat *hi, device const uint *tiles, dev
     auto a = tensor(x, dextents<int, 2>{int(k), int(rows)}, array<int, 2>{1, int(k)});
     return a.template slice<kMatrixStep, dynamic_extent>(pos, 0);
   };
-  MatrixMatmul op;
+  StagedMatmul<kMatrixFragmentRows, GGUF_COLUMN_COLUMNS, kMatrixStep> op;
   auto right = op.template get_right_input_cooperative_tensor<bfloat, half, float>();
   auto acc = op.template get_destination_cooperative_tensor<decltype(input(hi, 0)), decltype(right), float>();
   gguf_zero(acc);
@@ -71,13 +70,15 @@ inline void trellis_matrix_tile(device bfloat *hi, device const uint *tiles, dev
     for (ushort j = 0; j < 4; ++j) {
       const uint c = first + sg * GGUF_COLUMN_COLUMNS + coord.y + 8 * j;
       const auto t = tiles + (ulong(c / 16) * (k / 16) + pos / 16) * trellis_words(code);
-      matrix_quad(right, j, trellis_weights(t, code, c % 16, coord.x / 4));
+      const half4 values = trellis_weights(t, code, c % 16, coord.x / 4);
+#pragma unroll
+      for (ushort i = 0; i < 4; ++i) right[4 * j + i] = values[i];
     }
     auto a = input(hi, pos), b = input(lo, pos);
     op.run(a, right, acc);
     op.run(b, right, acc);
   }
-  matrix_elements(coord, acc, [&](uint r, uint c, float value) {
+  gguf_elements(acc, [&](uint r, uint c, float value) {
     if (r < rows) parts[(part * kMatrixFragmentRows + r) * TRELLIS_THREADS + sg * GGUF_COLUMN_COLUMNS + c] = value;
   });
   threadgroup_barrier(mem_flags::mem_threadgroup);
