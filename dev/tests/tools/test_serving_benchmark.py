@@ -943,8 +943,11 @@ class CheckTests(unittest.TestCase):
         other = self.served("build", meta={"build_id": "b2"})
         self.assertTrue(check.check_run(other, build="b1")["invalid"])
         self.served("cut")
-        (self.directory / "cut.out").write_text("")
-        self.assertTrue(check.check_run(check.Run(self.directory, "cut"))["invalid"])
+        for incomplete in ("", "not DONE\n"):
+            (self.directory / "cut.out").write_text(incomplete)
+            self.assertTrue(
+                check.check_run(check.Run(self.directory, "cut"))["invalid"]
+            )
         self.assertTrue(
             check.check_run(self.served("resident"), streamed=True)["invalid"]
         )
@@ -1054,6 +1057,102 @@ class CheckTests(unittest.TestCase):
         self.assertTrue(any(line.startswith("ttft_n2_ttft_ms") for line in lines))
         problems, _ = check.compare(list(ttft_rounds("ttftslow", 1.2)))
         self.assertIn("ttft_n2_ttft_ms: fail", problems)
+
+    def test_compare_requires_the_same_work_in_all_four_rounds(self):
+        def rounds():
+            result = []
+            for i, build in enumerate("abba"):
+                run = self.served(
+                    f"round{i}", meta={"build_id": build, "scenario": "ttft"}
+                )
+                run.done = []
+                run.events = [
+                    dict(kind="request", n=n, round=0, conv=c, ttft_ms=120)
+                    for n in (1, 2)
+                    for c in range(n)
+                ]
+                run.events.append(dict(kind="summary", n=2, prompts_sha256="abc"))
+                result.append(run)
+            return result
+
+        for issue in (
+            "level",
+            "duplicate",
+            "corpus",
+            "metric",
+            "nan",
+            "machine",
+            "build",
+        ):
+            with self.subTest(issue=issue):
+                runs = rounds()
+                target = runs[1]
+                if issue == "level":
+                    target.events = target.events[:1]
+                elif issue == "duplicate":
+                    target.events[2] = target.events[1]
+                elif issue == "corpus":
+                    target.events[-1]["prompts_sha256"] = "other"
+                elif issue == "metric":
+                    target.events[2]["ttft_ms"] = None
+                elif issue == "nan":
+                    target.events[2]["ttft_ms"] = float("nan")
+                elif issue == "machine":
+                    target.meta["machine"] = "studio"
+                else:
+                    runs[1].build = runs[2].build = None
+                problems, _ = check.compare(runs)
+                self.assertTrue(problems)
+
+    def test_compare_allows_different_counts_for_a_timed_run(self):
+        runs = [
+            self.served(f"round{i}", meta={"build_id": build})
+            for i, build in enumerate("abba")
+        ]
+        runs[1].done.append(dict(runs[1].done[-1], tag="w2-r2"))
+        self.assertEqual(check.compare(runs)[0], [])
+        runs[1].meta["minutes"] = 5
+        self.assertTrue(check.compare(runs)[0])
+        runs[1].meta["minutes"] = 30
+        self.assertTrue(check.check_run(runs[1])["failures"])
+
+    def test_compare_uses_actual_settings_and_distinct_runs(self):
+        runs = [
+            self.served(
+                f"round{i}",
+                meta={
+                    "build_id": build,
+                    "server_args": f"--persistent-cache --cache-dir /tmp/run{i}",
+                },
+            )
+            for i, build in enumerate("abba")
+        ]
+        runs[1].meta.update(
+            server_args="--persistent-cache  --cache-dir='another cache'",
+            env={"CHURN_BASE": clients.CHURN_DEFAULT_BASE},
+        )
+        self.assertEqual(check.compare(runs)[0], [])
+        self.assertTrue(check.compare([runs[0], runs[1], runs[1], runs[0]])[0])
+        runs[1].meta["server_args"] += " --max-memory 15G"
+        self.assertTrue(check.compare(runs)[0])
+
+    def test_missing_times_cannot_cancel_out_across_rounds(self):
+        runs = []
+        for i, build in enumerate("abba"):
+            run = self.served(f"round{i}", meta={"build_id": build, "scenario": "ttft"})
+            run.done = []
+            run.events = [
+                dict(
+                    kind="request",
+                    n=2,
+                    round=0,
+                    conv=c,
+                    ttft_ms=5 if c == i % 2 else None,
+                )
+                for c in range(2)
+            ]
+            runs.append(run)
+        self.assertTrue(check.compare(runs)[0])
 
 
 class RunTests(unittest.TestCase):
@@ -1875,8 +1974,7 @@ class ConversationScenarioTests(unittest.TestCase):
                     yield request(turn, conv, prompt, cached, ttft_ms)
             yield {"kind": "end", "t": 100}
 
-        # An answer without usage leaves its request, and its conversation's
-        # next, unjudged.
+        # A missing usage record used to hide this turn and the next.
         unmeasured = [
             {**record, "prompt": None, "cached": None}
             if (record.get("turn"), record.get("conv")) == (1, 0)
@@ -1889,9 +1987,9 @@ class ConversationScenarioTests(unittest.TestCase):
         (directory / "nousage.meta.json").write_text(
             json.dumps({"scenario": "agent", "build_id": "b1"})
         )
-        self.assertEqual(
-            check.check_run(check.Run(directory, "nousage"))["failures"], []
-        )
+        result = check.check_run(check.Run(directory, "nousage"))
+        self.assertEqual(result["failures"], [])
+        self.assertTrue(any("usage" in reason for reason in result["invalid"]))
         for lost in (False, True):
             label = f"lost{int(lost)}"
             write_jsonl(directory / f"{label}.events.jsonl", list(events(lost)))
