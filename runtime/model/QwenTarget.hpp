@@ -164,7 +164,8 @@ struct QwenTargetGeometry final : QwenTargetDimensions {
   std::vector<ops::ProjectionShape> decodeProjections;
   std::vector<ops::ProjectionShape> gateUpProjections;
 
-  ops::ProjectionRowStarts projectionStarts{};
+  std::vector<uint32_t> trellisWidths;
+  ops::ProjectionRowStarts projectionStarts(const ops::ProjectionCalibration &projection) const;
   void include(const ops::Projection &projection);
   void finish(std::span<const ops::BlockMoeWeights *const> moeBlocks, const ops::Projection &logits);
 

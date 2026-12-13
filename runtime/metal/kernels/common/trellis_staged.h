@@ -25,6 +25,43 @@ constant constexpr uint kTrellisStages = (TRELLIS_THREADS / 32) * kStagedSimdgro
 // scaling it. The other four codes' centred half-integers fit half exactly.
 constant constexpr float kTrellisCentreDelta = 126.0f - 32347.0f / 256.0f;
 
+inline half4 trellis_weights(device const uint *t, uint code, uint row, uint quad) {
+  float4 w = code == TrellisT6 ? trellis_quad(t, TrellisT6, row, quad) : trellis_quad(t, code, row, quad);
+  if (code <= TrellisT3) w -= kTrellisCentreDelta;
+  return half4(w);
+}
+
+// The output transform spans the full 128 columns, after all K partitions are combined.
+template <ushort Rows, ushort Parts, class Store>
+inline void trellis_finish(device bfloat *hi, device bfloat *lo, device const uint *signs, device const float *scales,
+                           uint code, uint k, uint first, uint rows, uint tid, threadgroup float *sums, Store store) {
+  const uint sg = tid / 32, lane = tid % 32;
+  constexpr uint N = 32;
+  for (uint r = sg; r < rows; r += 4 * Parts) {
+    float correction = 0;
+    if (code <= TrellisT3) {
+      float sum = 0;
+      for (uint i = lane; i < k; i += 32) sum += float(hi[r * k + i]) + float(lo[r * k + i]);
+      correction = kTrellisCentreDelta * simd_sum(sum);
+    }
+    float4 v;
+#pragma unroll
+    for (uint j = 0; j < 4; ++j) {
+      const uint c = j * N + lane;
+      float total = 0;
+#pragma unroll
+      for (uint part = 0; part < Parts; ++part) total += sums[(part * Rows + r) * TRELLIS_THREADS + c];
+      v[j] = (total + correction) * scales[first + c];
+    }
+    v = hadamard4(hadamard32(v, lane));
+#pragma unroll
+    for (uint j = 0; j < 4; ++j) {
+      const uint c = j * N + lane;
+      store(r, c, trellis_signed(v[j] * rsqrt(float(TRELLIS_THREADS)), signs + k / 32, first + c));
+    }
+  }
+}
+
 // One simdgroup stages four 16 x 16 tiles as a 32-column, 32-input
 // matmul2d operand. Each lane unpacks four consecutive inputs at a time.
 inline void trellis_stage(device const uint *tiles, uint code, uint k, uint column, uint pos, uint lane,
@@ -35,11 +72,7 @@ inline void trellis_stage(device const uint *tiles, uint code, uint k, uint colu
     const uint out = column + i / 8, quad = i % 8;
     const ulong tile = ulong(out / 16) * (k / 16) + pos / 16 + quad / 4;
     const auto t = tiles + tile * trellis_words(code);
-    // The dense projections in the released oQh checkpoints all use T6.
-    float4 w = code == TrellisT6 ? trellis_quad(t, TrellisT6, out % 16, quad % 4)
-                                : trellis_quad(t, code, out % 16, quad % 4);
-    if (code <= TrellisT3) w -= kTrellisCentreDelta;
-    reinterpret_cast<threadgroup half4 *>(stage)[i] = half4(w);
+    reinterpret_cast<threadgroup half4 *>(stage)[i] = trellis_weights(t, code, out % 16, quad % 4);
   }
 }
 
@@ -78,25 +111,6 @@ inline void trellis_staged(device bfloat *hi, device bfloat *lo, device const ui
   auto sums = reinterpret_cast<threadgroup float *>(stage);
   gguf_elements(acc, [&](uint r, uint c, float v) { sums[r * TRELLIS_THREADS + sg * N + c] = v; });
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  for (uint r = sg; r < rows; r += 4) {
-    float correction = 0;
-    if (code <= TrellisT3) {
-      float sum = 0;
-      for (uint i = lane; i < k; i += 32) sum += float(hi[r * k + i]) + float(lo[r * k + i]);
-      correction = kTrellisCentreDelta * simd_sum(sum);
-    }
-    float4 v;
-#pragma unroll
-    for (uint j = 0; j < 4; ++j) {
-      const uint c = j * N + lane;
-      v[j] = (sums[r * TRELLIS_THREADS + c] + correction) * scales[first + c];
-    }
-    v = hadamard4(hadamard32(v, lane));
-#pragma unroll
-    for (uint j = 0; j < 4; ++j) {
-      const uint c = j * N + lane;
-      store(r, c, trellis_signed(v[j] * rsqrt(float(TRELLIS_THREADS)), signs + k / 32, first + c));
-    }
-  }
+  trellis_finish<Rows, 1>(hi, lo, signs, scales, code, k, first, rows, tid, sums, store);
   threadgroup_barrier(mem_flags::mem_threadgroup);
 }

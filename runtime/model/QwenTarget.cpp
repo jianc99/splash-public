@@ -45,9 +45,22 @@ void QwenTargetGeometry::include(const ops::Projection &projection) {
   if (!projection.isTrellis() || projection.destination == ops::FloatOutput::Float32) return;
   for (const auto &segment : projection.blocks().segments) {
     if (!segment.isTrellis()) continue;
-    const auto rows = ops::trellisMatrixRows(segment.outputSize);
-    if (rows < projectionStarts.size()) projectionStarts.set(rows);
+    if (std::ranges::find(trellisWidths, segment.outputSize) == trellisWidths.end())
+      trellisWidths.push_back(segment.outputSize);
   }
+}
+
+ops::ProjectionRowStarts QwenTargetGeometry::projectionStarts(const ops::ProjectionCalibration &projection) const {
+  ops::ProjectionRowStarts starts;
+  for (const uint32_t width : trellisWidths) {
+    auto previous = ops::trellisTile(1, width, projection);
+    for (uint32_t rows = 2; rows < starts.size(); ++rows) {
+      const auto tile = ops::trellisTile(rows, width, projection);
+      if (tile != previous) starts.set(rows);
+      previous = tile;
+    }
+  }
+  return starts;
 }
 
 void QwenTargetGeometry::finish(std::span<const ops::BlockMoeWeights *const> moeBlocks,

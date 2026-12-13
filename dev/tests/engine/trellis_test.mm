@@ -9,6 +9,7 @@
 #include "ops/Linear.hpp"
 #include "ops/Trellis.hpp"
 
+#include <algorithm>
 #include <bit>
 #include <cmath>
 #include <cstring>
@@ -111,11 +112,16 @@ std::vector<float> project(const Matrix &w, const uint16_t *input, uint32_t slot
   return result;
 }
 
-static_assert(ops::trellisMatrixRows(8192) == 8 && ops::trellisMatrixRows(2048) == 32);
-static_assert(ops::trellisMatrixRows(512) == 128 && ops::trellisMatrixRows(3072) == 22);
+static_assert(ops::trellisPrefillRows(8192) == 8 && ops::trellisPrefillRows(2048) == 32);
+static_assert(ops::trellisPrefillRows(512) == 128 && ops::trellisPrefillRows(3072) == 22);
 
+static_assert(ops::trellisMatrixRows(8192) == 3 && ops::trellisMatrixRows(2048) == 8);
+
+template <uint32_t n>
 void dense(MetalBackend &backend, const Vector &v, uint32_t count) {
-  constexpr uint32_t k = 192, n = 256, rotation = 64, offset = 13, stride = n + 37;
+  const ops::Linear linear(backend.capabilities(), ops::Int8Activations::On, ops::StepKind::Decode);
+  const auto &projection = linear.calibration().projection;
+  constexpr uint32_t k = 192, rotation = 64, offset = 13, stride = n + 37;
   const Matrix w(backend, v.code, k, n, rotation);
   uint32_t sum = 0, check = 0;
   for (uint32_t i = 0; i < 256; ++i) {
@@ -125,29 +131,54 @@ void dense(MetalBackend &backend, const Vector &v, uint32_t count) {
   }
   require(sum == v.sum && check == v.check, "FITQ tile checksum mismatch");
 
-  // After the input signs and rotation the first 16 inputs are unit vectors:
-  // together they expose every column in the first tile. The rest span all three blocks.
+  // Long batches expose each column of the first tile with rotated unit
+  // vectors. In a short batch, one impulse per block makes the rotated row
+  // constant, so omitting the T2 through T3 centre correction is visible.
   std::vector<uint16_t> x(count * k), residual(count * stride);
-  for (uint32_t i = 0; i < 16; ++i)
-    for (uint32_t j = 0; j < rotation; ++j)
-      x[i * k + j] = floatToBf16(w.sign(j) * h(i, j, rotation));
-  for (uint32_t i = 16 * k; i < count * k; ++i)
+  const bool shortBatch = count <= 16;
+  if (shortBatch) {
+    for (uint32_t j = 0; j < k; j += rotation) x[j] = floatToBf16(w.sign(j));
+  } else {
+    for (uint32_t i = 0; i < 16; ++i)
+      for (uint32_t j = 0; j < rotation; ++j)
+        x[i * k + j] = floatToBf16(w.sign(j) * h(i, j, rotation));
+  }
+  for (uint32_t i = (shortBatch ? 1 : 16) * k; i < count * k; ++i)
     x[i] = floatToBf16((int(i * 3 % 127) - 63) / 64.f);
   for (uint32_t i = 0; i < residual.size(); ++i) residual[i] = floatToBf16((int(i % 17) - 8) / 16.f);
 
   auto segment = ops::QuantizedSegment::trellis(w.code, rotation, 128, n, k, w.tiles, w.bits, w.rows);
   segment.columnOffset = offset;
   const auto input = upload(backend, x), aux = upload(backend, residual);
-  const auto out = sharedBuffer(backend, count * stride * 4), bf = sharedBuffer(backend, count * stride * 2),
-             added = sharedBuffer(backend, count * stride * 2);
+  const auto out = sharedBuffer(backend, count * stride * 4);
+  const auto guarded = (count + TRELLIS_PREFILL_ROWS) * stride;
+  const auto bf = sharedBuffer(backend, guarded * 2), added = sharedBuffer(backend, guarded * 2);
   for (auto b : {out, bf, added}) std::memset(b.contents(), 0xda, b.sizeBytes());
   CommandGraph graph;
-  ops::addTrellis(graph, input, segment, out, count, stride, ops::FloatOutput::Float32);
+  ops::addTrellis(graph, projection, input, segment, out, count, stride, ops::FloatOutput::Float32);
   const uint64_t bytes = ops::trellisRotationBytes(count, k, n, ops::FloatOutput::BFloat16);
+  const auto tile = ops::trellisTile(count, n, projection);
+  if (shortBatch && count >= 3)
+    require((tile == ops::TrellisTile::Matrix) == projection.matrixSplits.has_value(), "wrong device matrix tile");
   const auto rotated = bytes ? sharedBuffer(backend, bytes) : MetalBuffer{};
-  ops::addTrellis(graph, input, segment, bf, count, stride, ops::FloatOutput::BFloat16, {}, rotated);
-  ops::addTrellis(graph, input, segment, added, count, stride, ops::FloatOutput::BFloat16, aux, rotated);
+  ops::addTrellis(graph, projection, input, segment, bf, count, stride, ops::FloatOutput::BFloat16, {}, rotated);
+  ops::addTrellis(graph, projection, input, segment, added, count, stride, ops::FloatOutput::BFloat16, aux, rotated);
   static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+  for (auto buffer : {bf, added}) {
+    const auto *data = static_cast<const uint16_t *>(buffer.contents());
+    require(std::all_of(data + count * stride, data + guarded, [](uint16_t v) { return v == 0xdada; }),
+            "trellis wrote past the last live row");
+  }
+  if (count == 3 && tile == ops::TrellisTile::Matrix) {
+    const test::BufferExtent extents[] = {{0, count * k * 2, 2, "trellis input"},
+                                          {1, count * stride * 2, 2, "trellis output"},
+                                          {2, count * stride * 2, 2, "trellis residual"},
+                                          {3, count * k * 4, 2, "trellis rotated input"}};
+    test::requireExtents(backend, extents, [&](CommandGraph &g, const auto &buffers) {
+      ops::addTrellis(g, projection, buffers[0], segment, buffers[1], count, stride, ops::FloatOutput::BFloat16,
+                      buffers[2], buffers[3]);
+    });
+  }
   for (uint32_t i = 0; i < count; ++i) {
     double magnitude[n / 128]{}, error2 = 0, norm2 = 0;
     const auto expected = project(w, &x[i * k], 0, magnitude);
@@ -166,7 +197,7 @@ void dense(MetalBackend &backend, const Vector &v, uint32_t count) {
         error2 += error * error;
         norm2 += double(y) * y;
         const float sum = f + bf16ToFloat(residual[at]);
-        if (!bytes) {
+        if (tile == ops::TrellisTile::Linear) {
           require(b == floatToBf16(f) && r == floatToBf16(sum), "trellis epilogue mismatch");
         } else {
           // Rounded BF16 output plus the error of the split input and tile sum.
@@ -305,8 +336,10 @@ int main(int argc, char **argv) {
     try {
       MetalBackend backend(argv[1]);
       for (const Vector &v : kTiles) {
-        dense(backend, v, 17);
-        dense(backend, v, 257);
+        for (uint32_t rows : {2u, 3u, 4u, 7u}) dense<6144>(backend, v, rows);
+        for (uint32_t rows : {8u, 9u, 15u, 16u}) dense<2048>(backend, v, rows);
+        dense<256>(backend, v, 17);
+        dense<256>(backend, v, 257);
       }
       mixed(backend);
       routed(backend);

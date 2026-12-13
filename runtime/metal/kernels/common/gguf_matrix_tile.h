@@ -16,13 +16,30 @@ using namespace mpp::tensor_ops;
 
 constant constexpr ushort kMatrixFragmentRows = 16, kMatrixStep = 16;
 
-// This lane's place in matmul2d(16, 32, 16)'s simdgroup layouts (Metal 4 MPP for macOS 26.4, every family; half and
-// int8 alike; gguf-projection checks it): x = 8 bit 3 + 4 bit 0 of the lane, y = 4 bit 4 + bits 1-2. Right operand
+// The matmul2d(16, 32, 16) register layout on families with a matrix law. Apple9 uses a different layout for
+// both operands and results. Here x = 8 bit 3 + 4 bit 0 of the lane, y = 4 bit 4 + bits 1-2. Right operand
 // element 4j + i is column y + 8j, input x + i of the 16-input step; destination element 8h + 4r + i is row y + 8r,
 // column x + 16h + i. So in a 32-input group, chunk x / 4 of each of the lane's four columns holds its elements of
 // both steps: pairs 0, 1 the first step's, pairs 2, 3 the second's.
 inline ushort2 matrix_coord(ushort lane) {
   return ushort2(((lane >> 3) & 1) * 8 + (lane & 1) * 4, ((lane >> 4) & 1) * 4 + ((lane >> 1) & 3));
+}
+
+using MatrixMatmul = matmul2d<matmul2d_descriptor(kMatrixFragmentRows, GGUF_COLUMN_COLUMNS, kMatrixStep, false,
+                                                  true, false, matmul2d_descriptor::mode::multiply_accumulate),
+                              execution_simdgroup>;
+
+template <class Operand>
+inline void matrix_quad(thread Operand &operand, ushort j, half4 values) {
+#pragma unroll
+  for (ushort i = 0; i < 4; ++i) operand[4 * j + i] = values[i];
+}
+
+template <class Acc, class Write>
+inline void matrix_elements(ushort2 coord, thread Acc &sums, Write write) {
+#pragma unroll
+  for (ushort e = 0; e < 16; ++e)
+    write(uint(coord.y + 8 * ((e >> 2) & 1)), uint(coord.x + 16 * (e >> 3) + (e & 3)), float(sums[e]));
 }
 
 // A simdgroup's sums over the groups g_begin, g_begin + stride, ... below g_end of K of the 32 columns from `column0`
@@ -39,9 +56,7 @@ template <class F, ushort Fragments, class Fold>
 inline void matrix_sums(device const bfloat *x, uint input_size, device uchar *w0, device uchar *w1, device uchar *meta,
                         uint column0, uint g_begin, uint g_end, uint stride, threadgroup half2 *tl, ushort lane,
                         Fold fold) {
-  constexpr auto descriptor = matmul2d_descriptor(kMatrixFragmentRows, GGUF_COLUMN_COLUMNS, kMatrixStep, false, true,
-                                                  false, matmul2d_descriptor::mode::multiply_accumulate);
-  matmul2d<descriptor, execution_simdgroup> op;
+  MatrixMatmul op;
   // A step's 16 inputs of a fragment's 16 rows, a tensor of static extents at its offset (no bounds to check).
   device bfloat *rows = const_cast<device bfloat *>(x);
   const array<int, 2> strides{1, int(input_size)};
@@ -87,11 +102,8 @@ inline void matrix_sums(device const bfloat *x, uint input_size, device uchar *w
       if constexpr (F::ScaleInChunk) k = F::coef(m, q); else k = F::coef(m, ushort(g % F::MetaGroups));
       half4 lo, hi;
       dequant_chunk<F>(q, k, tl, lo, hi);
-#pragma unroll
-      for (ushort i = 0; i < 4; ++i) {
-        first[4 * j + i] = lo[i];
-        second[4 * j + i] = hi[i];
-      }
+      matrix_quad(first, j, lo);
+      matrix_quad(second, j, hi);
     }
     each([&](ushort fi, thread auto &sums) __attribute__((always_inline)) {
       auto a = step(g * 32, fi);
@@ -102,9 +114,7 @@ inline void matrix_sums(device const bfloat *x, uint input_size, device uchar *w
   }
   each([&](ushort fi, thread auto &sums) __attribute__((always_inline)) {
     fold(fi, [&](auto write) __attribute__((always_inline)) {
-#pragma unroll
-      for (ushort e = 0; e < 16; ++e)
-        write(uint(coord.y + 8 * ((e >> 2) & 1)), uint(coord.x + 16 * (e >> 3) + (e & 3)), float(sums[e]));
+      matrix_elements(coord, sums, write);
     });
   });
 }

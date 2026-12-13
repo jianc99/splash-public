@@ -1516,13 +1516,17 @@ void decodeClassesHold(const std::string &name, const ExecutionPlans &plans, std
       if (f == "Qwen4-35B-A3B") {
         DecodeRowKernels kernels{.hyperNorms = true};
         constexpr uint32_t columns[] = {8192, 4096, 2048, 512};
-        for (uint32_t n : columns) kernels.projectionStarts.set(trellisMatrixRows(n));
+        const auto &projection = plans.calibration().projection;
+        for (uint32_t n : columns) {
+          for (uint32_t r = 2; r < kernels.projectionStarts.size(); ++r)
+            if (trellisTile(r, n, projection) != trellisTile(r - 1, n, projection)) kernels.projectionStarts.set(r);
+        }
         auto mixed = widths;
         for (uint32_t lanes = 1; lanes <= SPLASH_MAXIMUM_BATCH_WIDTH; ++lanes) {
           auto &classes = mixed[lanes - 1];
           classes = plans.decodeRowClasses(most, std::pair{shape, routerFormat}, kernels, lanes);
           for (uint32_t n : columns)
-            check("trellis segment", classes, [n](uint32_t rows) { return rows >= trellisMatrixRows(n); });
+            check("trellis segment", classes, [&](uint32_t rows) { return trellisTile(rows, n, projection); });
         }
         const model::StepCosts costs(mixed, most, true);
         for (uint32_t lanes = 1; lanes <= SPLASH_MAXIMUM_BATCH_WIDTH; ++lanes)

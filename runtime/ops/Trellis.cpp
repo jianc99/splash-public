@@ -30,7 +30,8 @@ void requireTrellis(const QuantizedSegment &s, uint32_t experts, std::string_vie
   requireBytes(s.meta, n * sizeof(float), label);
 }
 
-void addTrellis(metal::CommandGraph &graph, metal::MetalBuffer input, const QuantizedSegment &s,
+void addTrellis(metal::CommandGraph &graph, const ProjectionCalibration &projection,
+                metal::MetalBuffer input, const QuantizedSegment &s,
                 metal::MetalBuffer output, uint32_t rows, uint32_t stride, FloatOutput type,
                 metal::MetalBuffer residual, metal::MetalBuffer rotated) {
   requireTrellis(s, 1, "trellis projection");
@@ -40,7 +41,10 @@ void addTrellis(metal::CommandGraph &graph, metal::MetalBuffer input, const Quan
   requireBytes(output, uint64_t{rows} * stride * elementBytes(type), "trellis output");
   const TrellisParams params{s.trellisCode, s.inputSize, s.rotIn, stride, s.columnOffset};
   if (residual) requireBytes(residual, uint64_t{rows} * stride * 2, "trellis residual");
-  if (const auto bytes = trellisRotationBytes(rows, s.inputSize, s.outputSize, type)) {
+  const auto path = type == FloatOutput::Float32 ? TrellisTile::Linear : trellisTile(rows, s.outputSize, projection);
+  if (path != TrellisTile::Linear) {
+    const bool matrix = path == TrellisTile::Matrix;
+    const auto bytes = trellisRotationBytes(rows, s.inputSize, s.outputSize, type);
     requireBytes(rotated, bytes, "trellis rotated input");
     const TrellisPrefillParams tile{params, rows};
     graph.add("trellis_rotate_rows", {input, s.plane1, rotated}, tile, {s.inputSize / s.rotIn, rows, 1},
@@ -48,8 +52,10 @@ void addTrellis(metal::CommandGraph &graph, metal::MetalBuffer input, const Quan
     const uint32_t blocks = (rows + TRELLIS_PREFILL_ROWS - 1) / TRELLIS_PREFILL_ROWS;
     std::vector<metal::MetalBuffer> buffers{rotated, s.plane0, s.plane1, s.meta, output};
     if (residual) buffers.push_back(residual);
-    graph.add(residual ? "trellis_prefill_r" : "trellis_prefill", std::move(buffers), tile,
-              {s.outputSize / TRELLIS_THREADS, blocks, 1}, {TRELLIS_THREADS, 1, 1});
+    const auto kernel = matrix ? (residual ? "trellis_matrix_r" : "trellis_matrix")
+                               : (residual ? "trellis_prefill_r" : "trellis_prefill");
+    graph.add(kernel, std::move(buffers), tile, {s.outputSize / TRELLIS_THREADS, blocks, 1},
+              {TRELLIS_THREADS * (matrix ? TRELLIS_MATRIX_SPLITS : 1), 1, 1});
   } else if (residual) {
     graph.add("trellis_linear_r", {input, s.plane0, s.plane1, s.meta, output, residual}, params,
               {s.outputSize / TRELLIS_THREADS, rows, 1}, {TRELLIS_THREADS, 1, 1});

@@ -47,6 +47,10 @@ struct TrellisParams {
 };
 static_assert(sizeof(TrellisParams) == 20, "trellis projection parameters are 20 bytes on both sides");
 
+// Short steps split K within the same 128 output columns.
+#define TRELLIS_MATRIX_ROWS 16u
+#define TRELLIS_MATRIX_SPLITS 4u
+
 // Each prefill tile decodes one set of weights for 32 input rows.
 #define TRELLIS_PREFILL_ROWS 32u
 struct TrellisPrefillParams {
