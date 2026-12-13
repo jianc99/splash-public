@@ -3001,32 +3001,25 @@ to it (below), since it could not run before.
 At each tick a request gains the time since the last one where the tick finds
 a lane of a higher priority than the one it is scheduled at in service:
 prefilling, decoding or waiting for its token mask, as each constrained
-prompt does for its first. One that has gained 10 s since a command last
-served it, a decode step, a prefill command or a pass of one, is scheduled
-one priority up (`Scheduler::promoteStarved`), and one more after each
-further 10 s, until a command commits its prompt rows or a decode step for
-it. Strict priority starved Normal and Background requests behind steady
-Foreground traffic for minutes with lanes free; beside it a Normal request now
-takes a step at least every 10 s and the command under way, a Background one
-every 20 s and that command. A tick that finds no such lane adds nothing and
-takes nothing away. A wait among its equals, for a lane, memory, a mask or a
-prefix, is no starvation: counted, it would promote a request that had waited
-so the moment work above it arrived, to run beside that work at once. The tick
-between two requests above it costs it nothing either: a count begun again
-there, or at each constrained request's wait for its first mask, would let
-back-to-back Foreground requests starve it for good. A request that
-progresses is never promoted, so long Background runs leave a new Background
-request its turn. A command in passes keeps the priority it started at to its
-last pass: back at its own priority after a pass, a prompt of the priority it
-was promoted to would abandon it, and it would run its passes again from the
-first at every promotion. A promotion orders admission, prefill and decode;
-memory, lanes and waits for a shared prefix go by the request's own priority:
-its claims take and rank as it, a start of a higher one refused memory or a
-lane suspends it, suspended or refused it holds back no start above it, a
-start above it that waits for a lane takes one from a resident below its own
-priority though admission orders it after the promoted one, and it waits for
-a producer of its own priority or above rather than prefill their prefix
-twice. Each promotion buys one command of the work above, the time it takes:
+prompt does for its first. If a higher-priority prefill displaces a command
+between passes, its lanes must repeat the discarded work. Its measured row
+time also counts toward their wait (`Scheduler::preempted`). Each 10 s of
+accumulated wait raises the scheduling priority by one level, up to
+Foreground (`Scheduler::promoteStarved`). A tick with no higher-priority
+work preserves the wait. Waiting among peers for a lane, memory, a mask or
+a prefix earns no promotion. The threshold does not bound first-token time.
+
+Only committed prompt rows or a decode step clear the wait and restore the
+request's original priority. While a prefill command is between passes,
+promoting a single lane could make it displace its own command. The lanes
+still sharing that command therefore rise together. Once the command has
+been abandoned each request accumulates its own wait independently.
+A promotion orders admission, prefill and decode. Memory, lanes and waits
+for a shared prefix go by the request's own priority. A higher-priority
+start that lacks memory or a lane can still suspend a promoted request
+whose original priority was lower. That request also waits for a producer
+of its own priority or above to avoid computing their shared prefix twice.
+Each promotion buys one command of the work above, the time it takes:
 a lane more in its decode, a prefill unit cut to G or the 512-row floor, or a
 command in passes whole. Beside a Foreground lane that decodes without end
 and a Foreground prompt every 8 s, a starved Normal and Background request

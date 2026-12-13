@@ -144,8 +144,10 @@ public:
   double run(const BatchPlan &plan, double scale = 1.0) {
     // A plan that supersedes the command between its passes abandons it
     // first (Engine::tick).
-    if (scheduler.abandonsPasses(plan, in()))
+    if (scheduler.abandonsPasses(plan, in())) {
+      scheduler.preempted(in().passes);
       abandon();
+    }
     scheduler.commit(plan, in());
     if (plan.kind == WorkKind::Prefill && plan.passes > 1 && !plan.pass)
       passes = PassProgress{.plan = plan};
@@ -1959,11 +1961,11 @@ void testAPromotedCommandKeepsItsPriorityThroughItsPasses() {
   sim.lane(2, 0, 4096);
   // A tick: the promotions, then the next command.
   const auto tick = [&] {
-    sim.scheduler.promoteStarved(sim.now);
+    sim.scheduler.promoteStarved(sim.now, sim.in().passes);
     return sim.step();
   };
   while (sim.now < 10'000.0) {
-    sim.scheduler.promoteStarved(sim.now);
+    sim.scheduler.promoteStarved(sim.now, sim.in().passes);
     require(sim.plan().kind == WorkKind::Decode, "the Normal lane ran before it had starved 10 s");
     sim.step();
   }
@@ -1981,6 +1983,48 @@ void testAPromotedCommandKeepsItsPriorityThroughItsPasses() {
               sim.scheduler.priority(2) == RequestPriority::Normal,
           "a prompt of the priority the lane was promoted to abandoned its command, or the lane kept its "
           "promotion past its rows");
+}
+
+// A pass before the last commits no rows. A prompt one millisecond short
+// of promotion keeps that wait, whether a higher priority takes its work
+// away or decodes between its passes beside a newer prompt in its command.
+void testAFirstPassDoesNotEndStarvation() {
+  for (bool preempt : {false, true}) {
+    Sim sim(test::kM6FlashNextQ2, limits(8192, 48));
+    const auto tick = [&] { sim.scheduler.promoteStarved(sim.now, sim.in().passes); };
+    sim.lane(1, 0, 7000);
+    sim.decoder(2, RequestPriority::Foreground);
+    tick();
+    sim.now += 9999;
+    tick();
+    completeDecode(sim, true);
+    sim.lane(3, 0, 24);
+    const BatchPlan first = sim.plan();
+    require(first.width() == 2 && first.items.front().requestId == 3 && first.passes > 1,
+            "the newer prompt did not lead a shared command in passes");
+    require(sim.run(first) > 1, "the first pass did not take a millisecond");
+    tick();
+    require(sim.scheduler.priority(1) == RequestPriority::Normal, "a pass counted as lost before preemption");
+    if (preempt) {
+      sim.lane(4, 0, 24, RequestPriority::Foreground);
+      require(sim.scheduler.abandonsPasses(sim.plan(), sim.in()), "the Foreground prompt did not preempt");
+      // No extra time behind the preempting prompt, just the lost pass.
+      sim.step(0.0);
+      tick();
+      require(sim.scheduler.priority(1) == RequestPriority::Foreground &&
+                  sim.scheduler.priority(3) == RequestPriority::Normal,
+              "the preempted prompts did not keep their own waits plus the work lost");
+    } else {
+      sim.decoder(4, RequestPriority::Foreground);
+      tick();
+      sim.now += 1;
+      tick();
+      completeDecode(sim, true);
+      require(sim.scheduler.priority(1) == RequestPriority::Foreground &&
+                  sim.scheduler.priority(3) == RequestPriority::Foreground && sim.plan().pass == 1,
+              "a member promoted alone could abandon its own command");
+    }
+  }
 }
 
 constexpr test::TestCase kTests[] = {
@@ -2050,6 +2094,7 @@ constexpr test::TestCase kTests[] = {
     {"testCommandBetweenPassesHoldsItsLanes", testCommandBetweenPassesHoldsItsLanes},
     {"testAnAbandonedCommandsRowsCountOnce", testAnAbandonedCommandsRowsCountOnce},
     {"testPassesYieldToAHigherPriority", testPassesYieldToAHigherPriority},
+    {"testAFirstPassDoesNotEndStarvation", testAFirstPassDoesNotEndStarvation},
     {"testAPromotedCommandKeepsItsPriorityThroughItsPasses", testAPromotedCommandKeepsItsPriorityThroughItsPasses},
 };
 

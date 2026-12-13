@@ -43,28 +43,22 @@ Completions, text completions, Responses and Messages share these fields:
 - `stream`: stream server-sent events. In Chat and text completions,
   `stream_options.include_usage` adds usage to the stream; their non-streaming
   responses always include it.
-- `priority`: `foreground`, `normal` (the default) or `background`. A request
-  waits while one of a higher priority runs, and when lanes or memory run short
-  a higher priority suspends a running request of a lower one
-  ([admission and eviction](internals.md#admission-and-eviction)). A request
-  that has spent 10 s in all without progress, waiting to start or between its
-  steps, while one of a higher priority ran or waited for its token mask is
-  scheduled one priority higher until its next step, and one more after
-  another 10 s; time in which none of a higher priority runs, such as a wait
-  beside requests of its own priority for a lane or memory, adds nothing and
-  takes nothing away. Beside steady `foreground` work that leaves it a lane and
-  memory, a `normal` request takes a step every 10 s and a `background` one
-  every 20 s, each plus the step under way: there a lower priority is slower,
-  not stopped. A prompt's step on a model whose prefill runs in passes can take
-  seconds, and the higher priority waits for it. A request that makes progress
-  is never promoted, so long `background` runs leave newer `background`
-  requests their turn. A promoted request still yields memory and its lane as
-  its own priority: a start of a higher one that the lanes or memory cannot
-  hold beside it suspends it, and the promoted request, waiting for a lane
-  itself, holds no such start back; refused memory, it can keep one waiting
-  until it starts or its wait for memory ends. So while requests of a higher
-  priority take every lane, or memory a lower one needs, it waits as long as
-  they do.
+- `priority`: `foreground`, `normal` (the default) or `background`. Higher
+  priorities run first. To keep lower priorities moving, Splash temporarily
+  raises a request one level for every 10 seconds it spends waiting behind
+  higher-priority work, including work waiting for a token mask. Waiting among
+  peers preserves the accumulated time without adding to it.
+
+  If a higher-priority prompt interrupts a prefill, the time spent on rows
+  that must be recomputed also counts. Requests still sharing a partially
+  executed command move up together. Committing prompt rows or a decode step
+  restores each request's original priority.
+
+  Promotion sets no deadline for the first token. Even a `foreground` request
+  can wait several seconds for a promoted prefill to finish. Memory and lanes
+  still follow the original priority. Higher-priority work can suspend a
+  promoted request or keep it waiting while it occupies the resources that
+  request needs. See [admission and eviction](internals.md#admission-and-eviction).
 - `timeout`: the seconds a request may take from its arrival; it can only
   shorten `--request-timeout`. A request that runs out returns 504
   `request_timeout`.

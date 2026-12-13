@@ -81,7 +81,7 @@ void Scheduler::submit(RequestSpec request) {
   requests_.emplace(state.spec.id, std::move(state));
 }
 
-void Scheduler::promoteStarved(double now) {
+void Scheduler::promoteStarved(double now, const PassProgress *passes) {
   // A request starved for one span behind Foreground work is still below it
   // at Normal: a Background one reaches Foreground after a second span. Work
   // above that waits for its mask, as each constrained prompt's first token
@@ -93,6 +93,12 @@ void Scheduler::promoteStarved(double now) {
     if ((request.phase == Phase::Prefill || request.phase == Phase::Decode || request.phase == Phase::WaitingMask) &&
         (!served || request.spec.priority < *served))
       served = request.spec.priority;
+  const auto promote = [](Request &request) {
+    request.spec.priority = static_cast<RequestPriority>(static_cast<uint8_t>(request.spec.priority) - 1);
+    request.overtaken = 0;
+    request.starved = 0.0;
+  };
+  bool promoteCommand = false;
   for (auto &[id, request] : requests_) {
     if (terminal(request.phase) || (active_ && holds(active_->items, id)))
       continue;
@@ -100,10 +106,16 @@ void Scheduler::promoteStarved(double now) {
     request.starved = request.starved ? *request.starved + (below ? elapsed : 0.0) : 0.0;
     if (*request.starved < kStarvationMilliseconds)
       continue;
-    request.spec.priority = static_cast<RequestPriority>(static_cast<uint8_t>(request.spec.priority) - 1);
-    request.overtaken = 0;
-    request.starved = 0.0;
+    if (passes && holds(passes->plan.items, id))
+      promoteCommand = true;
+    else
+      promote(request);
   }
+  // A partially run command has one priority. A member promoted alone
+  // would otherwise displace its own command and restart from layer zero.
+  if (promoteCommand)
+    for (const auto &item : passes->plan.items)
+      promote(get(item.requestId));
 }
 
 void Scheduler::resourcesReady(uint64_t id, uint32_t processed) {
@@ -830,20 +842,33 @@ void Scheduler::complete(const BatchPlan &plan, std::span<const StepResult> resu
   // no wait.
   if (prefill)
     waitEndMilliseconds_ = now + (timed ? std::min(wallMilliseconds, config_.decodeGapMilliseconds) : 0.0);
-  // The command served its lanes. One that committed its rows or a decode
-  // step goes back to its own priority; one between its command's passes
-  // keeps the command's, which a prompt of a higher one would abandon.
-  for (const BatchItem &item : plan.items) {
-    Request &request = get(item.requestId);
-    request.starved = 0.0;
-    if ((!prefill || plan.pass + 1 == plan.passes) && request.spec.priority != request.own) {
-      request.spec.priority = request.own;
-      request.overtaken = 0;
+  // An intermediate pass can still be discarded. Reset the wait and
+  // restore the original priority only when the command commits work.
+  if (!prefill || plan.pass + 1 == plan.passes) {
+    for (const BatchItem &item : plan.items) {
+      Request &request = get(item.requestId);
+      request.starved = 0.0;
+      if (request.spec.priority != request.own) {
+        request.spec.priority = request.own;
+        request.overtaken = 0;
+      }
     }
   }
   dropStaleDecodeDebt();
   excluded_.clear();
   active_.reset();
+}
+
+void Scheduler::preempted(const PassProgress *passes) {
+  // These passes must run again. Count their lost work as time waiting
+  // behind the higher priority, once, unless memory already took the command.
+  if (!passes || !std::isfinite(command_.milliseconds) || command_.milliseconds <= 0.0)
+    return;
+  for (const auto &item : passes->plan.items) {
+    Request &request = get(item.requestId);
+    if (request.spec.priority != RequestPriority::Foreground)
+      request.starved = request.starved.value_or(0.0) + command_.milliseconds;
+  }
 }
 
 void Scheduler::abandoned() {

@@ -230,7 +230,7 @@ bool Engine::tick(double now) {
   // however the tick ends, what holds each from now on is as it leaves the
   // engine.
   holds(now);
-  scheduler_.promoteStarved(now);
+  scheduler_.promoteStarved(now, passCommand_.progress());
   // The wait the last tick left the next prefill unit in, for a decoder whose
   // memory lands, is this tick's to decide again: one that plans it again
   // goes on with it, and any other ends it, however it ends, the time it
@@ -496,8 +496,10 @@ bool Engine::tick(double now) {
       // Unless prepare gave the command up already: a claim for it took the
       // command (EngineVictims), or a lane yielded beside one of it that
       // ended (yieldsEndedLanes).
-      if (supersedes)
+      if (supersedes) {
+        scheduler_.preempted(passCommand_.progress());
         settleEnded(passCommand_.yield());
+      }
       tickHosts_.add(static_cast<uint64_t>(
           std::chrono::duration_cast<std::chrono::nanoseconds>(AwakeClock::now() - planning).count()));
       std::unique_ptr<ModelBatchTicket> ticket =
