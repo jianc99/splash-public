@@ -519,14 +519,14 @@ bool Engine::tick(double now) {
       // later passes (prepare), and its progress for planning.
       if (plan->passes > 1 && !plan->pass)
         passCommand_.start(*plan, std::move(items), captures);
-      // The command reads the cached pages its lanes' blocks were swapped
-      // for, and those a resume restored. Selecting a constrained request's
-      // first token reads none, but the cycle after it does; only a first
-      // token that stops the request counts pages nothing read.
-      for (const BatchItem &item : plan->items) {
-        Request &lane = request(item.requestId);
-        lane.deduplicatedKvTokens += lane.unreadDeduplicatedKvTokens;
-        counters_.deduplicatedKvTokens += std::exchange(lane.unreadDeduplicatedKvTokens, 0);
+      // Initial selection only reads the last prompt row and its mask.
+      // Count the swapped or restored pages if a later command reads them.
+      if (plan->decodeStage != DecodeStage::ApplyInitialMask) {
+        for (const BatchItem &item : plan->items) {
+          Request &lane = request(item.requestId);
+          lane.deduplicatedKvTokens += lane.unreadDeduplicatedKvTokens;
+          counters_.deduplicatedKvTokens += std::exchange(lane.unreadDeduplicatedKvTokens, 0);
+        }
       }
       pending_ = Pending{*plan, std::move(captures), std::move(ticket), busySinceMilliseconds_.value_or(now)};
       return true;
@@ -1494,8 +1494,7 @@ bool Engine::retireCheckpoint(Request &active) {
 }
 
 void Engine::publishCommittedBlocks(Request &active, uint32_t committedTokens) {
-  // A replay after a suspension finds the blocks the request published
-  // before as its own; only those past them can be another request's.
+  // A replay owns only the complete pages published before suspension.
   const uint32_t replayed = std::min(committedTokens, active.publishedTokens);
   cache_.publishCommittedBlocks(active.request.id, active.exactTokens, replayed,
                                 promptIdentity(active.request));
@@ -1510,7 +1509,8 @@ void Engine::publishCommittedBlocks(Request &active, uint32_t committedTokens) {
   const uint32_t replyBlock = (active.promptTokens + KvCache::pageTokens - 1) / KvCache::pageTokens;
   cache_.noteReply(active.request.id, std::max(active.publishedTokens / KvCache::pageTokens, replyBlock));
   cache_.noteReplyStart(active.request.id, active.promptTokens);
-  active.publishedTokens = std::max(active.publishedTokens, committedTokens);
+  const uint32_t published = committedTokens / KvCache::pageTokens * KvCache::pageTokens;
+  active.publishedTokens = std::max(active.publishedTokens, published);
 }
 
 void Engine::publishReachedStateBoundaries(

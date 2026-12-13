@@ -803,6 +803,8 @@ private:
   // The block takes its unit from `units` where it comes to need one, or
   // gives it up where it no longer does and no transfer moves it.
   void reunit(Block &entry, const TailUnits &units = {}) noexcept;
+  enum class Pin : uint8_t { Ram, Disk };
+  void countTail(uint64_t blockId, bool added, const TailUnits &units, Pin pin) noexcept;
   [[nodiscard]] Orders orders(const Block &entry) const noexcept;
   [[nodiscard]] Orders orders(const Block &entry, const SlotView &view) const noexcept;
   // Places the block in its orders.

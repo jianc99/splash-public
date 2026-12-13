@@ -459,6 +459,11 @@ public:
   // point is refused once a file stopped taking writes, and one larger than
   // the room it may take (pointFits) or given up to make room for itself.
   [[nodiscard]] PersistStatus persist(uint64_t block);
+  // Persistent copies may wait behind a spent budget long after eviction.
+  // Leave the current copy to persist() so it can settle its history.
+  [[nodiscard]] bool keepDuePoint(uint64_t block) const {
+    return !persistent_ || block == persisting_.block || ordinaryPoint(block);
+  }
   // The deepest point above this block on its chain that a restart takes
   // back (adopt) once the writes in flight land: a state on the SSD each
   // block of whose chain has a copy, landed or in flight, or the point
@@ -1774,7 +1779,7 @@ private:
   // does is erased, together with the disk subtree that depends on it.
   // Immediate passes over a leaf that needs a demotion.
   [[nodiscard]] LeafReclaim reclaimKvLeaf(const Walk &walk, uint64_t block, ReclaimTiming timing);
-  [[nodiscard]] LeafReclaim demoteKv(const Walk &walk, uint64_t block);
+  [[nodiscard]] LeafReclaim demoteKv(const Walk &walk, uint64_t block, bool unit = false);
   // Starts the write of the block's parts into `slot`, acquired for them,
   // into the block's copy where `into`; false, the parts given back
   // (giveSlotBack), when the tier refuses it.
@@ -1907,6 +1912,9 @@ private:
   // a deeper head alone, and a reply's end no prompt rendered through once
   // a prompt left its reply another way.
   [[nodiscard]] bool superseded(uint64_t block, const std::unordered_set<uint64_t> &gone = {}) const;
+  [[nodiscard]] bool ordinaryPoint(uint64_t block) const {
+    return kv_.contains(block) && states_.ordinary(block);
+  }
   // What a copy of the block takes of the quota once it has the parts of
   // `want` its pages hold: its slot's bytes and those parts' it lacks;
   // nothing for a disk-only block without a copy, which holds nothing to
