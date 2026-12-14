@@ -3171,7 +3171,11 @@ reclaim could make of it, before its command. Refused the pool and an admission
 while its lane holds a checkpoint no reader pins, a state ends its command at
 its boundary and is taken from the lane once the command has completed: a
 junction or a checkpoint in that checkpoint's buffers, which it takes first,
-the replay point and the head's state in them only when refused again. A
+the replay point and the head's state in them only when refused again; an
+uncontended replay point at the engine's limit first lets the ledger take an
+idle state cheaper to rebuild (`Cache::cheaperIdlePoint`), and takes the
+checkpoint's buffers once that falls short, refused again or with nothing
+freed at once. A
 checkpoint only on disk gives no buffers, and stays until the state is
 published. A checkpoint whose predecessor a reader pins ends its command too,
 and is published only once the pin has gone. Refused, the replay point, a claim of its request in service that

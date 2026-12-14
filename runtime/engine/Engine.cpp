@@ -1630,30 +1630,27 @@ bool Engine::publishStateBoundary(Request &active, Request::StateBoundary object
       const bool resident = cache_.stateResident(active.latestCheckpoint.kvBlock);
       if (!keeps && resident)
         static_cast<void>(retireCheckpoint(active));
-      bool first = true;
-      recycled = allocate(
-                     [&] {
-                       state = model_.snapshot(active.request.id);
-                       if (!state && std::exchange(first, false) && keeps && resident && !checkpointShared(active)) {
-                         // An uncontended replay claim at the device limit
-                         // can let the ledger choose a cheaper state instead.
-                         const Need refusal = governor().need(active.claim.id);
-                         const bool compare = replay && refusal.bytes && !refusal.hostRefused &&
-                                              uncontended(active.request.id) &&
-                                              cache_.cheaperIdlePoint(active.request.id, active.latestCheckpoint.kvBlock);
-                         if (!compare && retireCheckpoint(active))
-                           state = model_.snapshot(active.request.id);
-                       }
-                       return StateBuffers{.ok = state != nullptr};
-                     },
-                     stateClaim(active,
-                                checkpoint ? StateClass::Checkpoint
-                                : replay   ? StateClass::InUse
-                                           : StateClass::Ordinary,
-                                false),
-                     Refusal::Settled)
-                     .freed &&
-                 state;
+      // An uncontended replay claim at the device limit first lets the
+      // ledger take a cheaper idle state (Cache::cheaperIdlePoint); the
+      // checkpoint retires once that falls short, refused again or with
+      // nothing freed now.
+      bool spared = false;
+      const auto attempt = [&] {
+        state = model_.snapshot(active.request.id);
+        if (!state && keeps && resident && active.latestCheckpoint && !checkpointShared(active)) {
+          const Need refusal = governor().need(active.claim.id);
+          spared = !spared && replay && refusal.bytes && !refusal.hostRefused && uncontended(active.request.id) &&
+                   cache_.cheaperIdlePoint(active.request.id, active.latestCheckpoint.kvBlock);
+          if (!spared && retireCheckpoint(active))
+            state = model_.snapshot(active.request.id);
+        }
+        return StateBuffers{.ok = state != nullptr};
+      };
+      const ClaimSpec claim = stateClaim(
+          active, checkpoint ? StateClass::Checkpoint : replay ? StateClass::InUse : StateClass::Ordinary, false);
+      recycled = allocate(attempt, claim, Refusal::Settled).freed && state;
+      if (spared && !state)
+        static_cast<void>(allocate(attempt, claim, Refusal::SettledOnce));
     }
     if (state) {
       cache_.publishCompositeState(block, std::move(state), checkpoint, active.request.id);
