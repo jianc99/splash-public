@@ -49,11 +49,15 @@ Completions, text completions, Responses and Messages share these fields:
   higher-priority work, including work waiting for a token mask. Waiting among
   peers preserves the accumulated time without adding to it.
 
-  If a higher-priority prompt interrupts a prefill, the time spent on rows
-  that must be recomputed also counts. Requests still sharing a partially
-  executed command move up together. A promoted request can keep its lane
-  through a prefill command or a decode step. If restoring its history takes
-  it back to decode, it keeps the turn for one decode step.
+  If a higher-priority prefill directly replaces another between passes,
+  the discarded computation also counts toward the interrupted requests'
+  wait. If a request gives up its lane first, for example because all lanes
+  are busy, it keeps its accumulated wait without credit for discarded work.
+
+  Requests sharing a partially executed command move up together. A
+  promoted request can keep its lane through a prefill command or a decode
+  step. If restoring its history takes it back to decode, it keeps the turn
+  for one decode step.
 
   Promotion sets no deadline for the first token. A foreground request can
   wait several seconds for a promoted command. Promotion cannot reserve a
@@ -1014,7 +1018,8 @@ fields; additional fields may be added:
 | `metrics.decode_gap_causes` | The decode gaps since engine start longer than the bound the scheduler sizes contended prefill work by (`scheduler.decode_gap_target_ms`), each counted once under the first cause that held in it: `prefill_unit` (a prefill command or pass ran), `claim_wait` (the lane's memory claim waited for memory on its way back, or to retry what the host refused), `ssd_read` (the decode command that ended it read from the SSD: experts the store missed, or spilled K/V), `pool_release` (a pool gave a unit back), `replan` (a plan was made again) or `other`, a GPU share's pause among them, each with its `gaps` and their `ms`; and of the gaps a prefill unit caused, the time those units took (`prefill_ms`) |
 | `metrics.ttft_parts_ms` | Each request's time to its first token since engine start, split by what held it, each interval counted once by precedence, the parts of a request summing to its native TTFT: `own_prefill` (a prefill command in flight carried its prompt's rows), `claim_wait` (its memory claim waited for memory on its way back, or to retry what the host refused), `decode` (a decode command ran), `other_prefill` (another request's prefill command ran), `unit_wait` (the next prefill unit waited, with nothing running, for a decoder whose memory was on its way back, at most as long as the last unit took) and `rest` (the host, admission, idle, a GPU share's pause), each in the shape of `metrics.decode_gap_ms`. The native log has one line per request at its first token with the same six parts |
 | `scheduler.decode_gap_target_ms`, `contended_prefill_ms` | The decode gap the scheduler sizes contended prefill work by, and the wall time of each prefill unit (a command, or one pass of it) that ran while a request of its priority or a higher one decoded, in the shape of `metrics.decode_gap_ms`, its `p50`, `p95` and `p99` within a millisecond and never above `max` |
-| `scheduler.prefill_units`, `pass_commands`, `abandoned_pass_commands`, `bound_cuts`, `index_page_conflicts`, `replans` | Since engine start: the prefill units run; the commands that ran in passes over the model's layers, and those a superseding plan abandoned between passes; the contended plans whose leader was cut to fewer rows than it would run alone; the plans that left out a request that could have joined them because the command already held the most requests whose history may have pages only on the SSD that the model reads in one command; and the plans prepared again because a request's memory was refused or held back, a state capture cut its rows, or its KV converted to `spill` |
+| `scheduler.prefill_units`, `pass_commands`, `abandoned_pass_commands` | Prefill units run since engine start, commands split into passes over the model's layers, and commands abandoned between passes for any reason |
+| `scheduler.bound_cuts`, `index_page_conflicts`, `replans` | Times the scheduler cut the leader's rows to fit a prefill unit, excluded a request because the command reached its limit for lanes with index pages, or retried a plan because of memory limits, a state capture boundary or a switch to `spill` |
 | `memory_governor.host_telemetry` | The host's memory as macOS counts it, beside the governor's estimate, which no rule acts on: the engine process's `phys_footprint_bytes` and the part of them macOS holds `compressed_bytes`, the host's `file_backed_bytes` (its file cache, active and inactive alike) and `inactive_bytes` (its inactive and speculative pages, file-backed and anonymous alike: macOS splits neither queue), and the file cache macOS keeps however short memory is (`filecache_min_bytes`, `vm.vm_page_filecache_min`); `null` where macOS does not report it |
 | `memory_governor.accounts` | Each account of the engine's memory ledger, by the `name` its owner gives it (`kv`, `states`, `fixed`, or a model pool such as `experts`): its `floor_bytes`, `current_bytes` and `cap_bytes` (the bound its growth approaches), its `unit_bytes`, and the units it took (`grows`) and gave back (`shrinks`) since engine start |
 | `memory_governor.owed`, `claims` | The `bytes` the `transfers` in flight or owed free when they land, the part of them owed to requests waiting for memory (`to_claims_bytes`) and the oldest transfer's age (`oldest_ms`); and the requests `waiting` for memory, the `bytes` they lack and how long the oldest has waited (`oldest_ms`) |

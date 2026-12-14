@@ -1126,8 +1126,18 @@ class CheckTests(unittest.TestCase):
                 "churn_decode_ms_per_token: invalid timing sample",
                 check.compare(runs)[0],
             )
-        request.update(out=1, decode_tps=None)
-        self.assertEqual(check.compare(runs)[0], [])
+        for out in (0, 1):
+            request.update(out=out, decode_tps=None)
+            self.assertEqual(check.compare(runs)[0], [])
+        # A timed run may have fewer samples, but no request can lose its
+        # count, even if a decode timing was recorded.
+        for tps in (None, 20.0):
+            request["decode_tps"] = tps
+            del request["out"]
+            self.assertTrue(check.compare(runs)[0])
+            for out in (None, False, True, 0.0, 1.0, -1, "2"):
+                request["out"] = out
+                self.assertTrue(check.compare(runs)[0], (tps, out))
 
         for sample in runs:
             sample.meta["scenario"] = "serve1"
@@ -1142,6 +1152,37 @@ class CheckTests(unittest.TestCase):
         for sample in runs:
             sample.events[0]["out"] = 1
         self.assertEqual(check.compare(runs)[0], [])
+
+    def test_serve1_records_unknown_usage_and_rejects_it_in_comparison(self):
+        stream = mock.Mock(ok=True, sent=0.8, chunks=[1.0, 1.1, 1.2])
+        with mock.patch.multiple(
+            clients,
+            served_model=lambda port: "m",
+            wait_idle=lambda port, settle: status(0)["status"],
+            Stream=lambda *args: stream,
+        ):
+            for out in (0, 1, 32, None, False, True, -1, 1.0, "2"):
+                stream.usage = {} if out is None else {"completion_tokens": out}
+                runs = []
+                for i, build in enumerate("abba"):
+                    label = f"round{i}"
+                    clients.run_serve1(
+                        1, self.directory, label, samples=1, sizes=(300,)
+                    )
+                    (self.directory / f"{label}.out").write_text("DONE\n")
+                    (self.directory / f"{label}.meta.json").write_text(
+                        json.dumps({"scenario": "serve1", "build_id": build})
+                    )
+                    runs.append(check.Run(self.directory, label))
+                problems, lines = check.compare(runs)
+                recorded = runs[0].events[0]["out"]
+                if type(out) is int and out >= 0:
+                    self.assertEqual(recorded, out)
+                    self.assertEqual(problems, [])
+                    self.assertEqual(len(lines), 2 if out > 1 else 1)
+                else:
+                    self.assertIsNone(recorded)
+                    self.assertTrue(problems, out)
 
     def test_compare_uses_actual_settings_and_distinct_runs(self):
         runs = [

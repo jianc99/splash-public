@@ -1,5 +1,6 @@
 import dataclasses
 import errno
+import gc
 import math
 import os
 import select
@@ -174,6 +175,70 @@ class RuntimeTests(unittest.TestCase):
                     all(p.poll() is not None for p in factory.processes[:-1])
                 )
                 runtime.close()
+
+    @thresholds(stop_grace=0.01)
+    def test_a_failed_console_relay_still_owns_the_engine_until_exit(self):
+        old = StuckEngine()
+        factory = engine_factory(old)
+        runtime = engine_runtime.MultiplexedRuntime(("splash",), startup_timeout=0.2)
+        self.addCleanup(runtime.close)
+        self.addCleanup(old.release)
+        start = threading.Thread.start
+
+        def reject(thread):
+            if thread.name == "splash-engine-console":
+                raise RuntimeError("cannot start relay")
+            start(thread)
+
+        with mock.patch.object(runtime, "_spawn", lambda command: factory()):
+            with mock.patch.object(threading.Thread, "start", reject):
+                with self.assertRaisesRegex(engine_runtime.EngineUnhealthy, "relay"):
+                    runtime.wait_ready()
+            self.assertFalse(runtime.wait_for_failed_exit())
+            self.assertTrue(runtime.exit_overdue)
+            with self.assertRaisesRegex(
+                engine_runtime.EngineUnhealthy, "has not exited"
+            ):
+                runtime.wait_ready()
+            self.assertEqual(factory.made, [old])
+            old.release()
+            self.assertTrue(runtime.wait_ready())
+            self.assertFalse(runtime.exit_overdue)
+            self.assertEqual(len(factory.made), 2)
+
+    @thresholds(stop_grace=0.01)
+    def test_an_expired_spawn_cannot_overlap_its_replacement(self):
+        old = StuckEngine()
+        factory = engine_factory(old)
+        release = threading.Event()
+        started = threading.Event()
+
+        def launch():
+            process = factory()
+            if process is old:
+                started.set()
+                release.wait(2)
+            return process
+
+        runtime = engine_runtime.MultiplexedRuntime(
+            process_factory=launch, startup_timeout=0.15
+        )
+        self.addCleanup(runtime.close)
+        self.addCleanup(old.release)
+        self.addCleanup(release.set)
+        runtime.start()
+        self.assertTrue(started.wait(1))
+        for _ in range(2):
+            with self.assertRaisesRegex(engine_runtime.EngineUnhealthy, "timed out"):
+                runtime.wait_ready()
+        self.assertEqual(factory.made, [old])
+        release.set()
+        with self.assertRaisesRegex(engine_runtime.EngineUnhealthy, "has not exited"):
+            runtime.wait_ready()
+        self.assertEqual(factory.made, [old])
+        old.release()
+        self.assertTrue(runtime.wait_ready())
+        self.assertEqual(len(factory.made), 2)
 
     def test_start_spawns_the_engine_and_returns_before_its_ready(self):
         """The server starts the engine and loads its tokenizer meanwhile:
@@ -1255,6 +1320,41 @@ class RuntimeTests(unittest.TestCase):
         time.sleep(0.02)
         self.assertEqual(process.stdin.messages(wire.MaskResponseFrame), [])
         self.assertTrue(runtime.ready)
+
+    def test_failed_first_worker_releases_its_request_and_can_retry(self):
+        runtime = engine_runtime.MultiplexedRuntime(
+            process_factory=FakeFactory(), pending_limit=1
+        )
+        self.addCleanup(runtime.close)
+        job = self.image_request(
+            lambda _: b"",
+            constraint=wire.ConstraintMode.TOKEN_MASK,
+            mask_provider=lambda _: (b"", ()),
+        )
+        for pool, submit, event in (
+            (
+                runtime._mask_executor,
+                runtime._submit_mask,
+                wire.MaskRequestEvent(1, 1, 1, (), ()),
+            ),
+            (
+                runtime._pixel_executor,
+                runtime._submit_pixels,
+                wire.PixelsRequestEvent(1, (0,)),
+            ),
+        ):
+            with self.subTest(event=event):
+                call = engine_runtime.RuntimeCall(runtime, 1, 1, job, None, None)
+                ref = weakref.ref(call)
+                with mock.patch.object(
+                    threading.Thread, "start", side_effect=RuntimeError
+                ):
+                    submit(call, event)
+                self.assertTrue(call.end_requested)
+                del call
+                gc.collect()
+                self.assertIsNone(ref())
+                self.assertEqual(pool.submit(lambda: 42).result(1), 42)
 
     def test_cancel_churn_bounds_mask_queue_and_skips_cancelled_work(self):
         started, release = threading.Event(), threading.Event()

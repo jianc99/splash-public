@@ -112,11 +112,11 @@ private struct Scroller<Content: View>: NSViewRepresentable {
 
     /// SwiftUI moves the page in its own layout pass. Follow that frame's height
     /// directly so the scroll never waits another display tick to catch up.
-    private struct PageEnd: View, @preconcurrency Animatable {
+    private struct PageEnd: View, Animatable {
         var height: CGFloat
         let coordinator: Coordinator
 
-        var animatableData: CGFloat {
+        nonisolated var animatableData: CGFloat {
             get { height }
             set { height = newValue }
         }
