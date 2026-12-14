@@ -1153,6 +1153,36 @@ class CheckTests(unittest.TestCase):
             sample.events[0]["out"] = 1
         self.assertEqual(check.compare(runs)[0], [])
 
+    def test_serve1_workload_leaves_out_how_long_replies_were(self):
+        runs = [
+            self.served(f"round{i}", meta={"build_id": build, "scenario": "serve1"})
+            for i, build in enumerate("abba")
+        ]
+        for served in runs:
+            served.done = []
+            served.events = [
+                dict(
+                    kind="request",
+                    size=2048,
+                    sample=sample,
+                    out=100,
+                    ttft_ms=120,
+                    decode_ms_per_token=20.0,
+                )
+                for sample in range(2)
+            ]
+        # A one-token reply has no decode interval: the same request, but one
+        # decode sample fewer.
+        runs[1].events[0].update(out=1, decode_ms_per_token=None)
+        self.assertEqual(check.workload(runs[1]), check.workload(runs[0]))
+        self.assertEqual(
+            check.compare(runs)[0],
+            [
+                "serve1_2048_decode_ms_per_token: incomplete samples across "
+                "rounds [2, 1, 2, 2]"
+            ],
+        )
+
     def test_serve1_records_unknown_usage_and_rejects_it_in_comparison(self):
         stream = mock.Mock(ok=True, sent=0.8, chunks=[1.0, 1.1, 1.2])
         with mock.patch.multiple(
