@@ -22,7 +22,16 @@ static_assert(GGUF_ROTATION_BLOCK == 1024, "kRotationScale is 1 / sqrt(GGUF_ROTA
 inline void rotation_butterflies(float4 v, threadgroup float *values, uint tid) {
   v = hadamard32(v, tid);
   for (uint i = 0; i < 4; ++i) values[tid + i * GGUF_ROTATION_THREADS] = v[i];
-  hadamard_finish<GGUF_ROTATION_THREADS>(values, GGUF_ROTATION_BLOCK, tid);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (uint stride = 32; stride < GGUF_ROTATION_BLOCK; stride *= 2) {
+    for (uint pair = tid; pair < GGUF_ROTATION_BLOCK / 2; pair += GGUF_ROTATION_THREADS) {
+      const uint a = (pair / stride) * (2 * stride) + pair % stride;
+      const float x = values[a], y = values[a + stride];
+      values[a] = x + y;
+      values[a + stride] = x - y;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
 }
 
 // The rotated input of a projection whose weights were stored for it: output = H (D input) per block of each row.
