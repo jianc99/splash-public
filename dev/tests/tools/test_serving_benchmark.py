@@ -2072,7 +2072,8 @@ class ConversationScenarioTests(unittest.TestCase):
                     yield request(turn, conv, prompt, cached, ttft_ms)
             yield {"kind": "end", "t": 100}
 
-        # A missing usage record used to hide this turn and the next.
+        # A request answered without usage makes the run invalid: neither it
+        # nor its conversation's next turn can be judged.
         unmeasured = [
             {**record, "prompt": None, "cached": None}
             if (record.get("turn"), record.get("conv")) == (1, 0)

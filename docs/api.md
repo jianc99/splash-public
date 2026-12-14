@@ -52,7 +52,9 @@ Completions, text completions, Responses and Messages share these fields:
   that leaves it a lane and memory, a `normal` request commits prompt rows or
   a token at least every 10 s and a `background` one every 20 s, each plus up
   to two commands: the one under way and its own. On a model whose prefill
-  runs in passes such a command can take seconds.
+  runs in passes such a command can take seconds. A promotion does not put
+  a request at the head of its new priority: a long promoted prompt can wait
+  longer behind `foreground` prompts with fewer rows left.
 
   If a higher-priority prefill directly replaces another between passes,
   the discarded computation also counts toward the interrupted requests'
@@ -65,8 +67,9 @@ Completions, text completions, Responses and Messages share these fields:
   the command is planned, the command holds at most one chunk (2,048 tokens).
   If restoring its history takes it back to decode, it keeps the turn for
   one decode step. Requests sharing a partially executed command move up
-  together, so that the command goes on beside the work they waited behind,
-  but a request above the priority the command started at still replaces it.
+  together, so that the command goes on beside the work they waited behind.
+  A prompt above the priority the command started at replaces it only if it
+  holds a lane: a queued one can wait for the command's last pass.
 
   Promotion sets no deadline for the first token: a foreground request can
   wait several seconds for a promoted command. Promotion cannot reserve a

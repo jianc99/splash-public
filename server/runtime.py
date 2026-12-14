@@ -1477,7 +1477,7 @@ class MultiplexedRuntime:
         stuck, so writes keep progressing; only an answer from the loop shows
         it runs. A loop that answers must still acknowledge each cancel or
         stop by its deadline."""
-        while not failed.wait(supervision.LIVENESS_INTERVAL_SECONDS):
+        while not failed.wait(self._liveness_wait()):
             with self._state_lock:
                 if failed.is_set():
                     return
@@ -1509,6 +1509,20 @@ class MultiplexedRuntime:
                     EngineUnhealthy(f"native liveness probe failed: {error}"),
                 )
                 return
+
+    def _liveness_wait(self) -> float:
+        """How long the liveness probe waits before its next round: the
+        interval, or until the first cancel or stop is due its
+        acknowledgement when that comes sooner. One that came due while the
+        probe waited for a status answer is due now."""
+        with self._state_lock:
+            due = min(
+                (call._end_deadline for call in self._pending.values()),
+                default=math.inf,
+            )
+        return max(
+            0.0, min(supervision.LIVENESS_INTERVAL_SECONDS, due - time.monotonic())
+        )
 
     def _reader_loop(self, process: ProcessLike, generation: int) -> None:
         parser = wire.FrameParser()

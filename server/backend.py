@@ -971,8 +971,10 @@ class NativeBackend:
         try:
             # Waiting for the old engine is not a failed start. Do not spend
             # the crash-loop budget, spin up more launch attempts or keep
-            # clients parked behind an engine that outlived SIGKILL.
-            if not self.runtime.wait_for_failed_exit():
+            # clients parked behind an engine that outlived SIGKILL. A launch
+            # that returns during the wait publishes its engine, which is
+            # waited for in turn, by its own stop budget.
+            while not self.runtime.wait_for_failed_exit():
                 with self.lock:
                     self.last_abandoned_generation = self.runtime.restart_count
                     stranded = self._drain_parked_locked()
