@@ -551,6 +551,43 @@ class _StartupAttempt:
     spawned: float | None = None
 
 
+class _ProviderPool:
+    """Publish a pool only once it has a worker to drain its queue."""
+
+    def __init__(self, name, workers=None):
+        if workers is not None and workers <= 0:
+            raise ValueError("max_workers must be greater than 0")
+        self._name = name
+        self._workers = workers
+        self._lock = threading.Lock()
+        self._pool = None
+        self._closed = False
+
+    def submit(self, task):
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("provider pool is closed")
+            if self._pool is not None:
+                return self._pool.submit(task)
+            pool = ThreadPoolExecutor(
+                max_workers=self._workers, thread_name_prefix=self._name
+            )
+            try:
+                first = pool.submit(task)
+            except RuntimeError:
+                # submit queues the task before starting the first thread.
+                pool.shutdown(wait=False, cancel_futures=True)
+                raise
+            self._pool = pool
+            return first
+
+    def close(self):
+        with self._lock:
+            self._closed = True
+        if self._pool is not None:
+            self._pool.shutdown(wait=True, cancel_futures=True)
+
+
 class MultiplexedRuntime:
     """One-reader, direct-admission client for the native protocol."""
 
@@ -587,19 +624,15 @@ class MultiplexedRuntime:
         # Native cancellation frees a request slot before its CPU mask job
         # necessarily finishes. Bound queued + running jobs independently.
         self._mask_slots = threading.BoundedSemaphore(pending_limit)
-        self._mask_executor = ThreadPoolExecutor(
-            max_workers=mask_workers,
-            thread_name_prefix="splash-mask",
-        )
+        self._mask_executor = _ProviderPool("splash-mask", mask_workers)
         # A cancelled request can leave a decode running after it freed
         # its admission slot. Bound such work without blocking the reader.
         self._pixel_slots = threading.BoundedSemaphore(pending_limit)
-        self._pixel_executor = ThreadPoolExecutor(
-            thread_name_prefix="splash-image-pixels"
-        )
+        self._pixel_executor = _ProviderPool("splash-image-pixels")
 
         self._state_lock = threading.RLock()
         self._write_lock = threading.Lock()
+        self._launch_lock = threading.Lock()
         self._closed = False
         self._process: ProcessLike | None = None
         self._reader_thread: threading.Thread | None = None
@@ -972,8 +1005,8 @@ class MultiplexedRuntime:
             self._reader_thread = None
             self._stderr_relay = None
             self._ready_message = None
-        self._mask_executor.shutdown(wait=True, cancel_futures=True)
-        self._pixel_executor.shutdown(wait=True, cancel_futures=True)
+        self._mask_executor.close()
+        self._pixel_executor.close()
 
     def kill(self) -> None:
         """SIGKILL the engine now, without waiting for its graceful exit.
@@ -1031,8 +1064,6 @@ class MultiplexedRuntime:
                 else:
                     attempt = _StartupAttempt(time.monotonic() + self._startup_timeout)
                     self._startup_attempt = attempt
-                    old_process = process
-                    old_reader = self._reader_thread
                     owner = True
                     if not wait:
                         self._started = attempt
@@ -1053,7 +1084,7 @@ class MultiplexedRuntime:
                 try:
                     threading.Thread(
                         target=self._run_startup_attempt,
-                        args=(attempt, old_process, old_reader),
+                        args=(attempt,),
                         name="splash-native-startup",
                         daemon=True,
                     ).start()
@@ -1078,8 +1109,17 @@ class MultiplexedRuntime:
             # since.
             return
 
-    def _run_startup_attempt(self, attempt, old_process, old_reader) -> None:
-        self._launch_startup_attempt(attempt, old_process, old_reader)
+    def _run_startup_attempt(self, attempt) -> None:
+        # A spawn may outlive its deadline. Let it publish the child before
+        # the next attempt checks which process must exit, without holding
+        # waiters, close or probes behind the spawn.
+        if self._launch_lock.acquire(
+            timeout=max(0.0, attempt.deadline - time.monotonic())
+        ):
+            try:
+                self._launch_startup_attempt(attempt)
+            finally:
+                self._launch_lock.release()
         if not attempt.event.wait(max(0.0, attempt.deadline - time.monotonic())):
             self._expire_startup_attempt(attempt)
 
@@ -1114,19 +1154,17 @@ class MultiplexedRuntime:
                 attempt.error = error
                 attempt.event.set()
 
-    def _launch_startup_attempt(
-        self,
-        attempt: _StartupAttempt,
-        old_process: ProcessLike | None,
-        old_reader: threading.Thread | None,
-    ) -> None:
+    def _launch_startup_attempt(self, attempt: _StartupAttempt) -> None:
+        with self._state_lock:
+            if self._closed or attempt.event.is_set():
+                return
+            old_process = attempt.stopping = self._process
+            old_reader = self._reader_thread
         if old_process is not None:
             # A new engine loaded beside the old one holds two models at once,
             # which on a Mac sized for one exhausts memory: it spawns once the
             # old one has exited. One that has not by the attempt's deadline
             # stays the engine the next attempt waits for.
-            with self._state_lock:
-                attempt.stopping = old_process
             if not self._stop_process(old_process, old_reader, attempt.deadline):
                 return
             with self._state_lock:
@@ -1153,26 +1191,14 @@ class MultiplexedRuntime:
                 return
             attempt.spawned = time.monotonic()
 
-        process = None
-        relay = None
         try:
             command = self._launch_command()
-            if self._process_factory is None:
-                process = self._spawn(command)
-                # The engine's lines reach the console as the server's do: one
-                # that stops draining never blocks the engine loop, which
-                # writes one at each request's first token.
-                relay = diagnostics.relay_engine_lines(process.stderr)
-            else:
-                process = self._process_factory()
-            if process.stdin is None or process.stdout is None:
-                raise EngineUnhealthy(
-                    "native process did not expose binary stdin/stdout"
-                )
-            os.set_blocking(process.stdin.fileno(), False)
+            process = (
+                self._spawn(command)
+                if self._process_factory is None
+                else self._process_factory()
+            )
         except BaseException as error:
-            if process is not None:
-                self._stop_process(process, None)
             # A missing executable stays missing; any other spawn error, as
             # fork's ENOMEM under pressure, may not.
             failure = (
@@ -1186,51 +1212,57 @@ class MultiplexedRuntime:
             )
             self._complete_startup_attempt(attempt, failure)
             return
-        if time.monotonic() >= attempt.deadline:
-            self._expire_startup_attempt(attempt)
-        reject = False
+        # Own every spawned process before setting up its pipes or threads.
+        # Even a late child must go through the same exit fence as a failed
+        # reader or an engine that stopped after Ready.
         with self._state_lock:
-            if (
-                self._closed
-                or self._startup_attempt is not attempt
-                or attempt.event.is_set()
-            ):
-                reject = True
-            else:
+            closed = self._closed
+            if not closed:
                 self._generation += 1
-                generation = self._generation
+                generation = attempt.generation = self._generation
                 self._process = process
-                self._stderr_relay = relay
+                self._reader_thread = self._stderr_relay = None
                 self._terminal_error = None
                 self._exit_deadline = None
                 self._generation_failed = threading.Event()
                 self._ready_message = None
                 self._last_status = None
-                attempt.generation = generation
-                self._crash_trace.start_generation(generation, process.pid, command)
-                try:
-                    reader = threading.Thread(
-                        target=self._reader_loop,
-                        args=(process, generation),
-                        name=f"splash-native-reader-{generation}",
-                        daemon=True,
-                    )
-                    reader.start()
-                except RuntimeError as error:
-                    # The process is ours, but an unstarted thread cannot be joined.
-                    self._reader_thread = None
-                    reader_error = EngineUnhealthy(str(error))
-                else:
-                    self._reader_thread = reader
-                    return
-        if reject:
+        if closed:
             self._stop_process(process, None)
-            self._complete_startup_attempt(
-                attempt,
-                RuntimeClosed("runtime is closed"),
+            return
+        if attempt.event.is_set() or time.monotonic() >= attempt.deadline:
+            self._fail_generation(
+                generation, EngineUnhealthy("native ReadyEvent timed out")
             )
-        else:
-            self._fail_generation(generation, reader_error)
+            return
+        try:
+            relay = (
+                diagnostics.relay_engine_lines(process.stderr)
+                if self._process_factory is None
+                else None
+            )
+            if process.stdin is None or process.stdout is None:
+                raise EngineUnhealthy(
+                    "native process did not expose binary stdin/stdout"
+                )
+            os.set_blocking(process.stdin.fileno(), False)
+            with self._state_lock:
+                if self._closed or self._terminal_error is not None:
+                    return
+                self._stderr_relay = relay
+                self._crash_trace.start_generation(generation, process.pid, command)
+                reader = threading.Thread(
+                    target=self._reader_loop,
+                    args=(process, generation),
+                    name=f"splash-native-reader-{generation}",
+                    daemon=True,
+                )
+                reader.start()
+                self._reader_thread = reader
+        except BaseException as error:
+            self._fail_generation(
+                generation, EngineUnhealthy(f"could not launch native engine: {error}")
+            )
 
     def _require_generation_ready_locked(self, generation: int) -> None:
         if self._closed:
