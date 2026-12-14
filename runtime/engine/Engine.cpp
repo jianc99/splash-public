@@ -1121,13 +1121,18 @@ bool Engine::admit(Request &active, double now) {
       return false;
     }
   }
-  // A start in memory, placed so or turned so where the SSD cache cannot
-  // take it, is refused at once where its images cannot fit beside it.
-  if (!resuming && active.kvMode == KvMode::Resident)
-    if (std::optional<LaneEnd> refusal = imagesFit(active, lookup.resumeBoundary())) {
+  // Price the images at the boundary begin will use. A retry without
+  // its lease must allocate even images the first lookup covered.
+  const auto refuseImages = [&](uint32_t restored) {
+    if (resuming || active.kvMode != KvMode::Resident)
+      return false;
+    auto refusal = imagesFit(active, restored);
+    if (refusal)
       settle(active, std::move(*refusal));
-      return true;
-    }
+    return refusal.has_value();
+  };
+  if (refuseImages(lookup.resumeBoundary()))
+    return true;
   modelRequest.maxNewTokens = active.outputLimit;
   const auto begin = [&] {
     modelRequest.restoredTokens = lookup.resumeBoundary();
@@ -1143,6 +1148,8 @@ bool Engine::admit(Request &active, double now) {
   bool droppedLease = false;
   if (!state.admission.granted() && lookup.state && memoryDenied(state.admission) &&
       judge(state.denial, active.request.id) == Verdict::Fail) {
+    if (refuseImages(0))
+      return true;
     if (awaitsPixels(active, 0))
       return active.finalized;
     lookup = {};

@@ -1873,6 +1873,44 @@ void testActivationReceivesTheRestoreBoundary() {
           "the retry without its prefix activated with the dropped restore boundary");
 }
 
+// A 65-token prompt fits with its image. Its 160-token extension fits
+// only while the restored prefix covers the image.
+void testColdRetryRechecksImageCapacity() {
+  test::TestKvStorage storage(64, 4096, 4);
+  KvPool pool(storage, 0);
+  engine::Cache resources(pool, nullptr, nullptr);
+  Executor executor(1);
+  executor.imageBytes = 4096;
+  Events events;
+  auto config = test::engineConfig();
+  config.residentTokensBeside = [](uint64_t bytes) { return bytes ? 128 : 1024; };
+  engine::Engine engine(config, resources, executor, events);
+  guardReleases(storage, engine);
+  const auto withImage = [](uint64_t id, uint32_t tokens) {
+    auto value = request(id, std::vector<uint32_t>(tokens, 247));
+    value.images = {{8, 16, 8, 8, 0x1111, 0x2222}};
+    value.imagePixels.assign(value.images.front().pixelBytes(splash::ops::kImagePatchPixels), 1);
+    return value;
+  };
+  engine.submit(withImage(1, 65));
+  runUntilIdle(engine);
+  std::vector<uint32_t> attempts;
+  executor.beginObserver = [&] { attempts.push_back(executor.lastRestoredTokens); };
+  executor.statesLacked = [&] { return resources.snapshot().stateCache.entries != 0 ? 1U : 0U; };
+  executor.beginGrowthBlocked = [&] { return executor.statesLacked() != 0; };
+  engine.submit(withImage(2, 160));
+  runUntilIdle(engine);
+  require(attempts == std::vector<uint32_t>{64} && executor.requests.empty() &&
+              events.capacityExhaustedCount == 1 && events.capacities.front() == CapacityShortfall{CapacityLimit::ImageMemory, 127},
+          "a retry activated without pricing the image its prefix had covered");
+  executor.beginGrowthBlocked = {};
+  executor.statesLacked = {};
+  engine.submit(withImage(3, 160));
+  runUntilIdle(engine);
+  require(events.completedCount == 2 && events.starts.back() == 64,
+          "refusing the cold retry evicted a usable image prefix");
+}
+
 // A start without the pixels of an image its prefix holds, which lets that prefix go for memory, asks for them
 // first and never activates without its prefix and them: the state stays cached, the lane and the KV free, until
 // they are there; it then lets the prefix go and starts from none, as one holding them does.
@@ -6843,6 +6881,7 @@ std::span<const test::TestCase> memoryTests() {
       {"testAdmissionPinsDesiredStateAndCountsOnlySuccess", testAdmissionPinsDesiredStateAndCountsOnlySuccess},
       {"testAdmissionCanDropItsOwnCachePinToMakeProgress", testAdmissionCanDropItsOwnCachePinToMakeProgress},
       {"testActivationReceivesTheRestoreBoundary", testActivationReceivesTheRestoreBoundary},
+      {"testColdRetryRechecksImageCapacity", testColdRetryRechecksImageCapacity},
       {"testADroppedLeaseAsksForTheOmittedImagesPixels", testADroppedLeaseAsksForTheOmittedImagesPixels},
       {"testRefusedStartKeepsItsLeaseBesideAResidentLane", testRefusedStartKeepsItsLeaseBesideAResidentLane},
       {"testRefusedStartKeepsItsLeaseWhileMemoryIsPending", testRefusedStartKeepsItsLeaseWhileMemoryIsPending},
