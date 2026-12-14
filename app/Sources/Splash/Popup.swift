@@ -71,9 +71,7 @@ struct PopupList: View {
         .fixedSize()
         .background(Self.ground, in: .rect(cornerRadius: 12))
         .overlay { RoundedRectangle(cornerRadius: 12).strokeBorder(.separator) }
-        .onChange(of: highlighted, initial: true) { _, id in
-            if let id { focused = id }
-        }
+        .onChange(of: highlighted, initial: true) { _, id in focused = id }
     }
 
     private var rows: some View {
@@ -221,6 +219,13 @@ final class Popup {
             },
             NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
                 guard let self else { return event }
+                // A sheet or another window can take the keyboard without a click.
+                // Arrow and keypad events can carry .function and .numericPad.
+                guard event.window === panel,
+                      event.modifierFlags.isDisjoint(with: [.command, .control, .option, .shift]) else {
+                    close()
+                    return event
+                }
                 switch event.keyCode {
                 case 125: move(1)
                 case 126: move(-1)
@@ -265,6 +270,7 @@ final class Popup {
 
     /// Takes the choice at once, under the panel fading out with it highlighted.
     private func pick(_ id: String) {
+        guard panel != nil else { return } // Ignore a button action delivered during the fade.
         highlighted = id
         let choose = choose
         close()

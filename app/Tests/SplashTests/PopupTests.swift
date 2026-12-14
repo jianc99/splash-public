@@ -40,15 +40,19 @@ struct PopupTests {
         }
         let high = try await focusedRow(upper: false)
         #expect(popup.highlighted == "high")
-        func send(_ code: UInt16, _ text: String, to target: NSWindow) throws {
-            NSApp.sendEvent(try #require(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
+        func send(_ code: UInt16, _ text: String, to target: NSWindow, flags: NSEvent.ModifierFlags = []) throws {
+            NSApp.sendEvent(try #require(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: flags, timestamp: 0,
                                                          windowNumber: target.windowNumber, context: nil, characters: text,
                                                          charactersIgnoringModifiers: text, isARepeat: false, keyCode: code)))
         }
-        try send(126, "\u{f700}", to: panel)
+        try send(126, "\u{f700}", to: panel, flags: [.function, .numericPad])
         let low = try await focusedRow(upper: true)
         #expect(popup.highlighted == "low")
         #expect(low.minY >= high.maxY)
+        // Leaving a row for a divider clears the highlight and its keyboard focus together.
+        let row = try #require(panel.firstResponder)
+        popup.highlighted = nil
+        try await waitFor(panel.firstResponder !== row, "focus leaving the unhighlighted row")
         try send(53, "\u{1b}", to: panel)
         #expect(picks.isEmpty)
         #expect(!popup.isOpen && window.firstResponder === field)
@@ -56,5 +60,19 @@ struct PopupTests {
         #expect(field.letters == "a")
         popup.toggle(header: "Thinking", items: items, chosen: "medium", above: false) { picks.append($0) }
         #expect(popup.highlighted == "low")
+        // The parent can regain the keyboard without a mouse event. Its Space must reach the field.
+        window.makeKey()
+        try send(49, " ", to: window)
+        #expect(field.letters == "a ")
+        #expect(!popup.isOpen && picks.isEmpty)
+
+        func open() throws -> NSWindow {
+            popup.toggle(header: nil, items: items, chosen: nil, above: false) { picks.append($0) }
+            return try #require(window.childWindows?.first { !$0.ignoresMouseEvents })
+        }
+        try send(49, " ", to: open(), flags: [.control, .option])
+        #expect(!popup.isOpen && picks.isEmpty)
+        try send(76, "\r", to: open(), flags: .numericPad)
+        #expect(!popup.isOpen && picks == ["low"])
     }
 }
