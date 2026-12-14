@@ -1141,17 +1141,16 @@ bool Engine::admit(Request &active, double now) {
   // the ledger wrote to disk is restored, not recomputed, and one the claim
   // took is reported lost where the KV it matched is left (Cache::lookup).
   // Without the pin a lane in memory, a resume's too, encodes again the
-  // images its prefix held: where they cannot fit beside its KV, it is
-  // refused with the prefix left cached, for memory short now, not for a
-  // prompt too long.
+  // images its prefix held: where they cannot fit beside its KV, it fails
+  // as a start whose images do not fit, and the prefix stays cached.
   bool droppedLease = false;
   if (!state.admission.granted() && lookup.state && memoryDenied(state.admission) &&
       judge(state.denial, active.request.id) == Verdict::Fail) {
-    if (active.kvMode == KvMode::Resident && imagesFit(active, 0)) {
-      settle(active, {LaneOutcome::ResourceTimeout, "memory has no room for the request beside its cached prefix, "
-                                                    "nor for its images without it; retry the request"});
-      return true;
-    }
+    if (active.kvMode == KvMode::Resident)
+      if (std::optional<LaneEnd> refusal = imagesFit(active, 0)) {
+        settle(active, std::move(*refusal));
+        return true;
+      }
     if (awaitsPixels(active, 0))
       return active.finalized;
     lookup = {};

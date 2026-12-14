@@ -1875,8 +1875,9 @@ void testActivationReceivesTheRestoreBoundary() {
 
 // A 65-token prompt fits with its image. Its 160-token extension fits
 // only while the restored prefix covers the image: refused memory beside
-// that prefix, it is refused as memory short now, which a retry may find,
-// not as a prompt too long, and the prefix stays cached for the next.
+// that prefix with nothing else to free, it fails as a start whose image
+// does not fit, which a retry does not change, and the prefix stays cached
+// for a request memory has room for beside it.
 void testColdRetryRechecksImageCapacity() {
   test::TestKvStorage storage(64, 4096, 4);
   KvPool pool(storage, 0);
@@ -1902,13 +1903,22 @@ void testColdRetryRechecksImageCapacity() {
   executor.beginGrowthBlocked = [&] { return executor.statesLacked() != 0; };
   engine.submit(withImage(2, 160));
   runUntilIdle(engine);
+  const CapacityShortfall shortfall{CapacityLimit::ImageMemory, 127};
   require(attempts == std::vector<uint32_t>{64} && executor.requests.empty() &&
-              events.failures == std::vector<std::string>{"resource_timeout"} &&
-              events.failureDetails.front().second && events.capacities.front() == CapacityShortfall{},
-          "a retry activated without pricing the image its prefix had covered, or called its prompt too long");
+              events.failures == std::vector<std::string>{"capacity_exhausted"} &&
+              !events.failureDetails.front().second && events.capacities.front() == shortfall,
+          "a retry activated without pricing the image its prefix had covered, or was told to retry");
+  // The same request under the same shortage ends the same way.
+  engine.submit(withImage(3, 160));
+  runUntilIdle(engine);
+  require(attempts == std::vector<uint32_t>{64, 64} && executor.requests.empty() &&
+              events.failures == std::vector<std::string>(2, "capacity_exhausted") &&
+              !events.failureDetails.back().second && events.capacities.back() == shortfall &&
+              resources.snapshot().stateCache.entries == 1,
+          "the same request under the same shortage was told to retry, or lost its prefix");
   executor.beginGrowthBlocked = {};
   executor.statesLacked = {};
-  engine.submit(withImage(3, 160));
+  engine.submit(withImage(4, 160));
   runUntilIdle(engine);
   require(events.completedCount == 2 && events.starts.back() == 64,
           "refusing the cold retry evicted a usable image prefix");
@@ -3801,8 +3811,8 @@ void testAResumeLettingItsPrefixGoAsksForItsPixels() {
 }
 
 // A suspended request alone whose resume is refused memory while its prefix is cached would let that prefix go
-// (judge Fail) and encode its image again. Where the image no longer fits beside its KV, it is refused as memory
-// short now, before it asks for the pixels or takes a lane or a page, and the prefix stays cached.
+// (judge Fail) and encode its image again. Where the image no longer fits beside its KV, it fails as a start whose
+// image does not fit, before it asks for the pixels or takes a lane or a page, and the prefix stays cached.
 void testAResumeWhoseImageNoLongerFitsKeepsItsPrefix() {
   test::TestKvStorage storage{1024, 4096, 4};
   KvPool pool{storage, 0};
@@ -3854,11 +3864,12 @@ void testAResumeWhoseImageNoLongerFitsKeepsItsPrefix() {
   now += 101;
   for (const double end = now + 5000; now < end && !idle(engine); ++now)
     static_cast<void>(engine.tick(now));
-  require(idle(engine) && events.failures == std::vector<std::string>{"resource_timeout"} &&
-              events.failureDetails.front().second && events.capacities.front() == CapacityShortfall{} &&
+  require(idle(engine) && events.failures == std::vector<std::string>{"capacity_exhausted"} &&
+              !events.failureDetails.front().second &&
+              events.capacities.front() == CapacityShortfall{CapacityLimit::ImageMemory, 63} &&
               events.pixelRequests.empty() && executor.resumptions == 0 &&
               resources.snapshot().stateCache.entries == 1 && resources.snapshot().pool.pagesActive == 0,
-          "a resume whose image no longer fits let its prefix go, asked for its pixels or was called too long");
+          "a resume whose image no longer fits let its prefix go, asked for its pixels or was told to retry");
 }
 
 // Buffers that extents cannot fit stop taking extents once one state's worth is released; neither point is
