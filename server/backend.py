@@ -976,7 +976,7 @@ class NativeBackend:
                 with self.lock:
                     self.last_abandoned_generation = self.runtime.restart_count
                     stranded = self._drain_parked_locked()
-                    error = self._engine_stopped_error_locked()
+                    error = self._recovery_error_locked(admitted=True)
                 print_status(
                     "Engine recovery blocked · previous engine has not exited; "
                     "waiting before launching its replacement",
@@ -1095,15 +1095,22 @@ class NativeBackend:
             self._ensure_recovery_locked()
             if self.runtime.ready:
                 return None
-            failure = self.engine_error
-            retry_after = self._recovery_retry_after_locked()
-        return APIError(
-            503,
-            "engine is recovering; retry shortly"
-            + (f" (last failure: {failure})" if failure else ""),
-            "engine_recovering",
-            retry_after,
-        )
+            return self._recovery_error_locked(admitted=False)
+
+    def _recovery_error_locked(self, *, admitted):
+        code = "runtime_unavailable" if admitted else "engine_recovering"
+        if self.runtime.exit_overdue:
+            message = (
+                "engine recovery is blocked because the previous engine has not "
+                "exited. Check /health and retry when /ready returns 200"
+            )
+        elif admitted:
+            message = "the inference engine stopped unexpectedly. Retry the request"
+        else:
+            message = "engine is recovering; retry shortly"
+            if self.engine_error:
+                message += f" (last failure: {self.engine_error})"
+        return APIError(503, message, code, self._recovery_retry_after_locked())
 
     def is_ready(self):
         # A server that admits nothing, draining for a stop or closing, is
@@ -1732,7 +1739,7 @@ class NativeBackend:
                 if self.stop_reason is not None:
                     error = APIError(500, self.stop_reason, "engine_failed")
                 elif not parked:
-                    error = self._engine_stopped_error_locked()
+                    error = self._recovery_error_locked(admitted=True)
         except engine_runtime.RequestFailed as failure:
             # A request that does not fit even alone, as the engine says, is
             # answered as a prompt over the context; the console keeps the
@@ -1799,16 +1806,6 @@ class NativeBackend:
             return False
         self.parked[state.job.request_id] = state
         return True
-
-    def _engine_stopped_error_locked(self):
-        """The error of a request whose engine failed under it."""
-        return APIError(
-            503,
-            "the inference engine stopped unexpectedly and is restarting; "
-            "retry the request",
-            "runtime_unavailable",
-            self._recovery_retry_after_locked(),
-        )
 
     @staticmethod
     def _api_error(error):
