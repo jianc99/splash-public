@@ -873,13 +873,11 @@ struct Runtime::Impl {
     mostStepRows = geometry.target.stepRows();
     if (model.expertStore())
       mostStepRows = std::min(mostStepRows, ExpertStore::cycleRows());
-    const auto starts = geometry.target.projectionStarts();
-    const ops::DecodeRowKernels rowKernels = std::visit([&](const auto &layout) {
+    const ops::DecodeRowKernels rowKernels = std::visit([](const auto &layout) {
       return ops::DecodeRowKernels{.messageGates = layout.messageGates(),
                                    .blockResidualMixes = layout.blockResidualMixes(),
                                    .relativeAttention = !layout.relativeAttention().empty(),
-                                   .hyperNorms = layout.hyperConnected(),
-                                   .projectionStarts = starts};
+                                   .hyperNorms = layout.hyperConnected()};
     }, geometry.layout);
     for (uint32_t lanes = 1; lanes <= kLaneCount; ++lanes)
       stepClasses[lanes - 1] = operators.decodeRowClasses(mostStepRows, moe, rowKernels, lanes);

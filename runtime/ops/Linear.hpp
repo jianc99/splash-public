@@ -162,7 +162,9 @@ struct MatrixRowGroups final {
 }
 // The rows that name an oQh plan's kernel: its row group's on the matrix tile
 // (_m16 to _m64); none (0) past a decode tile's rows, on the prefill tile.
-// Where they change, its rows' classes start (QwenTargetGeometry::projectionStarts).
+// They change at 17, 33, 49 and 65 rows, where a class of a decode step's rows
+// starts on every device (ExecutionPlans::decodeRowClasses): the register and
+// staged tiles' stored rows change there too.
 [[nodiscard]] constexpr uint32_t trellisKernelRows(uint32_t rows) noexcept {
   return rows <= kMaximumDecodeTileRows ? matrixRowGroups(rows).rows : 0;
 }

@@ -197,7 +197,7 @@ std::vector<uint32_t> ExecutionPlans::decodeRowClasses(uint32_t mostRows,
                              ? RelativeAttention::decodeTileRows(StepRows{lanes, rows, SPLASH_TARGET_VERIFY_ROWS})
                              : 0u,
                          kernels.hyperNorms ? hyperNormGroupRows(rows) : 0u};
-    if (first.empty() || key != last || kernels.projectionStarts[rows]) first.push_back(rows);
+    if (first.empty() || key != last) first.push_back(rows);
     last = key;
   }
   return first;
