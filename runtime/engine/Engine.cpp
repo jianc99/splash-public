@@ -496,10 +496,8 @@ bool Engine::tick(double now) {
       // Unless prepare gave the command up already: a claim for it took the
       // command (EngineVictims), or a lane yielded beside one of it that
       // ended (yieldsEndedLanes).
-      if (supersedes) {
-        scheduler_.preempted(passCommand_.progress());
-        settleEnded(passCommand_.yield());
-      }
+      if (supersedes)
+        settleEnded(passCommand_.yield(true));
       tickHosts_.add(static_cast<uint64_t>(
           std::chrono::duration_cast<std::chrono::nanoseconds>(AwakeClock::now() - planning).count()));
       std::unique_ptr<ModelBatchTicket> ticket =
@@ -829,14 +827,16 @@ bool Engine::admitQueued(double now) {
   // reaching preemptBelow: a Normal prompt behind a Background start promoted
   // to Normal waited for a lane to end while Background lanes decoded.
   const Request *const yielding = lanesFull ? laneToYield() : nullptr;
-  // Lane contention respects the promotion that scheduled this turn.
-  // A memory refusal still takes the lane at its original priority.
+  // Lane contention respects the promotion that scheduled this turn: a lane
+  // of the command between its passes, the priority it was planned at
+  // (Scheduler::yieldsTo). A memory refusal still takes the lane at its
+  // original priority.
   const auto takesLane = [&](const Request &start) {
     if (!yielding || yielding->request.priority <= start.request.priority)
       return false;
     const uint64_t id = yielding->request.id;
-    return scheduler_.priority(id) > start.request.priority ||
-           (passCommand_.holds(id) && passCommand_.anyEnded());
+    const RequestPriority turn = passCommand_.holds(id) ? passCommand_.progress()->priority : scheduler_.priority(id);
+    return turn > start.request.priority || (passCommand_.holds(id) && passCommand_.anyEnded());
   };
   const auto takesNone = [&](const PrefillAdmission &candidate) {
     return !takesLane(request(candidate.requestId));
@@ -1630,30 +1630,27 @@ bool Engine::publishStateBoundary(Request &active, Request::StateBoundary object
       const bool resident = cache_.stateResident(active.latestCheckpoint.kvBlock);
       if (!keeps && resident)
         static_cast<void>(retireCheckpoint(active));
-      bool first = true;
-      recycled = allocate(
-                     [&] {
-                       state = model_.snapshot(active.request.id);
-                       if (!state && std::exchange(first, false) && keeps && resident && !checkpointShared(active)) {
-                         // An uncontended replay claim at the device limit
-                         // can let the ledger choose a cheaper state instead.
-                         const Need refusal = governor().need(active.claim.id);
-                         const bool compare = replay && refusal.bytes && !refusal.hostRefused &&
-                                              uncontended(active.request.id) &&
-                                              cache_.cheaperIdlePoint(active.request.id, active.latestCheckpoint.kvBlock);
-                         if (!compare && retireCheckpoint(active))
-                           state = model_.snapshot(active.request.id);
-                       }
-                       return StateBuffers{.ok = state != nullptr};
-                     },
-                     stateClaim(active,
-                                checkpoint ? StateClass::Checkpoint
-                                : replay   ? StateClass::InUse
-                                           : StateClass::Ordinary,
-                                false),
-                     Refusal::Settled)
-                     .freed &&
-                 state;
+      // An uncontended replay claim at the device limit first lets the
+      // ledger take a cheaper idle state (Cache::cheaperIdlePoint); the
+      // checkpoint retires once that falls short, refused again or with
+      // nothing freed now.
+      bool spared = false;
+      const auto attempt = [&] {
+        state = model_.snapshot(active.request.id);
+        if (!state && keeps && resident && active.latestCheckpoint && !checkpointShared(active)) {
+          const Need refusal = governor().need(active.claim.id);
+          spared = !spared && replay && refusal.bytes && !refusal.hostRefused && uncontended(active.request.id) &&
+                   cache_.cheaperIdlePoint(active.request.id, active.latestCheckpoint.kvBlock);
+          if (!spared && retireCheckpoint(active))
+            state = model_.snapshot(active.request.id);
+        }
+        return StateBuffers{.ok = state != nullptr};
+      };
+      const ClaimSpec claim = stateClaim(
+          active, checkpoint ? StateClass::Checkpoint : replay ? StateClass::InUse : StateClass::Ordinary, false);
+      recycled = allocate(attempt, claim, Refusal::Settled).freed && state;
+      if (spared && !state)
+        static_cast<void>(allocate(attempt, claim, Refusal::SettledOnce));
     }
     if (state) {
       cache_.publishCompositeState(block, std::move(state), checkpoint, active.request.id);

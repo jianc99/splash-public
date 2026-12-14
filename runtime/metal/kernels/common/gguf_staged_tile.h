@@ -37,13 +37,22 @@ inline auto staged_left(threadgroup half *stage) {
   return a.slice<KS, Rows>(0, 0);
 }
 
+// A plain input's rows as one tensor, which each step slices: built once, outside the step loop, as 1.8.1 built it.
+// Built in each step instead, every plain staged tile compiled differently, and under shader validation the M6's
+// (Apple11) iq2s prefill tile stalled the GPU. A coherent input has no device tensor: each step stages its rows.
+struct staged_coherent_input {};
+template <ushort Rows, class Input> inline auto staged_input(Input input, uint input_size) {
+  if constexpr (kCoherentInput<Input>) return staged_coherent_input{};
+  else return tensor(input, dextents<int, 2>{int(input_size), Rows}, array<int, 2>{1, int(input_size)});
+}
+
 // The destination of a Rows-row tile, zeroed by the caller: returning an initialized cooperative tensor loses its
 // initial values on Apple9 in runtime-format kernels (also with shader validation).
 template <ushort Rows, ushort Cols, ushort KS, class Input>
 inline auto staged_accumulator(Input input, uint input_size, threadgroup half *stage) {
   StagedMatmul<Rows, Cols, KS> operation;
   auto b0 = staged_right<Cols, KS>(stage);
-  if constexpr (is_same_v<Input, device coherent(device) bfloat *>) {
+  if constexpr (kCoherentInput<Input>) {
     using A = decltype(staged_left<Rows, Cols, KS>(stage));
     return operation.template get_destination_cooperative_tensor<A, decltype(b0), float>();
   } else {
@@ -111,14 +120,18 @@ __attribute__((always_inline)) inline void gguf_staged_tile_walk(uint step_begin
 // barrier inside a conditional must be reached by every thread of the threadgroup. Each thread loads the next step's
 // payload while the step's matmul runs, and so its meta unit when the next step enters a new one (a unit spans
 // F::MetaGroups groups): both DRAM round trips overlap a matmul. Both go to the registers the step has just
-// dequantized from, so the prefetch holds no second meta unit. InputRows is the slice's extent: a static Rows
-// by default, or dynamic_extent to stage only live input rows of a chained down tile.
+// dequantized from, so the prefetch holds no second meta unit. input_rows bounds the rows of a coherent input
+// (kCoherentInput) that each step stages, the rest zero: a static Rows by default, or dynamic_extent for the live rows
+// of a chained down tile, whose next expert may still be writing the rows past them. The matmul of any other input
+// reads all Rows rows.
 template <class F, ushort Rows, ushort Cols, ushort KS, ushort Threads, class Acc, size_t InputRows = Rows, class Input>
 inline void gguf_staged_steps(Input input, device uchar *w0, device uchar *w1, device uchar *meta, uint input_size,
                               uint output_origin, threadgroup half *stage, threadgroup half2 *tl, uint thread_index,
                               uint step_begin, uint step_end, uint step_first, bool matmuls, thread Acc &acc,
                               extents<int, InputRows> input_rows = {}) {
+  static_assert(kCoherentInput<Input> || InputRows == Rows, "only a coherent input stages fewer than Rows rows");
   constexpr ushort GPS = KS / 32, Items = Cols * GPS, IPT = (Items + Threads - 1) / Threads;
+  auto a = staged_input<Rows>(input, input_size);
   StagedMatmul<Rows, Cols, KS> operation;
   const uint groups = input_size / 32, units = groups / F::MetaGroups;
   const uint plane_tile = output_origin / QUANT_TILE_ROWS, plane_row = output_origin % QUANT_TILE_ROWS;
@@ -139,9 +152,8 @@ inline void gguf_staged_steps(Input input, device uchar *w0, device uchar *w1, d
   // One step: dequantize `step` into stage `buffer`, load `next`'s payload and meta unit when there is a next step
   // (`more`), and run the step's matmul.
   const auto run_step = [&](uint step, uint next, bool more, uint buffer) __attribute__((always_inline)) {
-    constexpr bool sharedInput = is_same_v<Input, device coherent(device) bfloat *>;
-    threadgroup half *buf = sharedInput ? stage : stage + buffer * (KS * Cols);
-    if constexpr (sharedInput) {
+    threadgroup half *buf = kCoherentInput<Input> ? stage : stage + buffer * (KS * Cols);
+    if constexpr (kCoherentInput<Input>) {
       static_assert(Threads == 32 && KS == 32 && Rows <= Cols, "one input tile fits the second stage");
       // Four lanes copy one row. Zero the tail without reading the next expert.
       auto left = reinterpret_cast<threadgroup uint4 *>(stage + KS * Cols);
@@ -171,13 +183,12 @@ inline void gguf_staged_steps(Input input, device uchar *w0, device uchar *w1, d
       }
     }
     if (matmuls) {
-      if constexpr (sharedInput) {
+      if constexpr (kCoherentInput<Input>) {
         auto left = staged_left<Rows, Cols, KS>(stage);
         operation.run(left, b0, acc);
         simdgroup_barrier(mem_flags::mem_threadgroup);
       } else {
-        auto a = tensor(input, dextents<int, 2>{int(input_size), input_rows.extent(0)}, array<int, 2>{1, int(input_size)});
-        auto a_slice = a.template slice<KS, InputRows>(step * KS, 0);
+        auto a_slice = a.template slice<KS, Rows>(step * KS, 0);
         if (buffer) operation.run(a_slice, b1, acc); else operation.run(a_slice, b0, acc);
       }
     }

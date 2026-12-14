@@ -69,8 +69,7 @@ inline void moe_gguf_expert_tile(Input input, device const MoeTileDescriptor *ti
                                  constant MoeGgufExpertParams &p, constant ulong *chunks, uint2 group,
                                  uint simd_lane, uint simd_group, threadgroup half *stage, threadgroup half2 *tl,
                                  Store store, Formats formats = Formats(), bool column_tiles = true) {
-  static_assert(Chained == is_same_v<Input, device coherent(device) bfloat *>,
-                "a chained down pass must read coherent intermediates");
+  static_assert(Chained == kCoherentInput<Input>, "a chained down pass must read coherent intermediates");
   const uint t = moe_first_tile(tile_count, p.tiles) + group.y;
   if (t >= moe_end_tile(tile_count, p.tiles)) return;
   const MoeTileDescriptor tile = tiles[t];
