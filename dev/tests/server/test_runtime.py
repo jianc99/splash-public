@@ -1357,8 +1357,11 @@ class RuntimeTests(unittest.TestCase):
                 self.assertEqual(pool.submit(lambda: 42).result(1), 42)
 
     def test_failed_pool_growth_releases_rejected_work(self):
-        pool = engine_runtime._ProviderPool("test-provider", 2)
-        self.addCleanup(pool.close)
+        runtime = engine_runtime.MultiplexedRuntime(
+            process_factory=FakeFactory(), mask_workers=2
+        )
+        self.addCleanup(runtime.close)
+        pool = runtime._mask_executor
         release = threading.Event()
         self.addCleanup(release.set)
         busy = pool.submit(release.wait)

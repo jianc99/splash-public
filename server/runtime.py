@@ -552,47 +552,37 @@ class _StartupAttempt:
 
 
 class _ProviderPool:
-    """Publish a pool only once it has a worker to drain its queue."""
+    """A thread pool for provider work that lets go of work it rejects.
+
+    ThreadPoolExecutor queues work before it starts a worker for it. When
+    that worker cannot start, submit raises but the work stays queued,
+    holding its request and images, and runs once a later submission starts
+    a worker. Each submission retries the start."""
 
     def __init__(self, name, workers=None):
-        if workers is not None and workers <= 0:
-            raise ValueError("max_workers must be greater than 0")
-        self._name = name
-        self._workers = workers
+        self._executor = ThreadPoolExecutor(
+            max_workers=workers, thread_name_prefix=name
+        )
         self._lock = threading.Lock()
-        self._pool = None
-        self._closed = False
 
     def submit(self, task):
         def run():
-            # The executor queues work before starting a thread. Even a
-            # worker already running must wait for submit's outcome.
+            # A worker already running can take the work before submit
+            # returns: it waits for submit's outcome.
             with self._lock:
                 accepted = task
             if accepted is not None:
                 return accepted()
 
         with self._lock:
-            if self._closed:
-                raise RuntimeError("provider pool is closed")
-            pool = self._pool or ThreadPoolExecutor(
-                max_workers=self._workers, thread_name_prefix=self._name
-            )
             try:
-                future = pool.submit(run)
+                return self._executor.submit(run)
             except RuntimeError:
                 task = None
-                if self._pool is None:
-                    pool.shutdown(wait=False, cancel_futures=True)
                 raise
-            self._pool = pool
-            return future
 
     def close(self):
-        with self._lock:
-            self._closed = True
-        if self._pool is not None:
-            self._pool.shutdown(wait=True, cancel_futures=True)
+        self._executor.shutdown(wait=True, cancel_futures=True)
 
 
 class MultiplexedRuntime:
