@@ -19,7 +19,7 @@ template <class Input>
 kernel void gguf_moe_test_partial(Input input [[buffer(0)]], device uchar *weights [[buffer(1)]],
                                   device uchar *meta [[buffer(2)]], device float *output [[buffer(3)]],
                                   uint lane [[thread_index_in_simdgroup]]) {
-  threadgroup half stage[kStagedSimdgroupStage];
+  alignas(16) threadgroup half stage[kStagedSimdgroupStage];
   threadgroup half2 table[kQuantPairTableEntries];
   auto acc = staged_accumulator<8, 32, 32>(input, 64, stage);
   gguf_zero(acc);
@@ -69,7 +69,7 @@ kernel void gguf_moe_test_pass(device bfloat *input [[buffer(0)]], device const 
                                uint2 group [[threadgroup_position_in_grid]],
                                uint simd_lane [[thread_index_in_simdgroup]],
                                uint simd_group [[simdgroup_index_in_threadgroup]]) {
-  threadgroup half stage[Partitions * kStagedStages]; threadgroup half2 tl[kQuantPairTableEntries];
+  alignas(16) threadgroup half stage[Partitions * kStagedStages]; threadgroup half2 tl[kQuantPairTableEntries];
   const uint t = moe_first_tile(tile_count, p.tiles) + group.y;
   if (t >= moe_end_tile(tile_count, p.tiles)) return;
   const uint format = moe_shared_slice(tiles[t].expert, p.experts) < Shared ? p.shared_format : p.routed_format;

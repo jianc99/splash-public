@@ -2196,6 +2196,27 @@ void forceTakeover(MetalBackend &backend, std::span<const ComputeDispatch> step,
   }
 }
 
+// Grouping can permute an expert's rows between runs. Compare in route order
+// before weighting can hide a bad expert behind BF16 rounding.
+void checkChainedExperts(const MoeScratch &apart, const MoeScratch &chain, uint32_t rows) {
+  const auto *a = static_cast<const uint32_t *>(apart.routeRows.contents());
+  const auto *b = static_cast<const uint32_t *>(chain.routeRows.contents());
+  const uint32_t routes = rows * kRoutes;
+  require(!std::memcmp(apart.selectedExperts.contents(), chain.selectedExperts.contents(), routes * sizeof(uint32_t)),
+          "chained passes selected different experts");
+  for (uint32_t r = 0; r < routes; ++r) {
+    require(a[r] < routes && b[r] < routes, "invalid expert row in chained comparison");
+    const auto compare = [&](const MetalBuffer &left, const MetalBuffer &right, size_t width, const char *pass) {
+      const auto *expected = static_cast<const __bf16 *>(left.contents()) + a[r] * width;
+      const auto *actual = static_cast<const __bf16 *>(right.contents()) + b[r] * width;
+      if (std::memcmp(expected, actual, width * sizeof(__bf16)))
+        fail(std::string("chained ") + pass + " differs from separate passes at route " + std::to_string(r));
+    };
+    compare(apart.expertIntermediate, chain.expertIntermediate, kIntermediate, "gate/up");
+    compare(apart.expertOutput, chain.expertOutput, kHidden, "down");
+  }
+}
+
 // Compare chained and separate passes on fresh rows, from single-row columns
 // through partial and full staged tiles. Exercise both polling and handoff,
 // one and two K partitions, and mixed codebooks as well as affine experts.
@@ -2215,9 +2236,9 @@ int chainedStress(MetalBackend &backend, int iterations) {
   MoeConfig split{MoeExpertTile::M8};
   split.gateUpPartitions = split.downPartitions = 2;
   const MoeConfig eight{MoeExpertTile::M8}, sixteen{MoeExpertTile::M16}, thirtyTwo{MoeExpertTile::M32};
-  const std::array<std::pair<uint32_t, MoeConfig>, 14> steps{
+  const std::array<std::pair<uint32_t, MoeConfig>, 15> steps{
       std::pair{1u, eight},    std::pair{2u, eight},     std::pair{3u, eight},
-      std::pair{7u, split},    std::pair{33u, thirtyTwo},
+      std::pair{7u, split},    std::pair{33u, thirtyTwo}, std::pair{64u, eight},
       std::pair{8u, eight},    std::pair{16u, eight},    std::pair{32u, eight},
       std::pair{8u, split},    std::pair{16u, split},    std::pair{12u, sixteen},
       std::pair{16u, sixteen}, std::pair{40u, thirtyTwo}, std::pair{64u, thirtyTwo}};
@@ -2230,7 +2251,9 @@ int chainedStress(MetalBackend &backend, int iterations) {
     // Stale intermediate reads must not pass merely because the previous
     // dispatch wrote the same rows. All-ones is a NaN in BF16.
     const auto &intermediate = b.moe.scratch.expertIntermediate;
+    const auto &down = b.moe.scratch.expertOutput;
     std::memset(intermediate.contents(), 0xff, intermediate.sizeBytes());
+    std::memset(down.contents(), 0xff, down.sizeBytes());
     std::memset(b.moe.scratch.tileCount.contents(), 0xff, b.moe.scratch.tileCount.sizeBytes());
     std::memset(b.moe.output.contents(), 0, b.moe.output.sizeBytes());
     CommandGraph graph;
@@ -2248,8 +2271,6 @@ int chainedStress(MetalBackend &backend, int iterations) {
     require(chainedDispatches == uint32_t(plan.configuration().chainedPasses),
             "chained stress did not encode the requested passes");
     if (takeover) {
-      const auto &down = b.moe.scratch.expertOutput;
-      std::memset(down.contents(), 0xff, down.sizeBytes());
       forceTakeover(backend, step, b.moe.scratch.tileCount);
     } else {
       static_cast<void>(backend.submitCommandAsync(step).wait());
@@ -2272,13 +2293,19 @@ int chainedStress(MetalBackend &backend, int iterations) {
     for (const Model &m : models)
       for (const auto &[rows, config] : steps) {
         const std::vector<uint8_t> apart = run(m, MoE::plan(shape, rows, config), MOE_CHAINED_POLLS);
+        const MoeScratch reference = b.moe.scratch;
         MoeConfig chain = config;
         chain.chainedPasses = true;
+        const auto matches = [&](uint32_t polls, bool takeover) {
+          const auto output = run(m, MoE::plan(shape, rows, chain), polls, takeover);
+          checkChainedExperts(reference, b.moe.scratch, rows);
+          return output == apart;
+        };
         // Once per format, cover split K and a partial 32-row tile outside the natural scheduling loop.
         if (iteration == 0 && (rows == 7 || rows == 33))
-          require(run(m, MoE::plan(shape, rows, chain), 0, true) == apart, "chained takeover differs from passes apart");
+          require(matches(0, true), "chained takeover differs from passes apart");
         for (const uint32_t polls : {MOE_CHAINED_POLLS, 0u}) {
-          if (run(m, MoE::plan(shape, rows, chain), polls) != apart) {
+          if (!matches(polls, false)) {
             printf("  chained-stress iteration %d: %s, %u rows on %u-row tiles in %u K partitions, %u polls: the "
                    "chained passes' output differs from the passes' apart FAIL\n",
                    iteration, formatNames(m).c_str(), rows, uint32_t(config.expertTile),
