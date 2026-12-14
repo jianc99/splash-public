@@ -1161,7 +1161,10 @@ int main(int argc, char **argv) {
         const model::ExpertStoreStats before = experts ? experts->stats() : model::ExpertStoreStats{};
         const auto after = profileWidth((width + " decode cycle").c_str(), active);
         if (!experts) return;
-        const model::ExpertStoreStats::Use &u = after.uses[1], &b = before.uses[1];
+        // Latencies don't split by cycle: report the run's so far, this
+        // width's extra cycles included like the earlier widths'.
+        const model::ExpertStoreStats run = experts->stats();
+        const model::ExpertStoreStats::Use &u = after.uses[1], &b = before.uses[1], &r = run.uses[1];
         const double perCycle = 1.0 / cycles;
         const auto mean = [](const model::LatencyStats &stats) {
           return stats.count ? stats.totalMilliseconds / stats.count : 0.0;
@@ -1173,8 +1176,8 @@ int main(int argc, char **argv) {
                     (unsigned long long)(after.capBytes >> 20), (u.loads - b.loads) * perCycle,
                     (u.routed - b.routed) * perCycle, (u.read - b.read) * perCycle,
                     (u.prefetched - b.prefetched) * perCycle, (u.readAhead - b.readAhead) * perCycle,
-                    (u.readBytes - b.readBytes) * perCycle / (1 << 20), mean(u.work), u.work.p50Milliseconds,
-                    u.work.p95Milliseconds, mean(u.pickup), mean(u.resume));
+                    (u.readBytes - b.readBytes) * perCycle / (1 << 20), mean(r.work), r.work.p50Milliseconds,
+                    r.work.p95Milliseconds, mean(r.pickup), mean(r.resume));
       };
       profileExperts("B1", std::span<Lane>(&lanes[0], 1));
       // Add one lane at a time so M16 and M24 paths are measured too.
