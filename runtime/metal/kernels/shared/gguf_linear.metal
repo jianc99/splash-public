@@ -529,10 +529,14 @@ template <ushort Rows> inline auto gguf_int8_rows(device char *input, uint input
                                                                array<int, 2>{1, int(input_size)});
 }
 inline auto gguf_int8_operand(threadgroup char *stage) {
-  return staged_right<GGUF_STAGED_COLUMNS, GGUF_STAGED_STEP>((threadgroup int8_t *)stage);
+  return tensor<threadgroup int8_t, dextents<int, 2>, tensor_inline>(
+             (threadgroup int8_t *)stage, dextents<int, 2>{GGUF_STAGED_STEP, GGUF_STAGED_COLUMNS}, array<int, 2>{1, GGUF_STAGED_STEP})
+      .template slice<GGUF_STAGED_STEP, GGUF_STAGED_COLUMNS>(0, 0);
 }
 template <ushort Rows>
-using GgufInt8Matmul = StagedMatmul<Rows, GGUF_STAGED_COLUMNS, GGUF_STAGED_STEP>;
+using GgufInt8Matmul = matmul2d<matmul2d_descriptor(Rows, GGUF_STAGED_COLUMNS, GGUF_STAGED_STEP, false, true, false,
+                                                    matmul2d_descriptor::mode::multiply_accumulate),
+                                execution_simdgroups<1>>;
 // The destination of a Rows-row int8 tile, of int (a block's sums) or float (the folded sums), not initialized, as
 // staged_accumulator's.
 template <ushort Rows, class T> inline auto gguf_int8_destination(device char *input, uint input_size, threadgroup char *stage) {
