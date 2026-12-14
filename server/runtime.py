@@ -564,22 +564,29 @@ class _ProviderPool:
         self._closed = False
 
     def submit(self, task):
+        def run():
+            # The executor queues work before starting a thread. Even a
+            # worker already running must wait for submit's outcome.
+            with self._lock:
+                accepted = task
+            if accepted is not None:
+                return accepted()
+
         with self._lock:
             if self._closed:
                 raise RuntimeError("provider pool is closed")
-            if self._pool is not None:
-                return self._pool.submit(task)
-            pool = ThreadPoolExecutor(
+            pool = self._pool or ThreadPoolExecutor(
                 max_workers=self._workers, thread_name_prefix=self._name
             )
             try:
-                first = pool.submit(task)
+                future = pool.submit(run)
             except RuntimeError:
-                # submit queues the task before starting the first thread.
-                pool.shutdown(wait=False, cancel_futures=True)
+                task = None
+                if self._pool is None:
+                    pool.shutdown(wait=False, cancel_futures=True)
                 raise
             self._pool = pool
-            return first
+            return future
 
     def close(self):
         with self._lock:
