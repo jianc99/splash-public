@@ -897,11 +897,8 @@ public:
   // prefix before its prompt state?
   [[nodiscard]] bool checkpointBeforePrompt(uint64_t requestId, uint32_t prompt) const {
     const auto point = states_.checkpointCandidate();
-    if (!point)
-      return false;
-    const auto &chain = request(requestId).cachedBlocks;
-    const size_t depth = kv_.chainLength(point->id);
-    return depth && depth < prompt / KvCache::pageTokens && depth <= chain.size() && chain[depth - 1] == point->id;
+    const size_t depth = point ? depthOnChain(requestId, point->id) : 0;
+    return depth && depth < prompt / KvCache::pageTokens;
   }
   // Pins the state at this block, out of every victim choice, while the lease lives.
   [[nodiscard]] std::optional<CompositeStateLease> pinState(uint64_t block) { return states_.acquireDeepest({&block, 1}); }
@@ -1502,6 +1499,9 @@ private:
   // use at the device limit can trade a cheaper idle point
   // (cheaperIdlePoint, ClaimSpec::contended).
   [[nodiscard]] bool recoveryPoint(uint64_t block) const;
+  // The block's depth on the request's chain of cached blocks, 0 where that
+  // chain does not hold it.
+  [[nodiscard]] size_t depthOnChain(uint64_t requestId, uint64_t block) const;
   // The walk's phase after `phase`.
   [[nodiscard]] WalkCursor::Phase phaseAfter(const Walk &walk, WalkCursor::Phase phase) const;
   // The one worth of a point's write the release mode, a state's write and

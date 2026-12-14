@@ -1276,22 +1276,26 @@ bool Cache::freeHistory(uint64_t block, const std::unordered_set<uint64_t> &gone
 std::optional<CacheEvictionCandidate> Cache::cheaperIdlePoint(uint64_t requestId, uint64_t point) const {
   const auto first = states_.checkpointCandidate();
   const auto idle = states_.ordinaryCandidate();
-  const auto lane = requests_.find(requestId);
-  if (!first || first->id != point || !idle || lane == requests_.end() ||
-      pool_.pageActive(kv_.page(idle->id)) || kv_.stateBelow(idle->id) ||
+  const size_t depth = first && first->id == point ? depthOnChain(requestId, point) : 0;
+  if (!depth || !idle || pool_.pageActive(kv_.page(idle->id)) || kv_.stateBelow(idle->id) ||
       kv_.head(idle->id) || !lostOnLeaving(idle->id) ||
       idle->id == states_.resumePoint() || wanted_.holds(idle->id))
     return std::nullopt;
-  const auto &chain = lane->second.cachedBlocks;
-  const size_t depth = kv_.chainLength(point);
   const size_t cost = kv_.chainLength(idle->id);
-  if (depth > chain.size() || depth <= cost || chain[depth - 1] != point)
-    return std::nullopt;
   // Losing the idle point costs at most its full prefix. Give it up if
   // the lane would lose more, even allowing for an earlier point.
-  if (stateTokens(std::span(chain).subspan(depth - cost - 1, cost)))
+  if (depth <= cost || stateTokens(std::span(request(requestId).cachedBlocks).subspan(depth - cost - 1, cost)))
     return std::nullopt;
   return idle;
+}
+
+size_t Cache::depthOnChain(uint64_t requestId, uint64_t block) const {
+  const auto lane = requests_.find(requestId);
+  const size_t depth = kv_.chainLength(block);
+  return lane != requests_.end() && depth && depth <= lane->second.cachedBlocks.size() &&
+                 lane->second.cachedBlocks[depth - 1] == block
+             ? depth
+             : 0;
 }
 
 bool Cache::recoveryPoint(uint64_t block) const {
