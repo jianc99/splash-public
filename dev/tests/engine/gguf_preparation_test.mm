@@ -34,7 +34,6 @@
 
 #include <algorithm>
 #include <array>
-#include <bit>
 #include <cmath>
 #include <cstring>
 #include <fstream>
@@ -1266,7 +1265,6 @@ void checkOqhStreaming(MetalBackend &backend, ops::MoeShape shape, ops::BlockMoe
   store.release();
   splash::test::restoreWeights(store);
   step(false, true, true);
-  check(true, "oQh streamed decode, prefill, warm reuse, eviction and restore");
 }
 
 // Split a fused projection for every expert and a QSA projection for the

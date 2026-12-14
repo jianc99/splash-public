@@ -213,6 +213,11 @@ streaming is independent. Splash does not support LoRA on an oQh base,
 oQh v1 checkpoints, or oQh tensors whose input width is not a multiple of 64
 of at least 128.
 
+An oQh projection rotates its input, and Splash rounds the rotated
+activations to BF16, keeping a BF16 low part as well where the output is
+fp32. In our measurement that rounding raised perplexity by 0.15% over 5,136
+positions.
+
 ## Model Optimizer targets
 
 NVIDIA's Model Optimizer checkpoints (`quantization_config` with

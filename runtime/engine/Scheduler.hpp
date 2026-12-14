@@ -115,12 +115,12 @@ struct SchedulerSnapshot final {
   // while a lane of its priority or a higher one decoded: what the target
   // bounds, its quantiles within a millisecond (model::FineLatencyHistogram).
   model::LatencyStats contendedPrefill;
-  // Prefill units run; commands that ran in passes, and those a superseding
-  // plan abandoned between passes; contended plans whose leader the cut gave
-  // fewer rows than it would run alone; and plans that left a lane out
-  // that could have joined them because a command holds at most
-  // model::CommandLimits::indexPageLanes lanes whose history may hold Index
-  // pages.
+  // Prefill units run; commands that ran in passes, and those abandoned
+  // between passes for any reason; plans whose leader a contended cut, or a
+  // promotion's bound to one chunk, gave fewer rows than it would run alone;
+  // and plans that left a lane out that could have joined them because a
+  // command holds at most model::CommandLimits::indexPageLanes lanes whose
+  // history may hold Index pages.
   uint64_t prefillUnits = 0;
   uint64_t passCommands = 0;
   uint64_t abandonedPassCommands = 0;
@@ -302,8 +302,8 @@ private:
     bool overdue = false;
     [[nodiscard]] uint32_t remaining() const noexcept { return request->spec.prefillTokens - processed; }
   };
-  // A plan and what planning it counted: a leader the cut gave fewer rows,
-  // and joinable lanes left out for the Index-page lanes.
+  // A plan and what planning it counted: a leader a cut or a promotion's
+  // bound gave fewer rows, and joinable lanes left out for the Index-page lanes.
   struct Planned final {
     BatchPlan plan;
     uint32_t boundCuts = 0;

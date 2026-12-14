@@ -112,7 +112,7 @@ void Scheduler::promoteStarved(double now, const PassProgress *passes) {
       promote(request);
   }
   // A command between its passes runs at one priority: its lanes rise together, to go on
-  // beside the work they waited behind; work above its planned priority still abandons it.
+  // beside the work they waited behind; a lane's prompt above its planned priority still abandons it.
   if (promoteCommand)
     for (const auto &item : passes->plan.items)
       promote(get(item.requestId));

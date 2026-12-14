@@ -20,19 +20,3 @@ inline T hadamard32(T v, uint lane) {
   }
   return v;
 }
-
-// Complete a power-of-two block whose consecutive groups of 32 have
-// already been transformed. Each pair has one writer at each stride.
-template <uint Threads>
-inline void hadamard_finish(threadgroup float *values, uint size, uint tid) {
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  for (uint stride = 32; stride < size; stride *= 2) {
-    for (uint pair = tid; pair < size / 2; pair += Threads) {
-      const uint lo = pair + (pair & ~(stride - 1));
-      const float x = values[lo], y = values[lo + stride];
-      values[lo] = x + y;
-      values[lo + stride] = x - y;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-  }
-}

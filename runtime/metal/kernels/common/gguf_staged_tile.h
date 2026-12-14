@@ -16,18 +16,6 @@ using namespace mpp::tensor_ops;
 constant constexpr uint kStagedSimdgroupStage = 2 * GGUF_STAGED_COLUMNS * GGUF_STAGED_STEP;
 constant constexpr uint kStagedStages = GGUF_TILE_COLUMNS / GGUF_STAGED_COLUMNS * kStagedSimdgroupStage;
 
-// A simdgroup accumulates a tile against the transpose of the staged weights.
-template <ushort Rows, ushort Cols, ushort KS>
-using StagedMatmul = matmul2d<matmul2d_descriptor(Rows, Cols, KS, false, true, false,
-                                                 matmul2d_descriptor::mode::multiply_accumulate),
-                              execution_simdgroups<1>>;
-
-template <ushort Cols, ushort KS, class T>
-inline auto staged_right(threadgroup T *stage) {
-  tensor<threadgroup T, dextents<int, 2>, tensor_inline> b(stage, dextents<int, 2>{KS, Cols}, array<int, 2>{1, KS});
-  return b.template slice<KS, Cols>(0, 0);
-}
-
 // For coherent inputs the second weight stage holds the left operand instead.
 // MPP reads that threadgroup slice after the explicit coherent loads below.
 template <ushort Rows, ushort Cols, ushort KS>
@@ -50,8 +38,10 @@ template <ushort Rows, class Input> inline auto staged_input(Input input, uint i
 // initial values on Apple9 in runtime-format kernels (also with shader validation).
 template <ushort Rows, ushort Cols, ushort KS, class Input>
 inline auto staged_accumulator(Input input, uint input_size, threadgroup half *stage) {
-  StagedMatmul<Rows, Cols, KS> operation;
-  auto b0 = staged_right<Cols, KS>(stage);
+  constexpr auto descriptor = matmul2d_descriptor(Rows, Cols, KS, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<descriptor, execution_simdgroups<1>> operation;
+  tensor<threadgroup half, dextents<int, 2>, tensor_inline> bt0(stage, dextents<int, 2>{KS, Cols}, array<int, 2>{1, KS});
+  auto b0 = bt0.slice<KS, Cols>(0, 0);
   if constexpr (kCoherentInput<Input>) {
     using A = decltype(staged_left<Rows, Cols, KS>(stage));
     return operation.template get_destination_cooperative_tensor<A, decltype(b0), float>();
@@ -132,13 +122,16 @@ inline void gguf_staged_steps(Input input, device uchar *w0, device uchar *w1, d
   static_assert(kCoherentInput<Input> || InputRows == Rows, "only a coherent input stages fewer than Rows rows");
   constexpr ushort GPS = KS / 32, Items = Cols * GPS, IPT = (Items + Threads - 1) / Threads;
   auto a = staged_input<Rows>(input, input_size);
-  StagedMatmul<Rows, Cols, KS> operation;
+  constexpr auto descriptor = matmul2d_descriptor(Rows, Cols, KS, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<descriptor, execution_simdgroups<1>> operation;
   const uint groups = input_size / 32, units = groups / F::MetaGroups;
   const uint plane_tile = output_origin / QUANT_TILE_ROWS, plane_row = output_origin % QUANT_TILE_ROWS;
   device uchar *tw0 = w0 + (ulong(plane_tile) * groups * QUANT_TILE_ROWS + plane_row) * F::P0;
   device uchar *tw1 = w1 + (ulong(plane_tile) * groups * QUANT_TILE_ROWS + plane_row) * F::P1;
   device uchar *tmeta = meta + (ulong(plane_tile) * units * QUANT_TILE_ROWS + plane_row) * F::MetaBytes;
-  auto b0 = staged_right<Cols, KS>(stage), b1 = staged_right<Cols, KS>(stage + KS * Cols);
+  tensor<threadgroup half, dextents<int, 2>, tensor_inline> bt0(stage, dextents<int, 2>{KS, Cols}, array<int, 2>{1, KS});
+  tensor<threadgroup half, dextents<int, 2>, tensor_inline> bt1(stage + KS * Cols, dextents<int, 2>{KS, Cols}, array<int, 2>{1, KS});
+  auto b0 = bt0.slice<KS, Cols>(0, 0), b1 = bt1.slice<KS, Cols>(0, 0);
   // Per item: the payload of the step it stages next and that step's meta unit.
   typename F::Payload packed[IPT]; typename F::Meta hdr[IPT];
 #pragma unroll
@@ -210,7 +203,8 @@ inline void gguf_staged_group_steps(device bfloat *input, device uchar *w0, devi
   constexpr ushort GPS = KS / 32, Items = Cols * GPS, IPT = (Items + Threads - 1) / Threads;
   static_assert(GroupCols < Cols && Cols % GroupCols == 0, "the tile's columns are whole groups");
   auto a = tensor(input, dextents<int, 2>{int(input_size), Rows}, array<int, 2>{1, int(input_size)});
-  StagedMatmul<Rows, Cols, KS> operation;
+  constexpr auto descriptor = matmul2d_descriptor(Rows, Cols, KS, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<descriptor, execution_simdgroups<1>> operation;
   const uint groups = input_size / 32, units = groups / F::MetaGroups;
   const uint plane_tile = output_origin / QUANT_TILE_ROWS, plane_row = output_origin % QUANT_TILE_ROWS;
   device uchar *tw0 = w0 + (ulong(plane_tile) * groups * QUANT_TILE_ROWS + plane_row) * F::P0;
@@ -219,7 +213,9 @@ inline void gguf_staged_group_steps(device bfloat *input, device uchar *w0, devi
   // Tile column col's entries from the tile's first column's, in a plane's rows and in the meta's.
   const auto plane_column = [&](uint col) { return col / GroupCols * group_stride * groups + col % GroupCols; };
   const auto meta_column = [&](uint col) { return col / GroupCols * group_stride * units + col % GroupCols; };
-  auto b0 = staged_right<Cols, KS>(stage), b1 = staged_right<Cols, KS>(stage + KS * Cols);
+  tensor<threadgroup half, dextents<int, 2>, tensor_inline> bt0(stage, dextents<int, 2>{KS, Cols}, array<int, 2>{1, KS});
+  tensor<threadgroup half, dextents<int, 2>, tensor_inline> bt1(stage + KS * Cols, dextents<int, 2>{KS, Cols}, array<int, 2>{1, KS});
+  auto b0 = bt0.slice<KS, Cols>(0, 0), b1 = bt1.slice<KS, Cols>(0, 0);
   typename F::Payload packed[IPT]; typename F::Meta hdr[IPT];
 #pragma unroll
   for (ushort it = 0; it < IPT; ++it) {
@@ -315,8 +311,11 @@ inline void gguf_staged_pair_steps(device bfloat *input, device uchar *gw0, devi
                                    uint step_begin, uint step_end, uint step_first, thread Acc &gate, thread Acc &up) {
   constexpr ushort Cols = GGUF_STAGED_COLUMNS, KS = GGUF_STAGED_STEP;
   auto a = tensor(input, dextents<int, 2>{int(input_size), Rows}, array<int, 2>{1, int(input_size)});
-  StagedMatmul<Rows, Cols, KS> operation;
-  auto bg = staged_right<Cols, KS>(stage), bu = staged_right<Cols, KS>(stage + KS * Cols);
+  constexpr auto descriptor = matmul2d_descriptor(Rows, Cols, KS, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<descriptor, execution_simdgroups<1>> operation;
+  tensor<threadgroup half, dextents<int, 2>, tensor_inline> bt0(stage, dextents<int, 2>{KS, Cols}, array<int, 2>{1, KS});
+  tensor<threadgroup half, dextents<int, 2>, tensor_inline> bt1(stage + KS * Cols, dextents<int, 2>{KS, Cols}, array<int, 2>{1, KS});
+  auto bg = bt0.slice<KS, Cols>(0, 0), bu = bt1.slice<KS, Cols>(0, 0);
   StagedColumn<F> g, u;
   g.begin(gw0, gw1, gmeta, input_size, origin, lane, step_first, step_begin < step_end);
   u.begin(uw0, uw1, umeta, input_size, origin, lane, step_first, step_begin < step_end);
