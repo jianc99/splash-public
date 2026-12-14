@@ -848,6 +848,43 @@ void testLanePressureWhileAPromotedCommandRuns() {
   }
 }
 
+// Three decoders leave one lane for a long prompt. Foreground turns
+// arrive during its passes. Each must answer, and the long prompt must
+// finish beside the decoders once the arrivals stop.
+void testInterruptedPrefillRecoversWithAllLanesBusy() {
+  TimedHarness served(test::kM6FlashNextQ2);
+  auto &h = served.harness;
+  h.model.decodeTokens = 1;
+  for (uint64_t id : {1, 2, 3})
+    served.submit(id, prompt(id, 40), 100'000);
+  h.runUntil([&] { return served.ttft(1) && served.ttft(2) && served.ttft(3); }, "the decoders did not start");
+  served.submit(4, prompt(4, 16'384), 1);
+  for (uint64_t id : {5, 6, 7}) {
+    h.runUntil([&] {
+      const auto &command = h.commands().back();
+      return command.kind == WorkKind::Prefill && command.pass && command.lanes.front() == 4;
+    }, "the long prompt did not resume its passes");
+    auto turn = h.request(id, prompt(id, 24));
+    turn.priority = engine::RequestPriority::Foreground;
+    turn.deadlineMilliseconds = h.now() + 120'000.0;
+    h.engine.submit(std::move(turn));
+    h.runUntil([&] { return h.events.usage.contains(id); }, "a Foreground request stalled");
+    require(h.events.outputs.at(id).size() == 1, "a Foreground reply was lost or repeated");
+  }
+  h.runUntil([&] { return h.events.usage.contains(4); }, "the interrupted prompt did not finish");
+  const auto counts = h.engine.snapshot();
+  require(counts.prioritySuspensions && counts.scheduler.abandonedPassCommands && !counts.resourceSuspensions,
+          "lane pressure did not interrupt the prefill");
+  require(h.events.outputs.at(4).size() == 1 && !counts.failed && !counts.timedOut,
+          "the resumed prompt failed or repeated its output");
+  for (uint64_t id : {1, 2, 3}) {
+    require(!h.events.usage.contains(id) && h.events.outputs.at(id).size() > 1,
+            "a decoder stalled or had to finish before the prompt could resume");
+    h.engine.cancel(id, h.now());
+  }
+  h.runUntilIdle();
+}
+
 // A suspended decoder loses all checkpoints, ages to Foreground, then
 // begins rebuilding 64K tokens. A new Foreground start may wait for
 // that command but must not wait for a second group of old rows.
@@ -1326,6 +1363,7 @@ std::span<const test::TestCase> simTests() {
       {"testLongPromptBesideTwoDecoders", testLongPromptBesideTwoDecoders},
       {"testStarvedRequestsProgressBesideAttendedTraffic", testStarvedRequestsProgressBesideAttendedTraffic},
       {"testLanePressureWhileAPromotedCommandRuns", testLanePressureWhileAPromotedCommandRuns},
+      {"testInterruptedPrefillRecoversWithAllLanesBusy", testInterruptedPrefillRecoversWithAllLanesBusy},
       {"testPromotionDoesNotProtectAnEntireReplay", testPromotionDoesNotProtectAnEntireReplay},
       {"testChurnKeepsTheStoreThroughAHostEpisode", testChurnKeepsTheStoreThroughAHostEpisode},
       {"testChurnKeepsItsBoundsWhereLanesConvert", testChurnKeepsItsBoundsWhereLanesConvert},
