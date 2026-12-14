@@ -2326,7 +2326,9 @@ the whole extents of its pool in the rest, and no more than the pool of any
 larger budget holds in its own extents beside the same memory
 (`EngineMemoryPlan::residentTokensBeside`): a larger budget may take a size that
 leaves more of that rest over, yet must never hold less beside an image than a
-smaller one. A page has a region for
+smaller one. The comparison is among budgets whose plans keep the same parts
+in memory: it does not extend across the budget at which routed experts go
+from streamed to loaded whole. A page has a region for
 each of its slots (`Layout::pageSlots`): every layer's without a window. A
 layout with a sliding window (`Layout::windowTokens`, over the layers
 `windowedLayers` names) gives a page a slot for each layer no window bounds,
