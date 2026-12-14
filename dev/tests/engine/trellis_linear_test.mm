@@ -8,9 +8,7 @@
 #include "LinearNumerics.hpp"
 #include "OqhFixture.hpp"
 #include "TestBuffers.hpp"
-#include "metal/abi/Gguf.h"
 #include "metal/abi/Trellis.h"
-#include "metal/kernels/common/trellis.h"
 #include "ops/KernelSelection.hpp"
 #include "ops/Linear.hpp"
 
@@ -256,88 +254,98 @@ int main(int argc, char **argv) {
       std::cerr << "usage: trellis-linear <metallib>\n";
       return 2;
     }
-    MetalBackend backend(argv[1]);
-    const ops::Linear linear(backend.capabilities(), ops::Int8Activations::On, ops::StepKind::Decode);
-    constexpr uint32_t kMostRows = 320, kMostN = 1024, kMostK = 4096, kMostSplits = 8;
-    Buffers b{sharedBuffer(backend, kMostRows * kMostK * 2), sharedBuffer(backend, kMostRows * kMostN * 4 + 256),
-              sharedBuffer(backend, kMostRows * kMostN * 2),
-              sharedBuffer(backend, uint64_t{kMostSplits} * kMostRows * kMostN * 4),
-              sharedBuffer(backend, 4 * (kMostN / TRELLIS_OUTPUT_BLOCK) * 4),
-              sharedBuffer(backend, ops::trellisRotatedBytes(ops::trellisStorageRows(kMostRows, true), kMostK, 512, 4))};
-    std::memset(b.counters.contents(), 0, b.counters.sizeBytes());
-    uint32_t cases = 0;
-    double worst = 0;
-    const auto run = [&](const std::vector<const Matrix *> &parts, uint32_t rows, const ops::LinearConfig *forced,
-                         ops::FloatOutput destination, bool residual, const std::string &label) {
-      worst = std::max(worst, check(backend, linear, parts, rows, forced, destination, residual, b, label));
-      ++cases;
-    };
-    const uint32_t codes[] = {TrellisT2, TrellisT2p5, TrellisT3, TrellisT3p5, TrellisT4, TrellisT5, TrellisT6};
-    const struct { uint32_t k, n; } shapes[] = {{512, 256}, {2048, 384}, {4096, 256}};
-    for (const uint32_t code : codes)
-      for (const auto shape : shapes) {
-        const Matrix m(backend, code, shape.k, shape.n, 0x1234567u + code * 31 + shape.k);
-        const std::string name = "T" + std::to_string(code) + " " + std::to_string(shape.n) + "x" + std::to_string(shape.k);
-        for (const uint32_t rows : {1u, 2u, 3u, 16u, 17u, 33u, 64u}) {
-          run({&m}, rows, nullptr, ops::FloatOutput::Float32, false, name + " R" + std::to_string(rows));
-          run({&m}, rows, nullptr, ops::FloatOutput::BFloat16, rows % 2 == 1, name + " bf16 R" + std::to_string(rows));
+    try {
+      MetalBackend backend(argv[1]);
+      const ops::Linear linear(backend.capabilities(), ops::Int8Activations::On, ops::StepKind::Decode);
+      constexpr uint32_t kMostRows = 320, kMostN = 1024, kMostK = 4096, kMostSplits = 8;
+      Buffers b{sharedBuffer(backend, kMostRows * kMostK * 2), sharedBuffer(backend, kMostRows * kMostN * 4 + 256),
+                sharedBuffer(backend, kMostRows * kMostN * 2),
+                sharedBuffer(backend, uint64_t{kMostSplits} * kMostRows * kMostN * 4),
+                sharedBuffer(backend, 4 * (kMostN / TRELLIS_OUTPUT_BLOCK) * 4),
+                sharedBuffer(backend,
+                             ops::trellisRotatedBytes(ops::trellisStorageRows(kMostRows, true), kMostK, 512, 4))};
+      std::memset(b.counters.contents(), 0, b.counters.sizeBytes());
+      uint32_t cases = 0;
+      double worst = 0;
+      const auto run = [&](const std::vector<const Matrix *> &parts, uint32_t rows, const ops::LinearConfig *forced,
+                           ops::FloatOutput destination, bool residual, const std::string &label) {
+        worst = std::max(worst, check(backend, linear, parts, rows, forced, destination, residual, b, label));
+        ++cases;
+      };
+      const uint32_t codes[] = {TrellisT2, TrellisT2p5, TrellisT3, TrellisT3p5, TrellisT4, TrellisT5, TrellisT6};
+      const struct { uint32_t k, n; } shapes[] = {{512, 256}, {2048, 384}, {4096, 256}};
+      for (const uint32_t code : codes)
+        for (const auto shape : shapes) {
+          const Matrix m(backend, code, shape.k, shape.n, 0x1234567u + code * 31 + shape.k);
+          const std::string name =
+              "T" + std::to_string(code) + " " + std::to_string(shape.n) + "x" + std::to_string(shape.k);
+          for (const uint32_t rows : {1u, 2u, 3u, 16u, 17u, 33u, 64u}) {
+            run({&m}, rows, nullptr, ops::FloatOutput::Float32, false, name + " R" + std::to_string(rows));
+            run({&m}, rows, nullptr, ops::FloatOutput::BFloat16, rows % 2 == 1,
+                name + " bf16 R" + std::to_string(rows));
+          }
+          // Prompt chunks on the prefill tile (gguf_prefill_trellis_*), 64 rows in two 32-row fragments: a second tile
+          // of one row (65) or of 36, four in its second fragment (100), a third tile of one row (129), five tiles, the
+          // last of 44 rows (300); fp32 rows add their low parts.
+          for (const uint32_t rows : {65u, 100u, 129u, 300u})
+            run({&m}, rows, nullptr, ops::FloatOutput::BFloat16, rows % 2 == 1,
+                name + " prefill R" + std::to_string(rows));
+          for (const uint32_t rows : {65u, 300u})
+            run({&m}, rows, nullptr, ops::FloatOutput::Float32, false, name + " prefill fp32 R" + std::to_string(rows));
+          // The K partition counts that leave each of a partition's simdgroups along K a 64-input unit or more, an
+          // oQh matrix plan's rule: the law may pick any of them.
+          for (uint32_t splits = 1; splits <= kMostSplits; splits *= 2) {
+            if (shape.k / 64 < splits * trellis_tile_parts(false)) continue;
+            const ops::LinearConfig config{.tile = ops::LinearTile::GgufMatrix, .splits = splits};
+            for (const uint32_t rows : {5u, 48u})
+              run({&m}, rows, &config, ops::FloatOutput::Float32, false,
+                  name + " S" + std::to_string(splits) + " R" + std::to_string(rows));
+          }
         }
-        // Prompt chunks on the prefill tile (gguf_prefill_trellis_*), 64 rows in two 32-row fragments: a second tile
-        // of one row (65) or of 36, four in its second fragment (100), a third tile of one row (129), five tiles, the
-        // last of 44 rows (300); fp32 rows add their low parts.
-        for (const uint32_t rows : {65u, 100u, 129u, 300u})
-          run({&m}, rows, nullptr, ops::FloatOutput::BFloat16, rows % 2 == 1,
-              name + " prefill R" + std::to_string(rows));
-        for (const uint32_t rows : {65u, 300u})
-          run({&m}, rows, nullptr, ops::FloatOutput::Float32, false, name + " prefill fp32 R" + std::to_string(rows));
-        // The K partition counts that leave each partition GGUF_COLUMN_SPLITS 32-input groups or more, the GGUF
-        // matrix plan's rule: the law may pick any of them.
-        for (uint32_t splits = 1; splits <= kMostSplits; splits *= 2) {
-          if (shape.k / 32 < splits * GGUF_COLUMN_SPLITS) continue;
+      // Segments of one input share its signs: q | k | v as the target fuses them.
+      {
+        const Matrix q(backend, TrellisT6, 2048, 512, 11);
+        const Matrix key(backend, TrellisT4, 2048, 128, 12, &q.signs),
+            value(backend, TrellisT3, 2048, 128, 13, &q.signs);
+        for (const uint32_t rows : {1u, 8u, 40u, 65u, 200u})
+          run({&q, &key, &value}, rows, nullptr, ops::FloatOutput::BFloat16, true,
+              "fused q|k|v R" + std::to_string(rows));
+        for (uint32_t splits = 2; splits <= kMostSplits; splits *= 2) {
           const ops::LinearConfig config{.tile = ops::LinearTile::GgufMatrix, .splits = splits};
-          for (const uint32_t rows : {5u, 48u})
-            run({&m}, rows, &config, ops::FloatOutput::Float32, false,
-                name + " S" + std::to_string(splits) + " R" + std::to_string(rows));
+          run({&q, &key, &value}, 5, &config, ops::FloatOutput::Float32, false,
+              "fused q|k|v S" + std::to_string(splits) + " R5");
         }
+        bool refused = false;
+        try {
+          const Matrix other(backend, TrellisT6, 2048, 128, 14);
+          ops::BlockWeights weights{{q.segment(0), other.segment(512)}};
+          ops::Projection p(640, 2048, std::move(weights));
+        } catch (const std::invalid_argument &) {
+          refused = true;
+        }
+        require(refused, "segments of other input signs make no projection");
       }
-    // Segments of one input share its signs: q | k | v as the target fuses them.
-    {
-      const Matrix q(backend, TrellisT6, 2048, 512, 11);
-      const Matrix key(backend, TrellisT4, 2048, 128, 12, &q.signs), value(backend, TrellisT3, 2048, 128, 13, &q.signs);
-      for (const uint32_t rows : {1u, 8u, 40u, 65u, 200u})
-        run({&q, &key, &value}, rows, nullptr, ops::FloatOutput::BFloat16, true,
-            "fused q|k|v R" + std::to_string(rows));
-      for (uint32_t splits = 2; splits <= kMostSplits; splits *= 2) {
-        const ops::LinearConfig config{.tile = ops::LinearTile::GgufMatrix, .splits = splits};
-        run({&q, &key, &value}, 5, &config, ops::FloatOutput::Float32, false,
-            "fused q|k|v S" + std::to_string(splits) + " R5");
+      // The matrix tile takes a decode tile's rows, the prefill tile no K partitions.
+      for (const auto &[rows, config] :
+           {std::pair{65u, ops::LinearConfig{.tile = ops::LinearTile::GgufMatrix, .splits = 1}},
+            std::pair{200u, ops::LinearConfig{.tile = ops::LinearTile::GgufPrefill, .splits = 2}}}) {
+        const Matrix m(backend, TrellisT3, 2048, 256, 21);
+        ops::Projection p(256, 2048, ops::BlockWeights{{m.segment(0)}});
+        bool refused = false;
+        try {
+          static_cast<void>(ops::Linear::plan({{256, 2048}, rows, ops::LinearEpilogue::None}, config, p));
+        } catch (const std::invalid_argument &) {
+          refused = true;
+        }
+        require(refused, "an oQh plan of the matrix tile past a decode tile's rows, or of a split prefill tile");
       }
-      bool refused = false;
-      try {
-        const Matrix other(backend, TrellisT6, 2048, 128, 14);
-        ops::BlockWeights weights{{q.segment(0), other.segment(512)}};
-        ops::Projection p(640, 2048, std::move(weights));
-      } catch (const std::invalid_argument &) {
-        refused = true;
-      }
-      require(refused, "segments of other input signs make no projection");
+      std::cout << "trellis-linear: " << cases
+                << " projections on the matrix and prefill tiles PASS, the largest error " << std::setprecision(2)
+                << worst << " of its fp32 accumulation bound\n";
+    } catch (const std::exception &e) {
+      std::cerr << "trellis-linear: FAIL: " << e.what() << '\n';
+      return 1;
     }
-    // The matrix tile takes a decode tile's rows, the prefill tile no K partitions.
-    for (const auto &[rows, config] :
-         {std::pair{65u, ops::LinearConfig{.tile = ops::LinearTile::GgufMatrix, .splits = 1}},
-          std::pair{200u, ops::LinearConfig{.tile = ops::LinearTile::GgufPrefill, .splits = 2}}}) {
-      const Matrix m(backend, TrellisT3, 2048, 256, 21);
-      ops::Projection p(256, 2048, ops::BlockWeights{{m.segment(0)}});
-      bool refused = false;
-      try {
-        static_cast<void>(ops::Linear::plan({{256, 2048}, rows, ops::LinearEpilogue::None}, config, p));
-      } catch (const std::invalid_argument &) {
-        refused = true;
-      }
-      require(refused, "an oQh plan of the matrix tile past a decode tile's rows, or of a split prefill tile");
-    }
-    std::cout << "trellis-linear: " << cases << " projections on the matrix and prefill tiles PASS, the largest error "
-              << std::setprecision(2) << worst << " of its fp32 accumulation bound\n";
   }
   return 0;
 }

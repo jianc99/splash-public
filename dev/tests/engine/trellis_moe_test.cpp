@@ -3,7 +3,6 @@
 #include "OqhFixture.hpp"
 #include "TestBuffers.hpp"
 #include "metal/abi/TrellisMoe.h"
-#include "metal/kernels/common/trellis.h"
 #include "ops/ExecutionPlans.hpp"
 #include "ops/KernelSelection.hpp"
 
@@ -362,7 +361,7 @@ void checkStages(const Block &block, const MoeBuffers &b, const MoePlan &plan, c
 
 // The step of `rows` rows (verify lanes of 16 rows when `verified`) on the plan selectMoe gives, every tile on the
 // staged instances when `staged` (MoeConfig::trellisStaged, the plan of a device without the matrix tile): its
-// dispatches, and its outputs against the reference. Returns the step's expert tiles' live rows.
+// dispatches, and its stages against the reference (checkStages). Returns the step's expert tiles' live rows.
 std::vector<uint32_t> check(metal::MetalBackend &backend, const Block &block, uint32_t rows, bool verified,
                             bool staged = false, std::optional<MoeExpertTile> expertTile = std::nullopt) {
   const auto calibration = KernelCalibration::of(backend.capabilities());
@@ -437,27 +436,36 @@ std::vector<uint32_t> check(metal::MetalBackend &backend, const Block &block, ui
   return live;
 }
 
-// Every decode plan of up to eight verify lanes, and the prefill plans, within their arenas.
+// Every decode plan of up to eight verify lanes, the prefill plans and their arenas hold what their step's kernels
+// write, counted from its routes and not from MoE::plan's sizes: a grouped row a route, which is a rotated row of the
+// wider pass's inputs with a block sum, a gate and an up row, and a down row.
 void checkArena(const metal::MetalBackend &backend) {
   const ExecutionPlans plans(backend.capabilities(), Int8Activations::On);
   constexpr uint32_t maximum = SPLASH_MAXIMUM_BATCH_WIDTH * SPLASH_TARGET_VERIFY_ROWS;
   constexpr auto router = QuantizedSegment::kFloat32;
   MoeShape shape{2048, 256, 8, 512};
   shape.trellisExperts = true;
-  const auto arena = plans.moeWorkspace(shape, router, maximum, StepKind::Decode);
+  const auto holds = [&](const MoeWorkspace &workspace, uint32_t rows) {
+    const uint64_t routes = uint64_t{rows} * shape.routesPerToken();
+    const uint64_t widest = std::max(shape.hiddenSize, shape.expertIntermediateSize);
+    return workspace.groupedRoutesBytes >= routes * sizeof(uint32_t) &&
+           workspace.routeRowsBytes >= routes * sizeof(uint32_t) &&
+           workspace.groupedInputBytes >= routes * (widest * 2 + sizeof(float)) &&
+           workspace.expertIntermediateBytes >= routes * 2 * shape.expertIntermediateSize * 2 &&
+           workspace.expertOutputBytes >= routes * shape.hiddenSize * 2;
+  };
   for (uint32_t rows = 1; rows <= maximum; ++rows) {
     const auto plan = plans.moe(shape, router, rows, StepKind::Decode);
-    require(plan.tileRows() >= 16 && plan.workspace().groupedInputBytes >= trellisGroupedBytes(shape, rows, plan.tileRows()),
-            "a trellis decode plan's grouped input holds its rotated rows");
-    for (auto field : kMoeWorkspaceFields)
-      require(plan.workspace().*field <= arena.*field, "trellis step exceeds the eight-lane arena");
+    require(plan.tileRows() >= 16 && holds(plan.workspace(), rows), "a trellis decode plan holds its routes' rows");
   }
-  const auto prefill = plans.moeWorkspace(shape, router, SPLASH_PREFILL_TOKEN_BUDGET, StepKind::Prefill);
-  for (uint32_t rows : {64u, 65u, 128u, 255u, 256u, 257u, 2048u}) {
-    const auto plan = plans.moe(shape, router, rows, StepKind::Prefill);
-    for (auto field : kMoeWorkspaceFields)
-      require(plan.workspace().*field <= prefill.*field, "trellis step exceeds the prefill arena");
-  }
+  require(holds(plans.moeWorkspace(shape, router, maximum, StepKind::Decode), maximum),
+          "the eight-lane arena holds its most routes' rows");
+  for (uint32_t rows : {64u, 65u, 128u, 255u, 256u, 257u, 2048u})
+    require(holds(plans.moe(shape, router, rows, StepKind::Prefill).workspace(), rows),
+            "a trellis prefill plan holds its routes' rows");
+  require(holds(plans.moeWorkspace(shape, router, SPLASH_PREFILL_TOKEN_BUDGET, StepKind::Prefill),
+                SPLASH_PREFILL_TOKEN_BUDGET),
+          "the prefill arena holds its most routes' rows");
 }
 
 // A streamed expert's load of each code (moe_trellis_load through MoE::addExpertLoad): two experts' gate, up and down
