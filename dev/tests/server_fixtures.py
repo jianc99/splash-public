@@ -1190,7 +1190,10 @@ class Harness:
         if io_timeout is not None:
             self._io_timeout = mock.patch.object(api, "HTTP_IO_TIMEOUT", io_timeout)
             self._io_timeout.start()
-        self.thread = threading.Thread(target=self.server.serve_forever)
+        # Short-lived test servers need not wait up to half a second for shutdown.
+        self.thread = threading.Thread(
+            target=self.server.serve_forever, kwargs={"poll_interval": 0.01}
+        )
         self.thread.start()
 
     def request(self, method, path, body=None, headers=None):
