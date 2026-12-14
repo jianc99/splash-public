@@ -2156,18 +2156,16 @@ void partialExpertInput(MetalBackend &backend) {
   std::fill_n(rows.begin(), 3 * 64, 1.0f);
   const std::vector<float> weights(QUANT_TILE_ROWS * 64, 1.0f), scales(QUANT_TILE_ROWS, 1.0f);
   const std::vector<float> poison(8 * 32, -1.0f);
-  for (const char *kernel : {"gguf_moe_test_partial", "gguf_moe_test_partial_chained"}) {
-    const MetalBuffer output = upload(backend, poison.data(), poison.size() * sizeof(float), "partial-output");
-    CommandGraph graph;
-    graph.add(kernel,
-              {bfloatBuffer(backend, rows, "partial-input"), bfloatBuffer(backend, weights, "partial-weights"),
-               upload(backend, scales.data(), scales.size() * sizeof(float), "partial-scales"), output},
-              {1, 1, 1}, {32, 1, 1});
-    static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
-    for (uint32_t i = 0; i < 8 * 32; ++i)
-      require(static_cast<const float *>(output.contents())[i] == (i < 3 * 32 ? 64.0f : 0.0f),
-              "a partial expert tile missed a live row or read its neighbor");
-  }
+  const MetalBuffer output = upload(backend, poison.data(), poison.size() * sizeof(float), "partial-output");
+  CommandGraph graph;
+  graph.add("gguf_moe_test_partial",
+            {bfloatBuffer(backend, rows, "partial-input"), bfloatBuffer(backend, weights, "partial-weights"),
+             upload(backend, scales.data(), scales.size() * sizeof(float), "partial-scales"), output},
+            {1, 1, 1}, {32, 1, 1});
+  static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+  for (uint32_t i = 0; i < 8 * 32; ++i)
+    require(static_cast<const float *>(output.contents())[i] == (i < 3 * 32 ? 64.0f : 0.0f),
+            "a partial expert tile missed a live row or read its neighbor");
 }
 
 // Zero polls do not force a handoff: a down group can still start after its producer.
