@@ -17,7 +17,7 @@ constexpr uint32_t kFloorRows = 512;
 // How long a request waits unserved behind a higher priority before it is
 // scheduled one priority up (promoteStarved). Each promotion buys one command
 // of the work above, the time it takes: a Normal and a Background request
-// starved beside steady Foreground traffic cost its decode 16% on the M6's
+// starved beside steady Foreground traffic cost its decode 17% on the M6's
 // Flash-Next, whose commands in passes take seconds (engine-sim).
 constexpr double kStarvationMilliseconds = 10'000.0;
 
