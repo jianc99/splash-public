@@ -33,7 +33,7 @@ inline auto staged_accumulator(Input input, uint input_size, threadgroup half *s
   matmul2d<descriptor, execution_simdgroups<1>> operation;
   tensor<threadgroup half, dextents<int, 2>, tensor_inline> bt0(stage, dextents<int, 2>{KS, Cols}, array<int, 2>{1, KS});
   auto b0 = bt0.slice<KS, Cols>(0, 0);
-  if constexpr (is_same_v<Input, device coherent(device) bfloat *>) {
+  if constexpr (kCoherentInput<Input>) {
     using A = decltype(staged_left<Rows, Cols, KS>(stage));
     return operation.template get_destination_cooperative_tensor<A, decltype(b0), float>();
   } else {
@@ -132,9 +132,8 @@ inline void gguf_staged_steps(Input input, device uchar *w0, device uchar *w1, d
   // One step: dequantize `step` into stage `buffer`, load `next`'s payload and meta unit when there is a next step
   // (`more`), and run the step's matmul.
   const auto run_step = [&](uint step, uint next, bool more, uint buffer) __attribute__((always_inline)) {
-    constexpr bool sharedInput = is_same_v<Input, device coherent(device) bfloat *>;
-    threadgroup half *buf = sharedInput ? stage : stage + buffer * (KS * Cols);
-    if constexpr (sharedInput) {
+    threadgroup half *buf = kCoherentInput<Input> ? stage : stage + buffer * (KS * Cols);
+    if constexpr (kCoherentInput<Input>) {
       static_assert(Threads == 32 && KS == 32 && Rows <= Cols, "one input tile fits the second stage");
       // Four lanes copy one row. Zero the tail without reading the next expert.
       auto left = reinterpret_cast<threadgroup uint4 *>(stage + KS * Cols);
@@ -164,7 +163,7 @@ inline void gguf_staged_steps(Input input, device uchar *w0, device uchar *w1, d
       }
     }
     if (matmuls) {
-      if constexpr (sharedInput) {
+      if constexpr (kCoherentInput<Input>) {
         auto left = staged_left<Rows, Cols, KS>(stage);
         operation.run(left, b0, acc);
         simdgroup_barrier(mem_flags::mem_threadgroup);
