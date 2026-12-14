@@ -876,23 +876,19 @@ void Scheduler::complete(const BatchPlan &plan, std::span<const StepResult> resu
   active_.reset();
 }
 
-void Scheduler::preempted(const PassProgress *passes) {
-  // These passes must run again. Count their lost work as time waiting
-  // behind the higher priority, once, unless memory already took the command.
-  if (!passes || !std::isfinite(command_.milliseconds) || command_.milliseconds <= 0.0)
-    return;
-  for (const auto &item : passes->plan.items) {
-    Request &request = get(item.requestId);
-    if (request.spec.priority != RequestPriority::Foreground)
-      request.starved = request.starved.value_or(0.0) + command_.milliseconds;
-  }
-}
-
-void Scheduler::abandoned() {
+void Scheduler::abandoned(const PassProgress &command, bool superseded) {
   // A command of other lanes may be in flight, never a pass of this one.
   if (active_ && active_->passes > 1)
     throw std::logic_error("a command in flight cannot be abandoned");
   ++counters_.abandonedPassCommands;
+  // Its passes run again: their time was spent behind the higher priority.
+  if (!superseded || !std::isfinite(command_.milliseconds) || command_.milliseconds <= 0.0)
+    return;
+  for (const auto &item : command.plan.items) {
+    Request &request = get(item.requestId);
+    if (request.spec.priority != RequestPriority::Foreground)
+      request.starved = request.starved.value_or(0.0) + command_.milliseconds;
+  }
 }
 
 void Scheduler::promptCompleted(Request &request) noexcept {

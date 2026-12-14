@@ -165,7 +165,7 @@ public:
   // At each tick: a request in no command in flight gains the time since the
   // last tick if this one finds work of a higher priority than the one it is
   // scheduled at in service (prefilling, decoding or waiting for its mask).
-  // After kStarvationMilliseconds of waiting or lost work (preempted),
+  // After kStarvationMilliseconds of waiting or lost work (abandoned),
   // promote one level. Lanes between passes rise together (yieldsTo).
   // A committed prefill or decode step restores each lane's priority.
   // Its memory claims still use its original priority (Engine::rankOf).
@@ -246,10 +246,10 @@ public:
   // far took; until then, or where a pass was untimed, the planned passes
   // stay.
   [[nodiscard]] BatchPlan nextPass(const BatchPlan &plan) const;
-  // A higher priority's prefill has taken this command's place.
-  void preempted(const PassProgress *passes);
-  // The command between its passes was abandoned.
-  void abandoned();
+  // The command between its passes was abandoned. Where a prefill of a
+  // higher priority superseded it (yieldsTo), its lanes below Foreground
+  // count the time its passes took as waited (promoteStarved).
+  void abandoned(const PassProgress &command, bool superseded);
 
   [[nodiscard]] Phase phase(uint64_t requestId) const;
   // The priority it is scheduled at: its own, or higher while it starves

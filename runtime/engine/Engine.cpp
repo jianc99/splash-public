@@ -496,10 +496,8 @@ bool Engine::tick(double now) {
       // Unless prepare gave the command up already: a claim for it took the
       // command (EngineVictims), or a lane yielded beside one of it that
       // ended (yieldsEndedLanes).
-      if (supersedes) {
-        scheduler_.preempted(passCommand_.progress());
-        settleEnded(passCommand_.yield());
-      }
+      if (supersedes)
+        settleEnded(passCommand_.yield(true));
       tickHosts_.add(static_cast<uint64_t>(
           std::chrono::duration_cast<std::chrono::nanoseconds>(AwakeClock::now() - planning).count()));
       std::unique_ptr<ModelBatchTicket> ticket =

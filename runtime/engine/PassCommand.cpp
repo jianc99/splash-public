@@ -79,10 +79,10 @@ std::vector<uint64_t> PassCommand::laneEnded(uint64_t requestId, bool passInFlig
   return yield();
 }
 
-std::vector<uint64_t> PassCommand::yield() {
+std::vector<uint64_t> PassCommand::yield(bool superseded) {
   if (!command_)
     return {};
-  scheduler_.abandoned();
+  scheduler_.abandoned(command_->progress, superseded);
   std::vector<uint64_t> ended;
   for (const ModelBatchItem &item : command_->items)
     if (ended_(item.requestId))

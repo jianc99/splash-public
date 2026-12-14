@@ -144,10 +144,8 @@ public:
   double run(const BatchPlan &plan, double scale = 1.0) {
     // A plan that supersedes the command between its passes abandons it
     // first (Engine::tick).
-    if (scheduler.abandonsPasses(plan, in())) {
-      scheduler.preempted(in().passes);
-      abandon();
-    }
+    if (scheduler.abandonsPasses(plan, in()))
+      abandon(true);
     scheduler.commit(plan, in());
     if (plan.kind == WorkKind::Prefill && plan.passes > 1 && !plan.pass)
       passes = PassProgress{.plan = plan, .priority = scheduler.priority(plan.items.front().requestId)};
@@ -181,8 +179,8 @@ public:
   double step(double scale = 1.0) { return run(plan(), scale); }
   std::function<void(model::CommandSample &, const BatchPlan &)> sampled;
   // Abandons the command between its passes, as PassCommand::yield does.
-  void abandon() {
-    scheduler.abandoned();
+  void abandon(bool superseded = false) {
+    scheduler.abandoned(*passes, superseded);
     passes.reset();
   }
 };
@@ -1788,14 +1786,14 @@ void testCommandBetweenPassesHoldsItsLanes() {
   require(first.width() == 2 && first.passes > 1, "two turns did not share a command in passes");
   sim.scheduler.commit(first, sim.in());
   PassProgress progress{.plan = first};
-  test::rejects([&] { sim.scheduler.abandoned(); }, "cannot be abandoned",
+  test::rejects([&] { sim.scheduler.abandoned(progress, false); }, "cannot be abandoned",
                 "a command was abandoned while a pass of it ran");
   const std::array results{StepResult{1, 0, false, DecodeStage::Regular},
                            StepResult{2, 0, false, DecodeStage::Regular}};
   sim.scheduler.complete(first, results, {.wallMilliseconds = 500.0}, sim.now);
   require(sim.scheduler.phase(1) == Phase::Prefill && sim.scheduler.promptProcessed(1) == 20'000,
           "a pass before a command's last consumed its rows");
-  sim.scheduler.abandoned();
+  sim.scheduler.abandoned(progress, false);
   BatchPlan plan = sim.plan();
   require(plan.pass == 0 && plan.passes == first.passes && plan.items == first.items,
           "an abandoned command's lanes did not run its rows again from a first pass");
