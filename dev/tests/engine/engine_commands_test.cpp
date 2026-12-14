@@ -45,6 +45,8 @@ using splash::test::require;
 class PassesOfTwo final {
 public:
   PassesOfTwo() {
+    for (const uint64_t id : {1, 2})
+      scheduler.submit({.id = id, .prefillTokens = 1});
     BatchPlan first{.kind = WorkKind::Prefill, .items = {{.requestId = 1}, {.requestId = 2}}};
     first.passes = 3;
     std::vector<ModelBatchItem> items(2);

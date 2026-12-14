@@ -86,6 +86,7 @@ auto Engine::allocate(Attempt &&attempt, const ClaimSpec &spec, Refusal refusal)
   // is lone. A refusal its caller settles goes on without the memory.
   ClaimSpec claimed = spec;
   claimed.lone = spec.cls == ClaimClass::InService && refusal == Refusal::Waits && !anotherResident(spec.requestId);
+  claimed.contended = spec.requestId && !uncontended(spec.requestId);
   ClaimHandle transient;
   ClaimHandle &claim = spec.requestId ? request(spec.requestId).claim : transient;
   if (claim.id) {

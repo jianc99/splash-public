@@ -3010,42 +3010,71 @@ At each tick, a request outside the command in flight gains the elapsed
 time since the previous tick if a higher-priority lane is prefilling,
 decoding or waiting for its token mask. Waiting among peers preserves the
 accumulated wait. Each 10 s of accumulated wait raises the scheduling
-priority by one level, up to Foreground (`Scheduler::promoteStarved`).
-The threshold does not bound first-token time.
+priority by one level, up to Foreground (`Scheduler::promoteStarved`), until
+a command commits the request's prompt rows or a decode step for it. The
+threshold does not bound first-token time. Strict priority starved Normal and
+Background requests behind steady Foreground traffic for minutes with lanes
+free; beside it a Normal request now commits prompt rows or a token at least
+every 10 s plus two commands, the one under way and its own, and a
+Background one every 20 s plus two (engine-sim, which counts new prompt
+positions and tokens: a dispatched pass can be discarded or repeat old rows).
 
 When a higher-priority prefill directly replaces a command between passes,
-`Scheduler::preempted` adds the measured time spent computing the discarded
+whether the prefill's memory claims took the command or it was abandoned as
+the prefill ran,
+`Scheduler::abandoned` adds the measured time spent computing the discarded
 rows to each interrupted request's wait. If all lanes are busy and a member
 of that command gives up its lane to admit another request, the engine
-abandons the command before scheduling the new prefill. The same applies
-if memory reclamation takes the command. In both cases the requests keep
+abandons the command before scheduling the new prefill: the requests keep
 their prior wait and continue to accrue time behind higher-priority work,
 without the extra time for discarded rows.
 
 A promotion normally ends when a command commits prompt rows or runs a
 decode step. While a command is between passes, the lanes still sharing it
-rise together. Once the command has been abandoned each request accumulates
-its own wait independently.
+rise together, so that it goes on beside the higher priority's decode that
+held it back, but it keeps the priority it was planned at
+(`PassProgress::priority`): a prompt above that priority still replaces it
+(`Scheduler::yieldsTo`), as before the promotion, where a command planned at
+a promoted priority holds off prompts of that priority to its last pass.
+Once the command has been abandoned each request accumulates its own wait
+independently, and one promoted keeps the promotion for its next command.
 
 When all lanes are occupied, the engine selects a resident by its original
-rank. A new start waits if that resident's scheduled priority now matches
-or exceeds the start's original priority. A command holding an ended lane
-can still yield to release it. A promotion changes neither memory reclamation
-nor which producer a request waits for to reuse a shared prefix.
+rank. A new start waits if that resident's turn was scheduled at or above
+the start's original priority: at its scheduled priority, or for a lane of
+the command between its passes, the priority that command was planned at.
+A command holding an ended lane can still yield to release it. A promotion
+changes neither memory reclamation nor which producer a request waits for
+to reuse a shared prefix.
 
-A promoted leader gets at most one chunk, including any joiners. If an
-earlier command counted rows it never committed and more than a chunk
-remains, the retry uses the usual contended size (`Scheduler::cutRows`).
-This avoids repeatedly dropping a long command under intermittent traffic.
-A promoted joiner cannot bring multiple chunks into another command. A
-command already in flight keeps its shape. If a prefill only rebuilds
-old rows and hands the lane back to decode, it keeps its turn for one
-decode step. It has to compete again for another prefill.
+While a request of a higher original priority waits to prefill, queued,
+waiting for memory or a prefix, or in prefill, a promoted leader gets at
+most one chunk, including any joiners, and a promoted joiner cannot bring
+multiple chunks into another command (`Scheduler::bounded`): that request
+would wait for the whole command. Otherwise a promoted command has the size
+an unpromoted one would, a group where it runs in passes, and a group
+interrupted between passes runs again at that size: its passes are as many
+at fewer rows (`Scheduler::passesFor`), so a cut would cost their fixed part
+for a fraction of the rows. A command already in flight keeps its shape. If
+a prefill only rebuilds old rows and hands the lane back to decode, it keeps
+its turn for one decode step. It has to compete again for another prefill.
 
-The engine simulation measures progress by new prompt positions and
-generated tokens. A dispatched pass can be discarded or repeat old rows.
+Each promotion buys one command of the work above, the time it takes: a lane
+more in its decode, a prefill unit cut to G or the 512-row floor, or a
+command in passes whole, a chunk of it while a request of a higher own
+priority waits. Beside a Foreground lane that decodes without end
+and a Foreground prompt every 8 s, a starved Normal and Background request
+cost the Foreground lane 0.4% of its decode on Flint, 1.1% on the Studio's
+35B at 18G, 6% on the Studio's Flash-Next, 10% on the M6's 27B and 17% on
+the M6's Flash-Next, whose commands in passes take seconds (engine-sim).
 Under sustained load a request can still wait for a free lane, and a
 foreground request can wait through several passes of a slower command.
+Where memory does not hold the requests together, a promoted lane, or a
+lane of its priority or lower that it ranks above, is the one that yields
+as it runs short (`Engine::laneToYield`): over 16 of engine-sim's random
+schedules at a 17G limit, lanes of a promotion's priority yielded 92 times
+outside critical pressure, and the replays after yields took 186K prefill
+rows, against 4.0K at twice the limit.
 
 ### Expert store and regrowth
 
@@ -3096,11 +3125,15 @@ walk and its count both read:
    the running lanes' recovery points, then what is lost. At the device
    limit, a running lane that needs pages or state buffers can evict the
    oldest idle state to keep its own checkpoint
-   (`Cache::cheaperIdlePoint`). The idle state must have no state below it
-   and no waiting request may need it. Its whole prefix must be shorter
-   than the work saved by the checkpoint since the preceding state. Each
-   choice compares the two oldest candidates again. Revisiting several
-   old conversations can therefore cost more prefill.
+   (`Cache::cheaperIdlePoint`), while it is the engine's only request and
+   no command is between its passes (`ClaimSpec::contended`), as for the
+   replay point's own publication: a request that just queued may resume
+   from that state, and the wanted chains name it only from the next
+   control pass. The idle state must have no state below it and no
+   waiting request may need it. Its whole prefix must be shorter than the
+   work saved by the checkpoint since the preceding state. Each choice
+   compares the two oldest candidates again. Revisiting several old
+   conversations can therefore cost more prefill.
 7. what is in use, at no loss before lost, which only the claims
    [above](#memory-rules) may take.
 
@@ -3174,7 +3207,11 @@ reclaim could make of it, before its command. Refused the pool and an admission
 while its lane holds a checkpoint no reader pins, a state ends its command at
 its boundary and is taken from the lane once the command has completed: a
 junction or a checkpoint in that checkpoint's buffers, which it takes first,
-the replay point and the head's state in them only when refused again. A
+the replay point and the head's state in them only when refused again; an
+uncontended replay point at the engine's limit first lets the ledger take an
+idle state cheaper to rebuild (`Cache::cheaperIdlePoint`), and takes the
+checkpoint's buffers once that falls short, refused again or with nothing
+freed at once. A
 checkpoint only on disk gives no buffers, and stays until the state is
 published. A checkpoint whose predecessor a reader pins ends its command too,
 and is published only once the pin has gone. Refused, the replay point, a claim of its request in service that
@@ -3579,10 +3616,10 @@ another's waits for scheduling, and takes no lower resident's lane, until it
 leads; the requests one admission pass tries are judged together, in recovery
 as in ordinary admission, and while one waits so, no suspended lane below it
 resumes into the lane it will take. A command between its passes is abandoned, nothing of it committed, for a
-prompt of a higher priority once that prompt's command runs, the command's
-lanes losing the passes they ran; a prompt of its priority waits for its end
-and batches in the next command, so no rows the command started are run
-again. The command yields so, whole, to the suspension of any of its lanes
+prompt of a higher priority than it was planned at once that prompt's command
+runs, the command's lanes losing the passes they ran; a prompt of that
+priority waits for its end and batches in the next command, so no rows the
+command started are run again. The command yields so, whole, to the suspension of any of its lanes
 too, whose others run their rows again in a later command, and a lane of it
 that would yield beside one of it that ended gives the command up in its
 place, which gives back the ended lanes' lanes and memory and its captured

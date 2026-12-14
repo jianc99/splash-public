@@ -46,20 +46,29 @@ Completions, text completions, Responses and Messages share these fields:
 - `priority`: `foreground`, `normal` (the default) or `background`. Higher
   priorities run first. To keep lower priorities moving, Splash temporarily
   raises a request one level for every 10 seconds it spends waiting behind
-  higher-priority work, including work waiting for a token mask. Waiting among
-  peers preserves the accumulated time without adding to it.
+  higher-priority work, including work waiting for a token mask, until a
+  command commits its prompt rows or a token. Waiting among peers preserves
+  the accumulated time without adding to it. Beside steady `foreground` work
+  that leaves it a lane and memory, a `normal` request commits prompt rows or
+  a token at least every 10 s and a `background` one every 20 s, each plus up
+  to two commands: the one under way and its own. On a model whose prefill
+  runs in passes such a command can take seconds.
 
   If a higher-priority prefill directly replaces another between passes,
   the discarded computation also counts toward the interrupted requests'
   wait. If a request gives up its lane first, for example because all lanes
   are busy, it keeps its accumulated wait without credit for discarded work.
 
-  Requests sharing a partially executed command move up together. A
-  promoted request can keep its lane through a prefill command or a decode
-  step. If restoring its history takes it back to decode, it keeps the turn
-  for one decode step.
+  A promoted request keeps its turn for one prefill command or decode step,
+  its lane too: a request of the priority it was promoted to waits for that
+  command. While a request of a higher original priority waits to prefill as
+  the command is planned, the command holds at most one chunk (2,048 tokens).
+  If restoring its history takes it back to decode, it keeps the turn for
+  one decode step. Requests sharing a partially executed command move up
+  together, so that the command goes on beside the work they waited behind,
+  but a request above the priority the command started at still replaces it.
 
-  Promotion sets no deadline for the first token. A foreground request can
+  Promotion sets no deadline for the first token: a foreground request can
   wait several seconds for a promoted command. Promotion cannot reserve a
   free lane or override the memory limit. Memory pressure can still suspend
   a request according to its original priority.
@@ -1162,7 +1171,7 @@ its path, `/v1/systemone`'s included: OpenAI's `server_error` with code
 | 500 | `model_result_invalid` | The model produced a non-finite result for this request; others continue ([failures](internals.md#failures-and-crash-traces)). |
 | 500 | `internal_server_error` | A fault in the server, not in the request; the console names the error's type and the server line it arose at. |
 | 501 | `not_implemented` | The request's method is not one the server has. |
-| 503 | `engine_recovering`, `runtime_unavailable` | The engine is recovering. Splash can retry once before output begins, unless the old process is overdue to exit ([engine restarts](server.md#engine-restarts-and-sleep)). |
+| 503 | `engine_recovering`, `runtime_unavailable` | The engine is recovering. Splash can retry once before output begins, unless the old process is overdue to exit ([engine restarts](server.md#engine-restarts-and-sleep)). `engine_recovering` refuses a new request (`engine is recovering; retry shortly (last failure: …)`), and `runtime_unavailable` ends one whose engine stopped under it (`the inference engine stopped unexpectedly. Retry the request`). While the old process is overdue to exit, both say instead that `engine recovery is blocked because the previous engine has not exited. Check /health and retry when /ready returns 200`. |
 | 503 | `server_shutdown` | The server is stopping: requests that arrive or are still running get it. |
 | 503 | `frontend_overloaded` | The server holds `--queue-size` requests, every connection slot holds a request ([request limits](#request-limits-and-timeouts)), or a shared input budget or request preparation is full; retry. |
 | 503 | `image_staging_busy` | Other requests hold the space needed to receive the [images](#images-and-pdfs). Retry after the indicated delay. |
