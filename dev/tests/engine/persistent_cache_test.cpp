@@ -2250,7 +2250,10 @@ void testBudgetWaitDropsOnlyGonePoints() {
   writes.published(older, WriteBehind::kMinimumTokens, budget.now);
   writes.published(blocks.back(), 2 * WriteBehind::kMinimumTokens, budget.now);
   require(!process.cache.newestPoint(older), "the old point was not superseded");
+  const uint64_t before = process.cache.reachVisits();
   land(process, writes, budget.now);
+  require(process.cache.reachVisits() - before <= 1,
+          "a stalled write walked beyond the first missing KV copy");
   for (uint32_t i = 0; i < 3; ++i) {
     const auto other = promptOf(10000 + 5000 * i, kStridePages);
     const auto stale = process.cachePrompt(i + 2, other, {}, {kStridePages - 1}).back();
