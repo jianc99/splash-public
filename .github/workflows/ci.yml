@@ -106,7 +106,8 @@ jobs:
     name: Python compatibility ${{ matrix.python-version }}
     if: ${{ !github.event.pull_request.draft }}
     runs-on: *ci-mac
-    timeout-minutes: 20
+    # Allow for a cold engine build on the public fork runner.
+    timeout-minutes: ${{ github.event.repository.fork && !github.event.repository.private && 30 || 20 }}
     strategy:
       fail-fast: false
       matrix:
