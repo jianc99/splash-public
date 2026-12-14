@@ -166,10 +166,7 @@ struct QwenTargetGeometry final : QwenTargetDimensions {
   std::vector<ops::ProjectionShape> decodeProjections;
   std::vector<ops::ProjectionShape> gateUpProjections;
 
-  // Whether a projection is oQh (include), whose row groups name its kernels.
-  bool trellisProjections = false;
-  ops::ProjectionRowStarts projectionStarts() const;
-  void include(const ops::Projection &projection);
+  void include(const ops::Projection &projection) { decodeProjections.push_back(projection.shape()); }
   void finish(std::span<const ops::BlockMoeWeights *const> moeBlocks, const ops::Projection &logits);
 
   // The window the target serves with its RoPE scaling, which everything

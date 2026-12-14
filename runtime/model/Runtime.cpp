@@ -628,8 +628,9 @@ struct Runtime::Impl {
   // tables an earlier start measured (StepCosts::kStale), and whether this
   // start measured a table, whose set replaces the kept one.
   bool warmedUp = false, measuredSteps = false;
-  // Prepare every kernel class the target can run, including steps that
-  // load streamed experts in more than one round (one vector per width).
+  // The fewest rows of each class of a decode step's kernels, up to the most
+  // rows a step runs in one pass (ops::ExecutionPlans::decodeRowClasses),
+  // each lane count's, stepClasses[lanes - 1].
   std::array<std::vector<uint32_t>, kLaneCount> stepClasses;
   // The fewest rows of each class of a prefill chunk's kernels
   // (ops::ExecutionPlans::prefillRowClasses).
@@ -859,29 +860,27 @@ struct Runtime::Impl {
     }
     penaltyTable =
         decodeArena->all(DecodeTensor::PenaltyState);
-    // Auto prices at most one expert load round. Pipeline preparation also
-    // covers wider steps, which --verify-rows all can take from five lanes.
+    // A decode step's classes, up to the rows a step runs in one pass: a
+    // streamed expert store's round (a 48-row step on a 32-row store takes a
+    // second round, +30% a step), else a verify block a lane. Under
+    // --verify-rows auto the start measures them (Runtime::warmupDecodeBatch)
+    // unless an earlier start of this model and build on this Mac did; a
+    // target whose experts stream measures none, its cycles' cost line
+    // pricing its rows (CostLine), whose steps end at the classes' last rows.
     std::optional<std::pair<ops::MoeShape, uint32_t>> moe;
     if (geometry.target.ffnKind == QwenFfnKind::SparseMoe)
       moe.emplace(geometry.target.moeShape(), geometry.target.moeRouterFormat);
     mostStepRows = geometry.target.stepRows();
     if (model.expertStore())
       mostStepRows = std::min(mostStepRows, ExpertStore::cycleRows());
-    const auto starts = geometry.target.projectionStarts();
-    const ops::DecodeRowKernels rowKernels = std::visit([&](const auto &layout) {
+    const ops::DecodeRowKernels rowKernels = std::visit([](const auto &layout) {
       return ops::DecodeRowKernels{.messageGates = layout.messageGates(),
                                    .blockResidualMixes = layout.blockResidualMixes(),
                                    .relativeAttention = !layout.relativeAttention().empty(),
-                                   .hyperNorms = layout.hyperConnected(),
-                                   .projectionStarts = starts};
+                                   .hyperNorms = layout.hyperConnected()};
     }, geometry.layout);
-    const auto classesThrough = [&](uint32_t rows) {
-      decltype(stepClasses) classes;
-      for (uint32_t lanes = 1; lanes <= kLaneCount; ++lanes)
-        classes[lanes - 1] = operators.decodeRowClasses(rows, moe, rowKernels, lanes);
-      return classes;
-    };
-    stepClasses = classesThrough(geometry.target.stepRows());
+    for (uint32_t lanes = 1; lanes <= kLaneCount; ++lanes)
+      stepClasses[lanes - 1] = operators.decodeRowClasses(mostStepRows, moe, rowKernels, lanes);
     // A target whose layers attend through relative attention picks those
     // kernels by a chunk's rows too, in each variant its layout states
     // (QwenHybridLayout::relativeAttention), over its KV pages.
@@ -896,7 +895,7 @@ struct Runtime::Impl {
     if (value.verifyRows == VerifyRows::Auto) {
       verifyBudget.emplace();
       if (model.expertStore()) {
-        costLine.emplace(classesThrough(mostStepRows));
+        costLine.emplace(stepClasses);
       } else {
         stepCosts.emplace(stepClasses, mostStepRows, geometry.target.ffnKind == QwenFfnKind::SparseMoe);
         // Each lane count's measurement fits the startup runway from its
@@ -2297,10 +2296,11 @@ struct Runtime::Impl {
 
   // The steps of `lanes` lanes whose kernels the start creates: a step of
   // each class's last rows (ops::ExecutionPlans::decodeRowClasses, and a
-  // draft's block a lane) at each lane cap that holds them. This creates
-  // pipelines only. A measured warmup still runs at most mostStepRows.
+  // draft's block a lane) up to mostStepRows at each lane cap that holds
+  // them, every kernel a step of any rows and cap within mostStepRows runs,
+  // so that no cycle --verify-rows auto chooses creates one while serving.
   [[nodiscard]] std::vector<ops::StepRows> preparedSteps(uint32_t lanes) const {
-    const uint32_t most = std::min(geometry.target.stepRows(), lanes * kDecodeRows);
+    const uint32_t most = std::min(mostStepRows, lanes * kDecodeRows);
     std::vector<ops::StepRows> steps;
     for (uint32_t rows = lanes; rows <= most; ++rows)
       if (rows == most || rows == lanes * kDraftRows || std::ranges::binary_search(stepClasses[lanes - 1], rows + 1))

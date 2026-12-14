@@ -162,7 +162,9 @@ struct MatrixRowGroups final {
 }
 // The rows that name an oQh plan's kernel: its row group's on the matrix tile
 // (_m16 to _m64); none (0) past a decode tile's rows, on the prefill tile.
-// Where they change, its rows' classes start (QwenTargetGeometry::projectionStarts).
+// They change at 17, 33, 49 and 65 rows, where a class of a decode step's rows
+// starts on every device (ExecutionPlans::decodeRowClasses): the register and
+// staged tiles' stored rows change there too.
 [[nodiscard]] constexpr uint32_t trellisKernelRows(uint32_t rows) noexcept {
   return rows <= kMaximumDecodeTileRows ? matrixRowGroups(rows).rows : 0;
 }
@@ -278,8 +280,9 @@ struct LinearScratch final {
   metal::MetalBuffer sums;
   metal::MetalBuffer partials;
   metal::MetalBuffer counters;
-  // Rotated BF16 rows for InputRotation or trellis matrix tiles.
-  // Sized by scratchSize(shape, rows).rotated.
+  // Rotated BF16 rows for InputRotation, or an oQh projection's for its
+  // matrix or prefill tile, with their block sums and an fp32 destination's
+  // low parts (trellisRotatedBytes). Sized by scratchSize(shape, rows).rotated.
   metal::MetalBuffer rotated{};
   // An updated projection's t = A x and base sums before the epilogue.
   metal::MetalBuffer loraDown{};
@@ -553,10 +556,11 @@ private:
                        const Projection *gate) const;
   void addGgufColumn(metal::CommandGraph &graph, const LinearBuffers &buffers, const Projection &projection,
                      const LinearPlan &plan, const Projection *gate) const;
-  // An oQh projection's segments on the matrix tile, its rotated rows and their block sums in buffers.input
-  // (Linear::addGguf), each segment a dispatch that ends in the output transform (linear_gguf_matrix.metal).
+  // An oQh projection's segments in one dispatch on the matrix tile (linear_gguf_matrix.metal) or the prefill tile
+  // (gguf_prefill_trellis.metal), which ends in the output transform, its rotated rows and their block sums in
+  // buffers.input (Linear::addGguf).
   void addTrellis(metal::CommandGraph &graph, const LinearBuffers &buffers, const Projection &projection,
-                        const LinearPlan &plan) const;
+                  const LinearPlan &plan) const;
   void addGgufMatrix(metal::CommandGraph &graph, const LinearBuffers &buffers, const Projection &projection,
                      const LinearPlan &plan, const Projection *gate) const;
   void addGgufFloatSegments(metal::CommandGraph &graph, const LinearBuffers &buffers,

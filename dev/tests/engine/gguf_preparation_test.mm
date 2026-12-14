@@ -1288,11 +1288,6 @@ void checkOqhImage(MetalBackend &backend, const std::filesystem::path &directory
             segments[2].isFloat() && segments[2].formatId == ops::QuantizedSegment::kFloat32 &&
             segments[2].columnOffset == 1536 && segments[2].outputSize == 16,
         "a trellis GDN keeps matching affine beta and alpha as one float segment");
-  model::QwenTargetGeometry geometry;
-  geometry.include(input);
-  const auto starts = geometry.projectionStarts();
-  check(starts.count() == 3 && starts[17] && starts[33] && starts[49],
-        "an oQh projection's row groups of 16 to 64 rows name its kernels, at decode and prefill rows alike");
   static_cast<void>(format.norm(firstLayer, g.hiddenSize, "post-attention-norm"));
   check(!model::readMoeBlock(firstLayer, g, experts, 0).chunks.empty(), "ordinary MLX experts keep GGUF chunks");
   firstLayer.finish();

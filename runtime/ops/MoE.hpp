@@ -317,9 +317,9 @@ public:
 }
 
 // A trellis block's expert passes (ops/MoE.cpp addTrellisExperts, kernels/shared/trellis_moe.metal): the grouped
-// rows they rotate (a row per route, and 15 more, which a tile's last 16-row fragment may read past its live rows) and
-// the grouped input those take: the rows of the wider pass input, 16-byte aligned, then their block sums, a sum per
-// TRELLIS_ROTATION_MIN inputs at most.
+// rows they rotate (a row per route, and a tile's rows less one more, 15 at the fewest, which hold the rows a tile's
+// last 16-row fragment may read past its live rows) and the grouped input those take: the rows of the wider pass
+// input, 16-byte aligned, then their block sums, a sum per TRELLIS_ROTATION_MIN inputs at most.
 [[nodiscard]] constexpr uint64_t trellisGroupedRows(MoeShape shape, uint32_t rows, uint32_t tileRows) noexcept {
   return uint64_t{rows} * shape.routesPerToken() + (tileRows > 16 ? tileRows : 16) - 1;
 }
@@ -359,8 +359,9 @@ struct MoeScratch final {
   // the route at each grouped row, each route's grouped row, and the grouped
   // rows' inputs, intermediates and outputs, whatever the tile; the inputs
   // and intermediates hold tileRows - 1 rows more, which a last tile's matmul
-  // may read past its live rows (moe_expert_slab.h). Trellis matrix passes
-  // instead pad the grouped input for 16 rows even on an M8 plan.
+  // may read past its live rows (moe_expert_slab.h). An oQh block's passes
+  // rotate each pass's grouped rows into the grouped input, which holds them
+  // with their block sums (trellisGroupedBytes).
   // The router parks its fp32 scores in groupedInput until the gather
   // claims it. A narrow step stores only scores and reads inputs in place.
   metal::MetalBuffer tileDescriptors;
@@ -414,7 +415,7 @@ inline constexpr auto kMoeWorkspaceFields = [] {
   return fields;
 }();
 
-// GGUF uses the same tile for grouping, gather and the expert passes;
+// The tile applies to grouping, gather and the expert passes together;
 // changing it never changes the physical rows in a command. Plans run their
 // passes on M8 tiles, on M32 tiles where their routes average more than a row
 // per expert, and on M64 tiles where a prefill chunk's average the device's

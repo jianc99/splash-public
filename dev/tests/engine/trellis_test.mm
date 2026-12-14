@@ -101,8 +101,9 @@ std::vector<float> project(const Matrix &w, const uint16_t *input, bool staged, 
     for (uint32_t j = 0; j < w.rotation; ++j)
       x[i] += h(i % w.rotation, j, w.rotation) * w.sign(base + j, slot) * bf16ToFloat(input[base + j]);
   }
-  // Only the staged path stores H(Dx) as BF16. Round after the entire
-  // normalized rotation, before the dot, not its products or partial sums.
+  // `staged` rounds H(Dx) to BF16, as a bf16 destination's plan stores it:
+  // after the entire normalized rotation, before the dot, not its products or
+  // partial sums.
   if (staged)
     for (auto &value : x) value = bf16ToFloat(floatToBf16(float(value)));
   for (uint32_t i = 0; i < w.n; ++i) {
@@ -211,7 +212,7 @@ void dense(MetalBackend &backend, const Vector &v, uint32_t count) {
   }
   for (uint32_t i = 0; i < count; ++i) {
     double magnitude[n / 128]{}, error2 = 0, norm2 = 0;
-    // An fp32 destination's plan keeps its rotated rows in fp32, a bf16 one's rounds them once.
+    // An fp32 destination's plan keeps a bf16 low part beside its rotated bf16 rows, a bf16 one's rounds them once.
     const auto expected = project(w, &x[i * k], false, 0, magnitude), rounded = project(w, &x[i * k], true);
     for (uint32_t j = 0; j < stride; ++j) {
       const auto at = uint64_t{i} * stride + j;

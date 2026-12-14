@@ -1,7 +1,8 @@
 // oQh (FITQ trellis) projections through ops::Linear on the GGUF matrix tile: the input rotation
-// (gguf_rotate_bits_b*), the trellis decode of each 32-input group in the tile's registers, the K partitions and
-// row groups of the GGUF plans, and the output transform of each 128-column block in the last arrival, against a
-// double CPU reference of FITQ 1.0 sections 6 and 7 with the rotated input rounded once to bf16.
+// (gguf_rotate_bits_b*), the trellis decode of each 64-input unit in the tile's registers, or in threadgroup memory
+// where its strips stage their weights (Apple9), the K partitions and row groups of the GGUF plans, and the output
+// transform of each 128-column block in the last arrival, against a double CPU reference of FITQ 1.0 sections 6 and 7
+// with the rotated input rounded once to bf16.
 #include "LinearNumerics.hpp"
 #include "TestBuffers.hpp"
 #include "metal/abi/Gguf.h"
@@ -81,7 +82,8 @@ double h(uint32_t i, uint32_t j, uint32_t width) { return (std::popcount(i & j) 
 
 // y = S_out H128 diag(scale) W~ round_bf16(H (D x)) per FITQ, in double; also the sum of |terms| of each output,
 // which bounds the fp32 accumulation error.
-// The rotated rows rounded to bf16 (`rounded`) as a bf16 destination's plans store them, fp32 ones' unrounded.
+// The rotated rows rounded to bf16 (`rounded`) as a bf16 destination's plans store them; an fp32 destination's plans
+// keep a bf16 low part beside them, some 16 bits of mantissa, which the reference takes as unrounded.
 std::vector<double> reference(const Matrix &w, const uint16_t *input, std::vector<double> *magnitude, bool rounded) {
   std::vector<double> x(w.k), y(w.n), m(w.n);
   for (uint32_t i = 0; i < w.k; ++i) {
@@ -219,8 +221,9 @@ int main(int argc, char **argv) {
                 name + " bf16 R" + std::to_string(rows));
           cases += 2;
         }
-        // Prompt chunks on the prefill tile (gguf_prefill_trellis_*): a tile whose last live simdgroup holds one row
-        // (65) or four (100), a second tile of one row (129), three tiles (300); fp32 rows add their low parts.
+        // Prompt chunks on the prefill tile (gguf_prefill_trellis_*), 64 rows in two 32-row fragments: a second tile
+        // of one row (65) or of 36, four in its second fragment (100), a third tile of one row (129), five tiles, the
+        // last of 44 rows (300); fp32 rows add their low parts.
         for (const uint32_t rows : {65u, 100u, 129u, 300u}) {
           check(backend, linear, {&m}, rows, nullptr, ops::FloatOutput::BFloat16, rows % 2 == 1, b,
                 name + " prefill R" + std::to_string(rows));
@@ -231,7 +234,8 @@ int main(int argc, char **argv) {
                 name + " prefill fp32 R" + std::to_string(rows));
           ++cases;
         }
-        // Every K partition count a matrix plan takes (LinearPlan), as the law may pick any.
+        // The K partition counts that leave each partition GGUF_COLUMN_SPLITS 32-input groups or more, the GGUF
+        // matrix plan's rule: the law may pick any of them.
         for (uint32_t splits = 1; splits <= kMostSplits; splits *= 2) {
           if (shape.k / 32 < splits * GGUF_COLUMN_SPLITS) continue;
           const ops::LinearConfig config{.tile = ops::LinearTile::GgufMatrix, .splits = splits};

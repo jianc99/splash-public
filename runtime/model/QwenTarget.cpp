@@ -10,7 +10,6 @@
 #include "ops/Normalization.hpp"
 #include "ops/PageStorage.hpp"
 #include "ops/RowCopy.hpp"
-#include "ops/Trellis.hpp"
 
 #include <algorithm>
 #include <optional>
@@ -39,21 +38,6 @@ void requirePrefillStates(const QwenTargetGeometry &geometry, const QwenTargetPr
 }
 
 } // namespace
-
-void QwenTargetGeometry::include(const ops::Projection &projection) {
-  decodeProjections.push_back(projection.shape());
-  trellisProjections = trellisProjections || projection.isTrellis();
-}
-
-ops::ProjectionRowStarts QwenTargetGeometry::projectionStarts() const {
-  // An oQh projection's kernel is named by the rows of its tile (ops::trellisKernelRows), the same at a decode step's
-  // rows and a prompt chunk's: each row count where it changes starts a class.
-  ops::ProjectionRowStarts starts;
-  if (!trellisProjections) return starts;
-  for (uint32_t rows = 2; rows < starts.size(); ++rows)
-    if (ops::trellisKernelRows(rows) != ops::trellisKernelRows(rows - 1)) starts.set(rows);
-  return starts;
-}
 
 void QwenTargetGeometry::finish(std::span<const ops::BlockMoeWeights *const> moeBlocks,
                                 const ops::Projection &logits) {

@@ -8,7 +8,6 @@
 #include "ops/PagedAttention.hpp"
 #include "ops/RelativeAttention.hpp"
 
-#include <bitset>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -18,10 +17,6 @@
 #include <vector>
 
 namespace splash::ops {
-
-// Row counts at which a projection changes kernels. A projection can
-// contain several independently dispatched segments of different widths.
-using ProjectionRowStarts = std::bitset<SPLASH_MAXIMUM_BATCH_WIDTH * SPLASH_TARGET_VERIFY_ROWS + 1>;
 
 // The kernels outside the projections and MoE blocks whose choice a decode
 // step's rows move, where a target's layers run them
@@ -35,7 +30,6 @@ struct DecodeRowKernels final {
   bool blockResidualMixes = false;
   bool relativeAttention = false;
   bool hyperNorms = false;
-  ProjectionRowStarts projectionStarts{};
 };
 
 // The device's plans of every operator a model runs, at the runtime's
