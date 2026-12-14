@@ -142,11 +142,15 @@ template [[host_name("moe_trellis_rotate_b4096")]] kernel void moe_trellis_rotat
 
 // An expert pass's threadgroup: its output block's 128 columns as eight 16-column strips (trellis_strip_sums) in
 // trellis_tile_parts(Staged) K parts, as the dense tile's. Its memory: the sums of one fragment's rows,
-// [row][K part * 128 + column], and, Staged, each simdgroup's stage of a unit's 16 x 64 weights.
+// [row][K part * 128 + column], and, Staged, each simdgroup's stage of a unit's 16 x 64 weights, which the lanes store
+// as half4.
 template <bool Staged> struct TrellisPassShared {
   float sums[kMatrixFragmentRows][trellis_tile_parts(Staged) * TRELLIS_OUTPUT_BLOCK];
-  half stage[Staged ? TRELLIS_TILE_STRIPS : 1][Staged ? 16 * 64 : 1];
+  alignas(half4) half stage[Staged ? TRELLIS_TILE_STRIPS : 1][Staged ? 16 * 64 : 1];
 };
+static_assert(alignof(TrellisPassShared<true>) % alignof(half4) == 0 &&
+                  __builtin_offsetof(TrellisPassShared<true>, stage) % alignof(half4) == 0,
+              "the lanes store half4 into the stage");
 
 // The matrix sums of a pass's tile (trellis_strip_sums) over output block `local0` (strip_of(strip) its tensor's
 // 16-column strip): strip sg % 8 in K part sg / 8, Fragments fragments of 16 rows. Each fragment's sums meet in

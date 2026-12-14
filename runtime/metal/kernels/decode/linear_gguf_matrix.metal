@@ -163,13 +163,16 @@ inline void project_hyper_mix(device const bfloat *input, Planes planes, device 
 // transforms. The transform adds the rest of the centre times the row's input sum (codes up to T3), scales the
 // columns, runs H128 and applies the output signs, then stores as project does (bf16, fp32 for the indexer's rows, or
 // bf16 plus the residual). Function constants 0 to 2 hold the codes of the pipeline, as the fused formats do.
-// A threadgroup's memory: each K part's sums of a fragment over the block, the split's arrival and, Staged
-// (trellis_strip_sums), each simdgroup's stage of a unit's 16 x 64 weights.
+// A threadgroup's memory: each K part's sums of a fragment over the block, each simdgroup's stage of a unit's 16 x 64
+// weights (Staged, trellis_strip_sums), which the lanes store as half4, and the split's arrival.
 template <bool Staged> struct TrellisShared {
   float parts[trellis_tile_parts(Staged)][kMatrixFragmentRows][TRELLIS_OUTPUT_BLOCK];
+  alignas(half4) half stage[Staged ? TRELLIS_TILE_STRIPS : 1][Staged ? 16 * 64 : 1];
   uint arrival;
-  half stage[Staged ? TRELLIS_TILE_STRIPS : 1][Staged ? 16 * 64 : 1];
 };
+static_assert(alignof(TrellisShared<true>) % alignof(half4) == 0 &&
+                  __builtin_offsetof(TrellisShared<true>, stage) % alignof(half4) == 0,
+              "the lanes store half4 into the stage");
 
 template <ushort Fragments, class Out, bool Residual, bool Staged>
 inline void project_trellis(device const bfloat *input, device const uint *tiles, device const uint *signs,
