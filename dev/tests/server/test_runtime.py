@@ -1356,6 +1356,24 @@ class RuntimeTests(unittest.TestCase):
                 self.assertIsNone(ref())
                 self.assertEqual(pool.submit(lambda: 42).result(1), 42)
 
+    def test_failed_pool_growth_releases_rejected_work(self):
+        pool = engine_runtime._ProviderPool("test-provider", 2)
+        self.addCleanup(pool.close)
+        release = threading.Event()
+        self.addCleanup(release.set)
+        busy = pool.submit(release.wait)
+        rejected = mock.Mock()
+        ref = weakref.ref(rejected)
+        with mock.patch.object(threading.Thread, "start", side_effect=RuntimeError):
+            with self.assertRaises(RuntimeError):
+                pool.submit(rejected)
+        del rejected
+        gc.collect()
+        self.assertIsNone(ref())
+        release.set()
+        self.assertTrue(busy.result(1))
+        self.assertEqual(pool.submit(lambda: 42).result(1), 42)
+
     def test_cancel_churn_bounds_mask_queue_and_skips_cancelled_work(self):
         started, release = threading.Event(), threading.Event()
         calls_to_provider = []
