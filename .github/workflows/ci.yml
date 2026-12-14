@@ -83,8 +83,8 @@ jobs:
     name: Native sanitizers (${{ matrix.title }})
     if: ${{ !github.event.pull_request.draft }}
     runs-on: *ci-mac
-    # The longest part takes about 10 minutes on this runner (12-02).
-    timeout-minutes: 30
+    # A cold ASan build and engine simulation can exceed 30 minutes on a public fork.
+    timeout-minutes: ${{ github.event.repository.fork && !github.event.repository.private && 60 || 30 }}
     strategy:
       fail-fast: false
       matrix:

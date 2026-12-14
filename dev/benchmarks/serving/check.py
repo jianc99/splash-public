@@ -227,8 +227,8 @@ def app_assertion(holder: str, ours: set[int]) -> bool:
 def invalid(run: Run, build: str | None, streamed: bool) -> list[str]:
     """Why a run measured nothing and is to be repeated: it did not end with
     DONE for a reason that is not the server's (G8 judges those), it served
-    another build, or the experts did not stream from the start when they
-    were to."""
+    another build, the experts did not stream from the start when they
+    were to, or a decode measurement lacks its output token count."""
     reasons = []
     if not run.complete and run.meta.get("failure") not in SERVER_FAILURES:
         reasons.append(
@@ -241,6 +241,15 @@ def invalid(run: Run, build: str | None, streamed: bool) -> list[str]:
         run.samples[0]["status"] if run.samples else {}, "streamed_experts.cap_bytes"
     ):
         reasons.append("the routed experts did not stream from the start")
+    scenario = run.meta.get("scenario", "churn")
+    if scenario in ("churn", "serve1"):
+        requests = (
+            run.done
+            if scenario == "churn"
+            else (e for e in run.events if e.get("kind") == "request")
+        )
+        if any(clients.token_count(r.get("out")) is None for r in requests):
+            reasons.append(f"{scenario}: missing or invalid output token count")
     return reasons
 
 
