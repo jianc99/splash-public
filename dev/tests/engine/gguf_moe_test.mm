@@ -51,7 +51,7 @@
 // Streamed experts (model::ExpertStore) run in expert_store_test.mm.
 // `gguf-moe METALLIB chained-stress N` runs the chained passes against their
 // passes apart alone, N times on fresh rows (chainedStress), under shader
-// validation as float-stress runs.
+// validation as float-stress runs, and counts the chained runs that differ.
 // `gguf-moe METALLIB float-stress N` runs the native rows' check alone N
 // times, on fresh rows each time, for a failure one run may not show. Run it
 // as test-engine-metal runs the test, under shader validation, beside a
@@ -2156,18 +2156,16 @@ void partialExpertInput(MetalBackend &backend) {
   std::fill_n(rows.begin(), 3 * 64, 1.0f);
   const std::vector<float> weights(QUANT_TILE_ROWS * 64, 1.0f), scales(QUANT_TILE_ROWS, 1.0f);
   const std::vector<float> poison(8 * 32, -1.0f);
-  for (const char *kernel : {"gguf_moe_test_partial", "gguf_moe_test_partial_chained"}) {
-    const MetalBuffer output = upload(backend, poison.data(), poison.size() * sizeof(float), "partial-output");
-    CommandGraph graph;
-    graph.add(kernel,
-              {bfloatBuffer(backend, rows, "partial-input"), bfloatBuffer(backend, weights, "partial-weights"),
-               upload(backend, scales.data(), scales.size() * sizeof(float), "partial-scales"), output},
-              {1, 1, 1}, {32, 1, 1});
-    static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
-    for (uint32_t i = 0; i < 8 * 32; ++i)
-      require(static_cast<const float *>(output.contents())[i] == (i < 3 * 32 ? 64.0f : 0.0f),
-              "a partial expert tile missed a live row or read its neighbor");
-  }
+  const MetalBuffer output = upload(backend, poison.data(), poison.size() * sizeof(float), "partial-output");
+  CommandGraph graph;
+  graph.add("gguf_moe_test_partial",
+            {bfloatBuffer(backend, rows, "partial-input"), bfloatBuffer(backend, weights, "partial-weights"),
+             upload(backend, scales.data(), scales.size() * sizeof(float), "partial-scales"), output},
+            {1, 1, 1}, {32, 1, 1});
+  static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+  for (uint32_t i = 0; i < 8 * 32; ++i)
+    require(static_cast<const float *>(output.contents())[i] == (i < 3 * 32 ? 64.0f : 0.0f),
+            "a partial expert tile missed a live row or read its neighbor");
 }
 
 // Zero polls do not force a handoff: a down group can still start after its producer.
@@ -2197,8 +2195,9 @@ void forceTakeover(MetalBackend &backend, std::span<const ComputeDispatch> step,
 }
 
 // Grouping can permute an expert's rows between runs. Compare in route order
-// before weighting can hide a bad expert behind BF16 rounding.
-void checkChainedExperts(const MoeScratch &apart, const MoeScratch &chain, uint32_t rows) {
+// before weighting can hide a bad expert behind BF16 rounding. Returns the
+// first route whose gate/up or down row differs, or an empty string.
+std::string chainedExpertDifference(const MoeScratch &apart, const MoeScratch &chain, uint32_t rows) {
   const auto *a = static_cast<const uint32_t *>(apart.routeRows.contents());
   const auto *b = static_cast<const uint32_t *>(chain.routeRows.contents());
   const uint32_t routes = rows * kRoutes;
@@ -2206,20 +2205,23 @@ void checkChainedExperts(const MoeScratch &apart, const MoeScratch &chain, uint3
           "chained passes selected different experts");
   for (uint32_t r = 0; r < routes; ++r) {
     require(a[r] < routes && b[r] < routes, "invalid expert row in chained comparison");
-    const auto compare = [&](const MetalBuffer &left, const MetalBuffer &right, size_t width, const char *pass) {
+    const auto same = [&](const MetalBuffer &left, const MetalBuffer &right, size_t width) {
       const auto *expected = static_cast<const __bf16 *>(left.contents()) + a[r] * width;
       const auto *actual = static_cast<const __bf16 *>(right.contents()) + b[r] * width;
-      if (std::memcmp(expected, actual, width * sizeof(__bf16)))
-        fail(std::string("chained ") + pass + " differs from separate passes at route " + std::to_string(r));
+      return !std::memcmp(expected, actual, width * sizeof(__bf16));
     };
-    compare(apart.expertIntermediate, chain.expertIntermediate, kIntermediate, "gate/up");
-    compare(apart.expertOutput, chain.expertOutput, kHidden, "down");
+    if (!same(apart.expertIntermediate, chain.expertIntermediate, kIntermediate))
+      return "gate/up of route " + std::to_string(r);
+    if (!same(apart.expertOutput, chain.expertOutput, kHidden)) return "down of route " + std::to_string(r);
   }
+  return {};
 }
 
 // Compare chained and separate passes on fresh rows, from single-row columns
 // through partial and full staged tiles. Exercise both polling and handoff,
 // one and two K partitions, and mixed codebooks as well as affine experts.
+// A race may show in few runs, so count every run that differs and return
+// the iterations that had one.
 int chainedStress(MetalBackend &backend, int iterations) {
   const MoeShape shape = kShape;
   const uint32_t H = kHidden, I = kIntermediate;
@@ -2236,6 +2238,7 @@ int chainedStress(MetalBackend &backend, int iterations) {
   MoeConfig split{MoeExpertTile::M8};
   split.gateUpPartitions = split.downPartitions = 2;
   const MoeConfig eight{MoeExpertTile::M8}, sixteen{MoeExpertTile::M16}, thirtyTwo{MoeExpertTile::M32};
+  // 64 rows on 8-row tiles add load past production, which chains 8-row tiles up to 32 rows (ops::selectMoe).
   const std::array<std::pair<uint32_t, MoeConfig>, 15> steps{
       std::pair{1u, eight},    std::pair{2u, eight},     std::pair{3u, eight},
       std::pair{7u, split},    std::pair{33u, thirtyTwo}, std::pair{64u, eight},
@@ -2275,15 +2278,15 @@ int chainedStress(MetalBackend &backend, int iterations) {
     } else {
       static_cast<void>(backend.submitCommandAsync(step).wait());
     }
+    // A chained output that is not finite differs from this reference, which must be.
     const auto *values = static_cast<const __bf16 *>(b.moe.output.contents());
-    for (uint64_t i = 0; i < uint64_t{plan.rows()} * H; ++i)
-      require(std::isfinite(float(values[i])), chainedDispatches ? "non-finite MoE output after poisoning the intermediate"
-                                                               : "non-finite MoE reference with separate passes");
+    for (uint64_t i = 0; !chainedDispatches && i < uint64_t{plan.rows()} * H; ++i)
+      require(std::isfinite(float(values[i])), "non-finite MoE reference with separate passes");
     const auto *bytes = static_cast<const uint8_t *>(b.moe.output.contents());
     return std::vector<uint8_t>(bytes, bytes + uint64_t{plan.rows()} * H * 2);
   };
   int failed = 0;
-  uint32_t runs = 0;
+  uint32_t runs = 0, differed = 0;
   for (int iteration = 0; iteration < iterations; ++iteration) {
     b.input = activations(uint64_t{kRows} * H);
     b.residual = activations(uint64_t{kRows} * H);
@@ -2296,28 +2299,29 @@ int chainedStress(MetalBackend &backend, int iterations) {
         const MoeScratch reference = b.moe.scratch;
         MoeConfig chain = config;
         chain.chainedPasses = true;
-        const auto matches = [&](uint32_t polls, bool takeover) {
+        // One chained run against the passes apart: its first expert row that differs, or else its output.
+        const auto compare = [&](uint32_t polls, bool takeover) {
           const auto output = run(m, MoE::plan(shape, rows, chain), polls, takeover);
-          checkChainedExperts(reference, b.moe.scratch, rows);
-          return output == apart;
+          std::string difference = chainedExpertDifference(reference, b.moe.scratch, rows);
+          if (difference.empty() && output != apart) difference = "output";
+          ++runs;
+          if (difference.empty()) return;
+          const std::string handoff = takeover ? "a forced takeover" : std::to_string(polls) + " polls";
+          printf("  chained-stress iteration %d: %s, %u rows on %u-row tiles in %u K partitions, %s: the chained "
+                 "%s differs from the passes' apart FAIL\n",
+                 iteration, formatNames(m).c_str(), rows, uint32_t(config.expertTile),
+                 unsigned(config.gateUpPartitions), handoff.c_str(), difference.c_str());
+          ++differed;
+          same = false;
         };
         // Once per format, cover split K and a partial 32-row tile outside the natural scheduling loop.
-        if (iteration == 0 && (rows == 7 || rows == 33))
-          require(matches(0, true), "chained takeover differs from passes apart");
-        for (const uint32_t polls : {MOE_CHAINED_POLLS, 0u}) {
-          if (!matches(polls, false)) {
-            printf("  chained-stress iteration %d: %s, %u rows on %u-row tiles in %u K partitions, %u polls: the "
-                   "chained passes' output differs from the passes' apart FAIL\n",
-                   iteration, formatNames(m).c_str(), rows, uint32_t(config.expertTile),
-                   unsigned(config.gateUpPartitions), polls);
-            same = false;
-          }
-          ++runs;
-        }
+        if (iteration == 0 && (rows == 7 || rows == 33)) compare(0, true);
+        for (const uint32_t polls : {MOE_CHAINED_POLLS, 0u}) compare(polls, false);
       }
     failed += !same;
   }
-  printf("chained-stress: %d of %d iterations failed, %u chained runs\n", failed, iterations, runs);
+  printf("chained-stress: %d of %d iterations failed, %u of %u chained runs differed\n", failed, iterations, differed,
+         runs);
   return failed;
 }
 

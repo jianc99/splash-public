@@ -52,8 +52,8 @@ inline void column_dot_rows(RowAt row_at, uint rows, uint input_size, device uch
 #pragma unroll
     for (ushort r = 0; r < Rows; ++r) {
       if (r >= rows) break;
-      using Quads = conditional_t<is_same_v<decltype(row_at(r)), device coherent(device) bfloat *>,
-                                  device coherent(device) const uint4 *, device const uint4 *>;
+      using Quads = conditional_t<kCoherentInput<decltype(row_at(r))>, device coherent(device) const uint4 *,
+                                  device const uint4 *>;
       const auto xr = reinterpret_cast<Quads>(row_at(r) + g * 32);
       float sum = 0.0f;
 #pragma unroll

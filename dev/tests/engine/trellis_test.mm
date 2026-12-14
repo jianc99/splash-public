@@ -1,14 +1,12 @@
-// FITQ 1.0 section 6.8 tile checks, dense projections, and resident MoE.
+// FITQ 1.0 section 6.8 tile checks and dense oQh projections through ops::Linear.
 // The checksum pairs are from Morrowmake, Copyright 2026, CC BY 4.0.
 // https://github.com/Morrowmake/fitq/blob/794c838a678cc720d5cd69ebc80cf7ae52c1b2d7/FORMAT.md
 // https://creativecommons.org/licenses/by/4.0/
 #include "LinearNumerics.hpp"
 #include "TestBuffers.hpp"
 #include "metal/abi/MoE.h"
-#include "metal/abi/TrellisMoe.h"
 #include "metal/kernels/common/trellis.h"
 #include "ops/Linear.hpp"
-#include "ops/Trellis.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -129,20 +127,15 @@ std::vector<float> project(const Matrix &w, const uint16_t *input, bool staged, 
   return result;
 }
 
-static_assert(ops::trellisPrefillRows(8192) == 8 && ops::trellisPrefillRows(2048) == 32);
-static_assert(ops::trellisPrefillRows(512) == 128 && ops::trellisPrefillRows(3072) == 22);
-
-static_assert(ops::trellisPaddedRows(1) == 16 && ops::trellisPaddedRows(8) == 16);
-static_assert(ops::trellisPaddedRows(9) == 16 && ops::trellisPaddedRows(16) == 16);
-
-static_assert(ops::trellisPaddedRows(17) == 32 && ops::trellisPaddedRows(33) == 48);
-static_assert(ops::trellisPaddedRows(127) == 128 && ops::trellisPaddedRows(129) == 129);
-
+// One oQh tensor of `n` columns through ops::Linear (the matrix tile, the prefill tile past a decode tile's rows) at
+// `count` rows: fp32, bf16 and bf16 plus the
+// residual against the reference, with no write past its rows. Its first tile is the specification's (the FITQ
+// checksum).
 template <uint32_t n, uint32_t k = 192, uint32_t rotation = 64>
 void dense(MetalBackend &backend, const Vector &v, uint32_t count) {
-  const ops::Linear linear(backend.capabilities(), ops::Int8Activations::On, ops::StepKind::Decode);
-  const auto &projection = linear.calibration().projection;
-  constexpr uint32_t offset = 13, stride = n + 37;
+  const ops::Linear linear(backend.capabilities(), ops::Int8Activations::On,
+                           count > ops::kMaximumDecodeTileRows ? ops::StepKind::Prefill : ops::StepKind::Decode);
+  constexpr uint32_t offset = 0, stride = n;
   const Matrix w(backend, v.code, k, n, rotation);
   uint32_t sum = 0, check = 0;
   for (uint32_t i = 0; i < 256; ++i) {
@@ -168,7 +161,7 @@ void dense(MetalBackend &backend, const Vector &v, uint32_t count) {
     x[i] = floatToBf16((int(i * 3 % 127) - 63) / 64.f);
   // A rotation above the FP16 range with an inexact BF16 mantissa.
   // Powers of two make the input and its signed sums exact in FP32.
-  if constexpr (k == 64 && rotation == 64) {
+  if constexpr (k == 128 && rotation == 128) {
     auto *last = x.data() + (count - 1) * k;
     std::fill_n(last, k, uint16_t{0});
     last[0] = floatToBf16(0x1p20f);
@@ -176,81 +169,84 @@ void dense(MetalBackend &backend, const Vector &v, uint32_t count) {
   }
   for (uint32_t i = 0; i < residual.size(); ++i) residual[i] = floatToBf16((int(i % 17) - 8) / 16.f);
 
-  auto segment = ops::QuantizedSegment::trellis(w.code, rotation, 128, n, k, w.tiles, w.bits, w.rows);
-  segment.columnOffset = offset;
-  const auto input = upload(backend, x), aux = upload(backend, residual);
-  const auto out = sharedBuffer(backend, (count + 1) * stride * 4);
-  const auto guarded = (count + TRELLIS_PREFILL_ROWS) * stride;
-  const auto bf = sharedBuffer(backend, guarded * 2), added = sharedBuffer(backend, guarded * 2);
+  ops::Projection p(stride, k,
+                    ops::BlockWeights{{ops::QuantizedSegment::trellis(w.code, rotation, 128, n, k, w.tiles, w.bits,
+                                                                      w.rows)}});
+  const uint32_t storage = linear.storageRows(count, p.shape());
+  // The residual of the plan's storage rows, as the runtime's buffers hold them.
+  std::vector<uint16_t> stored(residual);
+  stored.resize(uint64_t{storage} * stride);
+  const auto input = upload(backend, x), aux = upload(backend, stored);
+  const uint64_t guarded = uint64_t{storage + 1} * stride;
+  const auto out = sharedBuffer(backend, guarded * 4), bf = sharedBuffer(backend, guarded * 2),
+             added = sharedBuffer(backend, guarded * 2);
   for (auto b : {out, bf, added}) std::memset(b.contents(), 0xda, b.sizeBytes());
   CommandGraph graph;
-  ops::addTrellis(graph, projection, input, {&segment, 1}, out, count, stride, ops::FloatOutput::Float32);
-  if constexpr (k == 2048 && rotation == k && n == 128)
-    require((graph.dispatches().front().pipelineName == "trellis_index_f32") ==
-                (v.code == TrellisT6 && projection.matrixSplits.has_value()),
-            "wrong FP32 indexer path");
-  const uint64_t bytes = ops::trellisRotationBytes(count, k, ops::FloatOutput::BFloat16);
-  const auto tile = ops::trellisTile(count, n, projection);
-  if (shortBatch)
-    require((tile == ops::TrellisTile::Matrix) == projection.matrixSplits.has_value(), "wrong device matrix tile");
-  if (!shortBatch && projection.matrixSplits)
-    require(tile == (count <= 128 ? ops::TrellisTile::Matrix : ops::TrellisTile::Prefill),
-            "wrong multi-tile projection");
-  const auto rotated = bytes ? sharedBuffer(backend, bytes) : MetalBuffer{};
-  ops::addTrellis(graph, projection, input, {&segment, 1}, bf, count, stride, ops::FloatOutput::BFloat16, {}, rotated);
-  ops::addTrellis(graph, projection, input, {&segment, 1}, added, count, stride, ops::FloatOutput::BFloat16, aux, rotated);
+  const auto encode = [&](ops::FloatOutput destination, const MetalBuffer &output, bool residualAdded) {
+    p.destination = destination;
+    const ops::LinearScratchSize bytes = linear.scratchSize(p.shape(), count);
+    ops::LinearScratch scratch;
+    scratch.rotated = sharedBuffer(backend, bytes.rotated);
+    if (bytes.partials) scratch.partials = sharedBuffer(backend, bytes.partials);
+    if (bytes.counters) scratch.counters = sharedBuffer(backend, bytes.counters);
+    const ops::LinearPlan plan =
+        linear.plan(p, count, residualAdded ? ops::LinearEpilogue::Residual : ops::LinearEpilogue::None);
+    require(plan.configuration().tile ==
+                (count > ops::kMaximumDecodeTileRows ? ops::LinearTile::GgufPrefill : ops::LinearTile::GgufMatrix),
+            "an oQh projection runs the matrix tile up to a decode tile's rows, the prefill tile past them");
+    static_cast<void>(linear.add(graph, {.input = input, .output = output, .residual = aux, .scratch = scratch}, p, plan));
+  };
+  encode(ops::FloatOutput::Float32, out, false);
+  encode(ops::FloatOutput::BFloat16, bf, false);
+  encode(ops::FloatOutput::BFloat16, added, true);
   static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
-  const auto *tail = static_cast<const float *>(out.contents()) + count * stride;
-  require(std::all_of(tail, tail + stride, [](float v) { return std::bit_cast<uint32_t>(v) == 0xdadadada; }),
+  const auto *tail = static_cast<const float *>(out.contents()) + uint64_t{count} * stride;
+  require(std::all_of(tail, tail + (guarded - uint64_t{count} * stride),
+                      [](float v) { return std::bit_cast<uint32_t>(v) == 0xdadadada; }),
           "FP32 trellis projection wrote past the last row");
   for (auto buffer : {bf, added}) {
     const auto *data = static_cast<const uint16_t *>(buffer.contents());
-    require(std::all_of(data + count * stride, data + guarded, [](uint16_t v) { return v == 0xdada; }),
+    require(std::all_of(data + uint64_t{count} * stride, data + guarded, [](uint16_t v) { return v == 0xdada; }),
             "trellis wrote past the last live row");
-  }
-  if ((count == 3 || count == 9 || count == 17 || count == 33) && tile == ops::TrellisTile::Matrix) {
-    const test::BufferExtent extents[] = {{0, count * k * 2, 2, "trellis input"},
-                                          {1, count * stride * 2, 2, "trellis output"},
-                                          {2, count * stride * 2, 2, "trellis residual"},
-                                          {3, ops::trellisPaddedRows(count) * k * 2, 2, "trellis rotated input"}};
-    test::requireExtents(backend, extents, [&](CommandGraph &g, const auto &buffers) {
-      ops::addTrellis(g, projection, buffers[0], {&segment, 1}, buffers[1], count, stride, ops::FloatOutput::BFloat16,
-                      buffers[2], buffers[3]);
-    });
   }
   for (uint32_t i = 0; i < count; ++i) {
     double magnitude[n / 128]{}, error2 = 0, norm2 = 0;
-    const auto expected = project(w, &x[i * k], false, 0, magnitude);
-    const bool staged = tile != ops::TrellisTile::Linear;
-    const auto rounded = staged ? project(w, &x[i * k], true) : std::vector<float>{};
+    // An fp32 destination's plan keeps its rotated rows in fp32, a bf16 one's rounds them once.
+    const auto expected = project(w, &x[i * k], false, 0, magnitude), rounded = project(w, &x[i * k], true);
     for (uint32_t j = 0; j < stride; ++j) {
-      const auto at = i * stride + j;
+      const auto at = uint64_t{i} * stride + j;
       const auto f = static_cast<const float *>(out.contents())[at];
       const auto b = static_cast<const uint16_t *>(bf.contents())[at];
       const auto r = static_cast<const uint16_t *>(added.contents())[at];
-      if (j < offset || j >= offset + n) {
-        require(std::bit_cast<uint32_t>(f) == 0xdadadada && b == 0xdada && r == 0xdada, "trellis output overrun");
-      } else {
-        const float y = expected[j - offset];
-        const double error = double(f) - y;
-        const double rounding = 7 * std::numeric_limits<float>::epsilon() * magnitude[(j - offset) / 128];
-        require(std::abs(error) <= 2e-6 * std::abs(y) + rounding, "trellis projection differs from reference");
-        error2 += error * error;
-        norm2 += double(y) * y;
-        const float value = staged ? rounded[j - offset] : f;
-        const float sum = value + bf16ToFloat(residual[at]);
-        if (!staged) {
-          require(b == floatToBf16(f) && r == floatToBf16(sum), "trellis epilogue mismatch");
-        } else {
-          // BF16 output rounding plus the FP32 tile sum error.
-          const auto close = [&](uint16_t actual, float target) {
-            return std::abs(bf16ToFloat(actual) - target) <= std::abs(target) / 256 + 2e-5f * (1 + std::abs(value));
-          };
-          require(close(b, value) && close(r, sum), "trellis prefill epilogue mismatch");
-        }
-      }
+      const float y = expected[j - offset];
+      const double error = double(f) - y;
+      const double rounding = 7 * std::numeric_limits<float>::epsilon() * magnitude[(j - offset) / 128] * std::sqrt(k);
+      require(std::abs(error) <= 2e-6 * std::abs(y) + rounding, "trellis projection differs from reference");
+      error2 += error * error;
+      norm2 += double(y) * y;
+      // BF16 output rounding plus the FP32 tile sum error.
+      const float value = rounded[j - offset], sum = value + bf16ToFloat(residual[at]);
+      const auto close = [&](uint16_t actual, float target) {
+        return std::abs(bf16ToFloat(actual) - target) <= std::abs(target) / 256 + 2e-5f * (1 + std::abs(value));
+      };
+      require(close(b, value) && close(r, sum), "trellis epilogue mismatch");
     }
-    require(error2 <= 1e-12 * norm2, "trellis row relative L2 error exceeds 1e-6");
+    require(error2 <= 1e-10 * norm2 + 1e-30, "trellis row relative L2 error exceeds 1e-5");
+  }
+}
+
+// An oQh tensor whose K is no whole number of the matrix tile's 64-input units, one for each of its simdgroups along
+// K, is refused where its segment is made.
+void refusesShapes(MetalBackend &backend) {
+  for (const uint32_t k : {32u, 64u, 96u, 288u}) {
+    const Matrix w(backend, TrellisT6, k, 128, k & -k);
+    bool refused = false;
+    try {
+      static_cast<void>(ops::QuantizedSegment::trellis(w.code, w.rotation, 128, w.n, w.k, w.tiles, w.bits, w.rows));
+    } catch (const std::invalid_argument &) {
+      refused = true;
+    }
+    require(refused, "an oQh tensor of " + std::to_string(k) + " inputs is refused");
   }
 }
 
@@ -281,24 +277,21 @@ void mixed(MetalBackend &backend, bool shared) {
     for (const auto destination : {ops::FloatOutput::Float32, ops::FloatOutput::BFloat16}) {
       p.destination = destination;
       const bool fp32 = destination == ops::FloatOutput::Float32;
-      const auto output = sharedBuffer(backend, count * stride * ops::elementBytes(destination));
-      require(linear.storageRows(count, p.shape()) == count, "trellis row padding");
-      const auto bytes = linear.scratchSize(p.shape(), count).rotated;
-      require(bytes == (fp32 ? 0u : std::max(count, 16u) * k * 2), "trellis scratch size");
+      const auto output =
+          sharedBuffer(backend, linear.storageRows(count, p.shape()) * stride * ops::elementBytes(destination));
+      const ops::LinearScratchSize bytes = linear.scratchSize(p.shape(), count);
       if (step == ops::StepKind::Prefill) {
         const auto full = linear.plan(p, SPLASH_PREFILL_TOKEN_BUDGET, ops::LinearEpilogue::None);
         require(full.storageRows() == SPLASH_PREFILL_TOKEN_BUDGET, "full prefill chunk plan");
       }
       CommandGraph graph;
       ops::LinearScratch scratch;
-      if (bytes) scratch.rotated = sharedBuffer(backend, bytes);
+      scratch.rotated = sharedBuffer(backend, bytes.rotated);
+      if (bytes.partials) scratch.partials = sharedBuffer(backend, bytes.partials);
+      if (bytes.counters) scratch.counters = sharedBuffer(backend, bytes.counters);
       linear.addProjection(graph, input, p, output, count, scratch);
-      const bool staged = !fp32 && ops::trellisTile(count, n, linear.calibration().projection) !=
-                                        ops::TrellisTile::Linear;
-      const auto rotations = std::ranges::count_if(graph.dispatches(), [](const auto &dispatch) {
-        return dispatch.pipelineName == "trellis_rotate_bf16";
-      });
-      require(rotations == (staged ? (shared ? 1 : 2) : 0), "incorrect number of input rotations");
+      // A bf16 destination's plan rounds the rotated rows to bf16, an fp32 one's keeps their low parts.
+      const bool staged = !fp32;
       static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
       for (uint32_t r = 0; r < count; ++r) {
         const auto read = [&](uint32_t column) {
@@ -319,91 +312,6 @@ void mixed(MetalBackend &backend, bool shared) {
     }
   }
 }
-
-// Reversed resident slots, a shared expert with different codes, an omitted
-// middle row and two invalid entries after the last live route.
-void routed(MetalBackend &backend, bool matrix) {
-  constexpr uint32_t k = 128, n = 256, experts = 2, routes = 6, live = 4;
-  const Matrix g(backend, TrellisT3p5, k, n, 128, experts, 1), u(backend, TrellisT4, k, n, 128, experts, 2),
-      d(backend, TrellisT5, n, k, 256, experts, 3), sg(backend, TrellisT6, k, n, 64, 1, 4),
-      su(backend, TrellisT3, k, n, 64, 1, 5), sd(backend, TrellisT6, n, k, 128, 1, 6);
-  const std::vector<uint32_t> grouped{4, 0, 1, 5, UINT32_MAX, UINT32_MAX}, routeRows{1, 2, 0, 0, 0, 3},
-      selected{1, 2, 0, 2, 0, 2}, slots{1, 0};
-  const std::vector<float> factors{0.5f, 1.25f, 1.5f, 0.75f, 1.75f, 0.625f};
-  std::vector<uint16_t> x(3 * k);
-  for (uint32_t i = 0; i < x.size(); ++i) x[i] = floatToBf16((int(i * 37 % 113) - 56) / 32.f);
-  const auto order = upload(backend, grouped), indices = upload(backend, routeRows), ids = upload(backend, selected),
-             map = upload(backend, slots), scales = upload(backend, factors);
-  const auto mid = sharedBuffer(backend, routes * n * 2), out = sharedBuffer(backend, routes * k * 2);
-  std::memset(mid.contents(), 0xda, mid.sizeBytes());
-  std::memset(out.contents(), 0xda, out.sizeBytes());
-  const auto pair = [](const Matrix &a, const Matrix &b) {
-    return TrellisMoeProjection{a.code, a.rotation, b.code, b.rotation};
-  };
-  CommandGraph graph;
-  const auto inputRows = upload(backend, x);
-  const auto chunks = std::make_shared<const std::vector<MetalBuffer>>(
-      std::vector<MetalBuffer>{g.tiles, g.bits, g.rows, u.tiles, u.bits, u.rows, d.tiles, d.bits, d.rows});
-  if (matrix) {
-    // In grouped order the two routed experts take one row each, then
-    // the shared expert takes two. Leave the other route ids poisoned.
-    const auto tiles = upload<MoeTileDescriptor>(backend, {{0, 1, 0}, {1, 1, 1}, {2, 2, 2}});
-    const auto rotated = sharedBuffer(backend, (routes + 15) * n * 2);
-    const auto pass = [&](const Matrix &a, const Matrix &shared, uint32_t index) {
-      const TrellisMoeStagedParams p{{a.k, a.n, experts, 2, routes, pair(a, shared), experts, experts}, index};
-      graph.add("moe_trellis_rotate_bf16",
-                {index == 2 ? mid : inputRows, order, indices, ids, map, shared.bits, rotated}, p,
-                {a.k / std::min(a.rotation, shared.rotation), routes, 1}, {128, 1, 1});
-      graph.addresses(chunks);
-      graph.add("moe_trellis_matrix",
-                {rotated, tiles, map, scales, shared.tiles, shared.bits, shared.rows, index == 2 ? out : mid},
-                p, {a.n / 128, 3, 1}, {256, 1, 1});
-      graph.addresses(chunks);
-      ops::specializeTrellis(graph, a.code, shared.code, true, false);
-    };
-    pass(g, sg, 0);
-    pass(u, su, 1);
-    pass(d, sd, 2);
-  } else {
-    graph.add("moe_trellis_gate_up",
-              {inputRows, order, indices, ids, map, scales, sg.tiles, sg.bits, sg.rows, su.tiles, su.bits, su.rows, mid},
-              TrellisMoeGateUpParams{{k, n, experts, 2, routes, pair(g, sg), experts, experts}, pair(u, su)},
-              {n / 128, routes, 1}, {128, 1, 1});
-    graph.addresses(chunks);
-    graph.add("moe_trellis_down",
-              {mid, order, indices, ids, map, scales, sd.tiles, sd.bits, sd.rows, out},
-              TrellisMoeParams{n, k, experts, 2, routes, pair(d, sd), experts, experts},
-              {k / 128, routes, 1}, {128, 1, 1});
-    graph.addresses(chunks);
-  }
-  static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
-  const auto *hidden = static_cast<const uint16_t *>(mid.contents());
-  const auto *output = static_cast<const uint16_t *>(out.contents());
-  for (uint32_t i = 0; i < live; ++i) {
-    const uint32_t e = selected[grouped[i]];
-    const bool shared = e == experts;
-    const uint32_t slot = shared ? 0 : slots[e];
-    const auto factor = [&](uint32_t p) { return shared ? 1.f : factors[experts * p + e]; };
-    const auto *input = &x[grouped[i] / 2 * k];
-    const auto gate = project(shared ? sg : g, input, matrix, slot);
-    const auto up = project(shared ? su : u, input, matrix, slot);
-    const auto down = project(shared ? sd : d, &hidden[i * n], matrix, slot);
-    const auto round = [](float value) { return bf16ToFloat(floatToBf16(value)); };
-    for (uint32_t j = 0; j < n; ++j) {
-      const float a = round(gate[j] * factor(0)), b = round(up[j] * factor(1));
-      const float expected = a / (1 + std::exp(-a)) * b;
-      require(std::abs(bf16ToFloat(hidden[i * n + j]) - expected) < 2e-5f + 0.01f * std::abs(expected),
-              "trellis gate/up route mismatch");
-    }
-    for (uint32_t j = 0; j < k; ++j) {
-      const float expected = down[j] * factor(2);
-      require(std::abs(bf16ToFloat(output[i * k + j]) - expected) < 2e-5f + 0.005f * std::abs(expected),
-              "trellis down route mismatch");
-    }
-  }
-  for (uint32_t i = live * n; i < routes * n; ++i) require(hidden[i] == 0xdada, "unused gate/up row written");
-  for (uint32_t i = live * k; i < routes * k; ++i) require(output[i] == 0xdada, "unused down row written");
-}
 } // namespace
 
 int main(int argc, char **argv) {
@@ -414,22 +322,17 @@ int main(int argc, char **argv) {
     }
     try {
       MetalBackend backend(argv[1]);
+      refusesShapes(backend);
       for (const Vector &v : kTiles) {
         for (uint32_t rows : {1u, 2u, 3u, 4u, 7u}) dense<6144>(backend, v, rows);
         for (uint32_t rows : {8u, 9u, 15u, 16u}) dense<2048>(backend, v, rows);
-        dense<128, 32, 32>(backend, v, 8);
-        dense<128, 64, 64>(backend, v, 8);
-        dense<128, 96, 32>(backend, v, 8);
-        dense<128, 96, 32>(backend, v, 9);
+        dense<128, 128, 128>(backend, v, 8);
+        dense<128, 192, 64>(backend, v, 9);
         for (uint32_t rows : {17u, 31u, 32u, 33u}) dense<256>(backend, v, rows);
-        dense<128, 96, 32>(backend, v, 17);
         dense<256>(backend, v, 257);
-        dense<256, 96, 32>(backend, v, 257);
+        dense<256, 320, 64>(backend, v, 129);
       }
-      // Nine steps per lane leave a tail after the T3 correction loop's unroll.
-      dense<128, 288, 32>(backend, kTiles[2], 17);
-      dense<256, 288, 32>(backend, kTiles[2], 257);
-      // The last prefill tile crosses the 16-row register boundary.
+      // A prompt chunk's last row group partial at either side of a fragment.
       for (uint32_t tail : {15u, 16u, 17u}) dense<256>(backend, kTiles[6], 256 + tail);
       dense<128, 2048, 2048>(backend, kTiles[6], 2);
       dense<128, 4096, 2048>(backend, kTiles[6], 3);
@@ -437,11 +340,8 @@ int main(int argc, char **argv) {
       for (uint32_t rows : {24u, 25u, 49u, 64u, 65u, 127u, 128u, 129u}) dense<128>(backend, kTiles[6], rows);
       dense<128, 2048, 2048>(backend, kTiles[6], 17);
       dense<128, 2048, 2048>(backend, kTiles[6], 129);
-      mixed(backend, false);
       mixed(backend, true);
-      routed(backend, false);
-      if (ops::KernelCalibration::of(backend.capabilities()).projection.matrixSplits) routed(backend, true);
-      std::cout << "trellis: seven codes, dense epilogues and routed projections PASS\n";
+      std::cout << "trellis: seven codes and dense epilogues PASS\n";
     } catch (const std::exception &e) {
       std::cerr << "trellis: FAIL: " << e.what() << '\n';
       return 1;

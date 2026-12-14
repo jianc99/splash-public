@@ -13,12 +13,12 @@ template <class F> struct gguf_moe_test_format {
   template <class Body> void operator()(uint, Body body) const { body(F()); }
 };
 
-// A three-row expert followed immediately by a different one. Write even
-// the discarded rows of the 8-row matmul to expose any neighbor it read.
-template <class Input>
-kernel void gguf_moe_test_partial(Input input [[buffer(0)]], device uchar *weights [[buffer(1)]],
-                                  device uchar *meta [[buffer(2)]], device float *output [[buffer(3)]],
-                                  uint lane [[thread_index_in_simdgroup]]) {
+// A three-row expert followed immediately by a different one, read as the
+// chained down pass reads its coherent intermediate. Write even the
+// discarded rows of the 8-row matmul to expose any neighbor it read.
+kernel void gguf_moe_test_partial(device coherent(device) bfloat *input [[buffer(0)]],
+                                  device uchar *weights [[buffer(1)]], device uchar *meta [[buffer(2)]],
+                                  device float *output [[buffer(3)]], uint lane [[thread_index_in_simdgroup]]) {
   alignas(16) threadgroup half stage[kStagedSimdgroupStage];
   threadgroup half2 table[kQuantPairTableEntries];
   auto acc = staged_accumulator<8, 32, 32>(input, 64, stage);
@@ -28,12 +28,6 @@ kernel void gguf_moe_test_partial(Input input [[buffer(0)]], device uchar *weigh
                                    moe_tile_input_rows<8, true>(3));
   gguf_elements(acc, [&](uint r, uint c, float v) { output[r * 32 + c] = v; });
 }
-
-template <class Input> using PartialExpert = void(Input, device uchar *, device uchar *, device float *, uint);
-template [[host_name("gguf_moe_test_partial")]] kernel PartialExpert<device bfloat *>
-    gguf_moe_test_partial<device bfloat *>;
-template [[host_name("gguf_moe_test_partial_chained")]] kernel PartialExpert<device coherent(device) bfloat *>
-    gguf_moe_test_partial<device coherent(device) bfloat *>;
 
 // A reference pass's tile in format F, out of line, as the production gate/up pass's tiles are
 // (kernels/shared/moe_gguf.metal's moe_gate_up_staged): inlined, every format's tiles grew the 32-row passes until a

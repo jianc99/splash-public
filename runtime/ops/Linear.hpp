@@ -4,6 +4,7 @@
 #include "metal/CommandGraph.hpp"
 #include "metal/abi/ExecutionGeometry.h"
 #include "metal/abi/Gguf.h"
+#include "metal/abi/Trellis.h"
 #include "ops/KernelCalibration.hpp"
 #include "ops/Weights.hpp"
 
@@ -115,7 +116,7 @@ enum class LinearEpilogue : uint8_t { None, Residual, GateUp, UpWithGate, HyperL
 // tile's grid whose simdgroups run matmul2d on 16-row fragments from registers
 // (kernels/decode/linear_gguf_matrix.metal), in one or two row groups
 // (matrixRowGroups), split across threadgroups as the column tile is.
-enum class LinearTile : uint8_t { GgufStaged, GgufPrefill, GgufRegister, GgufPrefillInt8, GgufColumn, GgufMatrix, Trellis };
+enum class LinearTile : uint8_t { GgufStaged, GgufPrefill, GgufRegister, GgufPrefillInt8, GgufColumn, GgufMatrix };
 // One staged tile's most rows, and the register and column tiles' (the
 // decode tiles): a plan of more runs a decode step's two row groups of the
 // staged tile up to kMaximumStagedRows, a step of eight lanes, and a prefill
@@ -150,6 +151,20 @@ struct MatrixRowGroups final {
 [[nodiscard]] constexpr uint32_t matrixStorageRows(uint32_t rows) noexcept {
   const MatrixRowGroups groups = matrixRowGroups(rows);
   return groups.groups * groups.rows;
+}
+// The rows an oQh plan stores: its tile's fragments' whole rows, which it
+// reads and no more: 16-row fragments of the matrix tile's one row group
+// (gguf_matrix_trellis_*, up to a decode tile's rows), the prefill tile's
+// halves of TRELLIS_PREFILL_ROWS (gguf_prefill_trellis_*).
+[[nodiscard]] constexpr uint32_t trellisStorageRows(uint32_t rows, bool prefill) noexcept {
+  const uint32_t step = prefill ? TRELLIS_PREFILL_ROWS / 2 : kMatrixFragmentRows;
+  return (rows + step - 1) / step * step;
+}
+// The rows that name an oQh plan's kernel: its row group's on the matrix tile
+// (_m16 to _m64); none (0) past a decode tile's rows, on the prefill tile.
+// Where they change, its rows' classes start (QwenTargetGeometry::projectionStarts).
+[[nodiscard]] constexpr uint32_t trellisKernelRows(uint32_t rows) noexcept {
+  return rows <= kMaximumDecodeTileRows ? matrixRowGroups(rows).rows : 0;
 }
 // A one-pass gate/up pair's simdgroup holds both tensors' sums of every row:
 // up to 32 rows (kernels/shared/gguf_linear.metal); a plan of more runs the
@@ -348,6 +363,8 @@ public:
 private:
   friend class Linear;
   LinearPlan(LinearWorkload workload, LinearConfig config, FloatOutput destination = FloatOutput::BFloat16);
+  // An oQh projection's plan, rotated in blocks of `block` inputs.
+  LinearPlan(LinearWorkload workload, LinearConfig config, FloatOutput destination, uint32_t block);
   // Throws unless the tile takes the workload and the splits (LinearGguf.cpp).
   void requireConfiguration() const;
   LinearWorkload workload_;
@@ -355,7 +372,29 @@ private:
   FloatOutput destination_;
   // The plan's projection multiplies the rotated input (InputRotation).
   bool rotated_ = false;
+  // Its projection is oQh (Projection::isTrellis), rotated in blocks of block_
+  // inputs: its scratch holds the rotated rows and their block sums
+  // (trellisRotatedBytes) and, split on the matrix tile, partials and a
+  // counter per output block.
+  bool trellis_ = false;
+  uint32_t block_ = 0;
 };
+
+// An oQh plan's rotated scratch on the GGUF tiles: `rows` rotated bf16 rows of
+// k, for an fp32 destination's (elementBytes 4) followed by their low parts,
+// the rotated values less their bf16 rows (gguf_rotate_bits_f32_b*), then from
+// the 16-byte aligned offset each row's float sums of its k / block rotation
+// blocks.
+[[nodiscard]] constexpr uint64_t trellisLowOffset(uint64_t rows, uint32_t k, uint32_t elementBytes) noexcept {
+  return elementBytes == 4 ? rows * k * 2 : 0;
+}
+[[nodiscard]] constexpr uint64_t trellisSumsOffset(uint64_t rows, uint32_t k, uint32_t elementBytes) noexcept {
+  return (rows * k * elementBytes + 15) / 16 * 16;
+}
+[[nodiscard]] constexpr uint64_t trellisRotatedBytes(uint64_t rows, uint32_t k, uint32_t block,
+                                                     uint32_t elementBytes) noexcept {
+  return trellisSumsOffset(rows, k, elementBytes) + rows * (k / block) * sizeof(float);
+}
 
 // The plan defines which fields are used and how much scratch they require.
 struct LinearBuffers final {
@@ -441,6 +480,8 @@ public:
   // picks it.
   [[nodiscard]] static LinearPlan plan(LinearWorkload workload, LinearConfig config,
                                        FloatOutput destination);
+  // The plan of `config` for `workload` of `projection`, an oQh one's (its rotation) included, at its destination.
+  [[nodiscard]] static LinearPlan plan(LinearWorkload workload, LinearConfig config, const Projection &projection);
   // Whether a plain `plan` of `projection` takes the HyperLow epilogue: into
   // bf16 on the column or matrix tile, whose kernels decode every quantized
   // format at run time, of quantized segments alone. The policy plans a
@@ -512,6 +553,10 @@ private:
                        const Projection *gate) const;
   void addGgufColumn(metal::CommandGraph &graph, const LinearBuffers &buffers, const Projection &projection,
                      const LinearPlan &plan, const Projection *gate) const;
+  // An oQh projection's segments on the matrix tile, its rotated rows and their block sums in buffers.input
+  // (Linear::addGguf), each segment a dispatch that ends in the output transform (linear_gguf_matrix.metal).
+  void addTrellis(metal::CommandGraph &graph, const LinearBuffers &buffers, const Projection &projection,
+                        const LinearPlan &plan) const;
   void addGgufMatrix(metal::CommandGraph &graph, const LinearBuffers &buffers, const Projection &projection,
                      const LinearPlan &plan, const Projection *gate) const;
   void addGgufFloatSegments(metal::CommandGraph &graph, const LinearBuffers &buffers,

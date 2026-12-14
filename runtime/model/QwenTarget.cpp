@@ -42,24 +42,16 @@ void requirePrefillStates(const QwenTargetGeometry &geometry, const QwenTargetPr
 
 void QwenTargetGeometry::include(const ops::Projection &projection) {
   decodeProjections.push_back(projection.shape());
-  if (!projection.isTrellis() || projection.destination == ops::FloatOutput::Float32) return;
-  for (const auto &segment : projection.blocks().segments) {
-    if (!segment.isTrellis()) continue;
-    if (std::ranges::find(trellisWidths, segment.outputSize) == trellisWidths.end())
-      trellisWidths.push_back(segment.outputSize);
-  }
+  trellisProjections = trellisProjections || projection.isTrellis();
 }
 
-ops::ProjectionRowStarts QwenTargetGeometry::projectionStarts(const ops::ProjectionCalibration &projection) const {
+ops::ProjectionRowStarts QwenTargetGeometry::projectionStarts() const {
+  // An oQh projection's kernel is named by the rows of its tile (ops::trellisKernelRows), the same at a decode step's
+  // rows and a prompt chunk's: each row count where it changes starts a class.
   ops::ProjectionRowStarts starts;
-  for (const uint32_t width : trellisWidths) {
-    auto previous = ops::trellisTile(1, width, projection);
-    for (uint32_t rows = 2; rows < starts.size(); ++rows) {
-      const auto tile = ops::trellisTile(rows, width, projection);
-      if (tile != previous) starts.set(rows);
-      previous = tile;
-    }
-  }
+  if (!trellisProjections) return starts;
+  for (uint32_t rows = 2; rows < starts.size(); ++rows)
+    if (ops::trellisKernelRows(rows) != ops::trellisKernelRows(rows - 1)) starts.set(rows);
   return starts;
 }
 

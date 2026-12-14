@@ -1290,11 +1290,9 @@ void checkOqhImage(MetalBackend &backend, const std::filesystem::path &directory
         "a trellis GDN keeps matching affine beta and alpha as one float segment");
   model::QwenTargetGeometry geometry;
   geometry.include(input);
-  const auto starts = geometry.projectionStarts(ops::kApple9Projection);
-  check(starts.count() == 2 && starts[64] && starts[128],
-        "decode calibration follows the 1024 and 512 column segments independently of their packed stride");
-  const auto matrixStarts = geometry.projectionStarts(ops::kApple10Projection);
-  check(matrixStarts.none(), "one trellis matrix kernel covers every decode row count");
+  const auto starts = geometry.projectionStarts();
+  check(starts.count() == 3 && starts[17] && starts[33] && starts[49],
+        "an oQh projection's row groups of 16 to 64 rows name its kernels, at decode and prefill rows alike");
   static_cast<void>(format.norm(firstLayer, g.hiddenSize, "post-attention-norm"));
   check(!model::readMoeBlock(firstLayer, g, experts, 0).chunks.empty(), "ordinary MLX experts keep GGUF chunks");
   firstLayer.finish();

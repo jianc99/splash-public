@@ -3,27 +3,10 @@
 #include "metal/abi/Trellis.h"
 
 #ifdef __METAL_VERSION__
-#include "metal/kernels/common/hadamard.h"
-struct TrellisTile {
-  device const uint32_t *data;
-  // Packed groups have four adjacent words in one aligned load. A
-  // single-tile group (K not divisible by 64) uses scalar reads.
-  uint32_t stride, lane;
-
-  uint32_t operator[](uint32_t i) const {
-    return stride == 4 ? reinterpret_cast<device const metal::uint4 *>(data)[i][lane] : data[i];
-  }
-  TrellisTile operator+(uint32_t i) const { return {data + i * stride, stride, lane}; }
-};
-
-inline TrellisTile trellis_tile(device const uint32_t *data, uint64_t index, uint32_t words, uint32_t inputs) {
-  if (trellis_tile_stride(inputs) == 1) return {data + index * words, 1, 0};
-  return {data + (index & ~uint64_t(3)) * words, 4, uint32_t(index & 3)};
-}
-using TrellisQuad = metal::float4;
 #define TRELLIS_CONSTANT constant constexpr
 #else
 #include <array>
+// The CPU references' tile: its words in FITQ order.
 using TrellisTile = const uint32_t *;
 using TrellisQuad = std::array<float, 4>;
 #define TRELLIS_CONSTANT inline constexpr
@@ -122,70 +105,31 @@ inline constexpr float trellis_centre(uint32_t code) {
                                               : code == TrellisT5 ? 114.5f : 112.5f;
 }
 
+#ifndef __METAL_VERSION__
+// The centred values of four consecutive columns (CPU references).
 inline TrellisQuad trellis_quad(TrellisTile tile, uint32_t code, uint32_t row, uint32_t quad) {
   const uint32_t values = trellis_bytes(tile, code, row, quad);
   const float centre = trellis_centre(code);
   return {float(values & 255u) - centre, float((values >> 8) & 255u) - centre,
           float((values >> 16) & 255u) - centre, float(values >> 24) - centre};
 }
+#endif
 
 #ifdef __METAL_VERSION__
 using namespace metal;
 
-inline float trellis_signed(float x, device const uint *signs, uint i) {
-  return (signs[i / 32] >> (i % 32)) & 1u ? -x : x;
+// Codes up to T3 centre at 32347/256, which half does not hold: the GGUF
+// tiles stage q - 126 exactly and their epilogue adds the rest of the centre
+// times the row's input sum. The other codes' centred values fit half.
+constant constexpr float kTrellisCentreRest = 126.0f - 32347.0f / 256.0f;
+inline half trellis_staged_centre(uint code) { return code <= TrellisT3 ? 126.0h : half(trellis_centre(code)); }
+
+// Four codes of one quad as q - centre in half: at 512 the half spacing is
+// 0.5, so 512 + q and 512 + centre are exact for half-integer centres too.
+inline half4 trellis_half4(uint bytes, half centre) {
+  const auto even = as_type<half2>(((bytes << 1) & 0x01fe01feu) | 0x60006000u);
+  const auto odd = as_type<half2>(((bytes >> 7) & 0x01fe01feu) | 0x60006000u);
+  return half4(even, odd).xzyw - (512.0h + centre);
 }
 
-// Both the register dot and the matrix tile start with H(D x).
-inline void trellis_rotate_input(device const bfloat *input, device const uint *signs, uint base, uint size,
-                                 uint tid, threadgroup float *scratch) {
-  for (uint i = tid; i < size; i += TRELLIS_THREADS)
-    scratch[i] = hadamard32(trellis_signed(float(input[base + i]), signs, base + i), tid);
-  hadamard_finish<TRELLIS_THREADS>(scratch, size, tid);
-}
-
-// FITQ section 7. One input vector and one expert's planes, in 16 x 16
-// tile order. The checkpoint's row scales already include the code unit.
-// The scratch can be reused for another projection on return.
-inline float trellis_project128(device const bfloat *input, device const uint *tiles, device const uint *signs,
-                                device const float *scales, uint code, uint input_size, uint rot_in,
-                                uint first_output, uint tid, threadgroup float *scratch) {
-  const uint row = first_output + tid;
-  const uint words = trellis_words(code);
-  const auto strip = tiles + ulong(row / 16) * (input_size / 16) * words;
-  const float unit = rsqrt(float(rot_in));
-  float4 sums = 0;
-  for (uint base = 0; base < input_size; base += rot_in) {
-    trellis_rotate_input(input, signs, base, rot_in, tid, scratch);
-    // Specialize only the dot product so the bit windows and fine planes
-    // are constant for the entire strip. Every thread takes the same case.
-    const auto accumulate = [&](uint format) __attribute__((always_inline)) {
-      for (uint k = 0; k < rot_in; k += 16) {
-        const auto tile = trellis_tile(strip, (base + k) / 16, words, input_size);
-#pragma unroll
-        for (uint q = 0; q < 4; ++q) {
-          const uint i = k + 4 * q;
-          const float4 x(scratch[i], scratch[i + 1], scratch[i + 2], scratch[i + 3]);
-          sums += (x * unit) * trellis_quad(tile, format, row % 16, q);
-        }
-      }
-    };
-    switch (code) {
-    case TrellisT2: accumulate(TrellisT2); break;
-    case TrellisT2p5: accumulate(TrellisT2p5); break;
-    case TrellisT3: accumulate(TrellisT3); break;
-    case TrellisT3p5: accumulate(TrellisT3p5); break;
-    case TrellisT4: accumulate(TrellisT4); break;
-    case TrellisT5: accumulate(TrellisT5); break;
-    case TrellisT6: accumulate(TrellisT6); break;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-  }
-  const float y = ((sums.x + sums.y) + (sums.z + sums.w)) * scales[row];
-  scratch[tid] = hadamard32(y, tid);
-  hadamard_finish<TRELLIS_THREADS>(scratch, TRELLIS_THREADS, tid);
-  const float result = trellis_signed(scratch[tid] * rsqrt(float(TRELLIS_THREADS)), signs + input_size / 32, row);
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  return result;
-}
 #endif
