@@ -720,7 +720,7 @@ void Linear::addGgufColumn(metal::CommandGraph &graph, const LinearBuffers &b, c
 // TRELLIS_OUTPUT_BLOCK columns, the codes function constants (specialized as specializeFormats does formats). On the
 // matrix tile (gguf_matrix_trellis_*, linear_gguf_matrix.metal) a threadgroup takes the plan's rows of one K
 // partition, which, split, meet in the partials and a counter per output block; on the prefill tile
-// (gguf_prefill_trellis_*, gguf_prefill_trellis.metal) a tile of GGUF_PREFILL_ROWS rows.
+// (gguf_prefill_trellis_*, gguf_prefill_trellis.metal) a tile of TRELLIS_PREFILL_ROWS rows.
 static_assert(TRELLIS_PREFILL_SIMDGROUPS * 32 == TRELLIS_OUTPUT_BLOCK, "the oQh prefill tile's simdgroups hold two strips");
 void Linear::addTrellis(metal::CommandGraph &graph, const LinearBuffers &b, const Projection &p,
                         const LinearPlan &plan) const {

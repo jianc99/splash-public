@@ -280,8 +280,9 @@ struct LinearScratch final {
   metal::MetalBuffer sums;
   metal::MetalBuffer partials;
   metal::MetalBuffer counters;
-  // Rotated BF16 rows for InputRotation or trellis matrix tiles.
-  // Sized by scratchSize(shape, rows).rotated.
+  // Rotated BF16 rows for InputRotation, or an oQh projection's for its
+  // matrix or prefill tile, with their block sums and an fp32 destination's
+  // low parts (trellisRotatedBytes). Sized by scratchSize(shape, rows).rotated.
   metal::MetalBuffer rotated{};
   // An updated projection's t = A x and base sums before the epilogue.
   metal::MetalBuffer loraDown{};
@@ -555,10 +556,11 @@ private:
                        const Projection *gate) const;
   void addGgufColumn(metal::CommandGraph &graph, const LinearBuffers &buffers, const Projection &projection,
                      const LinearPlan &plan, const Projection *gate) const;
-  // An oQh projection's segments on the matrix tile, its rotated rows and their block sums in buffers.input
-  // (Linear::addGguf), each segment a dispatch that ends in the output transform (linear_gguf_matrix.metal).
+  // An oQh projection's segments in one dispatch on the matrix tile (linear_gguf_matrix.metal) or the prefill tile
+  // (gguf_prefill_trellis.metal), which ends in the output transform, its rotated rows and their block sums in
+  // buffers.input (Linear::addGguf).
   void addTrellis(metal::CommandGraph &graph, const LinearBuffers &buffers, const Projection &projection,
-                        const LinearPlan &plan) const;
+                  const LinearPlan &plan) const;
   void addGgufMatrix(metal::CommandGraph &graph, const LinearBuffers &buffers, const Projection &projection,
                      const LinearPlan &plan, const Projection *gate) const;
   void addGgufFloatSegments(metal::CommandGraph &graph, const LinearBuffers &buffers,

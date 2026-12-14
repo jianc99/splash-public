@@ -389,6 +389,25 @@ LinearConfig selectProjection(const KernelCalibration &calibration, Int8Activati
   return config;
 }
 
+// An oQh projection runs the matrix tile (gguf_matrix_trellis_*), which
+// decodes its tiles, up to a decode tile's rows, K split by the matrix law at
+// the code's bits (the law of the family's own matrix tile, or kMatrixLaw on a
+// family whose oQh tile stages its weights, trellisStaged); a prompt chunk of
+// more rows runs the prefill tile (gguf_prefill_trellis_*) unsplit, which
+// decodes each weight once for a tile of TRELLIS_PREFILL_ROWS rows and reads
+// each row once for its output block. K holds a 64-input unit for each
+// simdgroup along it (requireTrellis checks a segment's, LinearPlan a split
+// plan's); the plan refuses an epilogue but the residual (LinearPlan).
+LinearConfig trellisProjection(const KernelCalibration &calibration, LinearWorkload w, uint32_t bits16) noexcept {
+  const ProjectionCalibration &p = calibration.projection;
+  const auto [n, k] = w.matrix;
+  if (w.rows > kMaximumDecodeTileRows) return {.tile = LinearTile::GgufPrefill, .splits = 1};
+  return {.tile = LinearTile::GgufMatrix,
+          .splits = lawSplits(p.matrixSplits.value_or(kMatrixLaw),
+                              n / TRELLIS_OUTPUT_BLOCK * trellisBytesInFlight(bits16, trellisStaged(calibration)), k,
+                              calibration.memoryBytesPerSecond)};
+}
+
 // The plan of the shape's flags; where the register tile may run (it runs a
 // unit of FourBitsOrMore), a unit of other formats or one it does not take
 // stages, of the most bits per weight, whose partials weigh least against the
@@ -402,25 +421,6 @@ LinearConfig selectProjection(const KernelCalibration &calibration, Int8Activati
 // take also has each staged configuration's int8 form where decodeInt8 takes
 // it at its splits, or at the most fewer that keep whole PQ2_0 blocks, as a
 // plan of the unit's own bits per weight may split.
-// An oQh projection runs the matrix tile (gguf_matrix_trellis_*), which
-// decodes its tiles, up to a decode tile's rows, K split by the matrix law at
-// the code's bits (the law of the family's own matrix tile, or kMatrixLaw on a
-// family whose oQh tile stages its weights, trellisStaged); a prompt chunk of
-// more rows runs the prefill tile (gguf_prefill_trellis_*) unsplit, which
-// decodes each weight once for a tile of GGUF_PREFILL_ROWS rows and reads each
-// row once for its output block. K holds a 64-input unit for each simdgroup
-// along it (Projection checks a whole 64-input unit per part); the plan
-// refuses an epilogue but the residual (LinearPlan).
-LinearConfig trellisProjection(const KernelCalibration &calibration, LinearWorkload w, uint32_t bits16) noexcept {
-  const ProjectionCalibration &p = calibration.projection;
-  const auto [n, k] = w.matrix;
-  if (w.rows > kMaximumDecodeTileRows) return {.tile = LinearTile::GgufPrefill, .splits = 1};
-  return {.tile = LinearTile::GgufMatrix,
-          .splits = lawSplits(p.matrixSplits.value_or(kMatrixLaw),
-                              n / TRELLIS_OUTPUT_BLOCK * trellisBytesInFlight(bits16, trellisStaged(calibration)), k,
-                              calibration.memoryBytesPerSecond)};
-}
-
 std::vector<LinearConfig> decodeConfigurations(const KernelCalibration &calibration, Int8Activations int8Activations,
                                                StepKind step, LinearWorkload w, const UnitFormats &unit) {
   const ProjectionCalibration &p = calibration.projection;
