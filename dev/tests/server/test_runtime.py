@@ -1709,7 +1709,7 @@ class RuntimeTests(unittest.TestCase):
             replacement.result(2)
 
     @fast_liveness_probe
-    def test_end_timer_failure_keeps_the_grace_and_checks_for_an_answer(self):
+    def test_the_probe_holds_each_end_to_its_acknowledgement_deadline(self):
         def handler(process, message):
             if isinstance(message, wire.StatusRequestFrame):
                 answer_status(process, message)
@@ -1722,7 +1722,8 @@ class RuntimeTests(unittest.TestCase):
         self.addCleanup(runtime.close)
         process = factory.processes[0]
         first, second = runtime.submit(request(1)), runtime.submit(request(2))
-        with mock.patch.object(threading, "Timer", side_effect=RuntimeError):
+        # An end starts no thread: the probe of the pending calls watches it.
+        with mock.patch.object(threading.Thread, "start", side_effect=RuntimeError):
             self.assertTrue(first.cancel())
         process.send(
             wire.DoneEvent(
@@ -1735,8 +1736,7 @@ class RuntimeTests(unittest.TestCase):
 
         # Even a loop still answering status must acknowledge the stop.
         lost = runtime.submit(request(3))
-        with mock.patch.object(threading.Timer, "start", side_effect=RuntimeError):
-            self.assertTrue(lost.stop())
+        self.assertTrue(lost.stop())
         with self.assertRaisesRegex(engine_runtime.EngineUnhealthy, "acknowledge"):
             lost.result(2)
         self.assertEqual(runtime.pending_count, 0)

@@ -289,9 +289,9 @@ class RuntimeCall:
         self._provider_error: MaskComputationFailed | PixelsUnavailable | None = None
         self._callback_error: BaseException | None = None
         self._end_requested = False
-        self._end_timer = None
-        # Only when the acknowledgement timer cannot start. The liveness
-        # probe checks it under the runtime's state lock.
+        # When the engine must have acknowledged a cancel or stop
+        # (time.monotonic()). The liveness probe checks it under the
+        # runtime's state lock.
         self._end_deadline = math.inf
 
     @property
@@ -520,9 +520,6 @@ class RuntimeCall:
             self.mask_provider = None
             callback, self._on_complete = self._on_complete, None
             self._event.set()
-            if self._end_timer is not None:
-                self._end_timer.cancel()
-                self._end_timer = None
         if callback is not None:
             try:
                 callback(self)
@@ -1396,34 +1393,21 @@ class MultiplexedRuntime:
         try:
             encoded = wire.serialize_message(frame)
             self._write_bytes(encoded, call.generation, call=call)
+            with self._state_lock:
+                # The liveness probe, which runs while any call is pending,
+                # fails the engine if the end is not acknowledged by then.
+                call._end_deadline = (
+                    time.monotonic() + self._thresholds.end_acknowledgement
+                )
         except TimeoutError:
             # Unlike a request that has not been sent, a cancel or stop cannot
             # be dropped while leaving the generation healthy and doing work.
             self._fail_generation(
                 call.generation, EngineUnhealthy("native end write timed out")
             )
-            return
         except EngineRuntimeError:
             # Generation failure is already delivered to every in-flight call.
             return
-        try:
-            with call._lock:
-                if not call.done:
-                    timer = threading.Timer(
-                        self._thresholds.end_acknowledgement,
-                        self._end_unacknowledged,
-                        (call,),
-                    )
-                    timer.daemon = True
-                    timer.start()
-                    call._end_timer = timer
-        except RuntimeError:
-            # The liveness probe can check the deadline on its next
-            # round without ending unrelated requests over a thread limit.
-            with self._state_lock:
-                call._end_deadline = (
-                    time.monotonic() + self._thresholds.end_acknowledgement
-                )
 
     def _end_unacknowledged(self, call):
         with self._state_lock:
@@ -1454,7 +1438,8 @@ class MultiplexedRuntime:
     def _probe_liveness(self, generation: int, failed: threading.Event) -> None:
         """The engine's reader thread drains stdin even while its loop is
         stuck, so writes keep progressing; only an answer from the loop shows
-        it runs."""
+        it runs. A loop that answers must still acknowledge each cancel or
+        stop by its deadline."""
         while not failed.wait(supervision.LIVENESS_INTERVAL_SECONDS):
             with self._state_lock:
                 if failed.is_set():
