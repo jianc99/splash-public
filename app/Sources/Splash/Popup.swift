@@ -91,6 +91,7 @@ struct PopupList: View {
                     Divider().padding(.horizontal, 8).padding(.vertical, 4)
                 }
                 PopupRow(item: item, chosen: item.id == chosen, highlighted: $highlighted) { choose(item.id) }
+                    .focusable(!item.disabled)
                     .focused($focused, equals: item.id)
                     .focusEffectDisabled()
                     .id(item.id)
@@ -208,7 +209,7 @@ final class Popup {
         panel.hasShadow = false
         panel.contentView = host
         window.addChildWindow(panel, ordered: .above)
-        panel.makeKey()
+        if window.isKeyWindow { panel.makeKey() }
         self.panel = panel
         isOpen = true
         Self.open = self
