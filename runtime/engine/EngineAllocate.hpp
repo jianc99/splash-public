@@ -169,7 +169,10 @@ auto Engine::allocate(Attempt &&attempt, const ClaimSpec &spec, Refusal refusal)
     // The host's exemption takes nothing for it.
     result.freed = result.freed || exempt || !ledger.claim(claim.id).hostExempt;
     freedFor.emplace_back(need, freed.outcome == FreeOutcome::Met);
-    signalResourceProgress();
+    // A host exemption alone helps only this allocation. Wake other
+    // waiters when the attempt actually released resources.
+    if (freed.nowBytes || freed.pages || freed.stateBuffers)
+      signalResourceProgress();
     admission = tryOnce();
   }
   // The host's exemption covers this allocation's retries alone.
