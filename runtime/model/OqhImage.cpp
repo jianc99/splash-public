@@ -20,9 +20,9 @@ namespace {
 template <uint32_t Code>
 void orderTiles(uint32_t *data, uint32_t columns, uint64_t tileRows) {
   constexpr uint32_t width = 32;
-  // Adjacent K tiles share each word index in groups of four when the
-  // entire row fits that layout. Stripe boundaries always align to a group.
-  const uint32_t stride = trellis_tile_stride(columns);
+  // Adjacent K tiles share each word index in groups of four (K is a
+  // multiple of 64). Stripe boundaries always align to a group.
+  constexpr uint32_t stride = TRELLIS_TILE_STRIDE;
   std::array<uint32_t, width * Code> stripe;
   for (uint64_t row = 0; row < tileRows; ++row) {
     for (uint32_t col = 0; col < columns / 16; col += width) {

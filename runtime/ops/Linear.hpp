@@ -483,7 +483,7 @@ public:
   // picks it.
   [[nodiscard]] static LinearPlan plan(LinearWorkload workload, LinearConfig config,
                                        FloatOutput destination);
-  // The plan of `config` for `workload` of `projection`, an oQh one's (its rotation) included, at its destination.
+  // The plan of `config` for `workload` of the oQh `projection`, in its rotation's blocks, at its destination.
   [[nodiscard]] static LinearPlan plan(LinearWorkload workload, LinearConfig config, const Projection &projection);
   // Whether a plain `plan` of `projection` takes the HyperLow epilogue: into
   // bf16 on the column or matrix tile, whose kernels decode every quantized

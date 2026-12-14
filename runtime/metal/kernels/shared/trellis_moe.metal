@@ -41,7 +41,7 @@ kernel void moe_trellis_load(device const uchar *staging [[buffer(0)]], device c
   if (i >= q.rows / 16 * width) return;
   const uint atStripe = i % width % 32, first = i - atStripe;
   const uint count = min(32u, width - first % width);
-  const uint code = q.trellis_code, stride = trellis_tile_stride(q.columns);
+  const uint code = q.trellis_code, stride = TRELLIS_TILE_STRIDE;
   auto dst = reinterpret_cast<device uint *>(c.w0 + local * q.slot_bytes[0]);
   trellis_unpack_tile(dst + (i - i % stride) * code + i % stride,
                       StagedWords{src(0) + first * code + 4 * atStripe}, code, 4 * count, stride);
@@ -107,10 +107,6 @@ kernel void moe_trellis_rotate(device const bfloat *input [[buffer(0)]],
   }
   if (tid == 0) reinterpret_cast<device float *>(output + p.sums_offset)[ulong(row) * (p.width / Block) + group.x] = sum;
 }
-template [[host_name("moe_trellis_rotate_b32")]] kernel void moe_trellis_rotate<32>(
-    device const bfloat *, device const MoeTileDescriptor *, device const uint *, device const uint *,
-    device const uint *, device const uint *, device uchar *, constant MoeTrellisRotateParams &, constant ulong *, uint3,
-    uint);
 template [[host_name("moe_trellis_rotate_b64")]] kernel void moe_trellis_rotate<64>(
     device const bfloat *, device const MoeTileDescriptor *, device const uint *, device const uint *,
     device const uint *, device const uint *, device uchar *, constant MoeTrellisRotateParams &, constant ulong *, uint3,

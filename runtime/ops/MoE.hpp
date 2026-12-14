@@ -317,11 +317,11 @@ public:
 }
 
 // A trellis block's expert passes (ops/MoE.cpp addTrellisExperts, kernels/shared/trellis_moe.metal): the grouped
-// rows they rotate (a row per route, and a tile's rows less one more, 15 at the fewest, which hold the rows a tile's
-// last 16-row fragment may read past its live rows) and the grouped input those take: the rows of the wider pass
+// rows they rotate (a row per route, and a tile's rows less one more, which hold the rows a tile's last 16-row
+// fragment may read past its live rows) and the grouped input those take: the rows of the wider pass
 // input, 16-byte aligned, then their block sums, a sum per TRELLIS_ROTATION_MIN inputs at most.
 [[nodiscard]] constexpr uint64_t trellisGroupedRows(MoeShape shape, uint32_t rows, uint32_t tileRows) noexcept {
-  return uint64_t{rows} * shape.routesPerToken() + (tileRows > 16 ? tileRows : 16) - 1;
+  return uint64_t{rows} * shape.routesPerToken() + tileRows - 1;
 }
 [[nodiscard]] constexpr uint64_t trellisGroupedBytes(MoeShape shape, uint32_t rows, uint32_t tileRows) noexcept {
   const uint64_t grouped = trellisGroupedRows(shape, rows, tileRows);

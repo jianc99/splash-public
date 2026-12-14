@@ -210,7 +210,6 @@ LinearPlan::LinearPlan(LinearWorkload w, LinearConfig config, FloatOutput destin
 
 LinearPlan LinearPlan::sums() const {
   const LinearWorkload w{workload_.matrix, workload_.rows, LinearEpilogue::None};
-  if (trellis_) return LinearPlan(w, config_, FloatOutput::Float32, block_);
   LinearPlan plan(w, config_, FloatOutput::Float32);
   plan.rotated_ = rotated_;
   return plan;
@@ -256,10 +255,7 @@ LinearPlan Linear::plan(LinearWorkload workload, LinearConfig config, FloatOutpu
   return LinearPlan(workload, config, destination);
 }
 LinearPlan Linear::plan(LinearWorkload workload, LinearConfig config, const Projection &p) {
-  if (p.isTrellis()) return LinearPlan(workload, config, p.destination, p.rotation.block);
-  LinearPlan plan(workload, config, p.destination);
-  plan.rotated_ = static_cast<bool>(p.rotation);
-  return plan;
+  return LinearPlan(workload, config, p.destination, p.rotation.block);
 }
 LinearPlan Linear::plan(LinearWorkload w, const Projection &p, const Projection *gate) const {
   validate(w);

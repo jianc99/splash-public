@@ -65,7 +65,6 @@ struct RuntimeCacheIdentity {
   // every cached page and state was computed at.
   std::string_view cachedStates = "int8";
   ops::Int8Activations activations = ops::Int8Activations::On;
-  bool trellisBf16 = false;
 };
 
 [[nodiscard]] RuntimeCacheIdentity makeRuntimeCacheIdentity(std::string_view combinedManifestSha256,
@@ -73,8 +72,11 @@ struct RuntimeCacheIdentity {
                                                             std::string_view buildId, kv::Layout targetKvLayout,
                                                             model::RopeScaling ropeScaling);
 
-// Persistent copies depend on models, layouts, RoPE, activation precision
-// and cache format. Compatible builds share the same namespace.
+// The name of the directory a persistent cache tier keeps its files in:
+// what its copies hold, from the models that computed them, the KV and
+// state layouts, the target's RoPE scaling, bf16 activations and the format
+// of the cache's files. The build is not part of it; a change to what a copy holds bumps
+// the cache's format instead.
 [[nodiscard]] std::string persistentCacheNamespace(const RuntimeCacheIdentity &identity,
                                                    const model::CompositeStateLayout &states);
 
