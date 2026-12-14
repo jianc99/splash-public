@@ -38,7 +38,7 @@ bool WriteBehind::fallsDue(Point &point) const {
   if (!point.base || !cache_.stillTakenBack(point.base)) {
     if (point.chain.empty())
       point.chain = cache_.chainBlocks(point.block);
-    point.base = cache_.deepestTakenBack(point.block);
+    point.base = cache_.deepestTakenBack(point.chain);
   }
   const uint32_t pages = cache_.chainLength(point.block) - (point.base ? cache_.chainLength(point.base) : 0);
   return pages * KvCache::pageTokens >= kMinimumTokens;

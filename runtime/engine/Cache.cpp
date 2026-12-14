@@ -4684,21 +4684,17 @@ PersistStatus Cache::persist(uint64_t block) {
   return settled(inFlight && state == PersistStatus::Durable ? PersistStatus::Started : state);
 }
 
-uint64_t Cache::deepestTakenBack(uint64_t block, bool landed) const {
-  if (!kv_.contains(block))
-    return 0;
-  const std::vector<uint64_t> blocks = kv_.chain(block).blocks;
+uint64_t Cache::deepestTakenBack(std::span<const uint64_t> blocks) const {
   uint64_t deepest = 0;
   bool whole = true;
-  searchVisits_ += blocks.size();
   for (size_t index = 0; index + 1 < blocks.size(); ++index) {
     const uint64_t id = blocks[index];
-    whole = whole && (landed ? copyLanded(id, false) : kv_.slot(id) != nullptr);
-    // With every base part above it landed (`whole`), a point has landed
-    // once its state's copy and its tail's window parts have
-    // (pointLanded), which asks no walk of the chain again at each block.
-    if (landed ? whole && copyLanded(id, true) && tailLanded(id)
-               : (whole && states_.onDisk(id)) || id == persisting_.block)
+    ++searchVisits_;
+    whole = whole && kv_.slot(id) != nullptr;
+    // Beyond the first missing copy only the point persist() is writing can count.
+    if (!whole && !persisting_.block)
+      break;
+    if ((whole && states_.onDisk(id)) || id == persisting_.block)
       deepest = id;
   }
   return deepest;
