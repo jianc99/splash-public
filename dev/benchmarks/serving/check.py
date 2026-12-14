@@ -228,7 +228,9 @@ def invalid(run: Run, build: str | None, streamed: bool) -> list[str]:
     """Why a run measured nothing and is to be repeated: it did not end with
     DONE for a reason that is not the server's (G8 judges those), it served
     another build, the experts did not stream from the start when they
-    were to, or a decode measurement lacks its output token count."""
+    were to, or a decode measurement lacks its output token count. check_run
+    adds an agent or edit run without consistent prompt usage, which its
+    conversation gate reads."""
     reasons = []
     if not run.complete and run.meta.get("failure") not in SERVER_FAILURES:
         reasons.append(
@@ -637,7 +639,9 @@ def check_run(
     run also on its load window, every client served, G4, G9, the store
     line and its first tokens' waits (FIRST_TOKEN_MARGIN). An agent or edit
     run also on its conversations (conversation_failures), and notes what it
-    measured (write_notes)."""
+    measured (write_notes); one with no request, or with an answer that
+    lacks its prompt length or a cached token count of at most that length,
+    is invalid instead."""
     result = {
         "invalid": invalid(run, build, streamed),
         "failures": g8_failures(run),
