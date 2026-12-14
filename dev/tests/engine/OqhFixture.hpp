@@ -1,6 +1,10 @@
 #pragma once
 
+// The synthetic target takes the GGUF fixtures, which are Objective-C++. A C++ test includes the references and
+// the one-projection checkpoint alone.
+#ifdef __OBJC__
 #include "GgufFixtures.hpp"
+#endif
 #include "TestCheckpoint.hpp"
 #include "model/SafetensorsCheckpoint.hpp"
 
@@ -183,6 +187,7 @@ inline void writeOqhProjection(const std::filesystem::path &root, const std::str
                        {name + ".tq_rscale", "F32", {n}, bytes(scales)}});
 }
 
+#ifdef __OBJC__
 // An ordinary MLX expert block followed by a trellis block. Ordinal
 // words distinguish stripes, experts and slices of the fused projections.
 inline auto oqhTarget(const std::filesystem::path &directory, uint32_t experts = 4, uint32_t variant = 0) {
@@ -234,5 +239,6 @@ inline auto oqhTarget(const std::filesystem::path &directory, uint32_t experts =
   splash::test::writeSyntheticShard(root / "model.safetensors", shard);
   return std::tuple{g, root, std::move(manifest)};
 }
+#endif
 
 } // namespace splash::test

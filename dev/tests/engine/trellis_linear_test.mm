@@ -2,8 +2,10 @@
 // (gguf_rotate_bits_b*), the trellis decode of each 64-input unit in the tile's registers, or in threadgroup memory
 // where its strips stage their weights (Apple9), the K partitions and row groups of the GGUF plans, and the output
 // transform of each 128-column block in the last arrival, against a double CPU reference of FITQ 1.0 sections 6 and 7
-// with the rotated input rounded once to bf16.
+// with the rotated input rounded once to bf16. The reference decodes with OqhFixture.hpp's, apart from the kernels'
+// trellis_bytes.
 #include "LinearNumerics.hpp"
+#include "OqhFixture.hpp"
 #include "TestBuffers.hpp"
 #include "metal/abi/Gguf.h"
 #include "metal/abi/Trellis.h"
@@ -42,12 +44,13 @@ template <class T> MetalBuffer upload(MetalBackend &backend, const std::vector<T
   return buffer;
 }
 
-// A tensor in FITQ order for the reference, interleaved for the GPU as the image stores it (trellis_tile_stride).
+// A tensor in FITQ order for the reference, interleaved for the GPU as the image stores it (trellis_tile_stride),
+// and its weights by the reference's decode (test::fitqWeights).
 // Signs: k input bits, then n output bits; `inputSigns` replaces the input bits (segments of one projection).
 struct Matrix {
   uint32_t code, k, n, rotation;
   std::vector<uint32_t> words, signs;
-  std::vector<float> scales;
+  std::vector<float> scales, values;
   MetalBuffer tiles, bits, rows;
 
   Matrix(MetalBackend &backend, uint32_t code, uint32_t k, uint32_t n, uint32_t seed,
@@ -58,6 +61,7 @@ struct Matrix {
     for (auto &word : signs) word = next(seed);
     if (inputSigns) std::copy(inputSigns->begin(), inputSigns->begin() + k / 32, signs.begin());
     for (auto &scale : scales) scale = (8 + next(seed) % 32) / 16384.f;
+    values = test::fitqWeights(words, code, n, k);
     if (k % 64 == 0) {
       tiles = sharedBuffer(backend, words.size() * sizeof(uint32_t));
       auto *dst = static_cast<uint32_t *>(tiles.contents());
@@ -93,13 +97,10 @@ std::vector<double> reference(const Matrix &w, const uint16_t *input, std::vecto
     x[i] = rounded ? bf16ToFloat(floatToBf16(float(v))) : v;
   }
   for (uint32_t i = 0; i < w.n; ++i) {
-    for (uint32_t j = 0; j < w.k; j += 4) {
-      const auto *tile = w.words.data() + ((i / 16) * (w.k / 16) + j / 16) * w.code;
-      const auto q = trellis_quad(tile, w.code, i % 16, (j % 16) / 4);
-      for (uint32_t v = 0; v < 4; ++v) {
-        y[i] += x[j + v] * q[v];
-        m[i] += std::abs(x[j + v] * q[v]);
-      }
+    const float *row = w.values.data() + size_t{i} * w.k;
+    for (uint32_t j = 0; j < w.k; ++j) {
+      y[i] += x[j] * row[j];
+      m[i] += std::abs(x[j] * row[j]);
     }
     y[i] *= w.scales[i];
     m[i] *= w.scales[i];

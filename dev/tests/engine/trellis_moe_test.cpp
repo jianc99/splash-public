@@ -1,5 +1,6 @@
 #include "LinearNumerics.hpp"
 #include "MoeStep.hpp"
+#include "OqhFixture.hpp"
 #include "TestBuffers.hpp"
 #include "metal/abi/TrellisMoe.h"
 #include "metal/kernels/common/trellis.h"
@@ -7,17 +8,22 @@
 #include "ops/KernelSelection.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cstring>
 #include <iterator>
+#include <map>
 #include <optional>
 #include <iostream>
 #include <random>
 #include <string>
+#include <utility>
 #include <vector>
 
 // The oQh expert passes of a MoE block (ops/MoE.cpp addTrellisExperts) against a CPU reference of each route, on tiles
 // of one to four 16-row fragments, in registers and staged (a device without the matrix tile), on the decode, verify
-// and prefill plans selectMoe gives a trellis block.
+// and prefill plans selectMoe gives a trellis block; and a streamed expert's load of each code (moe_trellis_load)
+// against the fixture's oQh v2 words. The reference decodes with OqhFixture.hpp's, apart from the kernels'
+// trellis_bytes.
 namespace {
 using namespace splash;
 using namespace splash::ops;
@@ -43,30 +49,44 @@ void hadamard(std::vector<float> &v, uint32_t size) {
   for (auto &x : v) x *= 1.f / std::sqrt(float(size));
 }
 
-// One tensor of an expert's slot (metal/abi/TrellisMoe.h) on one bf16 row: its input rotated and rounded to bf16 once,
-// as the passes' rotation rounds it, the dot, scales and output transform in fp32, times `factor`, in bf16.
-std::vector<uint16_t> project(const QuantizedSegment &w, uint32_t slot, uint32_t n, const uint16_t *in, float factor) {
+// The n x K values of the tensors' slots by the reference's decode (test::fitqTile), each slot decoded once.
+using Decoded = std::map<std::pair<const void *, uint32_t>, std::vector<uint8_t>>;
+
+// The values of slot `slot` of `w`, n rows: its tiles' words gathered out of the image's groups of four adjacent
+// tiles (K a multiple of 64) into FITQ tiles.
+const std::vector<uint8_t> &valuesOf(Decoded &decoded, const QuantizedSegment &w, uint32_t slot, uint32_t n) {
+  const auto [at, added] = decoded.try_emplace({w.plane0.contents(), slot});
+  if (!added) return at->second;
   const uint32_t k = w.inputSize, code = w.trellisCode;
-  const auto *signs = static_cast<const uint32_t *>(w.plane1.contents()) + slot * ((k + n) / 32);
-  const auto *scales = static_cast<const float *>(w.meta.contents()) + slot * n;
   const auto *words = static_cast<const uint32_t *>(w.plane0.contents()) + slot * (k / 16) * (n / 16) * code;
-  const auto sign = [&](uint32_t i) { return (signs[i / 32] >> (i % 32)) & 1u ? -1.f : 1.f; };
-  std::vector<float> x(k), y(n);
-  for (uint32_t i = 0; i < k; ++i) x[i] = sign(i) * test::bf16ToFloat(in[i]);
-  hadamard(x, w.rotIn);
-  for (auto &value : x) value = test::bf16ToFloat(test::floatToBf16(value));
-  // The interleave of four adjacent tiles' words (K a multiple of 64) undone into a FITQ tile.
+  at->second.resize(size_t{n} * k);
   for (uint32_t i = 0; i < n; i += 16)
     for (uint32_t j = 0; j < k; j += 16) {
       uint32_t tile[TrellisT6];
       const auto *base = words + ((i / 16) * (k / 16) + j / 64 * 4) * code + j / 16 % 4;
       for (uint32_t t = 0; t < code; ++t) tile[t] = base[4 * t];
-      for (uint32_t r = 0; r < 16; ++r)
-        for (uint32_t q = 0; q < 4; ++q) {
-          const auto values = trellis_quad(tile, code, r, q);
-          for (uint32_t v = 0; v < 4; ++v) y[i + r] += x[j + 4 * q + v] * values[v];
-        }
+      const auto values = test::fitqTile(tile, code);
+      for (uint32_t v = 0; v < 256; ++v) at->second[size_t{i + v / 16} * k + j + v % 16] = values[v];
     }
+  return at->second;
+}
+
+// One tensor of an expert's slot (metal/abi/TrellisMoe.h) on one bf16 row: its input rotated and rounded to bf16 once,
+// as the passes' rotation rounds it, the dot, scales and output transform in fp32, times `factor`, in bf16.
+std::vector<uint16_t> project(Decoded &decoded, const QuantizedSegment &w, uint32_t slot, uint32_t n,
+                              const uint16_t *in, float factor) {
+  const uint32_t k = w.inputSize;
+  const auto *signs = static_cast<const uint32_t *>(w.plane1.contents()) + slot * ((k + n) / 32);
+  const auto *scales = static_cast<const float *>(w.meta.contents()) + slot * n;
+  const auto sign = [&](uint32_t i) { return (signs[i / 32] >> (i % 32)) & 1u ? -1.f : 1.f; };
+  std::vector<float> x(k), y(n);
+  for (uint32_t i = 0; i < k; ++i) x[i] = sign(i) * test::bf16ToFloat(in[i]);
+  hadamard(x, w.rotIn);
+  for (auto &value : x) value = test::bf16ToFloat(test::floatToBf16(value));
+  const std::vector<uint8_t> &values = valuesOf(decoded, w, slot, n);
+  const float centre = test::fitqCode(w.trellisCode).centre;
+  for (uint32_t i = 0; i < n; ++i)
+    for (uint32_t j = 0; j < k; ++j) y[i] += x[j] * (float(values[size_t{i} * k + j]) - centre);
   for (uint32_t i = 0; i < n; ++i) y[i] *= scales[i];
   hadamard(y, TRELLIS_OUTPUT_BLOCK);
   std::vector<uint16_t> result(n);
@@ -77,7 +97,7 @@ std::vector<uint16_t> project(const QuantizedSegment &w, uint32_t slot, uint32_t
 // The block's outputs: each row's residual plus its routes' outputs times their weights, a route's gate and up in
 // bf16 times the expert's scales, silu(gate) * up in bf16, its down. A verify lane's first and last rows route their
 // shared expert alone.
-std::vector<uint16_t> reference(const BlockMoeWeights &w, const MoeBuffers &b, const MoePlan &plan) {
+std::vector<uint16_t> reference(Decoded &decoded, const BlockMoeWeights &w, const MoeBuffers &b, const MoePlan &plan) {
   const auto shape = plan.shape();
   const auto *input = static_cast<const uint16_t *>(b.input.contents());
   const auto *residual = static_cast<const uint16_t *>(b.residual.contents());
@@ -96,7 +116,7 @@ std::vector<uint16_t> reference(const BlockMoeWeights &w, const MoeBuffers &b, c
       const bool shared = i == shape.expertsPerToken;
       require(shared ? e == shape.experts : e < shape.experts, "invalid expert selection");
       const auto apply = [&](const BlockExpertProjection &p, uint32_t part, const uint16_t *x) {
-        return project(shared ? p.shared : p.routed, shared ? 0 : slots[e], p.shared.outputSize, x,
+        return project(decoded, shared ? p.shared : p.routed, shared ? 0 : slots[e], p.shared.outputSize, x,
                        shared ? 1.f : scales[part * shape.experts + e]);
       };
       auto gate = apply(w.gate, 0, input + start);
@@ -116,6 +136,7 @@ std::vector<uint16_t> reference(const BlockMoeWeights &w, const MoeBuffers &b, c
 struct Block {
   MoeShape shape;
   BlockMoeWeights weights;
+  mutable Decoded decoded{};
 };
 
 // A trellis block of `experts` experts, top `top` of them a row and a gated shared expert: hidden 1024 or 2048,
@@ -259,7 +280,7 @@ std::vector<uint32_t> check(metal::MetalBackend &backend, const Block &block, ui
   std::memset(b.output.contents(), 0xff, b.output.sizeBytes());
   static_cast<void>(backend.submitCommandAsync(steps).wait());
   const auto *out = static_cast<const uint16_t *>(b.output.contents());
-  const auto expected = reference(block.weights, b, plan);
+  const auto expected = reference(block.decoded, block.weights, b, plan);
   double error = 0, norm = 0;
   for (size_t i = 0; i < expected.size(); ++i) {
     const double y = test::bf16ToFloat(expected[i]), diff = test::bf16ToFloat(out[i]) - y;
@@ -299,6 +320,97 @@ void checkArena(const metal::MetalBackend &backend) {
   }
 }
 
+// A streamed expert's load of each code (moe_trellis_load through MoE::addExpertLoad): two experts' gate, up and down
+// tensors, staged as their checkpoint stores them (tq_words in oQh v2 order from FITQ tiles, test::oqhWords, at
+// offsets that are no multiple of a word), reach their slots in the image's order at every word of every tile, with
+// their signs and scales. Gate and up of 2,112 inputs hold four whole stripes and a fifth of four tiles a tile row,
+// down of 2,048 four whole ones. Returns the words compared.
+uint64_t checkLoad(metal::MetalBackend &backend) {
+  constexpr uint32_t experts = 2, rows = 128, columns[3] = {2112, 2112, 2048};
+  struct Planes {
+    std::vector<uint32_t> words, signs;
+    std::vector<float> scales;
+  };
+  const auto upload = [&](const auto &values) {
+    const metal::MetalBuffer buffer = test::sharedBuffer(backend, values.size() * sizeof(values[0]));
+    std::memcpy(buffer.contents(), values.data(), buffer.sizeBytes());
+    return buffer;
+  };
+  uint64_t compared = 0;
+  for (const test::FitqCode &c : test::kFitqCodes) {
+    std::mt19937 random(c.code);
+    std::vector<QuantizedSegment> routed;
+    std::vector<metal::MetalBuffer> planes;
+    MoeExpertLoadParams params{};
+    params.source_planes = 3;
+    for (uint32_t z = 0; z < 3; ++z) {
+      const uint32_t k = columns[z];
+      const uint64_t words = uint64_t{rows / 16} * (k / 16) * c.code * 4, signs = (rows + k) / 8, scales = rows * 4;
+      routed.push_back(QuantizedSegment::trellis(c.code, k & -k, TRELLIS_OUTPUT_BLOCK, experts * rows, k,
+                                                 test::sharedBuffer(backend, experts * words),
+                                                 test::sharedBuffer(backend, experts * signs),
+                                                 test::sharedBuffer(backend, experts * scales)));
+      for (const auto *plane : {&routed[z].plane0, &routed[z].plane1, &routed[z].meta}) {
+        std::memset(plane->contents(), 0xff, plane->sizeBytes());
+        planes.push_back(*plane);
+      }
+      params.projections[z] = {.format = GGUF_FMT_COUNT, .rows = rows, .columns = k, .trellis_code = c.code,
+                               .slot_bytes = {words, signs, scales}};
+    }
+    // Job j loads its expert into slot experts - 1 - j.
+    std::vector<uint8_t> staged(1);
+    std::vector<uint64_t> sources;
+    std::vector<uint32_t> slots;
+    std::array<std::array<Planes, experts>, 3> expected;
+    const auto stage = [&](const auto &values) {
+      const auto *bytes = reinterpret_cast<const uint8_t *>(values.data());
+      sources.push_back(staged.size());
+      staged.insert(staged.end(), bytes, bytes + values.size() * sizeof(values[0]));
+    };
+    for (uint32_t job = 0; job < experts; ++job) {
+      slots.push_back(experts - 1 - job);
+      for (uint32_t z = 0; z < 3; ++z) {
+        const uint32_t k = columns[z];
+        std::vector<uint32_t> fitq(rows / 16 * (k / 16) * c.code);
+        Planes &e = expected[z][slots.back()];
+        e.signs.resize((rows + k) / 32);
+        e.scales.resize(rows);
+        for (auto &word : fitq) word = uint32_t(random());
+        for (auto &word : e.signs) word = uint32_t(random());
+        for (auto &scale : e.scales) scale = (1 + random() % 255) / 4096.f;
+        e.words = test::imageWords(fitq, c.code);
+        stage(test::oqhWords(fitq, c.code, k));
+        stage(e.signs);
+        stage(e.scales);
+      }
+    }
+    const ExpertChunks chunks =
+        ExpertChunks::of(std::move(planes), experts, experts, experts, routed[0], routed[1], routed[2]);
+    const std::array<uint32_t, 3> grid{MoE::expertLoadGroups(params), experts, 3};
+    metal::CommandGraph graph;
+    MoE::addExpertLoad(graph, upload(staged), chunks, upload(slots), upload(sources), params, experts,
+                       {upload(grid), 0});
+    static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+    for (uint32_t z = 0; z < 3; ++z)
+      for (uint32_t slot = 0; slot < experts; ++slot) {
+        const Planes &e = expected[z][slot];
+        const std::string label = std::string(" of a ") + c.name + " expert tensor of " + std::to_string(columns[z]) + " inputs";
+        const auto *words = static_cast<const uint32_t *>(routed[z].plane0.contents()) + slot * e.words.size();
+        for (size_t i = 0; i < e.words.size(); ++i)
+          require(words[i] == e.words[i], "the load's word " + std::to_string(i % (4 * c.code) / 4) + " of tile " +
+                                              std::to_string(i / (4 * c.code) * 4 + i % 4) +
+                                              " is not the FITQ tile's," + label);
+        require(!std::memcmp(static_cast<const uint32_t *>(routed[z].plane1.contents()) + slot * e.signs.size(),
+                             e.signs.data(), e.signs.size() * 4) &&
+                    !std::memcmp(static_cast<const float *>(routed[z].meta.contents()) + slot * rows, e.scales.data(),
+                                 rows * 4),
+                "the load keeps the signs and scales" + label);
+        compared += e.words.size();
+      }
+  }
+  return compared;
+}
+
 // What the passes refuse: a gate and up that are not one gate_up_proj, and routed and shared experts of other
 // rotation blocks in a pass.
 void checkRefusals(metal::MetalBackend &backend) {
@@ -328,6 +440,7 @@ int main(int argc, char **argv) {
     metal::MetalBackend backend(argv[1]);
     checkArena(backend);
     checkRefusals(backend);
+    const uint64_t loaded = checkLoad(backend);
     // Top 2 of 8 (the 35B's ratio, top 8 of 256, at a test's weights) on the plans the device selects, and prompt
     // chunks on 32- and 64-row tiles whatever its calibration picks: tiles of one to four fragments.
     const Block small = makeBlock(backend, 1024, 8, 2, TrellisT3, TrellisT4, 7);
@@ -349,7 +462,7 @@ int main(int argc, char **argv) {
           std::tuple{&wide, 48u, true}})
       static_cast<void>(check(backend, *block, rows, verified, true));
     static_cast<void>(check(backend, small, 420, false, true, MoeExpertTile::M64));
-    std::cout << "trellis-moe: " << fragments[1] << "/" << fragments[2] << "/"
+    std::cout << "trellis-moe: " << loaded << " loaded words, " << fragments[1] << "/" << fragments[2] << "/"
               << fragments[3] << "/" << fragments[4] << " tiles of 1-4 fragments PASS\n";
     return 0;
   } catch (const std::exception &error) {
