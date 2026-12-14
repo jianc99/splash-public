@@ -127,6 +127,8 @@ int main() {
             "duplicate tensor accepted");
     std::filesystem::remove(root / "extra.safetensors");
     for (const auto &[header, error] : std::initializer_list<std::pair<std::string_view, std::string_view>>{
+             {R"({"a\u0000b":{"dtype":"U32","shape":[4],"data_offsets":[0,16]}})", "invalid tensor name"},
+             {R"({"a":{"dtype":"U32\u0000b","shape":[4],"data_offsets":[0,16]}})", "invalid safetensors record"},
              {R"({"a":{"dtype":"U32","shape":[2,2],"data_offsets":[0,15]}})", "safetensors data range is invalid"},
              {R"({"a":{"dtype":"U32","shape":[2,2],"data_offsets":[1,17]}})", "safetensors data range is invalid"},
              {R"({"a":{"dtype":"U32","shape":[true,4],"data_offsets":[0,16]}})",

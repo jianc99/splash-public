@@ -87,6 +87,8 @@ SourceTensor tensorRecord(NSDictionary *record, const WeightSource &file, uint64
   SourceTensor tensor;
   tensor.file = &file;
   tensor.dtype = [record[@"dtype"] UTF8String];
+  if (tensor.dtype.size() != [record[@"dtype"] lengthOfBytesUsingEncoding:NSUTF8StringEncoding])
+    throw WeightStoreError("invalid safetensors record");
   tensor.bytes = elementBytes(tensor.dtype);
   for (id dimension in record[@"shape"]) {
     tensor.shape.push_back(number(dimension));
@@ -124,15 +126,17 @@ void indexShard(WeightSource &file, TensorIndex &tensors, uint64_t &metadataByte
   if (![index isKindOfClass:[NSDictionary class]]) throw WeightStoreError("invalid safetensors JSON object");
   std::vector<std::pair<uint64_t, uint64_t>> ranges;
   for (id key in index) {
-    if (![key isKindOfClass:[NSString class]] || [key lengthOfBytesUsingEncoding:NSUTF8StringEncoding] > 1024)
-      throw WeightStoreError("invalid tensor name");
+    if (![key isKindOfClass:[NSString class]]) throw WeightStoreError("invalid tensor name");
+    const size_t nameBytes = [key lengthOfBytesUsingEncoding:NSUTF8StringEncoding];
+    if (nameBytes > 1024) throw WeightStoreError("invalid tensor name");
+    const std::string name = [key UTF8String];
+    if (name.size() != nameBytes) throw WeightStoreError("invalid tensor name");
     if ([key isEqualToString:@"__metadata__"]) continue;
     if (tensors.size() == kMaxTensors) throw WeightStoreError("source tensor metadata exceeds bounds");
     SourceTensor tensor = tensorRecord(index[key], file,
                                        contents == SourceContents::Headers ? std::numeric_limits<uint64_t>::max()
                                                                            : file.bytes() - file.dataOffset());
     if (tensor.bytes) ranges.emplace_back(tensor.offset, tensor.offset + tensor.bytes);
-    const std::string name = [key UTF8String];
     if (!tensors.emplace(name, std::move(tensor)).second)
       throw WeightStoreError("duplicate source tensor: " + name);
   }
