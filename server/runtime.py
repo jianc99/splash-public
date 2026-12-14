@@ -626,7 +626,12 @@ class MultiplexedRuntime:
 
         self._state_lock = threading.RLock()
         self._write_lock = threading.Lock()
+        # Held by one attempt's launch at a time, from the stop of the engine
+        # before to its own engine's publication (_run_startup_attempt).
         self._launch_lock = threading.Lock()
+        # The attempt whose launch holds it. One whose spawn outlives the
+        # attempt holds up the next start as an engine that has not exited.
+        self._launching: _StartupAttempt | None = None
         self._closed = False
         self._process: ProcessLike | None = None
         self._reader_thread: threading.Thread | None = None
@@ -730,7 +735,17 @@ class MultiplexedRuntime:
 
     def wait_for_failed_exit(self) -> bool:
         """Wait out the failed engine's stop budget before starting a new
-        launch clock. The failure handler already sent TERM and armed KILL."""
+        launch clock. The failure handler already sent TERM and armed KILL.
+        An engine still being launched is waited for first, by the same
+        budget: its launch publishes it, failed if its start has ended."""
+        with self._state_lock:
+            launch_deadline = self._launch_exit_deadline_locked()
+        if launch_deadline is not None:
+            if not self._launch_lock.acquire(
+                timeout=max(0.0, launch_deadline - time.monotonic())
+            ):
+                return False
+            self._launch_lock.release()
         with self._state_lock:
             process, deadline = self._process, self._exit_deadline
         return process is None or deadline is None or self._wait_exit(process, deadline)
@@ -738,14 +753,27 @@ class MultiplexedRuntime:
     @property
     def exit_overdue(self) -> bool:
         """A failed engine still holds up its replacement past both stop
-        graces. Probe the process without waiting on the engine or its I/O."""
+        graces: one that has not exited, or one still being launched that
+        long after its start's deadline. Probe the process without waiting
+        on the engine or its I/O."""
         with self._state_lock:
-            return (
+            now = time.monotonic()
+            launch_deadline = self._launch_exit_deadline_locked()
+            return (launch_deadline is not None and now >= launch_deadline) or (
                 self._exit_deadline is not None
-                and time.monotonic() >= self._exit_deadline
+                and now >= self._exit_deadline
                 and self._process is not None
                 and self._process.poll() is None
             )
+
+    def _launch_exit_deadline_locked(self) -> float | None:
+        """The exit deadline of the engine a launch under way spawns: a
+        failed engine's stop budget (_begin_generation_failure) from its
+        start's deadline. None without a launch."""
+        launching = self._launching
+        if launching is None:
+            return None
+        return launching.deadline + 2 * self._thresholds.stop_grace
 
     @property
     def ready(self) -> bool:
@@ -1106,13 +1134,18 @@ class MultiplexedRuntime:
     def _run_startup_attempt(self, attempt) -> None:
         # A spawn may outlive its deadline. Let it publish the child before
         # the next attempt checks which process must exit, without holding
-        # waiters, close or probes behind the spawn.
+        # waiters, close or probes behind the spawn. The next attempt waits
+        # for it as for an engine that has not exited.
         if self._launch_lock.acquire(
             timeout=max(0.0, attempt.deadline - time.monotonic())
         ):
+            with self._state_lock:
+                self._launching = attempt
             try:
                 self._launch_startup_attempt(attempt)
             finally:
+                with self._state_lock:
+                    self._launching = None
                 self._launch_lock.release()
         if not attempt.event.wait(max(0.0, attempt.deadline - time.monotonic())):
             self._expire_startup_attempt(attempt)
@@ -1124,15 +1157,19 @@ class MultiplexedRuntime:
                 return
             generation = attempt.generation
             if generation is None:
+                # It may still wait for the engine before: to exit, or to
+                # come from an earlier launch still under way.
                 stopping = attempt.stopping
-                attempt.error = (
-                    EngineUnhealthy(
-                        f"previous native engine (pid {stopping.pid}) has not "
-                        "exited; not launching a second engine beside it"
+                launching = self._launching
+                if stopping is not None or (
+                    launching is not None and launching is not attempt
+                ):
+                    pid = "" if stopping is None else f" (pid {stopping.pid})"
+                    error = EngineUnhealthy(
+                        f"previous native engine{pid} has not exited; not "
+                        "launching a second engine beside it"
                     )
-                    if stopping is not None
-                    else error
-                )
+                attempt.error = error
                 attempt.event.set()
                 return
         # The engine's failure ends the attempt.

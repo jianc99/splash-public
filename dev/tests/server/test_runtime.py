@@ -217,27 +217,44 @@ class RuntimeTests(unittest.TestCase):
             process = factory()
             if process is old:
                 started.set()
-                release.wait(2)
+                release.wait()
             return process
 
         runtime = engine_runtime.MultiplexedRuntime(
-            process_factory=launch, startup_timeout=0.15
+            process_factory=launch, startup_timeout=0.3
         )
         self.addCleanup(runtime.close)
         self.addCleanup(old.release)
         self.addCleanup(release.set)
+
+        def launches_done():
+            # Every launch so far has published its engine or given up.
+            self.assertTrue(runtime._launch_lock.acquire(timeout=5))
+            runtime._launch_lock.release()
+
         runtime.start()
         self.assertTrue(started.wait(1))
-        for _ in range(2):
-            with self.assertRaisesRegex(engine_runtime.EngineUnhealthy, "timed out"):
-                runtime.wait_ready()
+        with self.assertRaisesRegex(engine_runtime.EngineUnhealthy, "timed out"):
+            runtime.wait_ready()
+        # The engine still being spawned holds up the next start as one that
+        # has not exited would, and so does not count as a failed start.
+        with self.assertRaisesRegex(engine_runtime.EngineUnhealthy, "has not exited"):
+            runtime.wait_ready()
+        self.assertFalse(runtime.wait_for_failed_exit())
+        self.assertTrue(runtime.exit_overdue)
         self.assertEqual(factory.made, [old])
         release.set()
-        with self.assertRaisesRegex(engine_runtime.EngineUnhealthy, "has not exited"):
+        launches_done()
+        # The late engine is the one the next start waits for.
+        with self.assertRaisesRegex(
+            engine_runtime.EngineUnhealthy, rf"\(pid {old.pid}\) has not exited"
+        ):
             runtime.wait_ready()
         self.assertEqual(factory.made, [old])
         old.release()
+        launches_done()
         self.assertTrue(runtime.wait_ready())
+        self.assertFalse(runtime.exit_overdue)
         self.assertEqual(len(factory.made), 2)
 
     def test_start_spawns_the_engine_and_returns_before_its_ready(self):
