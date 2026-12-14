@@ -782,10 +782,7 @@ def workload(run: Run) -> tuple:
         if event.get("kind") == "start" and scenario in CONVERSATION_SCENARIOS:
             options.update(gap=event["gap"], turn_tokens=event["turn_tokens"])
         if keys and event.get("kind") in ("request", "warm", "summary"):
-            case = tuple(event.get(k) for k in keys)
-            if scenario == "serve1":
-                case += (event.get("decode_ms_per_token") is not None,)
-            cases.append(case)
+            cases.append(tuple(event.get(k) for k in keys))
     return scenario, options, cases
 
 

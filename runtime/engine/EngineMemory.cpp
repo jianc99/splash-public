@@ -1366,9 +1366,10 @@ FreeResult Engine::EngineVictims::take(const VictimQuery &query, const Victim &v
     return {FreeOutcome::Met, freed};
   }
   case VictimKind::PassCommand:
-    // The buffers its captures held. Settling here would change the ledger
-    // inside its own free() (settleEndedBetweenPasses).
-    static_cast<void>(engine.passCommand_.yield());
+    // The buffers its captures held, for work that supersedes it. Settling
+    // here would change the ledger inside its own free()
+    // (settleEndedBetweenPasses).
+    static_cast<void>(engine.passCommand_.yield(true));
     return {.outcome = FreeOutcome::Met,
             .nowBytes = releaseIdle(keepLaneStart),
             .stateBuffers = victim.stateBuffers};

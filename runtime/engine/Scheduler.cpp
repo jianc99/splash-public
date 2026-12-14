@@ -17,7 +17,7 @@ constexpr uint32_t kFloorRows = 512;
 // How long a request waits unserved behind a higher priority before it is
 // scheduled one priority up (promoteStarved). Each promotion buys one command
 // of the work above, the time it takes: a Normal and a Background request
-// starved beside steady Foreground traffic cost its decode 16% on the M6's
+// starved beside steady Foreground traffic cost its decode 17% on the M6's
 // Flash-Next, whose commands in passes take seconds (engine-sim).
 constexpr double kStarvationMilliseconds = 10'000.0;
 
@@ -111,8 +111,8 @@ void Scheduler::promoteStarved(double now, const PassProgress *passes) {
     else
       promote(request);
   }
-  // A partially run command has one priority. A member promoted alone
-  // would otherwise displace its own command and restart from layer zero.
+  // A command between its passes runs at one priority: its lanes rise together, to go on
+  // beside the work they waited behind; work above its planned priority still abandons it.
   if (promoteCommand)
     for (const auto &item : passes->plan.items)
       promote(get(item.requestId));
@@ -374,7 +374,7 @@ std::optional<RequestPriority> Scheduler::highestRunnablePriority() const noexce
 }
 
 bool Scheduler::yieldsTo(uint64_t id, const PlanInputs &in) const {
-  return in.passes && get(id).spec.priority < get(in.passes->plan.items.front().requestId).spec.priority;
+  return in.passes && !holds(in.passes->plan.items, id) && get(id).spec.priority < in.passes->priority;
 }
 
 bool Scheduler::abandonsPasses(const BatchPlan &plan, const PlanInputs &in) const {
@@ -452,8 +452,9 @@ std::optional<BatchPlan> Scheduler::nextPrefill(const PlanInputs &in) const {
   lastPlanned_ = planned;
   // A command between its passes goes on before any other prefill, whose
   // rows would take the model's prefill memory its rows' work is in, but one
-  // of a higher priority. One of its priority waits for its end: abandoning
-  // it would run its passes again for the rows it started.
+  // of a higher priority than it was planned at. One of that priority waits
+  // for its end: abandoning it would run its passes again for the rows it
+  // started.
   if (!in.passes || (planned && yieldsTo(planned->plan.items.front().requestId, in)))
     return planned ? std::optional(std::move(planned->plan)) : std::nullopt;
   for (const BatchItem &item : in.passes->plan.items)
@@ -504,6 +505,14 @@ bool Scheduler::contended(RequestPriority priority) const {
     const Request &peer = entry.second;
     return (peer.phase == Phase::Decode || peer.phase == Phase::WaitingMask) && peer.spec.priority <= priority;
   });
+}
+
+bool Scheduler::bounded(const Request &request) const {
+  return request.spec.priority < request.own && std::ranges::any_of(requests_, [&](const auto &entry) {
+           const Request &peer = entry.second;
+           return peer.own < request.own && (peer.phase == Phase::Queued || peer.phase == Phase::WaitingResources ||
+                                             peer.phase == Phase::WaitingPrefix || peer.phase == Phase::Prefill);
+         });
 }
 
 uint64_t Scheduler::layerPairs(std::span<const model::PrefillLane> lanes) const {
@@ -565,7 +574,8 @@ uint32_t Scheduler::cutRows(const Lane &leader) const {
 std::vector<Scheduler::Lane> Scheduler::readyLanes(const PlanInputs &in) const {
   std::vector<Lane> ready;
   for (const auto &[id, request] : requests_)
-    if (request.phase == Phase::Prefill && !listed(in.excluded, id) && !shapeOf(id, in).ended)
+    if (request.phase == Phase::Prefill && !listed(in.excluded, id) && !shapeOf(id, in).ended &&
+        !(in.passes && holds(in.passes->plan.items, id)))
       ready.push_back(lane(request, request.promptProcessed, in));
   return ready;
 }
@@ -579,18 +589,15 @@ std::optional<Scheduler::Planned> Scheduler::planPrefill(std::vector<Lane> ready
   // A group command runs in passes, contended or not; any other runs whole,
   // cut while a lane of its priority or a higher one decodes.
   const bool group = groups(leader);
-  // A promotion runs at most a chunk. Shorten an interrupted long
-  // command on retry: its first pass counted rows it did not commit.
-  const bool promoted = tier < leader.request->own;
-  const bool retry = leader.request->rowsCounted > leader.processed;
-  const bool cut = (!group && contended(tier)) || (promoted && retry && leader.remaining() > kChunk);
+  const bool cut = !group && contended(tier);
   Planned result;
   std::vector<model::PrefillLane> lanes{{leader.processed, ownRows(leader), leader.shape.indexPages}};
   // A layer's attention pairs bound the rows, which passes never lower.
   while (lanes.front().rows > kMinimumPrefillRows && !withinPairs(lanes))
     lanes.front().rows /= 2;
-  // Joiners never take a unit past its rows: a cut's, a group's or a chunk.
-  const uint32_t unitRows = cut ? cutRows(leader) : promoted ? kChunk : groupRows(leader);
+  // Joiners never take a unit past its rows: a cut's, a group's or a chunk,
+  // a promotion's while a request of a higher own priority waits behind it.
+  const uint32_t unitRows = cut ? cutRows(leader) : bounded(*leader.request) ? kChunk : groupRows(leader);
   if (unitRows < lanes.front().rows) {
     lanes.front().rows = unitRows;
     ++result.boundCuts;
@@ -617,10 +624,10 @@ std::optional<Scheduler::Planned> Scheduler::planPrefill(std::vector<Lane> ready
     const uint32_t rows = (view->remaining() - 1) % std::min(groupRows(*view), view->shape.rowCap) + 1;
     // A first token waits for every lane in the command. If the leader
     // finishes its prompt here, take multiple chunks from a joiner only
-    // when they finish its prompt too. A promotion never brings multiple
-    // chunks into another lane's command.
-    if (rows > kChunk && (tier < view->request->own ||
-                          (lanes.front().rows == leader.remaining() && rows < view->remaining())))
+    // when they finish its prompt too. A bounded promotion never brings
+    // multiple chunks into another lane's command.
+    if (rows > kChunk &&
+        (bounded(*view->request) || (lanes.front().rows == leader.remaining() && rows < view->remaining())))
       continue;
     std::vector<model::PrefillLane> with = lanes;
     with.push_back({view->processed, rows, view->shape.indexPages});
@@ -869,23 +876,19 @@ void Scheduler::complete(const BatchPlan &plan, std::span<const StepResult> resu
   active_.reset();
 }
 
-void Scheduler::preempted(const PassProgress *passes) {
-  // These passes must run again. Count their lost work as time waiting
-  // behind the higher priority, once, unless memory already took the command.
-  if (!passes || !std::isfinite(command_.milliseconds) || command_.milliseconds <= 0.0)
-    return;
-  for (const auto &item : passes->plan.items) {
-    Request &request = get(item.requestId);
-    if (request.spec.priority != RequestPriority::Foreground)
-      request.starved = request.starved.value_or(0.0) + command_.milliseconds;
-  }
-}
-
-void Scheduler::abandoned() {
+void Scheduler::abandoned(const PassProgress &command, bool superseded) {
   // A command of other lanes may be in flight, never a pass of this one.
   if (active_ && active_->passes > 1)
     throw std::logic_error("a command in flight cannot be abandoned");
   ++counters_.abandonedPassCommands;
+  // Its passes run again: their time was spent behind the higher priority.
+  if (!superseded || !std::isfinite(command_.milliseconds) || command_.milliseconds <= 0.0)
+    return;
+  for (const auto &item : command.plan.items) {
+    Request &request = get(item.requestId);
+    if (request.spec.priority != RequestPriority::Foreground)
+      request.starved = request.starved.value_or(0.0) + command_.milliseconds;
+  }
 }
 
 void Scheduler::promptCompleted(Request &request) noexcept {

@@ -48,9 +48,8 @@ jobs:
   engine-check:
     name: Production, CPU runtime and native builds
     if: ${{ !github.event.pull_request.draft }}
-    # Public forks may not have access to the upstream runner pool.
-    runs-on: &ci-mac ${{ github.event.repository.fork && !github.event.repository.private && 'xcode-27' || 'blacksmith-6vcpu-macos-27' }}
-    timeout-minutes: ${{ github.event.repository.fork && !github.event.repository.private && 60 || 30 }}
+    runs-on: blacksmith-6vcpu-macos-27
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: Homebrew/actions/setup-homebrew@d482da0e602890d3160aade42e72c8556103bf04
@@ -70,7 +69,7 @@ jobs:
   app-check:
     name: Desktop app
     if: ${{ !github.event.pull_request.draft }}
-    runs-on: *ci-mac
+    runs-on: blacksmith-6vcpu-macos-27
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -82,9 +81,9 @@ jobs:
   sanitizers:
     name: Native sanitizers (${{ matrix.title }})
     if: ${{ !github.event.pull_request.draft }}
-    runs-on: *ci-mac
-    # A cold ASan build and engine simulation can exceed 30 minutes on a public fork.
-    timeout-minutes: ${{ github.event.repository.fork && !github.event.repository.private && 60 || 30 }}
+    runs-on: blacksmith-6vcpu-macos-27
+    # The longest part takes about 10 minutes on this runner (12-02).
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -105,9 +104,8 @@ jobs:
   python-compatibility:
     name: Python compatibility ${{ matrix.python-version }}
     if: ${{ !github.event.pull_request.draft }}
-    runs-on: *ci-mac
-    # Allow for a cold engine build on the public fork runner.
-    timeout-minutes: ${{ github.event.repository.fork && !github.event.repository.private && 30 || 20 }}
+    runs-on: blacksmith-6vcpu-macos-27
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:

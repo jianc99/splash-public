@@ -201,6 +201,46 @@ class ServerRecoveryTests(HarnessTestCase):
             self.assertEqual(len(factory.processes), 1)
             self.assertFalse(factory.processes[0].stdin.messages(wire.RequestFrame))
 
+    @thresholds(stop_grace=0.05)
+    def test_a_relaunch_waits_for_a_late_spawn_without_counting_it(self):
+        factory = FakeFactory(handler=answer_status)
+        hung = threading.Event()
+        release = threading.Event()
+
+        def launch():
+            process = factory()
+            if len(factory.processes) == 2:
+                hung.set()
+                release.wait()
+            return process
+
+        runtime = engine_runtime.MultiplexedRuntime(
+            process_factory=launch, startup_timeout=0.3, eager_start=True
+        )
+        harness = self.harness(runtime, vision=False)
+        self.addCleanup(release.set)
+        backend = harness.backend
+        with (
+            mock.patch.object(backend_api, "print_status") as console,
+            mock.patch.object(backend.policy, "after", return_value=0.0) as policy,
+        ):
+            factory.processes[0].close_stdout()
+            self.assertTrue(hung.wait(timeout=1))
+            # The relaunch whose spawn outlived its start failed once. The
+            # next waits for that engine as for one that has not exited.
+            self.wait_until(
+                lambda: any(
+                    "has not exited" in c.args[0] for c in console.call_args_list
+                ),
+                timeout=3,
+            )
+            self.assertEqual(harness.request("GET", "/health")[0], 503)
+            release.set()
+            self.wait_until(lambda: runtime.ready, timeout=3)
+            self.assertEqual(harness.request("GET", "/health")[0], 200)
+            self.assertEqual(policy.call_count, 2)
+            self.assertEqual(len(factory.processes), 3)
+
     def test_a_missing_recovery_worker_cannot_strand_a_request(self):
         factory = FakeFactory(handler=answer_status)
         runtime = engine_runtime.MultiplexedRuntime(

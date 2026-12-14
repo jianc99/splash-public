@@ -217,27 +217,44 @@ class RuntimeTests(unittest.TestCase):
             process = factory()
             if process is old:
                 started.set()
-                release.wait(2)
+                release.wait()
             return process
 
         runtime = engine_runtime.MultiplexedRuntime(
-            process_factory=launch, startup_timeout=0.15
+            process_factory=launch, startup_timeout=0.3
         )
         self.addCleanup(runtime.close)
         self.addCleanup(old.release)
         self.addCleanup(release.set)
+
+        def launches_done():
+            # Every launch so far has published its engine or given up.
+            self.assertTrue(runtime._launch_lock.acquire(timeout=5))
+            runtime._launch_lock.release()
+
         runtime.start()
         self.assertTrue(started.wait(1))
-        for _ in range(2):
-            with self.assertRaisesRegex(engine_runtime.EngineUnhealthy, "timed out"):
-                runtime.wait_ready()
+        with self.assertRaisesRegex(engine_runtime.EngineUnhealthy, "timed out"):
+            runtime.wait_ready()
+        # The engine still being spawned holds up the next start as one that
+        # has not exited would, and so does not count as a failed start.
+        with self.assertRaisesRegex(engine_runtime.EngineUnhealthy, "has not exited"):
+            runtime.wait_ready()
+        self.assertFalse(runtime.wait_for_failed_exit())
+        self.assertTrue(runtime.exit_overdue)
         self.assertEqual(factory.made, [old])
         release.set()
-        with self.assertRaisesRegex(engine_runtime.EngineUnhealthy, "has not exited"):
+        launches_done()
+        # The late engine is the one the next start waits for.
+        with self.assertRaisesRegex(
+            engine_runtime.EngineUnhealthy, rf"\(pid {old.pid}\) has not exited"
+        ):
             runtime.wait_ready()
         self.assertEqual(factory.made, [old])
         old.release()
+        launches_done()
         self.assertTrue(runtime.wait_ready())
+        self.assertFalse(runtime.exit_overdue)
         self.assertEqual(len(factory.made), 2)
 
     def test_start_spawns_the_engine_and_returns_before_its_ready(self):
@@ -1357,8 +1374,11 @@ class RuntimeTests(unittest.TestCase):
                 self.assertEqual(pool.submit(lambda: 42).result(1), 42)
 
     def test_failed_pool_growth_releases_rejected_work(self):
-        pool = engine_runtime._ProviderPool("test-provider", 2)
-        self.addCleanup(pool.close)
+        runtime = engine_runtime.MultiplexedRuntime(
+            process_factory=FakeFactory(), mask_workers=2
+        )
+        self.addCleanup(runtime.close)
+        pool = runtime._mask_executor
         release = threading.Event()
         self.addCleanup(release.set)
         busy = pool.submit(release.wait)
@@ -1706,7 +1726,7 @@ class RuntimeTests(unittest.TestCase):
             replacement.result(2)
 
     @fast_liveness_probe
-    def test_end_timer_failure_keeps_the_grace_and_checks_for_an_answer(self):
+    def test_the_probe_holds_each_end_to_its_acknowledgement_deadline(self):
         def handler(process, message):
             if isinstance(message, wire.StatusRequestFrame):
                 answer_status(process, message)
@@ -1719,7 +1739,8 @@ class RuntimeTests(unittest.TestCase):
         self.addCleanup(runtime.close)
         process = factory.processes[0]
         first, second = runtime.submit(request(1)), runtime.submit(request(2))
-        with mock.patch.object(threading, "Timer", side_effect=RuntimeError):
+        # An end starts no thread: the probe of the pending calls watches it.
+        with mock.patch.object(threading.Thread, "start", side_effect=RuntimeError):
             self.assertTrue(first.cancel())
         process.send(
             wire.DoneEvent(
@@ -1732,8 +1753,7 @@ class RuntimeTests(unittest.TestCase):
 
         # Even a loop still answering status must acknowledge the stop.
         lost = runtime.submit(request(3))
-        with mock.patch.object(threading.Timer, "start", side_effect=RuntimeError):
-            self.assertTrue(lost.stop())
+        self.assertTrue(lost.stop())
         with self.assertRaisesRegex(engine_runtime.EngineUnhealthy, "acknowledge"):
             lost.result(2)
         self.assertEqual(runtime.pending_count, 0)

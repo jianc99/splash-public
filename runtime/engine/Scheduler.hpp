@@ -68,9 +68,11 @@ struct LaneShape final {
 };
 
 // The command between its passes as planning reads it: its plan at its next
-// pass.
+// pass, and the priority it was planned at, which a promotion of its lanes
+// between its passes leaves (Scheduler::yieldsTo).
 struct PassProgress final {
   BatchPlan plan;
+  RequestPriority priority = RequestPriority::Normal;
 };
 
 // What a plan is made from, rebuilt before each: the lanes that cannot run
@@ -136,19 +138,21 @@ struct SchedulerSnapshot final {
 // overtakes() is none: every request is overdue, and prompts lead in arrival
 // order, never the shortest first. A group command, whose target streams
 // experts or whose leader has or may gain Index pages, holds up to the model's
-// command rows and runs in layer passes, contended or not: as many as the last
+// command rows, contended or not, and runs in layer passes: as many as the last
 // command's measured time at these rows and attention pairs takes of G, every
 // pass before any command was measured. Any other command runs whole: a chunk,
 // or while a lane of its priority or a higher one decodes (contended), the rows
 // the last command ran in G, never fewer than max(512, the model's least rows)
-// but where a layer's attention pairs bound them (cutRows). A lane joins with
-// the rows that spare it a command of its own where the command's rows, lanes
-// past a chunk, Index-page lanes and attention pairs allow. If the leader
-// finishes its prompt, a joiner needs to finish too to take more than a chunk.
-// The command between its passes runs before any other prefill but one of a higher
-// priority. Decode takes the ready lanes of one priority and stage, constrained
-// or not, without waiting for more, so it runs only the real shapes of its
-// lanes, M8 to M64, between a command's passes too.
+// but where a layer's attention pairs bound them (cutRows). A promoted lane
+// leads or joins with at most a chunk while a request of a higher own priority
+// waits to prefill (bounded). A lane joins with the rows that spare it a
+// command of its own where the command's rows, lanes past a chunk, Index-page
+// lanes and attention pairs allow. If the leader finishes its prompt, a joiner
+// needs to finish too to take more than a chunk. The command between its
+// passes runs before any other prefill but one of a higher priority than it
+// was planned at (yieldsTo). Decode takes the ready lanes of one priority and
+// stage, constrained or not, without waiting for more, so it runs only the
+// real shapes of its lanes, M8 to M64, between a command's passes too.
 class Scheduler final {
 public:
   Scheduler(SchedulerConfig config, const model::PrefillWorkSource &work);
@@ -161,8 +165,8 @@ public:
   // At each tick: a request in no command in flight gains the time since the
   // last tick if this one finds work of a higher priority than the one it is
   // scheduled at in service (prefilling, decoding or waiting for its mask).
-  // After kStarvationMilliseconds of waiting or lost work (preempted),
-  // promote one level. Lanes between passes are promoted together.
+  // After kStarvationMilliseconds of waiting or lost work (abandoned),
+  // promote one level. Lanes between passes rise together (yieldsTo).
   // A committed prefill or decode step restores each lane's priority.
   // Its memory claims still use its original priority (Engine::rankOf).
   void promoteStarved(double nowMilliseconds, const PassProgress *passes);
@@ -197,9 +201,9 @@ public:
   [[nodiscard]] std::optional<RequestPriority> highestRunnablePriority() const noexcept;
   // The next command, planned without the excluded lanes. While a command is
   // between its passes (in.passes), that is its next pass or decode, as its
-  // priority and the decode share order them, or a prefill plan of a higher
-  // priority. None while the next prefill unit waits for a decoder whose
-  // memory lands (waitsUntil).
+  // lanes' priority and the decode share order them, or a prefill plan that
+  // supersedes it (yieldsTo). None while the next prefill unit waits for a
+  // decoder whose memory lands (waitsUntil).
   [[nodiscard]] std::optional<BatchPlan> next(const PlanInputs &in) const;
   // When the wait ends for which next() plans nothing: the next prefill
   // unit's for a decoder of its priority or a higher one, among in.landing,
@@ -220,9 +224,9 @@ public:
   // between its passes, which is abandoned before it commits.
   [[nodiscard]] bool abandonsPasses(const BatchPlan &plan, const PlanInputs &in) const;
   // Whether the request's work abandons the command between its passes: it
-  // is scheduled at a higher priority than the command's. The engine asks it
-  // for a plan's leader beside a lane of the command that ended
-  // (Engine::tick).
+  // holds no lane of it and is scheduled above the priority the command was
+  // planned at, which a promotion of its lanes leaves. The engine asks it for
+  // a plan's leader beside a lane of the command that ended (Engine::tick).
   [[nodiscard]] bool yieldsTo(uint64_t requestId, const PlanInputs &in) const;
   // The excluded lanes are those the plan was made without: blocked, not
   // passed over, so they lose nothing to it. A later pass must be the
@@ -242,10 +246,10 @@ public:
   // far took; until then, or where a pass was untimed, the planned passes
   // stay.
   [[nodiscard]] BatchPlan nextPass(const BatchPlan &plan) const;
-  // A higher priority's prefill has taken this command's place.
-  void preempted(const PassProgress *passes);
-  // The command between its passes was abandoned.
-  void abandoned();
+  // The command between its passes was abandoned. Where a prefill of a
+  // higher priority superseded it (yieldsTo), its lanes below Foreground
+  // count the time its passes took as waited (promoteStarved).
+  void abandoned(const PassProgress &command, bool superseded);
 
   [[nodiscard]] Phase phase(uint64_t requestId) const;
   // The priority it is scheduled at: its own, or higher while it starves
@@ -332,6 +336,10 @@ private:
   // The rows of an uncontended command of the lane: a chunk, or a group's.
   [[nodiscard]] uint32_t ownRows(const Lane &lane) const;
   [[nodiscard]] bool contended(RequestPriority priority) const;
+  // Whether the request leads or joins with at most a chunk: it is promoted
+  // while a request of a higher own priority, which would wait for the whole
+  // command, waits to prefill.
+  [[nodiscard]] bool bounded(const Request &request) const;
   // The heaviest attention layer's pairs of `lanes` as one command.
   [[nodiscard]] uint64_t layerPairs(std::span<const model::PrefillLane> lanes) const;
   [[nodiscard]] bool withinPairs(std::span<const model::PrefillLane> lanes) const;
@@ -354,7 +362,8 @@ private:
   // would fall below the floor. The pair bound may leave the leader fewer.
   [[nodiscard]] uint32_t cutRows(const Lane &leader) const;
   // The resident prefill lanes a plan may serve: those it is not made
-  // without and that did not end.
+  // without, that did not end and that no command between its passes holds,
+  // whose next pass is their next work.
   [[nodiscard]] std::vector<Lane> readyLanes(const PlanInputs &in) const;
   [[nodiscard]] std::optional<Planned> planPrefill(std::vector<Lane> ready) const;
   [[nodiscard]] std::optional<BatchPlan> nextPrefill(const PlanInputs &in) const;
