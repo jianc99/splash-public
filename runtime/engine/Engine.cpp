@@ -1121,18 +1121,13 @@ bool Engine::admit(Request &active, double now) {
       return false;
     }
   }
-  // Price the images at the boundary begin will use. A retry without
-  // its lease must allocate even images the first lookup covered.
-  const auto refuseImages = [&](uint32_t restored) {
-    if (resuming || active.kvMode != KvMode::Resident)
-      return false;
-    auto refusal = imagesFit(active, restored);
-    if (refusal)
+  // A start in memory, placed so or turned so where the SSD cache cannot
+  // take it, is refused at once where its images cannot fit beside it.
+  if (!resuming && active.kvMode == KvMode::Resident)
+    if (std::optional<LaneEnd> refusal = imagesFit(active, lookup.resumeBoundary())) {
       settle(active, std::move(*refusal));
-    return refusal.has_value();
-  };
-  if (refuseImages(lookup.resumeBoundary()))
-    return true;
+      return true;
+    }
   modelRequest.maxNewTokens = active.outputLimit;
   const auto begin = [&] {
     modelRequest.restoredTokens = lookup.resumeBoundary();
@@ -1145,11 +1140,18 @@ bool Engine::admit(Request &active, double now) {
   // than wait for ever, and looks up again once it holds its lane, so a state
   // the ledger wrote to disk is restored, not recomputed, and one the claim
   // took is reported lost where the KV it matched is left (Cache::lookup).
+  // Without the pin a lane in memory, a resume's too, encodes again the
+  // images its prefix held: where they cannot fit beside its KV, it is
+  // refused with the prefix left cached, for memory short now, not for a
+  // prompt too long.
   bool droppedLease = false;
   if (!state.admission.granted() && lookup.state && memoryDenied(state.admission) &&
       judge(state.denial, active.request.id) == Verdict::Fail) {
-    if (refuseImages(0))
+    if (active.kvMode == KvMode::Resident && imagesFit(active, 0)) {
+      settle(active, {LaneOutcome::ResourceTimeout, "memory has no room for the request beside its cached prefix, "
+                                                    "nor for its images without it; retry the request"});
       return true;
+    }
     if (awaitsPixels(active, 0))
       return active.finalized;
     lookup = {};
