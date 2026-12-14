@@ -588,7 +588,6 @@ struct CycleTiming final {
   double wallSeconds = 0.0;
   uint64_t commands = 0;
   uint64_t tokens = 0;
-  uint32_t verifiedRows = 0;
 };
 
 // Each answer's first two cycles, a lane's: its place among the active lanes,
@@ -982,6 +981,16 @@ int main(int argc, char **argv) {
         answer.thinking = ThinkingBudget{*thinkingTokens, {kBlankLines, kThinkEnd}, kThinkEnd};
       }
 
+      // Restart finished lanes outside decode timing, dispatch profiling and capture.
+      const auto refill = [&](std::span<Lane> active) {
+        for (Lane &lane : active)
+          if (lane.finished) {
+            executor.end(lane.id);
+            prefill(executor, lane, promptOf(lane.stateLane), answer);
+            lane.finished = false;
+          }
+      };
+
       if (servingCheck) {
         // As a start that is Ready: every pipeline from here on is one a
         // request waits for. Lane w joins before width w's steps.
@@ -999,12 +1008,7 @@ int main(int argc, char **argv) {
               std::printf("serving check B%u %u rows: %llu pipelines created while serving, the cycle %.2f ms\n",
                           width, rows, static_cast<unsigned long long>(made), timing.wallSeconds * 1e3);
             created += made;
-            for (Lane &lane : active)
-              if (lane.finished) {
-                executor.end(lane.id);
-                prefill(executor, lane, promptOf(lane.stateLane), answer);
-                lane.finished = false;
-              }
+            refill(active);
           }
         }
         std::printf("serving check: %llu pipelines created while serving over B1-B%u, every step's rows%s\n",
@@ -1038,21 +1042,6 @@ int main(int argc, char **argv) {
         std::printf("== prefill %zu rows: %.2f ms fused ==\n", prompt.size(), prefillFused * 1e3);
       }
 
-      // A cycle of the active lanes, then, untimed, the prompt again of each
-      // lane whose answer it ended.
-      const auto cycleOf = [&](std::span<Lane> active, bool countRows = false) {
-        CycleTiming timing = decodeCycle(backend, executor, active);
-        if (countRows)
-          for (uint32_t lane = 0; lane < active.size(); ++lane)
-            timing.verifiedRows += model::RuntimeInstrumentation::lastVerifyRows(executor, lane);
-        for (Lane &lane : active)
-          if (lane.finished) {
-            executor.end(lane.id);
-            prefill(executor, lane, promptOf(lane.stateLane), answer);
-            lane.finished = false;
-          }
-        return timing;
-      };
       const model::ExpertStore *experts = model.expertStore();
       auto profileWidth = [&](const char *title, std::span<Lane> active) {
         if (laneRows)
@@ -1061,8 +1050,10 @@ int main(int argc, char **argv) {
         static_cast<void>(model::RuntimeInstrumentation::takeStepChoices(executor));
         answerCycles.clear();
         outputDigest = 0xcbf29ce484222325ULL;
-        for (uint32_t cycle = 0; cycle < cycles; ++cycle)
-          fused.push_back(cycleOf(active));
+        for (uint32_t cycle = 0; cycle < cycles; ++cycle) {
+          fused.push_back(decodeCycle(backend, executor, active));
+          refill(active);
+        }
         // Attribute only the timed cycles. Replays, --experts and --census
         // run more cycles and would inflate the per-cycle counts below.
         const auto measured = experts ? experts->stats() : model::ExpertStoreStats{};
@@ -1107,10 +1098,12 @@ int main(int argc, char **argv) {
                     wall * 1e3 / tokens);
         Table replayed;
         if (attribute) {
-          BackendInstrumentation::setDispatchProfiling(backend, true);
-          for (uint32_t cycle = 0; cycle < cycles; ++cycle)
-            static_cast<void>(cycleOf(active));
-          BackendInstrumentation::setDispatchProfiling(backend, false);
+          for (uint32_t cycle = 0; cycle < cycles; ++cycle) {
+            BackendInstrumentation::setDispatchProfiling(backend, true);
+            static_cast<void>(decodeCycle(backend, executor, active));
+            BackendInstrumentation::setDispatchProfiling(backend, false);
+            refill(active);
+          }
           const std::vector<metal::DispatchTiming> timings =
               BackendInstrumentation::takeDispatchProfile(backend);
           if (!dispatchList.empty()) {
@@ -1127,15 +1120,20 @@ int main(int argc, char **argv) {
           print(title, replayed, cycles, median.gpuSeconds);
         }
         // Binding 0 of the verified grouping is the selected ids, seven
-        // before the last (lane rows). Neither prefetch predictions nor a
-        // finished lane's prefill dispatch a verified grouping.
+        // before the last (lane rows). Prefetch predictions don't dispatch a verified grouping.
         const auto routedCycle = [&] {
           BackendInstrumentation::snapshotEvery(backend, "moe_group_routes_verified", 7);
-          const CycleTiming timing = cycleOf(active, true);
+          static_cast<void>(decodeCycle(backend, executor, active));
           BackendInstrumentation::snapshotEvery(backend, {}, 0);
-          return routingOf(BackendInstrumentation::takeSnapshots(backend), routesPerToken, timing.verifiedRows);
+          uint32_t verifiedRows = 0;
+          for (uint32_t lane = 0; lane < active.size(); ++lane)
+            verifiedRows += model::RuntimeInstrumentation::lastVerifyRows(executor, lane);
+          return routingOf(BackendInstrumentation::takeSnapshots(backend), routesPerToken, verifiedRows);
         };
-        if (routedExperts) printExperts(title, routedCycle());
+        if (routedExperts) {
+          printExperts(title, routedCycle());
+          refill(active);
+        }
         if (census) {
           // Each captured cycle runs as usual, its MoE selections copied.
           std::vector<std::vector<metal::CapturedCommand>> captured;
@@ -1145,6 +1143,7 @@ int main(int argc, char **argv) {
             routing.push_back(routedCycle());
             BackendInstrumentation::captureCommands(backend, false);
             captured.push_back(BackendInstrumentation::takeCapturedCommands(backend));
+            refill(active);
           }
           printCensus(backend, title, captured, routing, replayed, attribute ? cycles : 0, median.gpuSeconds);
         }
