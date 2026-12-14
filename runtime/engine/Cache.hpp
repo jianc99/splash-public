@@ -1498,8 +1498,9 @@ private:
   // the wall no longer evicts each reply checkpoint it just captured (62
   // published and 61 evicted over a 2,000-token reply, #818); where nothing
   // is written, a lane's rolling checkpoint, which its next supersedes, goes
-  // before an idle conversation's newest state unless work in use at
-  // the device limit can trade a cheaper idle point (cheaperIdlePoint).
+  // before an idle conversation's newest state unless uncontended work in
+  // use at the device limit can trade a cheaper idle point
+  // (cheaperIdlePoint, ClaimSpec::contended).
   [[nodiscard]] bool recoveryPoint(uint64_t block) const;
   // The walk's phase after `phase`.
   [[nodiscard]] WalkCursor::Phase phaseAfter(const Walk &walk, WalkCursor::Phase phase) const;

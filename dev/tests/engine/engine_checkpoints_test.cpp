@@ -59,10 +59,11 @@ void runUntilCheckpoint(test::EngineHarness &h, uint64_t publications) {
 }
 
 // The cost of losing a checkpoint is only the work since the nearest
-// earlier point. A waiting request's prefix is not idle.
+// earlier point. A waiting request's prefix is not idle, nor is any while
+// another request is in the engine, which the wanted chains may not name yet.
 void testRecoveryCostUsesOnlyUncoveredPages() {
-  enum class Case { Cold, Nearby, Wanted };
-  for (const auto which : {Case::Cold, Case::Nearby, Case::Wanted}) {
+  enum class Case { Cold, Nearby, Wanted, Contended };
+  for (const auto which : {Case::Cold, Case::Nearby, Case::Wanted, Case::Contended}) {
     test::EngineHarness h({.pages = 64, .extentPages = 32});
     auto &cache = h.cache;
     const auto add = [&](uint64_t id, uint32_t pages, bool checkpoint) {
@@ -83,11 +84,14 @@ void testRecoveryCostUsesOnlyUncoveredPages() {
     const auto waiting = cache.probe(std::vector<uint32_t>(65, 1), {});
     if (which == Case::Wanted)
       cache.setWantedChains({waiting.restoredChain()});
-    const ClaimSpec claim{.cls = ClaimClass::InService, .requestId = 3, .reach = ReclaimClass::InUse};
+    const ClaimSpec claim{.cls = ClaimClass::InService,
+                          .contended = which == Case::Contended,
+                          .requestId = 3,
+                          .reach = ReclaimClass::InUse};
     require(test::freeFromCache(cache, claim, {.bytes = 1, .stateBuffers = 1}).gave(), "no state released");
     const bool keep = which == Case::Cold;
     require(cache.stateResident(point) == keep && cache.stateResident(cold) != keep,
-            "a state was chosen by its full depth or a waiting prefix was traded");
+            "a state was chosen by its full depth, or a waiting prefix or one beside another request was traded");
     cache.setWantedChains({});
     cache.endRequest(3);
     cache.checkInvariants();

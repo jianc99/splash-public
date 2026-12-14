@@ -909,7 +909,7 @@ Cache::Walk Cache::walkFor(const VictimQuery &query) const {
     // Memory the engine's limit refused, whatever pages it was for: an
     // extent released covers it.
     walk.device = true;
-    if (rights.inUse && (need.pages || need.stateBuffers))
+    if (rights.inUse && !query.contended && (need.pages || need.stateBuffers))
       walk.requestId = query.requestId;
     walk.inPlace = need.pages != 0;
     walk.bytes = need.bytes;

@@ -3089,11 +3089,15 @@ walk and its count both read:
    the running lanes' recovery points, then what is lost. At the device
    limit, a running lane that needs pages or state buffers can evict the
    oldest idle state to keep its own checkpoint
-   (`Cache::cheaperIdlePoint`). The idle state must have no state below it
-   and no waiting request may need it. Its whole prefix must be shorter
-   than the work saved by the checkpoint since the preceding state. Each
-   choice compares the two oldest candidates again. Revisiting several
-   old conversations can therefore cost more prefill.
+   (`Cache::cheaperIdlePoint`), while it is the engine's only request and
+   no command is between its passes (`ClaimSpec::contended`), as for the
+   replay point's own publication: a request that just queued may resume
+   from that state, and the wanted chains name it only from the next
+   control pass. The idle state must have no state below it and no
+   waiting request may need it. Its whole prefix must be shorter than the
+   work saved by the checkpoint since the preceding state. Each choice
+   compares the two oldest candidates again. Revisiting several old
+   conversations can therefore cost more prefill.
 7. what is in use, at no loss before lost, which only the claims
    [above](#memory-rules) may take.
 
