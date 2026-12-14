@@ -186,7 +186,7 @@ kernel void moe_trellis_project(
     trellis_finish<kMatrixFragmentRows, 1, TRELLIS_THREADS / TRELLIS_MATRIX_COLUMNS>(
         rotated, segment.signs, segment.scales, segment.code, k, first, rows, tid, sums, store);
   } else {
-    threadgroup half stage[kTrellisStages];
+    alignas(16) threadgroup half stage[kTrellisStages];
     trellis_staged<TRELLIS_PREFILL_ROWS>(rotated, segment.tiles, segment.signs, segment.scales,
                                         segment.code, k, first, rows, tid, stage, store);
   }

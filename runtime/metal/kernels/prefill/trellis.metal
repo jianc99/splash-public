@@ -38,12 +38,12 @@ inline void trellis_prefill_tile(device bfloat *rotated, device const uint *tile
 
 kernel void trellis_prefill(TRELLIS_PREFILL_ARGS, constant TrellisPrefillParams &p [[buffer(5)]],
                             TRELLIS_PREFILL_GROUP) {
-  threadgroup half stage[kTrellisStages];
+  alignas(16) threadgroup half stage[kTrellisStages];
   trellis_prefill_tile<false>(rotated, tiles, signs, scales, out, rotated, p, group, tid, stage);
 }
 kernel void trellis_prefill_r(TRELLIS_PREFILL_ARGS, device const bfloat *residual [[buffer(5)]],
                               constant TrellisPrefillParams &p [[buffer(6)]], TRELLIS_PREFILL_GROUP) {
-  threadgroup half stage[kTrellisStages];
+  alignas(16) threadgroup half stage[kTrellisStages];
   trellis_prefill_tile<true>(rotated, tiles, signs, scales, out, residual, p, group, tid, stage);
 }
 
