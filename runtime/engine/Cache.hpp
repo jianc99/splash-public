@@ -464,16 +464,13 @@ public:
   [[nodiscard]] bool keepDuePoint(uint64_t block) const {
     return !persistent_ || block == persisting_.block || ordinaryPoint(block);
   }
-  // The deepest point above this block on its chain that a restart takes
-  // back (adopt) once the writes in flight land: a state on the SSD each
-  // block of whose chain has a copy, landed or in flight, or the point
-  // persist() copies; 0 for none. Walks the chain. It reads no window part:
-  // a copy whose window part failed keeps its base part, and a state a
-  // reclaim wrote may hold its tail's window K/V as units until they are
-  // written, and either counts. `landed` counts only points that have
-  // landed whole, window parts too (pointLanded): what a crash now would
-  // leave.
-  [[nodiscard]] uint64_t deepestTakenBack(uint64_t block, bool landed = false) const;
+  // The deepest point strictly above the tip of a root-first chain that
+  // a restart takes back (adopt) once the writes in flight land: a state
+  // on the SSD each block of whose chain has a copy, landed or in flight,
+  // or the point persist() copies; 0 for none. A window part can be
+  // missing: a failed window write keeps the base part and a state a
+  // reclaim wrote may still hold its window K/V as units.
+  [[nodiscard]] uint64_t deepestTakenBack(std::span<const uint64_t> blocks) const;
   // The block's copy, or with `state` its state's, has landed: a copy of
   // what its pages hold, or a disk-only block's of what a tail of it reads.
   [[nodiscard]] bool copyLanded(uint64_t block, bool state) const;
