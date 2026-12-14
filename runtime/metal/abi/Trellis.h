@@ -34,10 +34,8 @@ inline constexpr uint32_t trellis_words(uint32_t code) {
 }
 
 // A 64-input matrix step reads the same word of four adjacent 16x16
-// tiles. Store those words together. No padding for shorter input blocks.
-inline constexpr uint32_t trellis_tile_stride(uint32_t inputs) {
-  return inputs % 64 == 0 ? 4 : 1;
-}
+// tiles. Store those words together: K is a multiple of 64.
+#define TRELLIS_TILE_STRIDE 4u
 
 // oQh through the GGUF tiles (ops::Linear): the input rotation is an
 // InputRotation whose signs are the segment's first input_size / 32 sign
@@ -45,12 +43,12 @@ inline constexpr uint32_t trellis_tile_stride(uint32_t inputs) {
 // TRELLIS_ROTATION_MAX); the output transform, H128 and the output signs,
 // runs over each TRELLIS_OUTPUT_BLOCK columns once all K partitions are in.
 #define TRELLIS_ROTATION_MAX 4096u
-#define TRELLIS_ROTATION_MIN 32u
+#define TRELLIS_ROTATION_MIN 64u
 // The threads of a rotation threadgroup of a block of `block` inputs
 // (trellis_rotate_block, kernels/common/trellis_tile.h): two values a thread,
 // from one simdgroup to 256 threads.
 inline constexpr uint32_t trellis_rotation_threads(uint32_t block) {
-  return block / 2 < 32u ? 32u : block / 2 > 256u ? 256u : block / 2;
+  return block / 2 > 256u ? 256u : block / 2;
 }
 // Whether the rotation kernels take blocks of `block` inputs: a power of two
 // from TRELLIS_ROTATION_MIN to TRELLIS_ROTATION_MAX.

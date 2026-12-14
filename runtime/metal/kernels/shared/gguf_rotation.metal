@@ -145,7 +145,6 @@ kernel void gguf_embed_rotated_pq20(device const uint *tokens [[buffer(0)]], dev
 #define GGUF_ROTATE_BITS(Block)                                                                                       \
   GGUF_ROTATE_BITS_AS(gguf_rotate_bits_b##Block, Block, false)                                                        \
   GGUF_ROTATE_BITS_AS(gguf_rotate_bits_f32_b##Block, Block, true)
-GGUF_ROTATE_BITS(32)
 GGUF_ROTATE_BITS(64)
 GGUF_ROTATE_BITS(128)
 GGUF_ROTATE_BITS(256)

@@ -1,17 +1,22 @@
-// FITQ 1.0 section 6.8 tile checks and dense oQh projections through ops::Linear.
+// FITQ 1.0 section 6.8 tile checks, the loader's reorder of oQh v2 words and dense oQh projections through
+// ops::Linear, each against the reference of OqhFixture.hpp.
 // The checksum pairs are from Morrowmake, Copyright 2026, CC BY 4.0.
 // https://github.com/Morrowmake/fitq/blob/794c838a678cc720d5cd69ebc80cf7ae52c1b2d7/FORMAT.md
 // https://creativecommons.org/licenses/by/4.0/
 #include "LinearNumerics.hpp"
+#include "OqhFixture.hpp"
 #include "TestBuffers.hpp"
+#include "TestFiles.hpp"
 #include "metal/abi/MoE.h"
 #include "metal/kernels/common/trellis.h"
+#include "model/OqhImage.hpp"
 #include "ops/Linear.hpp"
 
 #include <algorithm>
 #include <bit>
 #include <cmath>
 #include <cstring>
+#include <functional>
 #include <iostream>
 #include <limits>
 #include <memory>
@@ -29,15 +34,13 @@ using test::sharedBuffer;
 
 struct Vector {
   TrellisCode code;
-  float centre;
   uint32_t sum, check;
 };
 
 constexpr Vector kTiles[] = {
-    {TrellisT2, 32347.f / 256, 32953, 0x43d88e},   {TrellisT2p5, 32347.f / 256, 31815, 0x3f11f1},
-    {TrellisT3, 32347.f / 256, 33981, 0x40ff36},   {TrellisT3p5, 21.f, 5395, 0x0a6906},
-    {TrellisT4, 28.5f, 7444, 0x0e8e63},           {TrellisT5, 114.5f, 29464, 0x395cea},
-    {TrellisT6, 112.5f, 29236, 0x38d490},
+    {TrellisT2, 32953, 0x43d88e}, {TrellisT2p5, 31815, 0x3f11f1}, {TrellisT3, 33981, 0x40ff36},
+    {TrellisT3p5, 5395, 0x0a6906}, {TrellisT4, 7444, 0x0e8e63},   {TrellisT5, 29464, 0x395cea},
+    {TrellisT6, 29236, 0x38d490},
 };
 
 uint32_t next(uint32_t &state) {
@@ -53,31 +56,76 @@ template <class T> MetalBuffer upload(MetalBackend &backend, const std::vector<T
   return buffer;
 }
 
-// Generate tensors directly in FITQ order. The first tile is the specification's.
+// A tensor's image planes as the checkpoint's loader writes them.
+struct Planes {
+  std::vector<uint32_t> words, signs;
+  std::vector<float> scales;
+};
+
+// One tensor through the checkpoint's loader: its FITQ tiles, written as the tq_words of an oQh v2 projection
+// (test::writeOqhProjection), are read by SafetensorsCheckpoint under a manifest of the code's name and written as
+// an image section by model::addOqhTasks, which restores every stripe to FITQ order (orderTiles).
+Planes load(uint32_t code, uint32_t k, uint32_t n, uint32_t rotation, const std::vector<uint32_t> &words,
+            const std::vector<uint32_t> &signs, const std::vector<float> &scales) {
+  const test::TemporaryDirectory directory("splash-trellis");
+  const std::string name = "projection";
+  test::writeOqhProjection(directory.path(), name, code, n, k, words, signs, scales);
+  const model::OqhManifest manifest{{name, model::oqhCode(test::fitqCode(code).name)}};
+  const model::SafetensorsCheckpoint checkpoint(directory.path(), model::SourceContents::Files, &manifest);
+  const model::OqhProjection *source = checkpoint.oqh(name);
+  require(source && source->code == code && source->rows == n && source->columns == k && source->experts == 1 &&
+              source->rotIn == rotation && source->rotOut == TRELLIS_OUTPUT_BLOCK,
+          "the checkpoint reads an oQh projection's code and shape");
+  const auto descriptor = model::oqhDescriptor(code, n, k, 1, source->rotIn, source->rotOut);
+  require(descriptor.has_value(), "an oQh projection of whole 64-input units has an image descriptor");
+  const uint64_t signsAt = descriptor->plane0Bytes, scalesAt = signsAt + descriptor->plane1Bytes;
+  const model::OqhSection section{name, source, 0, n, *descriptor, 0, signsAt, scalesAt};
+  std::vector<uint8_t> image(scalesAt + descriptor->metaTotalBytes);
+  std::vector<std::function<void()>> tasks;
+  model::addOqhTasks(image.data(), section, tasks);
+  for (const auto &task : tasks) task();
+  Planes planes{std::vector<uint32_t>(words.size()), std::vector<uint32_t>(signs.size()),
+                std::vector<float>(scales.size())};
+  require(signsAt == words.size() * sizeof(uint32_t) && scalesAt - signsAt == signs.size() * sizeof(uint32_t) &&
+              image.size() - scalesAt == scales.size() * sizeof(float),
+          "an oQh image section holds the tensor's words, signs and scales");
+  std::memcpy(planes.words.data(), image.data(), signsAt);
+  std::memcpy(planes.signs.data(), image.data() + signsAt, scalesAt - signsAt);
+  std::memcpy(planes.scales.data(), image.data() + scalesAt, image.size() - scalesAt);
+  return planes;
+}
+
+// Generate tensors directly in FITQ order. The first tile is the specification's. `values` are their weights by
+// the reference's decode (test::fitqWeights). A `loaded` tensor's planes are the loader's (load), every word of
+// every tile the FITQ tile's in the image's order.
 struct Matrix {
   uint32_t code, k, n, rotation;
   std::vector<uint32_t> words, signs;
-  std::vector<float> scales;
+  std::vector<float> scales, values;
   MetalBuffer tiles, bits, rows;
 
   Matrix(MetalBackend &backend, uint32_t code, uint32_t k, uint32_t n, uint32_t rotation,
-         uint32_t slots = 1, uint32_t seed = 0x12345678)
+         uint32_t slots = 1, uint32_t seed = 0x12345678, bool loaded = false)
       : code(code), k(k), n(n), rotation(rotation), words(slots * n * k / 256 * code),
         signs(slots * (n + k) / 32), scales(slots * n) {
     for (auto &word : words) word = next(seed);
     for (auto &word : signs) word = next(seed);
     for (auto &scale : scales) scale = (8 + next(seed) % 32) / 16384.f;
+    values = test::fitqWeights(words, code, slots * n, k);
     // Keep the CPU reference in FITQ order. Only the GPU view interleaves
     // corresponding words of four adjacent K tiles, never across rows.
-    if (k % 64 == 0) {
-      tiles = sharedBuffer(backend, words.size() * sizeof(uint32_t));
-      auto *dst = static_cast<uint32_t *>(tiles.contents());
-      for (size_t base = 0; base < words.size(); base += 4 * code)
-        for (uint32_t word = 0; word < code; ++word)
-          for (uint32_t tile = 0; tile < 4; ++tile)
-            *dst++ = words[base + tile * code + word];
+    const std::vector<uint32_t> image = k % 64 == 0 ? test::imageWords(words, code) : words;
+    if (loaded) {
+      const Planes planes = load(code, k, n, rotation, words, signs, scales);
+      for (size_t i = 0; i < image.size(); ++i)
+        require(planes.words[i] == image[i],
+                "the loader's word " + std::to_string(i % (4 * code) / 4) + " of tile " +
+                    std::to_string(i / (4 * code) * 4 + i % 4) + " is not the FITQ tile's, for a " +
+                    test::fitqCode(code).name + " tensor of " + std::to_string(k) + " inputs");
+      require(planes.signs == signs && planes.scales == scales, "the loader keeps an oQh tensor's signs and scales");
+      tiles = upload(backend, planes.words);
     } else {
-      tiles = upload(backend, words);
+      tiles = upload(backend, image);
     }
     bits = upload(backend, signs);
     rows = upload(backend, scales);
@@ -107,11 +155,8 @@ std::vector<float> project(const Matrix &w, const uint16_t *input, bool staged, 
   if (staged)
     for (auto &value : x) value = bf16ToFloat(floatToBf16(float(value)));
   for (uint32_t i = 0; i < w.n; ++i) {
-    for (uint32_t j = 0; j < w.k; j += 4) {
-      const auto *tile = w.words.data() + (((slot * w.n + i) / 16) * (w.k / 16) + j / 16) * w.code;
-      const auto q = trellis_quad(tile, w.code, i % 16, (j % 16) / 4);
-      for (uint32_t v = 0; v < 4; ++v) y[i] += x[j + v] * q[v];
-    }
+    const float *row = w.values.data() + size_t{slot * w.n + i} * w.k;
+    for (uint32_t j = 0; j < w.k; ++j) y[i] += x[j] * row[j];
     y[i] *= w.scales[slot * w.n + i];
   }
   // Every row of H128 has the same absolute coefficients. Bound the
@@ -128,21 +173,37 @@ std::vector<float> project(const Matrix &w, const uint16_t *input, bool staged, 
   return result;
 }
 
+// The kernels' decode on the CPU (trellis_quad over trellis_bytes, the template the tiles instantiate) gives the
+// reference's value less its centre at every position of the specification's tile and of 63 tiles after it.
+void decodes(const Vector &v) {
+  uint32_t seed = 0x12345678;
+  const float centre = test::fitqCode(v.code).centre;
+  for (uint32_t tile = 0; tile < 64; ++tile) {
+    uint32_t words[TrellisT6];
+    for (uint32_t i = 0; i < v.code; ++i) words[i] = next(seed);
+    const auto values = test::fitqTile(words, v.code);
+    for (uint32_t i = 0; i < 256; ++i)
+      require(trellis_quad(words, v.code, i / 16, i % 16 / 4)[i % 4] == float(values[i]) - centre,
+              std::string("trellis_bytes differs from the FITQ reference for ") + test::fitqCode(v.code).name);
+  }
+}
+
 // One oQh tensor of `n` columns through ops::Linear (the matrix tile, the prefill tile past a decode tile's rows) at
 // `count` rows: fp32, bf16 and bf16 plus the
 // residual against the reference, with no write past its rows. Its first tile is the specification's (the FITQ
-// checksum).
+// checksum of the reference's values). A `loaded` tensor's planes come through the checkpoint's loader (Matrix);
+// returns the words of them that were compared.
 template <uint32_t n, uint32_t k = 192, uint32_t rotation = 64>
-void dense(MetalBackend &backend, const Vector &v, uint32_t count) {
+uint64_t dense(MetalBackend &backend, const Vector &v, uint32_t count, bool loaded = false) {
   const ops::Linear linear(backend.capabilities(), ops::Int8Activations::On,
                            count > ops::kMaximumDecodeTileRows ? ops::StepKind::Prefill : ops::StepKind::Decode);
   constexpr uint32_t offset = 0, stride = n;
-  const Matrix w(backend, v.code, k, n, rotation);
+  const Matrix w(backend, v.code, k, n, rotation, 1, 0x12345678, loaded);
+  const auto first = test::fitqTile(w.words.data(), v.code);
   uint32_t sum = 0, check = 0;
   for (uint32_t i = 0; i < 256; ++i) {
-    const uint32_t q = uint32_t(trellis_quad(w.words.data(), v.code, i / 16, i % 16 / 4)[i % 4] + v.centre);
-    sum += q;
-    check += (i + 1) * q;
+    sum += first[i];
+    check += (i + 1) * first[i];
   }
   require(sum == v.sum && check == v.check, "FITQ tile checksum mismatch");
 
@@ -234,6 +295,7 @@ void dense(MetalBackend &backend, const Vector &v, uint32_t count) {
     }
     require(error2 <= 1e-10 * norm2 + 1e-30, "trellis row relative L2 error exceeds 1e-5");
   }
+  return loaded ? w.words.size() : 0;
 }
 
 // An oQh tensor whose K is no whole number of the matrix tile's 64-input units, one for each of its simdgroups along
@@ -324,6 +386,16 @@ int main(int argc, char **argv) {
     try {
       MetalBackend backend(argv[1]);
       refusesShapes(backend);
+      // Each code's tensors through the checkpoint's loader, every word of every tile: one stripe of 12 tiles a
+      // tile row, four whole stripes (2,048 inputs), and four with a fifth of four tiles (2,112). Their 16 rotated
+      // unit rows put every value of the first tile of each tile row in the outputs.
+      uint64_t reordered = 0;
+      for (const Vector &v : kTiles) {
+        decodes(v);
+        reordered += dense<128>(backend, v, 17, true);
+        reordered += dense<256, 2048, 2048>(backend, v, 17, true);
+        reordered += dense<128, 2112, 64>(backend, v, 17, true);
+      }
       for (const Vector &v : kTiles) {
         for (uint32_t rows : {1u, 2u, 3u, 4u, 7u}) dense<6144>(backend, v, rows);
         for (uint32_t rows : {8u, 9u, 15u, 16u}) dense<2048>(backend, v, rows);
@@ -342,7 +414,7 @@ int main(int argc, char **argv) {
       dense<128, 2048, 2048>(backend, kTiles[6], 17);
       dense<128, 2048, 2048>(backend, kTiles[6], 129);
       mixed(backend, true);
-      std::cout << "trellis: seven codes and dense epilogues PASS\n";
+      std::cout << "trellis: seven codes, " << reordered << " words through the loader and dense epilogues PASS\n";
     } catch (const std::exception &e) {
       std::cerr << "trellis: FAIL: " << e.what() << '\n';
       return 1;

@@ -1,8 +1,9 @@
 #pragma once
 // oQh tensors (metal/abi/Trellis.h) on the GGUF tiles: the parts of their input rotation, decode and output transform
-// that ops::Linear's matrix tile (kernels/decode/linear_gguf_matrix.metal), the MoE expert passes
-// (kernels/shared/trellis_moe.metal) and the rotation kernels (kernels/shared/gguf_rotation.metal) share; the decode
-// itself is kernels/common/trellis.h's. Includers set `#pragma clang fp reassociate(off)` first.
+// that ops::Linear's matrix tile (kernels/decode/linear_gguf_matrix.metal) and prefill tile
+// (kernels/prefill/gguf_prefill_trellis.metal), the MoE expert passes (kernels/shared/trellis_moe.metal) and the
+// rotation kernels (kernels/shared/gguf_rotation.metal) share; the decode itself is kernels/common/trellis.h's.
+// Includers set `#pragma clang fp reassociate(off)` first.
 #include "metal/abi/Gguf.h"
 #include "metal/abi/Trellis.h"
 #include "metal/kernels/common/hadamard.h"

@@ -41,7 +41,7 @@ kernel void moe_trellis_load(device const uchar *staging [[buffer(0)]], device c
   if (i >= q.rows / 16 * width) return;
   const uint atStripe = i % width % 32, first = i - atStripe;
   const uint count = min(32u, width - first % width);
-  const uint code = q.trellis_code, stride = trellis_tile_stride(q.columns);
+  const uint code = q.trellis_code, stride = TRELLIS_TILE_STRIDE;
   auto dst = reinterpret_cast<device uint *>(c.w0 + local * q.slot_bytes[0]);
   trellis_unpack_tile(dst + (i - i % stride) * code + i % stride,
                       StagedWords{src(0) + first * code + 4 * atStripe}, code, 4 * count, stride);
@@ -107,10 +107,6 @@ kernel void moe_trellis_rotate(device const bfloat *input [[buffer(0)]],
   }
   if (tid == 0) reinterpret_cast<device float *>(output + p.sums_offset)[ulong(row) * (p.width / Block) + group.x] = sum;
 }
-template [[host_name("moe_trellis_rotate_b32")]] kernel void moe_trellis_rotate<32>(
-    device const bfloat *, device const MoeTileDescriptor *, device const uint *, device const uint *,
-    device const uint *, device const uint *, device uchar *, constant MoeTrellisRotateParams &, constant ulong *, uint3,
-    uint);
 template [[host_name("moe_trellis_rotate_b64")]] kernel void moe_trellis_rotate<64>(
     device const bfloat *, device const MoeTileDescriptor *, device const uint *, device const uint *,
     device const uint *, device const uint *, device uchar *, constant MoeTrellisRotateParams &, constant ulong *, uint3,
@@ -142,11 +138,15 @@ template [[host_name("moe_trellis_rotate_b4096")]] kernel void moe_trellis_rotat
 
 // An expert pass's threadgroup: its output block's 128 columns as eight 16-column strips (trellis_strip_sums) in
 // trellis_tile_parts(Staged) K parts, as the dense tile's. Its memory: the sums of one fragment's rows,
-// [row][K part * 128 + column], and, Staged, each simdgroup's stage of a unit's 16 x 64 weights.
+// [row][K part * 128 + column], and, Staged, each simdgroup's stage of a unit's 16 x 64 weights, which the lanes store
+// as half4.
 template <bool Staged> struct TrellisPassShared {
   float sums[kMatrixFragmentRows][trellis_tile_parts(Staged) * TRELLIS_OUTPUT_BLOCK];
-  half stage[Staged ? TRELLIS_TILE_STRIPS : 1][Staged ? 16 * 64 : 1];
+  alignas(half4) half stage[Staged ? TRELLIS_TILE_STRIPS : 1][Staged ? 16 * 64 : 1];
 };
+static_assert(alignof(TrellisPassShared<true>) % alignof(half4) == 0 &&
+                  __builtin_offsetof(TrellisPassShared<true>, stage) % alignof(half4) == 0,
+              "the lanes store half4 into the stage");
 
 // The matrix sums of a pass's tile (trellis_strip_sums) over output block `local0` (strip_of(strip) its tensor's
 // 16-column strip): strip sg % 8 in K part sg / 8, Fragments fragments of 16 rows. Each fragment's sums meet in

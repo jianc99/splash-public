@@ -57,8 +57,9 @@ OqhProjection projection(const SafetensorsCheckpoint &checkpoint, const std::str
   const uint64_t experts = routed ? words.shape[0] : 1;
   const uint64_t rows = words.shape[words.shape.size() - 2];
   const uint64_t blocks = input.shape[input.shape.size() - 2], signs = input.shape.back();
-  if (!experts || experts > UINT32_MAX || !rows || rows > UINT32_MAX || rows % 128 ||
-      !std::has_single_bit(signs) || signs > 128 || !blocks || blocks > UINT32_MAX / (32 * signs))
+  if (!experts || experts > UINT32_MAX || !rows || rows > UINT32_MAX || rows % TRELLIS_OUTPUT_BLOCK ||
+      !std::has_single_bit(signs) || signs > TRELLIS_ROTATION_MAX / 32 || !blocks ||
+      blocks > UINT32_MAX / (32 * signs))
     throw invalid();
   const uint32_t rotation = static_cast<uint32_t>(32 * signs);
   const uint32_t columns = static_cast<uint32_t>(blocks * rotation);
@@ -69,10 +70,11 @@ OqhProjection projection(const SafetensorsCheckpoint &checkpoint, const std::str
   // The input signs of gate/up are shared across the routed experts.
   // Their output signs and scales, and both sides of down, are per expert.
   if ((routed && !sharedInput && input.shape[0] != experts) ||
-      rotation != std::min(4096u, columns & -columns) || !matches(scales, {rows}) ||
-      !matches(output, {rows / 128, 4}) || words.shape.back() * 256 != uint64_t{columns} * code)
+      rotation != std::min(TRELLIS_ROTATION_MAX, columns & -columns) || !matches(scales, {rows}) ||
+      !matches(output, {rows / TRELLIS_OUTPUT_BLOCK, TRELLIS_OUTPUT_BLOCK / 32}) ||
+      words.shape.back() * 256 != uint64_t{columns} * code)
     throw invalid();
-  return {code, static_cast<uint32_t>(rows), columns, static_cast<uint32_t>(experts), rotation, 128,
+  return {code, static_cast<uint32_t>(rows), columns, static_cast<uint32_t>(experts), rotation, TRELLIS_OUTPUT_BLOCK,
           &words, &scales, &input, &output};
 }
 

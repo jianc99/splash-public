@@ -11,7 +11,6 @@
 #include "ops/KernelSelection.hpp"
 
 #include <algorithm>
-#include <bit>
 #include <array>
 #include <span>
 #include <stdexcept>
@@ -352,7 +351,7 @@ void Linear::addGguf(metal::CommandGraph &graph, const LinearBuffers &b,
     // correction of the codes up to T3), which the tiles read as their input.
     const uint32_t block = p.rotation.block, storage = plan.storageRows();
     if (!p.rotation.bits || !trellis_rotation_block(block) || k % block)
-      throw std::invalid_argument("an oQh projection takes its segments' rotation of 32 to 4096 inputs");
+      throw std::invalid_argument("an oQh projection takes its segments' rotation of 64 to 4096 inputs");
     requireBytes(p.rotation.signs, k / 8, "trellis input signs");
     // An fp32 destination's (the indexer's) rows also store their low parts (trellisLowOffset), which its tile adds.
     const uint32_t bytes = elementBytes(plan.destination());
@@ -369,7 +368,7 @@ void Linear::addGguf(metal::CommandGraph &graph, const LinearBuffers &b,
     addTrellis(graph, rotated, p, plan);
     return;
   }
-  if (p.rotation && !trellis) {
+  if (p.rotation) {
     // Weights stored for rotated inputs (InputRotation): the quantized
     // segments, and a gate/up pair's gate too, read H (D x) from the scratch,
     // rotated once. Rows past the workload's are padding the tiles discard.
@@ -729,8 +728,6 @@ void Linear::addTrellis(metal::CommandGraph &graph, const LinearBuffers &b, cons
   const bool prefill = plan.configuration().tile == LinearTile::GgufPrefill;
   const uint32_t splits = plan.configuration().splits, storage = plan.storageRows();
   const bool staged = trellisStaged(calibration_);
-  if (!prefill && k / 64 < splits * trellis_tile_parts(staged))
-    throw std::invalid_argument("the trellis matrix tile takes 64-input units, some for each simdgroup of a partition");
   const auto [partials, counters] = splitScratch(b, splits);
   if (splits > 1) {
     requireBytes(partials, uint64_t{splits} * w.rows * n * sizeof(float), "trellis partials");
@@ -989,9 +986,6 @@ uint64_t QuantizedSegment::rowBytes(uint32_t formatId, uint32_t inputSize) noexc
   return formatId == GGUF_FMT_F16 ? 0 : quant_stored_row_bytes(formatId, inputSize);
 }
 const QuantFormat &QuantizedSegment::format() const noexcept { return kQuantFormats[formatId]; }
-const char *QuantizedSegment::name() const noexcept {
-  if (isTrellis()) return "trellis";
-  return formatId == kFloat32 ? "f32" : format().name;
-}
+const char *QuantizedSegment::name() const noexcept { return formatId == kFloat32 ? "f32" : format().name; }
 
 } // namespace splash::ops

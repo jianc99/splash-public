@@ -29,10 +29,10 @@ inline constexpr uint32_t trellis_ring_words(uint32_t code) {
 // Restore one oQh v2 tile to FITQ word order without expanding the weights.
 // blocks points to this tile's first four words. Adjacent blocks of the same
 // tile are blockStride words apart (four times the actual group width).
-// tileStride interleaves corresponding words when the input spans 64-column blocks.
+// tileStride interleaves corresponding words of adjacent tiles (TRELLIS_TILE_STRIDE).
 template <class Output, class Input>
 inline void trellis_unpack_tile(Output tile, Input blocks, uint32_t code, uint32_t blockStride,
-                                uint32_t tileStride = 1) {
+                                uint32_t tileStride) {
   const uint32_t group = trellis_words(code) / 4;
   const uint32_t coarse = trellis_ring_words(code) / 4;
   const uint32_t fine = group - coarse;
