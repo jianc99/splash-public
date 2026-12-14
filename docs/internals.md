@@ -3017,10 +3017,17 @@ priority by one level, up to Foreground (`Scheduler::promoteStarved`), until
 a command commits the request's prompt rows or a decode step for it. The
 threshold does not bound first-token time. Strict priority starved Normal and
 Background requests behind steady Foreground traffic for minutes with lanes
-free; beside it a Normal request now commits prompt rows or a token at least
-every 10 s plus two commands, the one under way and its own, and a
-Background one every 20 s plus two (engine-sim, which counts new prompt
+free; beside steady Foreground work that leaves it a lane and memory, a
+Normal request now commits prompt rows or a token at least every 10 s plus
+two commands, the one under way and its own, and a Background one every 20 s
+plus two (engine-sim with prompts of 1,024 tokens, which counts new prompt
 positions and tokens: a dispatched pass can be discarded or repeat old rows).
+A promotion does not put a request at the head of its new tier: it starts
+again the request's count of the commands that passed it over
+(`Scheduler::promoteStarved`), and the tier still orders its prompts by the
+overdue ones and then the fewest remaining rows (`Scheduler::leadsBefore`).
+A long promoted prompt can therefore wait longer than that bound behind
+Foreground prompts with fewer rows left.
 
 When a higher-priority prefill directly replaces a command between passes,
 whether the prefill's memory claims took the command or it was abandoned as
@@ -3036,9 +3043,13 @@ A promotion normally ends when a command commits prompt rows or runs a
 decode step. While a command is between passes, the lanes still sharing it
 rise together, so that it goes on beside the higher priority's decode that
 held it back, but it keeps the priority it was planned at
-(`PassProgress::priority`): a prompt above that priority still replaces it
-(`Scheduler::yieldsTo`), as before the promotion, where a command planned at
-a promoted priority holds off prompts of that priority to its last pass.
+(`PassProgress::priority`): a prompt above that priority replaces it only if
+it holds a lane (`Scheduler::yieldsTo`), where a command planned at a
+promoted priority holds off prompts of that priority to its last pass.
+Admission weighs the command's lanes at their promoted priority, past the
+command's rows (`Scheduler::prefillAdmissionOrder`): a queued prompt can
+wait behind such a lane with fewer rows left for the command's last pass,
+which returns its lanes to their own priority.
 Once the command has been abandoned each request accumulates its own wait
 independently, and one promoted keeps the promotion for its next command.
 
@@ -3126,13 +3137,16 @@ walk and its count both read:
 6. by use, ordinary states and KV leaves in one recency order, in three
    passes: what leaves at no loss (an SSD copy stays, or a write makes one),
    the running lanes' recovery points, then what is lost. At the device
-   limit, a running lane that needs pages or state buffers can evict the
-   oldest idle state to keep its own checkpoint
-   (`Cache::cheaperIdlePoint`), while it is the engine's only request and
-   no command is between its passes (`ClaimSpec::contended`), as for the
-   replay point's own publication: a request that just queued may resume
-   from that state, and the wanted chains name it only from the next
-   control pass. The idle state must have no state below it and no
+   limit, a running lane's claim in service that can wait and reaches what
+   is in use, for its KV's pages or its replay point's buffers, can evict
+   the oldest idle state to keep the lane's own checkpoint
+   (`Cache::cheaperIdlePoint`), while it is uncontended: the lane's request
+   is the engine's only one and no command is between its passes
+   (`ClaimSpec::contended`), as for the replay point's own publication: a
+   request that just queued may resume from that state, and the wanted
+   chains name it only from the next control pass. An optional claim, a
+   junction's or a checkpoint's buffers among them, makes no such trade.
+   The idle state must have no state below it and no
    waiting request may need it. Its whole prefix must be shorter than the
    work saved by the checkpoint since the preceding state. Each choice
    compares the two oldest candidates again. Revisiting several old
@@ -3575,7 +3589,9 @@ stay. Any other command
 runs whole in one pass: a chunk, or, while a lane of its priority or a higher
 one decodes, the rows the last completed command ran in G at its measured time
 a row, fewer where the lane's layers reach more attention pairs than that
-command's heaviest did (`scheduler.bound_cuts`). A cut never goes below
+command's heaviest did. `scheduler.bound_cuts` counts the plans whose leader
+such a cut, or a promotion's bound to one chunk, gave fewer rows than it
+would run alone. A cut never goes below
 max(512, the model's least rows), the floor before any command is measured,
 nor past a chunk; a rest below the floor runs with the unit, up to a chunk. A
 command whose time was not measured, or whose completion added work, sizes

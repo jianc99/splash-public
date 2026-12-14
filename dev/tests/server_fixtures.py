@@ -634,6 +634,19 @@ def console_written():
         raise AssertionError("the console did not write its lines within 5 s")
 
 
+def thread_start_refused(name):
+    """Within the block, the thread named `name` cannot start, as when the
+    system has no thread left for it; every other thread starts."""
+    start = threading.Thread.start
+
+    def refuse(thread):
+        if thread.name == name:
+            raise RuntimeError("cannot start thread")
+        start(thread)
+
+    return mock.patch.object(threading.Thread, "start", refuse)
+
+
 def full_pipe():
     """A pipe that takes nothing more, as one whose reader stalled: its read
     end, its write end, blocking, and the bytes it holds."""

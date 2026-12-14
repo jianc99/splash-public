@@ -20,6 +20,7 @@ from dev.tests.server.test_runtime import StuckEngine, thresholds
 from dev.tests.server_fixtures import (
     READY,
     FakeFactory,
+    FakeProcess,
     FakeRuntime,
     FakeTokenizer,
     HarnessTestCase,
@@ -30,6 +31,7 @@ from dev.tests.server_fixtures import (
     make_frontend,
     make_job,
     starts_read_late,
+    thread_start_refused,
     unprepared_hold,
 )
 from server import backend as backend_api
@@ -201,18 +203,21 @@ class ServerRecoveryTests(HarnessTestCase):
             self.assertEqual(len(factory.processes), 1)
             self.assertFalse(factory.processes[0].stdin.messages(wire.RequestFrame))
 
-    @thresholds(stop_grace=0.05)
-    def test_a_relaunch_waits_for_a_late_spawn_without_counting_it(self):
+    def check_a_late_spawn_is_waited_for(self, late):
+        """Fail an engine whose relaunch hangs in its spawn past both stop
+        graces and then returns `late`: the recovery waits for that spawn and
+        for that engine's exit, and counts neither as a failed start."""
         factory = FakeFactory(handler=answer_status)
         hung = threading.Event()
         release = threading.Event()
 
         def launch():
-            process = factory()
-            if len(factory.processes) == 2:
-                hung.set()
-                release.wait()
-            return process
+            if len(factory.processes) != 1:
+                return factory()
+            factory.processes.append(late)
+            hung.set()
+            release.wait()
+            return late
 
         runtime = engine_runtime.MultiplexedRuntime(
             process_factory=launch, startup_timeout=0.3, eager_start=True
@@ -236,10 +241,22 @@ class ServerRecoveryTests(HarnessTestCase):
             )
             self.assertEqual(harness.request("GET", "/health")[0], 503)
             release.set()
-            self.wait_until(lambda: runtime.ready, timeout=3)
+            self.wait_until(lambda: runtime.ready, timeout=5)
             self.assertEqual(harness.request("GET", "/health")[0], 200)
             self.assertEqual(policy.call_count, 2)
             self.assertEqual(len(factory.processes), 3)
+
+    @thresholds(stop_grace=0.05)
+    def test_a_relaunch_waits_for_a_late_spawn_without_counting_it(self):
+        self.check_a_late_spawn_is_waited_for(FakeProcess(answer_status))
+
+    @thresholds(stop_grace=0.8)
+    def test_a_relaunch_waits_for_a_late_engine_to_exit_without_counting_it(self):
+        # The late engine ignores SIGTERM and exits within its own stop
+        # budget, after the replacement's start would have timed out had its
+        # clock run meanwhile. That budget outlasts the second between the
+        # recovery's looks at a blocked exit, as the server's does.
+        self.check_a_late_spawn_is_waited_for(StuckEngine(exit_after=0.7))
 
     def test_a_missing_recovery_worker_cannot_strand_a_request(self):
         factory = FakeFactory(handler=answer_status)
@@ -247,13 +264,6 @@ class ServerRecoveryTests(HarnessTestCase):
             process_factory=factory, eager_start=True
         )
         harness = self.harness(runtime, vision=False)
-        start = threading.Thread.start
-
-        def reject(thread):
-            if thread.name == "splash-engine-recovery":
-                raise RuntimeError("cannot start thread")
-            start(thread)
-
         with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
             client = pool.submit(
                 harness.request, "POST", "/v1/chat/completions", self.body()
@@ -261,7 +271,7 @@ class ServerRecoveryTests(HarnessTestCase):
             old = factory.processes[0]
             old.stdin.wait_for(wire.RequestFrame)
             try:
-                with mock.patch.object(threading.Thread, "start", reject):
+                with thread_start_refused("splash-engine-recovery"):
                     old.close_stdout()
                     status, _, body = client.result(timeout=1)
                     # Probes may arrive while the system still cannot start a worker.
@@ -289,14 +299,7 @@ class ServerRecoveryTests(HarnessTestCase):
             process_factory=factory, eager_start=True
         )
         harness = self.harness(runtime, vision=False)
-        start = threading.Thread.start
-
-        def reject(thread):
-            if thread.name == "splash-engine-recovery":
-                raise RuntimeError("cannot start thread")
-            start(thread)
-
-        with mock.patch.object(threading.Thread, "start", reject):
+        with thread_start_refused("splash-engine-recovery"):
             self.assertEqual(harness.request("GET", "/ready")[0], 503)
             code, _, payload = harness.request("GET", "/status")
             self.assertEqual(code, 200)
