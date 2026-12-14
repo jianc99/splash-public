@@ -1727,12 +1727,16 @@ class RuntimeTests(unittest.TestCase):
 
     @fast_liveness_probe
     def test_the_probe_holds_each_end_to_its_acknowledgement_deadline(self):
+        answering = threading.Event()
+        answering.set()
+
         def handler(process, message):
-            if isinstance(message, wire.StatusRequestFrame):
+            if isinstance(message, wire.StatusRequestFrame) and answering.is_set():
                 answer_status(process, message)
 
         factory = FakeFactory(handler)
-        with thresholds(end_acknowledgement=0.2):
+        # The status answer the test holds back below is not overdue.
+        with thresholds(end_acknowledgement=0.2, status_answer=2.0):
             runtime = engine_runtime.MultiplexedRuntime(
                 process_factory=factory, eager_start=True
             )
@@ -1751,12 +1755,29 @@ class RuntimeTests(unittest.TestCase):
         send_success(process, second)
         self.assertEqual(second.result(1).completion_tokens, 3)
 
-        # Even a loop still answering status must acknowledge the stop.
+        # Even a loop still answering status must acknowledge the stop, and
+        # by its deadline: the probe's next round would come 30 s later.
         lost = runtime.submit(request(3))
         self.assertTrue(lost.stop())
-        with self.assertRaisesRegex(engine_runtime.EngineUnhealthy, "acknowledge"):
-            lost.result(2)
+        with mock.patch.object(supervision, "LIVENESS_INTERVAL_SECONDS", 30.0):
+            with self.assertRaisesRegex(engine_runtime.EngineUnhealthy, "acknowledge"):
+                lost.result(2)
         self.assertEqual(runtime.pending_count, 0)
+
+        # A deadline that passes while the probe waits for a status answer
+        # fails the engine when the answer comes, not a round later.
+        self.assertTrue(runtime.wait_ready(2))
+        process = factory.processes[1]
+        answering.clear()
+        lost = runtime.submit(request(4))
+        status = process.stdin.wait_for(wire.StatusRequestFrame)[0]
+        self.assertTrue(lost.stop())
+        with mock.patch.object(supervision, "LIVENESS_INTERVAL_SECONDS", 30.0):
+            with self.assertRaises(TimeoutError):
+                lost.result(0.25)
+            answer_status(process, status)
+            with self.assertRaisesRegex(engine_runtime.EngineUnhealthy, "acknowledge"):
+                lost.result(1)
 
     @fast_liveness_probe
     def test_liveness_probe_fails_a_generation_whose_loop_stops_answering(self):
