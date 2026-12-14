@@ -3003,16 +3003,21 @@ the 35B's). A new request below the priority of a running lane neither
 starts nor takes a lane until no lane of that priority runs or it is promoted
 to it (below), since it could not run before.
 
-At each tick a request gains the time since the last one where the tick finds
-a lane of a higher priority than the one it is scheduled at in service:
-prefilling, decoding or waiting for its token mask, as each constrained
-prompt does for its first. If a higher-priority prefill displaces a command
-between passes, its lanes must repeat the discarded work. Its measured row
-time also counts toward their wait (`Scheduler::preempted`). Each 10 s of
-accumulated wait raises the scheduling priority by one level, up to
-Foreground (`Scheduler::promoteStarved`). A tick with no higher-priority
-work preserves the wait. Waiting among peers for a lane, memory, a mask or
-a prefix earns no promotion. The threshold does not bound first-token time.
+At each tick, a request outside the command in flight gains the elapsed
+time since the previous tick if a higher-priority lane is prefilling,
+decoding or waiting for its token mask. Waiting among peers preserves the
+accumulated wait. Each 10 s of accumulated wait raises the scheduling
+priority by one level, up to Foreground (`Scheduler::promoteStarved`).
+The threshold does not bound first-token time.
+
+When a higher-priority prefill directly replaces a command between passes,
+`Scheduler::preempted` adds the measured time spent computing the discarded
+rows to each interrupted request's wait. If all lanes are busy and a member
+of that command gives up its lane to admit another request, the engine
+abandons the command before scheduling the new prefill. The same applies
+if memory reclamation takes the command. In both cases the requests keep
+their prior wait and continue to accrue time behind higher-priority work,
+without the extra time for discarded rows.
 
 A promotion normally ends when a command commits prompt rows or runs a
 decode step. While a command is between passes, the lanes still sharing it

@@ -595,6 +595,10 @@ must cover the same cases and sample counts in each run. Churn runs for a
 fixed time, so a faster server may complete more requests. A metric missing
 from one round invalidates the comparison.
 
+For `churn` and `serve1`, each completed request must report a nonnegative
+integer `completion_tokens` count or the run is invalid. Only counts of zero
+or one allow the comparison to omit that request's decode time.
+
 A run measured nothing and is to be repeated when it did not end with `DONE`
 for a reason other than the server's, served a build other than `--build`,
 or, with `--streamed`, did not start with its routed experts streamed. Only a
