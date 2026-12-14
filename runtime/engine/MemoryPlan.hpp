@@ -326,11 +326,11 @@ struct EngineMemoryBreakdown {
 
   uint32_t kvPageTokens = 0;
   uint64_t kvPageBytes = 0;
-  // The pool grows and shrinks in extents of kvExtentPages pages, one
-  // alignment unit for indexed vision. This is allocation geometry, never
-  // the cache block size.
+  // The pool grows and shrinks in extents of kvExtentPages pages, a size
+  // chosen for this pool (kv::Layout::extentPagesFor). This is allocation
+  // geometry, never the cache block size.
   uint32_t kvExtentPages = 0;
-  // The minimum allocation size. Startup still budgets the ordinary minimum.
+  // The layout's smallest extent, which the startup runway rounds up to.
   uint32_t kvSmallestExtentPages = 0;
   uint64_t kvExtentBytes = 0;
   // One request's KV capacity: the whole extents of the budget's pages left
@@ -446,7 +446,8 @@ public:
   [[nodiscard]] SpillGeometry spillGeometry() const noexcept;
   // The tokens of context the budget holds one request with `besideBytes`
   // more beside its lane's state, in whole extents of the pool's size
-  // (kvExtentPages) as its KV capacity is, less the speculative scratch:
+  // (kvExtentPages) as its KV capacity is, and no more than a larger budget
+  // holds in the extents of its own pool, less the speculative scratch:
   // ContextBounds::resident, uncapped by the window, beside nothing. `lone`:
   // what a lone request's claims take beside its images (Engine::imagesFit),
   // which evict cached states and shrink a store of streamed experts to its

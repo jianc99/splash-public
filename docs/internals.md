@@ -2316,14 +2316,17 @@ cycle ten times longer. Whatever an encoder makes resident brings what its bytes
 reach as a table, listed or reached through another table as well as bound: a
 kernel may follow an address to the entries of the table it names.
 
-KV pages live in extents, shared Metal buffers of one size per pool. Each
-layer's tensor regions start on 64 KiB boundaries. The planner chooses the
-size near 128 MiB that wastes the fewest pages (`Layout::extentPagesFor`).
-With vision, the pool allocates one alignment unit at a time when the layout
-has a block index or the unit is already a candidate. This unit divides
-every candidate, so the pool can fit both the original text capacity and
-the best whole extents of the smaller budget beside an image.
-A page has a region for
+KV pages live in extents: ordinary shared Metal buffers of one size per pool,
+between half and one and a half times 128 MiB, in which every tensor region of
+each attention layer starts 64 KiB-aligned, sized to leave the fewest of the
+budget's pages unused, nearest the target on a tie, and never a multiple of a
+smaller size, which would leave no fewer over (`Layout::extentPagesFor`). What
+one request holds beside other memory, its images or other lanes' states, is
+the whole extents of its pool in the rest, and no more than the pool of any
+larger budget holds in its own extents beside the same memory
+(`EngineMemoryPlan::residentTokensBeside`): a larger budget may take a size that
+leaves more of that rest over, yet must never hold less beside an image than a
+smaller one. A page has a region for
 each of its slots (`Layout::pageSlots`): every layer's without a window. A
 layout with a sliding window (`Layout::windowTokens`, over the layers
 `windowedLayers` names) gives a page a slot for each layer no window bounds,

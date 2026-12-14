@@ -527,9 +527,11 @@ A request with images is refused at its start, before it takes a lane,
 where its vision scratch and image buffers, its lane's state and the KV of its
 prompt through the command that writes the images' last rows cannot fit
 together in what a lone request's claims take, the plan's whole KV extents
-with a [streamed expert store](#streamed-experts) at its floor: building the
-scratch would otherwise reclaim every cached prefix before the request failed
-for its KV. Past that command the images' memory can be reclaimed, so an image
+with a [streamed expert store](#streamed-experts) at its floor, no more than a
+larger `--max-memory` would hold beside them, so that more memory never
+refuses an image prompt less memory takes: building the scratch would
+otherwise reclaim every cached prefix before the request failed for its KV.
+Past that command the images' memory can be reclaimed, so an image
 early in a long prompt does not count against the rest of it. Where its KV can go to the [SSD cache](#kv-on-the-ssd) in
 less memory, it goes there instead, and is refused only where that cache
 cannot take it. Its message names the tokens of KV that fit beside its
