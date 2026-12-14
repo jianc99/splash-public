@@ -507,6 +507,14 @@ bool Scheduler::contended(RequestPriority priority) const {
   });
 }
 
+bool Scheduler::bounded(const Request &request) const {
+  return request.spec.priority < request.own && std::ranges::any_of(requests_, [&](const auto &entry) {
+           const Request &peer = entry.second;
+           return peer.own < request.own && (peer.phase == Phase::Queued || peer.phase == Phase::WaitingResources ||
+                                             peer.phase == Phase::WaitingPrefix || peer.phase == Phase::Prefill);
+         });
+}
+
 uint64_t Scheduler::layerPairs(std::span<const model::PrefillLane> lanes) const {
   return work_.prefillWork(lanes, 0, 1).layerAttentionPairs;
 }
@@ -581,18 +589,15 @@ std::optional<Scheduler::Planned> Scheduler::planPrefill(std::vector<Lane> ready
   // A group command runs in passes, contended or not; any other runs whole,
   // cut while a lane of its priority or a higher one decodes.
   const bool group = groups(leader);
-  // A promotion runs at most a chunk. Shorten an interrupted long
-  // command on retry: its first pass counted rows it did not commit.
-  const bool promoted = tier < leader.request->own;
-  const bool retry = leader.request->rowsCounted > leader.processed;
-  const bool cut = (!group && contended(tier)) || (promoted && retry && leader.remaining() > kChunk);
+  const bool cut = !group && contended(tier);
   Planned result;
   std::vector<model::PrefillLane> lanes{{leader.processed, ownRows(leader), leader.shape.indexPages}};
   // A layer's attention pairs bound the rows, which passes never lower.
   while (lanes.front().rows > kMinimumPrefillRows && !withinPairs(lanes))
     lanes.front().rows /= 2;
-  // Joiners never take a unit past its rows: a cut's, a group's or a chunk.
-  const uint32_t unitRows = cut ? cutRows(leader) : promoted ? kChunk : groupRows(leader);
+  // Joiners never take a unit past its rows: a cut's, a group's or a chunk,
+  // a promotion's while a request of a higher own priority waits behind it.
+  const uint32_t unitRows = cut ? cutRows(leader) : bounded(*leader.request) ? kChunk : groupRows(leader);
   if (unitRows < lanes.front().rows) {
     lanes.front().rows = unitRows;
     ++result.boundCuts;
@@ -619,10 +624,10 @@ std::optional<Scheduler::Planned> Scheduler::planPrefill(std::vector<Lane> ready
     const uint32_t rows = (view->remaining() - 1) % std::min(groupRows(*view), view->shape.rowCap) + 1;
     // A first token waits for every lane in the command. If the leader
     // finishes its prompt here, take multiple chunks from a joiner only
-    // when they finish its prompt too. A promotion never brings multiple
-    // chunks into another lane's command.
-    if (rows > kChunk && (tier < view->request->own ||
-                          (lanes.front().rows == leader.remaining() && rows < view->remaining())))
+    // when they finish its prompt too. A bounded promotion never brings
+    // multiple chunks into another lane's command.
+    if (rows > kChunk &&
+        (bounded(*view->request) || (lanes.front().rows == leader.remaining() && rows < view->remaining())))
       continue;
     std::vector<model::PrefillLane> with = lanes;
     with.push_back({view->processed, rows, view->shape.indexPages});

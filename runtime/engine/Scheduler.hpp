@@ -138,20 +138,21 @@ struct SchedulerSnapshot final {
 // overtakes() is none: every request is overdue, and prompts lead in arrival
 // order, never the shortest first. A group command, whose target streams
 // experts or whose leader has or may gain Index pages, holds up to the model's
-// command rows and runs in layer passes, contended or not: as many as the last
+// command rows, contended or not, and runs in layer passes: as many as the last
 // command's measured time at these rows and attention pairs takes of G, every
 // pass before any command was measured. Any other command runs whole: a chunk,
 // or while a lane of its priority or a higher one decodes (contended), the rows
 // the last command ran in G, never fewer than max(512, the model's least rows)
-// but where a layer's attention pairs bound them (cutRows). A lane joins with
-// the rows that spare it a command of its own where the command's rows, lanes
-// past a chunk, Index-page lanes and attention pairs allow. If the leader
-// finishes its prompt, a joiner needs to finish too to take more than a chunk.
-// The command between its passes runs before any other prefill but one of a
-// higher priority than it was planned at (yieldsTo). Decode takes the ready
-// lanes of one priority and stage, constrained or not, without waiting for
-// more, so it runs only the real shapes of its lanes, M8 to M64, between a
-// command's passes too.
+// but where a layer's attention pairs bound them (cutRows). A promoted lane
+// leads or joins with at most a chunk while a request of a higher own priority
+// waits to prefill (bounded). A lane joins with the rows that spare it a
+// command of its own where the command's rows, lanes past a chunk, Index-page
+// lanes and attention pairs allow. If the leader finishes its prompt, a joiner
+// needs to finish too to take more than a chunk. The command between its
+// passes runs before any other prefill but one of a higher priority than it
+// was planned at (yieldsTo). Decode takes the ready lanes of one priority and
+// stage, constrained or not, without waiting for more, so it runs only the
+// real shapes of its lanes, M8 to M64, between a command's passes too.
 class Scheduler final {
 public:
   Scheduler(SchedulerConfig config, const model::PrefillWorkSource &work);
@@ -335,6 +336,10 @@ private:
   // The rows of an uncontended command of the lane: a chunk, or a group's.
   [[nodiscard]] uint32_t ownRows(const Lane &lane) const;
   [[nodiscard]] bool contended(RequestPriority priority) const;
+  // Whether the request leads or joins with at most a chunk: it is promoted
+  // while a request of a higher own priority, which would wait for the whole
+  // command, waits to prefill.
+  [[nodiscard]] bool bounded(const Request &request) const;
   // The heaviest attention layer's pairs of `lanes` as one command.
   [[nodiscard]] uint64_t layerPairs(std::span<const model::PrefillLane> lanes) const;
   [[nodiscard]] bool withinPairs(std::span<const model::PrefillLane> lanes) const;

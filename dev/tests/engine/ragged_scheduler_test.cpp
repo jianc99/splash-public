@@ -1995,37 +1995,43 @@ void testAPromotedCommandKeepsItsPriorityThroughItsPasses() {
           "promotion past its rows");
 }
 
-// A fresh promotion gets one chunk. A long prompt interrupted between
-// passes retries in a smaller unit. An ordinary turn keeps full groups.
+// A promotion runs at most a chunk while a request of a higher own priority
+// waits to prefill behind it; beside a Foreground decoder alone it runs the
+// group an unpromoted turn runs. A group interrupted between passes retries
+// at the same rows: fewer would take nearly as many passes.
 void testPromotionBoundsLongGroups() {
-  for (const auto &[rows, interrupted] :
-       {std::pair{kChunk, false}, {kChunk + 1, false}, {8 * kChunk, false}, {8 * kChunk, true}}) {
-    Sim sim(test::kM6FlashNextQ2, limits(8192, 48));
-    sim.lane(1, 0, rows);
-    const uint32_t ordinary = sim.plan().items.front().tokenCount;
-    if (rows > kChunk)
-      require(ordinary > kChunk, "the unpromoted lane did not use a group");
-    if (interrupted) {
-      sim.step();
-      require(sim.passes && !sim.scheduler.promptProcessed(1), "the first pass committed rows");
-      sim.abandon();
+  for (const bool waiting : {false, true}) {
+    for (const auto &[rows, interrupted] :
+         {std::pair{kChunk, false}, {kChunk + 1, false}, {8 * kChunk, false}, {8 * kChunk, true}}) {
+      Sim sim(test::kM6FlashNextQ2, limits(8192, 48));
+      sim.lane(1, 0, rows);
+      const uint32_t ordinary = sim.plan().items.front().tokenCount;
+      if (rows > kChunk)
+        require(ordinary > kChunk, "the unpromoted lane did not use a group");
+      if (interrupted) {
+        sim.step();
+        require(sim.passes && !sim.scheduler.promptProcessed(1), "the first pass committed rows");
+        sim.abandon();
+      }
+      sim.decoder(2, RequestPriority::Foreground);
+      sim.scheduler.promoteStarved(sim.now, nullptr);
+      sim.now += 10'001.0;
+      sim.scheduler.promoteStarved(sim.now, nullptr);
+      sim.excluded = {2};
+      if (waiting)
+        sim.scheduler.submit(request(3, 24, RequestPriority::Foreground));
+      const auto plan = sim.plan();
+      const auto count = plan.items.front().tokenCount;
+      require(sim.scheduler.priority(1) == RequestPriority::Foreground && plan.passes > 1 &&
+                  count == (waiting ? std::min(rows, kChunk) : ordinary),
+              "a promotion did not bound its command beside a waiting Foreground prompt, or bounded it alone");
+      while (!sim.scheduler.promptProcessed(1))
+        sim.step();
+      require(sim.scheduler.promptProcessed(1) == count && sim.scheduler.priority(1) == RequestPriority::Normal,
+              "the promotion lasted past its first committed command");
+      if (rows == 8 * kChunk)
+        require(sim.plan().items.front().tokenCount > kChunk, "ordinary prefill stayed cut after the promotion");
     }
-    sim.decoder(2, RequestPriority::Foreground);
-    sim.scheduler.promoteStarved(sim.now, nullptr);
-    sim.now += 10'001.0;
-    sim.scheduler.promoteStarved(sim.now, nullptr);
-    sim.excluded = {2};
-    const auto plan = sim.plan();
-    const auto count = plan.items.front().tokenCount;
-    require(sim.scheduler.priority(1) == RequestPriority::Foreground && plan.passes > 1 &&
-                (interrupted ? count < kChunk : count == kChunk),
-            "a promotion did not bound a fresh command or shorten an interrupted one");
-    while (!sim.scheduler.promptProcessed(1))
-      sim.step();
-    require(sim.scheduler.promptProcessed(1) == count && sim.scheduler.priority(1) == RequestPriority::Normal,
-            "the promotion lasted past its first committed command");
-    if (rows == 8 * kChunk)
-      require(sim.plan().items.front().tokenCount > kChunk, "ordinary prefill stayed cut after the promotion");
   }
 }
 
