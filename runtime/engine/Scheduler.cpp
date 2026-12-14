@@ -111,8 +111,8 @@ void Scheduler::promoteStarved(double now, const PassProgress *passes) {
     else
       promote(request);
   }
-  // A partially run command has one priority. A member promoted alone
-  // would otherwise displace its own command and restart from layer zero.
+  // A command between its passes runs at one priority: its lanes rise together, to go on
+  // beside the work they waited behind; work above its planned priority still abandons it.
   if (promoteCommand)
     for (const auto &item : passes->plan.items)
       promote(get(item.requestId));
@@ -374,7 +374,7 @@ std::optional<RequestPriority> Scheduler::highestRunnablePriority() const noexce
 }
 
 bool Scheduler::yieldsTo(uint64_t id, const PlanInputs &in) const {
-  return in.passes && get(id).spec.priority < get(in.passes->plan.items.front().requestId).spec.priority;
+  return in.passes && !holds(in.passes->plan.items, id) && get(id).spec.priority < in.passes->priority;
 }
 
 bool Scheduler::abandonsPasses(const BatchPlan &plan, const PlanInputs &in) const {
@@ -452,8 +452,9 @@ std::optional<BatchPlan> Scheduler::nextPrefill(const PlanInputs &in) const {
   lastPlanned_ = planned;
   // A command between its passes goes on before any other prefill, whose
   // rows would take the model's prefill memory its rows' work is in, but one
-  // of a higher priority. One of its priority waits for its end: abandoning
-  // it would run its passes again for the rows it started.
+  // of a higher priority than it was planned at. One of that priority waits
+  // for its end: abandoning it would run its passes again for the rows it
+  // started.
   if (!in.passes || (planned && yieldsTo(planned->plan.items.front().requestId, in)))
     return planned ? std::optional(std::move(planned->plan)) : std::nullopt;
   for (const BatchItem &item : in.passes->plan.items)
@@ -565,7 +566,8 @@ uint32_t Scheduler::cutRows(const Lane &leader) const {
 std::vector<Scheduler::Lane> Scheduler::readyLanes(const PlanInputs &in) const {
   std::vector<Lane> ready;
   for (const auto &[id, request] : requests_)
-    if (request.phase == Phase::Prefill && !listed(in.excluded, id) && !shapeOf(id, in).ended)
+    if (request.phase == Phase::Prefill && !listed(in.excluded, id) && !shapeOf(id, in).ended &&
+        !(in.passes && holds(in.passes->plan.items, id)))
       ready.push_back(lane(request, request.promptProcessed, in));
   return ready;
 }

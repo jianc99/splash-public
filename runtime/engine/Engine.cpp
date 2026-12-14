@@ -829,14 +829,16 @@ bool Engine::admitQueued(double now) {
   // reaching preemptBelow: a Normal prompt behind a Background start promoted
   // to Normal waited for a lane to end while Background lanes decoded.
   const Request *const yielding = lanesFull ? laneToYield() : nullptr;
-  // Lane contention respects the promotion that scheduled this turn.
-  // A memory refusal still takes the lane at its original priority.
+  // Lane contention respects the promotion that scheduled this turn: a lane
+  // of the command between its passes, the priority it was planned at
+  // (Scheduler::yieldsTo). A memory refusal still takes the lane at its
+  // original priority.
   const auto takesLane = [&](const Request &start) {
     if (!yielding || yielding->request.priority <= start.request.priority)
       return false;
     const uint64_t id = yielding->request.id;
-    return scheduler_.priority(id) > start.request.priority ||
-           (passCommand_.holds(id) && passCommand_.anyEnded());
+    const RequestPriority turn = passCommand_.holds(id) ? passCommand_.progress()->priority : scheduler_.priority(id);
+    return turn > start.request.priority || (passCommand_.holds(id) && passCommand_.anyEnded());
   };
   const auto takesNone = [&](const PrefillAdmission &candidate) {
     return !takesLane(request(candidate.requestId));

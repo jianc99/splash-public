@@ -48,7 +48,7 @@ void PassCommand::start(const BatchPlan &plan, std::vector<ModelBatchItem> items
     item.pageTableFirstChanged = 0;
     item.pageSources.reset();
   }
-  command_ = Command{.progress = {.plan = plan},
+  command_ = Command{.progress = {.plan = plan, .priority = scheduler_.priority(plan.items.front().requestId)},
                      .items = std::move(items),
                      .captures = std::move(captures)};
 }

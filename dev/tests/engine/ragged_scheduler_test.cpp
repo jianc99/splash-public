@@ -150,7 +150,7 @@ public:
     }
     scheduler.commit(plan, in());
     if (plan.kind == WorkKind::Prefill && plan.passes > 1 && !plan.pass)
-      passes = PassProgress{.plan = plan};
+      passes = PassProgress{.plan = plan, .priority = scheduler.priority(plan.items.front().requestId)};
     test::CommandTimes times;
     std::vector<StepResult> results;
     const bool last = plan.pass + 1 == plan.passes;
@@ -2029,6 +2029,57 @@ void testPromotionBoundsLongGroups() {
   }
 }
 
+// A command its lanes' promotion carries on beside a higher priority's
+// decode keeps the priority it was planned at: a prompt of that higher
+// priority still abandons it, as before the promotion. The lane keeps its
+// promotion, and a prompt of that priority waits for the command it starts
+// at it.
+void testAPromotionBetweenPassesYieldsToAHigherPriority() {
+  Sim sim(test::kM6FlashNextQ2, limits(8192, 48));
+  const auto tick = [&] { sim.scheduler.promoteStarved(sim.now, sim.in().passes); };
+  sim.lane(1, 0, 8192);
+  sim.decoder(2, RequestPriority::Foreground);
+  tick();
+  sim.now += 9'999.0;
+  tick();
+  completeDecode(sim, true);
+  const BatchPlan first = sim.plan();
+  require(first.items.front().requestId == 1 && first.passes > 1 &&
+              sim.scheduler.priority(1) == RequestPriority::Normal,
+          "the Normal prompt did not start a command in passes at its own priority");
+  sim.run(first);
+  tick();
+  require(sim.scheduler.priority(1) == RequestPriority::Normal, "the lane was promoted before it starved 10 s");
+  sim.decoder(3, RequestPriority::Foreground);
+  tick();
+  sim.now += 1.0;
+  tick();
+  while (sim.plan().kind == WorkKind::Decode)
+    sim.step();
+  require(sim.scheduler.priority(1) == RequestPriority::Foreground && sim.plan().pass == 1 &&
+              sim.plan().items == first.items,
+          "the promoted command did not go on from its next pass beside the Foreground decoder");
+  sim.lane(4, 0, 24, RequestPriority::Foreground);
+  const BatchPlan prompt = sim.plan();
+  require(prompt.items.front().requestId == 4 && sim.scheduler.abandonsPasses(prompt, sim.in()),
+          "a Foreground prompt waited for the passes of a command promoted after it was planned");
+  sim.run(prompt);
+  while (sim.scheduler.phase(4) == Phase::Prefill)
+    sim.step();
+  sim.scheduler.finish(4);
+  while (sim.plan().kind == WorkKind::Decode)
+    sim.step();
+  const BatchPlan again = sim.plan();
+  require(again.items.front().requestId == 1 && !again.pass && sim.scheduler.priority(1) == RequestPriority::Foreground,
+          "the lane did not keep its promotion for its next command");
+  sim.run(again);
+  sim.lane(5, 0, 24, RequestPriority::Foreground);
+  while (sim.plan().kind == WorkKind::Decode)
+    sim.step();
+  require(sim.passes && !sim.scheduler.yieldsTo(5, sim.in()) && sim.plan().items == again.items,
+          "a prompt of the priority a command was planned at abandoned it");
+}
+
 // A pass before the last commits no rows. A prompt one millisecond short
 // of promotion keeps that wait, whether a higher priority takes its work
 // away or decodes between its passes beside a newer prompt in its command.
@@ -2140,6 +2191,7 @@ constexpr test::TestCase kTests[] = {
     {"testPassesYieldToAHigherPriority", testPassesYieldToAHigherPriority},
     {"testAFirstPassDoesNotEndStarvation", testAFirstPassDoesNotEndStarvation},
     {"testPromotionBoundsLongGroups", testPromotionBoundsLongGroups},
+    {"testAPromotionBetweenPassesYieldsToAHigherPriority", testAPromotionBetweenPassesYieldsToAHigherPriority},
     {"testAPromotedCommandKeepsItsPriorityThroughItsPasses", testAPromotedCommandKeepsItsPriorityThroughItsPasses},
 };
 
