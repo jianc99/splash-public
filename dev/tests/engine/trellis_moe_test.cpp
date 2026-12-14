@@ -9,21 +9,27 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
+#include <cmath>
 #include <cstring>
+#include <iomanip>
 #include <iterator>
+#include <limits>
 #include <map>
 #include <optional>
 #include <iostream>
 #include <random>
+#include <span>
 #include <string>
 #include <utility>
 #include <vector>
 
-// The oQh expert passes of a MoE block (ops/MoE.cpp addTrellisExperts) against a CPU reference of each route, on tiles
-// of one to four 16-row fragments, in registers and staged (a device without the matrix tile), on the decode, verify
-// and prefill plans selectMoe gives a trellis block; and a streamed expert's load of each code (moe_trellis_load)
-// against the fixture's oQh v2 words. The reference decodes with OqhFixture.hpp's, apart from the kernels'
-// trellis_bytes.
+// The oQh expert passes of a MoE block (ops/MoE.cpp addTrellisExperts) against a CPU reference of each grouped row,
+// a stage at a time (the rows each rotation stored, each pass's outputs of those rows, the combine of the down
+// outputs), on tiles of one to four 16-row fragments, in registers and staged (a device without the matrix tile), on
+// the decode, verify and prefill plans selectMoe gives a trellis block; and a streamed expert's load of each code
+// (moe_trellis_load) against the fixture's oQh v2 words. The reference decodes with OqhFixture.hpp's, apart from the
+// kernels' trellis_bytes.
 namespace {
 using namespace splash;
 using namespace splash::ops;
@@ -38,16 +44,21 @@ template <typename Params> Params paramsOf(const metal::ComputeDispatch &dispatc
   return params;
 }
 
-void hadamard(std::vector<float> &v, uint32_t size) {
+void hadamard(std::vector<double> &v, uint32_t size) {
   for (uint32_t step = 1; step < size; step *= 2)
     for (size_t i = 0; i < v.size(); i += 2 * step)
       for (uint32_t j = 0; j < step; ++j) {
-        const float a = v[i + j], b = v[i + j + step];
+        const double a = v[i + j], b = v[i + j + step];
         v[i + j] = a + b;
         v[i + j + step] = a - b;
       }
-  for (auto &x : v) x *= 1.f / std::sqrt(float(size));
+  for (auto &x : v) x /= std::sqrt(double(size));
 }
+
+// Half a bf16 step at `value`, the most a rounding to bf16 moves it.
+double halfStep(double value) { return 0.5 * test::ulpBf16(float(value)); }
+
+constexpr double kEpsilon = std::numeric_limits<float>::epsilon();
 
 // The n x K values of the tensors' slots by the reference's decode (test::fitqTile), each slot decoded once.
 using Decoded = std::map<std::pair<const void *, uint32_t>, std::vector<uint8_t>>;
@@ -71,72 +82,89 @@ const std::vector<uint8_t> &valuesOf(Decoded &decoded, const QuantizedSegment &w
   return at->second;
 }
 
-// One tensor of an expert's slot (metal/abi/TrellisMoe.h) on one bf16 row: its input rotated and rounded to bf16 once,
-// as the passes' rotation rounds it, the dot, scales and output transform in fp32, times `factor`, in bf16.
-std::vector<uint16_t> project(Decoded &decoded, const QuantizedSegment &w, uint32_t slot, uint32_t n,
-                              const uint16_t *in, float factor) {
+// The signs of slot `slot` of `w`, n rows: its K input bits, then its n output bits.
+const uint32_t *signsOf(const QuantizedSegment &w, uint32_t slot, uint32_t n) {
+  return static_cast<const uint32_t *>(w.plane1.contents()) + slot * ((w.inputSize + n) / 32);
+}
+double signOf(const uint32_t *signs, uint32_t i) { return (signs[i / 32] >> (i % 32)) & 1u ? -1.0 : 1.0; }
+
+// H (D x) / sqrt(block) of a row `x` in the first bits of `signs`, in double, and in `slack` the most the kernel's
+// fp32 rotation may differ from it: log2(block) additions and the product by 1 / sqrt(block), each within half an ulp
+// (the reciprocal root a few) of a value no larger than a block's sum of |x| / sqrt(block).
+std::vector<double> rotate(std::vector<double> x, const uint32_t *signs, uint32_t block, double &slack) {
+  slack = 0;
+  for (size_t base = 0; base < x.size(); base += block) {
+    double sum = 0;
+    for (uint32_t j = 0; j < block; ++j) sum += std::abs(x[base + j]);
+    slack = std::max(slack, sum * (std::countr_zero(block) + 8) * 0x1p-24 / std::sqrt(double(block)));
+  }
+  for (uint32_t i = 0; i < x.size(); ++i) x[i] *= signOf(signs, i);
+  hadamard(x, block);
+  return x;
+}
+
+// One tensor of an expert's slot (metal/abi/TrellisMoe.h) on the rotated row `x` its pass read: the dot with the
+// reference's weights, the scales and the output transform, times `factor`, in double. `rss` is the root of each
+// output's sum of squares of the products it adds (a 128th of its block's columns', through H128), which the rounding
+// of their fp32 accumulation scales with.
+std::vector<double> project(Decoded &decoded, const QuantizedSegment &w, uint32_t slot, uint32_t n,
+                            const std::vector<double> &x, double factor, std::vector<double> &rss) {
   const uint32_t k = w.inputSize;
-  const auto *signs = static_cast<const uint32_t *>(w.plane1.contents()) + slot * ((k + n) / 32);
+  const uint32_t *signs = signsOf(w, slot, n);
   const auto *scales = static_cast<const float *>(w.meta.contents()) + slot * n;
-  const auto sign = [&](uint32_t i) { return (signs[i / 32] >> (i % 32)) & 1u ? -1.f : 1.f; };
-  std::vector<float> x(k), y(n);
-  for (uint32_t i = 0; i < k; ++i) x[i] = sign(i) * test::bf16ToFloat(in[i]);
-  hadamard(x, w.rotIn);
-  for (auto &value : x) value = test::bf16ToFloat(test::floatToBf16(value));
   const std::vector<uint8_t> &values = valuesOf(decoded, w, slot, n);
   const float centre = test::fitqCode(w.trellisCode).centre;
-  for (uint32_t i = 0; i < n; ++i)
-    for (uint32_t j = 0; j < k; ++j) y[i] += x[j] * (float(values[size_t{i} * k + j]) - centre);
-  for (uint32_t i = 0; i < n; ++i) y[i] *= scales[i];
-  hadamard(y, TRELLIS_OUTPUT_BLOCK);
-  std::vector<uint16_t> result(n);
-  for (uint32_t i = 0; i < n; ++i) result[i] = test::floatToBf16(sign(k + i) * y[i] * factor);
-  return result;
-}
-
-// The block's outputs: each row's residual plus its routes' outputs times their weights, a route's gate and up in
-// bf16 times the expert's scales, silu(gate) * up in bf16, its down. A verify lane's first and last rows route their
-// shared expert alone.
-std::vector<uint16_t> reference(Decoded &decoded, const BlockMoeWeights &w, const MoeBuffers &b, const MoePlan &plan) {
-  const auto shape = plan.shape();
-  const auto *input = static_cast<const uint16_t *>(b.input.contents());
-  const auto *residual = static_cast<const uint16_t *>(b.residual.contents());
-  const auto *selected = static_cast<const uint32_t *>(b.scratch.selectedExperts.contents());
-  const auto *weights = static_cast<const float *>(b.scratch.routingWeights.contents());
-  const auto *slots = static_cast<const uint32_t *>(w.slotTable.contents());
-  const auto *scales = static_cast<const float *>(w.expertScales.contents());
-  std::vector<uint16_t> output(plan.rows() * shape.hiddenSize);
-  for (uint32_t r = 0; r < plan.rows(); ++r) {
-    const uint32_t start = r * shape.hiddenSize;
-    std::vector<float> sum(shape.hiddenSize);
-    for (uint32_t j = 0; j < shape.hiddenSize; ++j) sum[j] = test::bf16ToFloat(residual[start + j]);
-    for (uint32_t i = 0; i < shape.routesPerToken(); ++i) {
-      if (b.lanes && (r % 16 == 0 || r % 16 == 15) && i < shape.expertsPerToken) continue;
-      const auto at = r * shape.routesPerToken() + i, e = selected[at];
-      const bool shared = i == shape.expertsPerToken;
-      require(shared ? e == shape.experts : e < shape.experts, "invalid expert selection");
-      const auto apply = [&](const BlockExpertProjection &p, uint32_t part, const uint16_t *x) {
-        return project(decoded, shared ? p.shared : p.routed, shared ? 0 : slots[e], p.shared.outputSize, x,
-                       shared ? 1.f : scales[part * shape.experts + e]);
-      };
-      auto gate = apply(w.gate, 0, input + start);
-      const auto up = apply(w.up, 1, input + start);
-      for (uint32_t j = 0; j < gate.size(); ++j) {
-        const float g = test::bf16ToFloat(gate[j]);
-        gate[j] = test::floatToBf16(g / (1.f + std::exp(-g)) * test::bf16ToFloat(up[j]));
-      }
-      const auto out = apply(w.down, 2, gate.data());
-      for (uint32_t j = 0; j < shape.hiddenSize; ++j) sum[j] += weights[at] * test::bf16ToFloat(out[j]);
+  std::vector<double> y(n), squares(n);
+  for (uint32_t i = 0; i < n; ++i) {
+    for (uint32_t j = 0; j < k; ++j) {
+      const double term = x[j] * (float(values[size_t{i} * k + j]) - centre);
+      y[i] += term;
+      squares[i] += term * term;
     }
-    for (uint32_t j = 0; j < shape.hiddenSize; ++j) output[start + j] = test::floatToBf16(sum[j]);
+    y[i] *= scales[i];
+    squares[i] *= double(scales[i]) * scales[i];
   }
-  return output;
+  hadamard(y, TRELLIS_OUTPUT_BLOCK);
+  rss.assign(n, 0);
+  for (uint32_t i = 0; i < n; ++i) {
+    double sum = 0;
+    for (uint32_t j = 0; j < TRELLIS_OUTPUT_BLOCK; ++j) sum += squares[i - i % TRELLIS_OUTPUT_BLOCK + j];
+    rss[i] = std::abs(factor) * std::sqrt(sum / TRELLIS_OUTPUT_BLOCK);
+    y[i] *= signOf(signs, k + i) * factor;
+  }
+  return y;
 }
 
+// A bf16 row the kernel stored against the reference's `want`: each value within half a bf16 step of the
+// reference's and of slack(i), the most the fp32 arithmetic before the rounding may differ by. Returns the largest
+// error, less the half step, in its slack.
+template <class Slack>
+double compare(const uint16_t *got, const std::vector<double> &want, Slack slack, const std::string &what) {
+  double worst = 0;
+  for (size_t i = 0; i < want.size(); ++i) {
+    const double most = slack(i) + 1e-30, error = std::abs(test::bf16ToFloat(got[i]) - want[i]);
+    const double step = halfStep(std::abs(want[i]) + most);
+    require(error <= step + most, what + " differs from the reference at " + std::to_string(i) + " (" +
+                                      std::to_string(test::bf16ToFloat(got[i])) + ", " + std::to_string(want[i]) + ")");
+    worst = std::max(worst, (error - step) / most);
+  }
+  return worst;
+}
+
+// The values of `count` bf16 values as doubles.
+std::vector<double> valuesAt(const uint16_t *row, uint32_t count) {
+  std::vector<double> values(count);
+  for (uint32_t i = 0; i < count; ++i) values[i] = test::bf16ToFloat(row[i]);
+  return values;
+}
+
+// `worst` is the largest error of a pass's output on the block, less its bf16 half step, in its fp32 accumulation
+// bound.
 struct Block {
   MoeShape shape;
   BlockMoeWeights weights;
   mutable Decoded decoded{};
+  mutable double worst = 0;
 };
 
 // A trellis block of `experts` experts, top `top` of them a row and a gated shared expert: hidden 1024 or 2048,
@@ -218,6 +246,120 @@ MoeBuffers buffersFor(metal::MetalBackend &backend, const MoePlan &plan, uint32_
   return b;
 }
 
+// A step's stages against the reference, each from what the stage before it stored, so that a stage's bound is its
+// own arithmetic's. For every grouped row, in its tile's expert's slot:
+// - the gate/up rotation: the rotated row (`gathered`) is H (D x) / sqrt(K) of the route's row of the step within
+//   half a bf16 step;
+// - the gate and up: each output is the reference's of that stored row within half a bf16 step and the rounding of
+//   its fp32 accumulation, eight standard deviations of K partial sums that each round by up to half an ulp (a
+//   single chain, the longest order any tile takes): 8 eps sqrt(K / 24) of the root sum of squares of its terms;
+// - the down rotation: the rotated row is that of bf16(silu(gate) * up) of the stored gate and up, within half a bf16
+//   step and a step of each product that the kernel's exponential, taken to 14 bits, may round the other way;
+// - the down: as the gate and up, of the stored down rotation.
+// Then each row of the step is its residual plus its routes' stored down rows times their weights, within half a
+// bf16 step and the rounding of that fp32 sum. A verify lane's first and last rows route their shared expert alone.
+void checkStages(const Block &block, const MoeBuffers &b, const MoePlan &plan, const std::vector<uint16_t> &gathered,
+                 const std::string &label) {
+  const MoeShape shape = plan.shape();
+  const BlockMoeWeights &w = block.weights;
+  const uint32_t hidden = shape.hiddenSize, width = w.gate.shared.outputSize, routes = shape.routesPerToken();
+  const auto *input = static_cast<const uint16_t *>(b.input.contents());
+  const auto *residual = static_cast<const uint16_t *>(b.residual.contents());
+  const auto *selected = static_cast<const uint32_t *>(b.scratch.selectedExperts.contents());
+  const auto *weights = static_cast<const float *>(b.scratch.routingWeights.contents());
+  const auto *groupedRoutes = static_cast<const uint32_t *>(b.scratch.groupedRoutes.contents());
+  const auto *routeRows = static_cast<const uint32_t *>(b.scratch.routeRows.contents());
+  const auto *slots = static_cast<const uint32_t *>(w.slotTable.contents());
+  const auto *scales = static_cast<const float *>(w.expertScales.contents());
+  const auto *count = static_cast<const uint32_t *>(b.scratch.tileCount.contents());
+  const auto *tiles = static_cast<const MoeTileDescriptor *>(b.scratch.tileDescriptors.contents());
+  const auto *gateUp = static_cast<const uint16_t *>(b.scratch.expertIntermediate.contents());
+  const auto *rotatedDown = static_cast<const uint16_t *>(b.scratch.groupedInput.contents());
+  const auto *down = static_cast<const uint16_t *>(b.scratch.expertOutput.contents());
+  const auto accumulation = [](uint32_t k) { return 8 * kEpsilon * std::sqrt(k / 24.0); };
+  std::vector<double> rss;
+  uint32_t grouped = 0;
+  for (uint32_t t = 0; t < count[0]; ++t) {
+    const MoeTileDescriptor tile = tiles[t];
+    const bool shared = tile.expert == shape.experts;
+    require(shared || tile.expert < shape.experts, label + ": invalid expert of a tile");
+    const uint32_t slot = shared ? 0 : slots[tile.expert];
+    const auto tensor = [&](const BlockExpertProjection &p) -> const QuantizedSegment & {
+      return shared ? p.shared : p.routed;
+    };
+    const auto factor = [&](uint32_t part) {
+      return shared ? 1.0 : double(scales[part * shape.experts + tile.expert]);
+    };
+    for (uint32_t g = tile.first_row; g < tile.first_row + tile.rows; ++g, ++grouped) {
+      const uint32_t route = groupedRoutes[g];
+      require(route < plan.rows() * routes && selected[route] == tile.expert && routeRows[route] == g,
+              label + ": a grouped row is not its route's");
+      const std::string row = label + ": grouped row " + std::to_string(g);
+      double slack = 0;
+      const auto x = rotate(valuesAt(input + size_t{route / routes} * hidden, hidden),
+                            signsOf(tensor(w.gate), slot, width), w.gate.routed.rotIn, slack);
+      static_cast<void>(compare(gathered.data() + size_t{g} * hidden, x, [&](size_t) { return slack; },
+                                row + "'s gate/up rotation"));
+      const std::vector<double> stored = valuesAt(gathered.data() + size_t{g} * hidden, hidden);
+      for (uint32_t part = 0; part < 2; ++part) {
+        const auto want = project(block.decoded, tensor(part ? w.up : w.gate), slot, width, stored, factor(part), rss);
+        block.worst = std::max(
+            block.worst, compare(gateUp + (size_t{g} * 2 + part) * width, want,
+                                 [&](size_t i) { return accumulation(hidden) * rss[i] + kEpsilon * std::abs(want[i]); },
+                                 row + (part ? "'s up" : "'s gate")));
+      }
+      // silu(gate) * up of the stored outputs, and what its bf16 rounding may differ by.
+      std::vector<double> product(width);
+      double either = 0;
+      for (uint32_t i = 0; i < width; ++i) {
+        const double gate = test::bf16ToFloat(gateUp[size_t{g} * 2 * width + i]);
+        const double exact = gate / (1 + std::exp(-gate)) * test::bf16ToFloat(gateUp[(size_t{g} * 2 + 1) * width + i]);
+        const uint16_t low = test::floatToBf16(float(exact - std::abs(exact) * 0x1p-14)),
+                       high = test::floatToBf16(float(exact + std::abs(exact) * 0x1p-14));
+        product[i] = test::bf16ToFloat(test::floatToBf16(float(exact)));
+        if (low != high) either += test::ulpBf16(float(exact));
+      }
+      const uint32_t block512 = w.down.routed.rotIn;
+      const auto rotated = rotate(product, signsOf(tensor(w.down), slot, hidden), block512, slack);
+      slack += either / std::sqrt(double(block512));
+      static_cast<void>(compare(rotatedDown + size_t{g} * width, rotated, [&](size_t) { return slack; },
+                                row + "'s down rotation"));
+      const auto want = project(block.decoded, tensor(w.down), slot, hidden,
+                                valuesAt(rotatedDown + size_t{g} * width, width), factor(2), rss);
+      block.worst = std::max(
+          block.worst, compare(down + size_t{g} * hidden, want,
+                               [&](size_t i) { return accumulation(width) * rss[i] + kEpsilon * std::abs(want[i]); },
+                               row + "'s down"));
+    }
+  }
+  uint32_t routed = 0;
+  const auto *out = static_cast<const uint16_t *>(b.output.contents());
+  std::vector<double> sum(hidden), magnitude(hidden);
+  for (uint32_t r = 0; r < plan.rows(); ++r) {
+    for (uint32_t j = 0; j < hidden; ++j) {
+      sum[j] = test::bf16ToFloat(residual[size_t{r} * hidden + j]);
+      magnitude[j] = std::abs(sum[j]);
+    }
+    for (uint32_t i = 0; i < routes; ++i) {
+      const uint32_t at = r * routes + i, g = routeRows[at];
+      const bool left = b.lanes && (r % 16 == 0 || r % 16 == 15) && i < shape.expertsPerToken;
+      require(left ? g == ~0u : g < grouped && groupedRoutes[g] == at,
+              label + ": a verify lane's first and last rows alone leave their routed experts out");
+      if (left) continue;
+      ++routed;
+      for (uint32_t j = 0; j < hidden; ++j) {
+        const double term = double(weights[at]) * test::bf16ToFloat(down[size_t{g} * hidden + j]);
+        sum[j] += term;
+        magnitude[j] += std::abs(term);
+      }
+    }
+    static_cast<void>(compare(out + size_t{r} * hidden, sum,
+                              [&](size_t j) { return (routes + 1) * kEpsilon * magnitude[j]; },
+                              label + ": row " + std::to_string(r) + "'s combine"));
+  }
+  require(routed == grouped, label + ": every grouped row is a route of the step");
+}
+
 // The step of `rows` rows (verify lanes of 16 rows when `verified`) on the plan selectMoe gives, every tile on the
 // staged instances when `staged` (MoeConfig::trellisStaged, the plan of a device without the matrix tile): its
 // dispatches, and its outputs against the reference. Returns the step's expert tiles' live rows.
@@ -278,18 +420,16 @@ std::vector<uint32_t> check(metal::MetalBackend &backend, const Block &block, ui
     if (buffer) std::memset(buffer.contents(), 0xff, buffer.sizeBytes());
   }
   std::memset(b.output.contents(), 0xff, b.output.sizeBytes());
-  static_cast<void>(backend.submitCommandAsync(steps).wait());
-  const auto *out = static_cast<const uint16_t *>(b.output.contents());
-  const auto expected = reference(block.decoded, block.weights, b, plan);
-  double error = 0, norm = 0;
-  for (size_t i = 0; i < expected.size(); ++i) {
-    const double y = test::bf16ToFloat(expected[i]), diff = test::bf16ToFloat(out[i]) - y;
-    require(std::isfinite(diff), label + ": non-finite trellis MoE output");
-    error += diff * diff;
-    norm += y * y;
-  }
-  require(norm > 0 && std::sqrt(error / norm) < .003,
-          label + ": trellis MoE differs from the CPU reference (" + std::to_string(std::sqrt(error / norm)) + ")");
+  // The down rotation writes over the gate/up pass's rotated rows: keep them from a first command.
+  const size_t first = std::find_if(steps.begin(), steps.end(), [](const auto &d) {
+                         return d.pipelineName == "moe_trellis_rotate_b512";
+                       }) - steps.begin();
+  static_cast<void>(backend.submitCommandAsync(std::span(steps).first(first)).wait());
+  const std::vector<uint16_t> gathered(static_cast<const uint16_t *>(b.scratch.groupedInput.contents()),
+                                       static_cast<const uint16_t *>(b.scratch.groupedInput.contents()) +
+                                           b.scratch.groupedInput.sizeBytes() / 2);
+  static_cast<void>(backend.submitCommandAsync(std::span(steps).subspan(first)).wait());
+  checkStages(block, b, plan, gathered, label);
   const auto *count = static_cast<const uint32_t *>(b.scratch.tileCount.contents());
   const auto *tiles = static_cast<const MoeTileDescriptor *>(b.scratch.tileDescriptors.contents());
   std::vector<uint32_t> live;
@@ -394,7 +534,8 @@ uint64_t checkLoad(metal::MetalBackend &backend) {
     for (uint32_t z = 0; z < 3; ++z)
       for (uint32_t slot = 0; slot < experts; ++slot) {
         const Planes &e = expected[z][slot];
-        const std::string label = std::string(" of a ") + c.name + " expert tensor of " + std::to_string(columns[z]) + " inputs";
+        const std::string label =
+            std::string(" of a ") + c.name + " expert tensor of " + std::to_string(columns[z]) + " inputs";
         const auto *words = static_cast<const uint32_t *>(routed[z].plane0.contents()) + slot * e.words.size();
         for (size_t i = 0; i < e.words.size(); ++i)
           require(words[i] == e.words[i], "the load's word " + std::to_string(i % (4 * c.code) / 4) + " of tile " +
@@ -463,7 +604,8 @@ int main(int argc, char **argv) {
       static_cast<void>(check(backend, *block, rows, verified, true));
     static_cast<void>(check(backend, small, 420, false, true, MoeExpertTile::M64));
     std::cout << "trellis-moe: " << loaded << " loaded words, " << fragments[1] << "/" << fragments[2] << "/"
-              << fragments[3] << "/" << fragments[4] << " tiles of 1-4 fragments PASS\n";
+              << fragments[3] << "/" << fragments[4] << " tiles of 1-4 fragments PASS, the largest error "
+              << std::setprecision(2) << std::max(small.worst, wide.worst) << " of its fp32 accumulation bound\n";
     return 0;
   } catch (const std::exception &error) {
     std::cerr << "trellis-moe: FAIL: " << error.what() << '\n';
