@@ -132,10 +132,13 @@ class ServerRecoveryTests(HarnessTestCase):
                 release.wait()
             finalize(state, call)
 
-        def refused(client):
+        def refused(client, *, blocked):
             status, _, body = client.result(timeout=1)
             self.assertEqual(status, 503)
-            self.assertEqual(json.loads(body)["error"]["code"], "runtime_unavailable")
+            error = json.loads(body)["error"]
+            self.assertEqual(error["code"], "runtime_unavailable")
+            self.assertEqual("has not exited" in error["message"], blocked)
+            self.assertNotIn("is restarting", error["message"])
 
         with (
             mock.patch.object(backend_api, "print_status") as console,
@@ -172,9 +175,12 @@ class ServerRecoveryTests(HarnessTestCase):
             self.assertEqual(
                 (status, json.loads(payload)), (503, {"status": "engine_exit_overdue"})
             )
-            self.assertEqual(harness.backend.refusal().code, "engine_recovering")
+            error = harness.backend.refusal()
+            self.assertEqual(error.code, "engine_recovering")
+            self.assertIn("has not exited", error.message)
+            self.assertIn("/ready", error.message)
             # Backoff delays the next start, never the old requests' errors.
-            refused(waiting)
+            refused(waiting, blocked=True)
             self.assertFalse(backend.parked)
             self.assertEqual(factory.processes, [])
             self.assertTrue(
@@ -188,7 +194,7 @@ class ServerRecoveryTests(HarnessTestCase):
             # This terminal arrives after the replacement already serves.
             self.assertFalse(late.done())
             release.set()
-            refused(late)
+            refused(late, blocked=False)
             self.assertFalse(backend.active)
             self.assertEqual(harness.request("GET", "/health")[0], 200)
             self.assertEqual(harness.request("GET", "/ready")[0], 200)
@@ -1631,8 +1637,7 @@ class ServerRecoveryTests(HarnessTestCase):
                     (
                         503,
                         "runtime_unavailable",
-                        "the inference engine stopped unexpectedly and is "
-                        "restarting; retry the request",
+                        "the inference engine stopped unexpectedly. Retry the request",
                         30,
                     ),
                 )

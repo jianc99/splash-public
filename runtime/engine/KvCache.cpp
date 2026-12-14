@@ -698,9 +698,13 @@ KvCache::Reasons KvCache::reasons(const Block &entry, const std::array<uint32_t,
   for (size_t each = 0; each < kKeeps; ++each)
     if (children[each])
       result.keeps |= keepBit(static_cast<Keep>(each));
-  // The chains a reclaim keeps count no page from one a request holds up.
-  if (active)
-    result.keeps &= static_cast<Keeps>(~kChainKeeps);
+  // A request holds this page and its prefix. Busy alone excludes every
+  // one of them from reclaim. Keep the other reasons local until the page
+  // goes idle: pageActivity recomputes them from the state and children.
+  if (active) {
+    result.keeps = keepBit(Keep::Busy);
+    result.needed = false;
+  }
   if (resident) {
     result.counted =
         keepCount(entry.form, !entry.window.empty(), result.keeps, !active && entry.transfer == Transfer::None);
