@@ -72,6 +72,9 @@ struct PopupList: View {
         .background(Self.ground, in: .rect(cornerRadius: 12))
         .overlay { RoundedRectangle(cornerRadius: 12).strokeBorder(.separator) }
         .onChange(of: highlighted, initial: true) { _, id in focused = id }
+        // Focus moved by anything else, VoiceOver's cursor for one, takes the highlight along, which
+        // Return picks.
+        .onChange(of: focused) { _, id in if let id { highlighted = id } }
     }
 
     private var rows: some View {
@@ -148,9 +151,14 @@ private struct PopupRow: View {
     }
 }
 
-/// A borderless window must opt in to receiving keyboard focus.
+/// A borderless window must opt in to receiving keyboard focus. Without an initial first responder,
+/// it gives the first row no focus as it shows: the highlight places the focus.
 private final class PopupPanel: NSPanel {
     override var canBecomeKey: Bool { true }
+    override var initialFirstResponder: NSView? {
+        get { nil }
+        set {}
+    }
 }
 
 /// The open panel of a `PopupMenu`: a borderless child window of the control's, at its trailing
@@ -159,7 +167,7 @@ private final class PopupPanel: NSPanel {
 @MainActor @Observable
 final class Popup {
     @ObservationIgnored weak var anchor: NSView?
-    /// The item the pointer or the arrow keys are on.
+    /// The item the pointer, the arrow keys or the keyboard focus are on.
     var highlighted: String?
     private(set) var isOpen = false
     @ObservationIgnored private var panel: NSPanel?
@@ -176,7 +184,8 @@ final class Popup {
         Self.open?.close()
         guard let anchor, let window = anchor.window else { return }
         (self.items, self.chosen, self.choose) = (items, chosen, choose)
-        highlighted = items.first { !$0.disabled && $0.id == chosen }?.id ?? items.first { !$0.disabled }?.id
+        // Only a choice opens highlighted: with none, Return and Space close the menu, picking nothing.
+        highlighted = items.first { !$0.disabled && $0.id == chosen }?.id
         var list = PopupList(header: header, items: items, chosen: chosen,
                              highlighted: Binding { self.highlighted } set: { self.highlighted = $0 }) { [weak self] in self?.pick($0) }
         var host = NSHostingView(rootView: list)
