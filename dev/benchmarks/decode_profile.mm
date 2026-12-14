@@ -24,7 +24,7 @@
 // forceStepRows), for the cost of a step by its rows; --lane-rows R has
 // every width's steps take R rows a lane; --attribute off times
 // the fused cycles alone and the prompt's fused prefill. --answer-tokens
-// sizes each lane's pages too. --census on adds each width's fused census:
+// takes at least two tokens and sizes each lane's pages too. --census on adds each width's fused census:
 // --census-cycles N (8) cycles are captured, with their routed experts, and
 // each pipeline's dispatches of a cycle, in order and nothing else, run as
 // one command (3 times, the median), cycle by cycle: what that pipeline's
@@ -238,11 +238,10 @@ void printCensus(metal::MetalBackend &backend, const std::string &title,
               title.c_str(), cycles.size(), dispatches, fusedGpuSeconds * 1e3, whole.median * 1e3, whole.least * 1e3,
               whole.most * 1e3, sum.median * 1e3);
   if (!routing.empty() && routing.front().visits) {
-    std::printf("routed experts a visit, cycle by cycle (%zu visits of %u rows, %u a row), distinct and by their "
-                "routes 1/2-4/5-8/9-16/17+:",
-                routing.front().visits, routing.front().rows, routing.front().topK);
-    for (const Routing &cycle : routing) std::printf(" %.2f (%s)", cycle.distinct, routesHistogram(cycle).c_str());
-    std::printf("\n");
+    std::printf("routed experts a visit, cycle by cycle, distinct and by their routes 1/2-4/5-8/9-16/17+:\n");
+    for (const Routing &cycle : routing)
+      std::printf("  %zu visits of %u rows, %u a row: %.2f (%s)\n", cycle.visits, cycle.rows, cycle.topK,
+                  cycle.distinct, routesHistogram(cycle).c_str());
   }
   std::vector<std::pair<std::string, Spread>> order;
   for (const auto &[name, line] : lines)
@@ -589,6 +588,7 @@ struct CycleTiming final {
   double wallSeconds = 0.0;
   uint64_t commands = 0;
   uint64_t tokens = 0;
+  uint32_t verifiedRows = 0;
 };
 
 // Each answer's first two cycles, a lane's: its place among the active lanes,
@@ -779,6 +779,8 @@ int main(int argc, char **argv) {
           textOptions = true;
         } else if (option == "--answer-tokens") {
           answer.tokens = parseCount(argv[index + 1], "--answer-tokens");
+          if (answer.tokens < 2)
+            throw std::invalid_argument("--answer-tokens must be at least 2 to profile decoding");
           textOptions = true;
         } else if (option == "--thinking-budget") {
           thinkingTokens = parseCount(argv[index + 1], "--thinking-budget");
@@ -1038,8 +1040,11 @@ int main(int argc, char **argv) {
 
       // A cycle of the active lanes, then, untimed, the prompt again of each
       // lane whose answer it ended.
-      const auto cycleOf = [&](std::span<Lane> active) {
-        const CycleTiming timing = decodeCycle(backend, executor, active);
+      const auto cycleOf = [&](std::span<Lane> active, bool countRows = false) {
+        CycleTiming timing = decodeCycle(backend, executor, active);
+        if (countRows)
+          for (uint32_t lane = 0; lane < active.size(); ++lane)
+            timing.verifiedRows += model::RuntimeInstrumentation::lastVerifyRows(executor, lane);
         for (Lane &lane : active)
           if (lane.finished) {
             executor.end(lane.id);
@@ -1048,6 +1053,7 @@ int main(int argc, char **argv) {
           }
         return timing;
       };
+      const model::ExpertStore *experts = model.expertStore();
       auto profileWidth = [&](const char *title, std::span<Lane> active) {
         if (laneRows)
           model::RuntimeInstrumentation::forceStepRows(executor, *laneRows * static_cast<uint32_t>(active.size()));
@@ -1057,6 +1063,9 @@ int main(int argc, char **argv) {
         outputDigest = 0xcbf29ce484222325ULL;
         for (uint32_t cycle = 0; cycle < cycles; ++cycle)
           fused.push_back(cycleOf(active));
+        // Attribute only the timed cycles. Replays, --experts and --census
+        // run more cycles and would inflate the per-cycle counts below.
+        const auto measured = experts ? experts->stats() : model::ExpertStoreStats{};
         std::printf("%s output digest %016llx\n", title, static_cast<unsigned long long>(outputDigest));
         if (stepLog)
           for (const AnswerCycle &answer : answerCycles)
@@ -1117,28 +1126,29 @@ int main(int argc, char **argv) {
           accumulate(replayed, timings);
           print(title, replayed, cycles, median.gpuSeconds);
         }
-        if (routedExperts) {
-          // The routed experts of one more cycle, from each visit's selection.
-          BackendInstrumentation::snapshotEvery(backend, "moe_route_select", 1);
-          static_cast<void>(cycleOf(active));
+        // Binding 0 of the verified grouping is the selected ids, seven
+        // before the last (lane rows). Neither prefetch predictions nor a
+        // finished lane's prefill dispatch a verified grouping.
+        const auto routedCycle = [&] {
+          BackendInstrumentation::snapshotEvery(backend, "moe_group_routes_verified", 7);
+          const CycleTiming timing = cycleOf(active, true);
           BackendInstrumentation::snapshotEvery(backend, {}, 0);
-          printExperts(title, routingOf(BackendInstrumentation::takeSnapshots(backend), routesPerToken));
-        }
+          return routingOf(BackendInstrumentation::takeSnapshots(backend), routesPerToken, timing.verifiedRows);
+        };
+        if (routedExperts) printExperts(title, routedCycle());
         if (census) {
           // Each captured cycle runs as usual, its MoE selections copied.
           std::vector<std::vector<metal::CapturedCommand>> captured;
           std::vector<Routing> routing;
           for (uint32_t cycle = 0; cycle < censusCycles; ++cycle) {
             BackendInstrumentation::captureCommands(backend, true);
-            BackendInstrumentation::snapshotEvery(backend, "moe_route_select", 1);
-            static_cast<void>(cycleOf(active));
-            BackendInstrumentation::snapshotEvery(backend, {}, 0);
+            routing.push_back(routedCycle());
             BackendInstrumentation::captureCommands(backend, false);
             captured.push_back(BackendInstrumentation::takeCapturedCommands(backend));
-            routing.push_back(routingOf(BackendInstrumentation::takeSnapshots(backend), routesPerToken));
           }
           printCensus(backend, title, captured, routing, replayed, attribute ? cycles : 0, median.gpuSeconds);
         }
+        return measured;
       };
       // The streamed experts each width's cycles read (--expert-memory): per
       // cycle, the routed experts, those not resident and of them those read
@@ -1148,12 +1158,10 @@ int main(int argc, char **argv) {
       // end to the GPU's work after it), which tell what a cycle waits for
       // the SSD and for the round trips, and what of its read-ahead no load
       // took.
-      const model::ExpertStore *experts = model.expertStore();
       const auto profileExperts = [&](const std::string &width, std::span<Lane> active) {
         const model::ExpertStoreStats before = experts ? experts->stats() : model::ExpertStoreStats{};
-        profileWidth((width + " decode cycle").c_str(), active);
+        const auto after = profileWidth((width + " decode cycle").c_str(), active);
         if (!experts) return;
-        const model::ExpertStoreStats after = experts->stats();
         const model::ExpertStoreStats::Use &u = after.uses[1], &b = before.uses[1];
         const double perCycle = 1.0 / cycles;
         const auto mean = [](const model::LatencyStats &stats) {
