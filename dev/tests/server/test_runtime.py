@@ -27,6 +27,7 @@ from dev.tests.server_fixtures import (
     request,
     send_success,
     starts_read_late,
+    thread_start_refused,
 )
 from server import crash_trace, supervision
 from server import protocol as wire
@@ -151,28 +152,27 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual(environment.get("PATH"), os.environ.get("PATH"))
 
     def test_failed_startup_thread_does_not_block_the_next_launch(self):
-        start = threading.Thread.start
-        for name in ("splash-native-startup", "splash-native-reader-1"):
+        # The startup thread fails before it spawns an engine; the reader
+        # fails with its engine spawned, which exits before the next launch.
+        for name, spawned in (
+            ("splash-native-startup", 0),
+            ("splash-native-reader-1", 1),
+        ):
             with self.subTest(name=name):
                 factory = FakeFactory()
                 runtime = engine_runtime.MultiplexedRuntime(
                     process_factory=factory, startup_timeout=1
                 )
                 self.addCleanup(runtime.close)
-
-                def reject(thread):
-                    if thread.name == name:
-                        raise RuntimeError("cannot start thread")
-                    start(thread)
-
-                with mock.patch.object(threading.Thread, "start", reject):
+                with thread_start_refused(name):
                     with self.assertRaisesRegex(
                         engine_runtime.EngineUnhealthy, "cannot start thread"
                     ):
                         runtime.wait_ready(timeout=0.5)
                 self.assertTrue(runtime.wait_ready(timeout=0.5))
-                self.assertTrue(
-                    all(p.poll() is not None for p in factory.processes[:-1])
+                self.assertEqual(
+                    [p.poll() is None for p in factory.processes],
+                    [False] * spawned + [True],
                 )
                 runtime.close()
 
@@ -183,16 +183,11 @@ class RuntimeTests(unittest.TestCase):
         runtime = engine_runtime.MultiplexedRuntime(("splash",), startup_timeout=0.2)
         self.addCleanup(runtime.close)
         self.addCleanup(old.release)
-        start = threading.Thread.start
-
-        def reject(thread):
-            if thread.name == "splash-engine-console":
-                raise RuntimeError("cannot start relay")
-            start(thread)
-
         with mock.patch.object(runtime, "_spawn", lambda command: factory()):
-            with mock.patch.object(threading.Thread, "start", reject):
-                with self.assertRaisesRegex(engine_runtime.EngineUnhealthy, "relay"):
+            with thread_start_refused("splash-engine-console"):
+                with self.assertRaisesRegex(
+                    engine_runtime.EngineUnhealthy, "cannot start thread"
+                ):
                     runtime.wait_ready()
             self.assertFalse(runtime.wait_for_failed_exit())
             self.assertTrue(runtime.exit_overdue)

@@ -31,6 +31,7 @@ from dev.tests.server_fixtures import (
     make_frontend,
     make_job,
     starts_read_late,
+    thread_start_refused,
     unprepared_hold,
 )
 from server import backend as backend_api
@@ -263,13 +264,6 @@ class ServerRecoveryTests(HarnessTestCase):
             process_factory=factory, eager_start=True
         )
         harness = self.harness(runtime, vision=False)
-        start = threading.Thread.start
-
-        def reject(thread):
-            if thread.name == "splash-engine-recovery":
-                raise RuntimeError("cannot start thread")
-            start(thread)
-
         with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
             client = pool.submit(
                 harness.request, "POST", "/v1/chat/completions", self.body()
@@ -277,7 +271,7 @@ class ServerRecoveryTests(HarnessTestCase):
             old = factory.processes[0]
             old.stdin.wait_for(wire.RequestFrame)
             try:
-                with mock.patch.object(threading.Thread, "start", reject):
+                with thread_start_refused("splash-engine-recovery"):
                     old.close_stdout()
                     status, _, body = client.result(timeout=1)
                     # Probes may arrive while the system still cannot start a worker.
@@ -305,14 +299,7 @@ class ServerRecoveryTests(HarnessTestCase):
             process_factory=factory, eager_start=True
         )
         harness = self.harness(runtime, vision=False)
-        start = threading.Thread.start
-
-        def reject(thread):
-            if thread.name == "splash-engine-recovery":
-                raise RuntimeError("cannot start thread")
-            start(thread)
-
-        with mock.patch.object(threading.Thread, "start", reject):
+        with thread_start_refused("splash-engine-recovery"):
             self.assertEqual(harness.request("GET", "/ready")[0], 503)
             code, _, payload = harness.request("GET", "/status")
             self.assertEqual(code, 200)
