@@ -25,6 +25,15 @@ inline auto staged_left(threadgroup half *stage) {
   return a.slice<KS, Rows>(0, 0);
 }
 
+// A plain input's rows as one tensor, which each step slices: built once, outside the step loop, as 1.8.1 built it.
+// Built in each step instead, every plain staged tile compiled differently, and under shader validation the M6's
+// (Apple11) iq2s prefill tile stalled the GPU. A coherent input has no device tensor: each step stages its rows.
+struct staged_coherent_input {};
+template <ushort Rows, class Input> inline auto staged_input(Input input, uint input_size) {
+  if constexpr (kCoherentInput<Input>) return staged_coherent_input{};
+  else return tensor(input, dextents<int, 2>{int(input_size), Rows}, array<int, 2>{1, int(input_size)});
+}
+
 // The destination of a Rows-row tile, zeroed by the caller: returning an initialized cooperative tensor loses its
 // initial values on Apple9 in runtime-format kernels (also with shader validation).
 template <ushort Rows, ushort Cols, ushort KS, class Input>
@@ -112,6 +121,7 @@ inline void gguf_staged_steps(Input input, device uchar *w0, device uchar *w1, d
                               extents<int, InputRows> input_rows = {}) {
   static_assert(kCoherentInput<Input> || InputRows == Rows, "only a coherent input stages fewer than Rows rows");
   constexpr ushort GPS = KS / 32, Items = Cols * GPS, IPT = (Items + Threads - 1) / Threads;
+  auto a = staged_input<Rows>(input, input_size);
   constexpr auto descriptor = matmul2d_descriptor(Rows, Cols, KS, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
   matmul2d<descriptor, execution_simdgroups<1>> operation;
   const uint groups = input_size / 32, units = groups / F::MetaGroups;
@@ -171,7 +181,6 @@ inline void gguf_staged_steps(Input input, device uchar *w0, device uchar *w1, d
         operation.run(left, b0, acc);
         simdgroup_barrier(mem_flags::mem_threadgroup);
       } else {
-        auto a = tensor(input, dextents<int, 2>{int(input_size), Rows}, array<int, 2>{1, int(input_size)});
         auto a_slice = a.template slice<KS, Rows>(step * KS, 0);
         if (buffer) operation.run(a_slice, b1, acc); else operation.run(a_slice, b0, acc);
       }
