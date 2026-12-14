@@ -740,7 +740,7 @@ void Linear::addTrellis(metal::CommandGraph &graph, const LinearBuffers &b, cons
   const std::string epilogue = residual ? "r" : plan.destination() == FloatOutput::Float32 ? "a_f32" : "a";
   const std::string kernel = prefill ? "gguf_prefill_trellis_" + epilogue
                                      : std::string("gguf_matrix_trellis_") + (staged ? "s" : "") + epilogue + "_m" +
-                                           std::to_string(matrixRowGroups(w.rows).rows);
+                                           std::to_string(trellisKernelRows(w.rows));
   std::vector<const QuantizedSegment *> order;
   for (const QuantizedSegment &s : p.blocks().segments) order.push_back(&s);
   if (order.empty() || order.size() > kFusedSegments)
