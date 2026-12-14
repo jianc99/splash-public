@@ -3,6 +3,7 @@
 #include "metal/abi/ExecutionGeometry.h"
 #include "metal/abi/Gguf.h"
 #include "metal/abi/QuantFormat.h"
+#include "metal/abi/Trellis.h"
 
 #include <algorithm>
 #include <array>
@@ -90,17 +91,29 @@ constexpr uint64_t matrixBytesInFlight(uint32_t bits16) noexcept {
   return uint64_t{GGUF_COLUMN_THREADS} * 4 * 8 * bits16 / (16 * 8);
 }
 
-// The matrix tile's split of a unit of `bits16` sixteenths of a bit per
-// weight on a device of `bytesPerSecond` (MatrixLaw); a unit of no known bits
-// as the most a format stores.
-uint32_t matrixSplits(const MatrixLaw &law, uint32_t n, uint32_t k, uint32_t bits16, uint64_t bytesPerSecond) {
-  const uint64_t grid = n / GGUF_COLUMN_COLUMNS, inFlight = matrixBytesInFlight(bits16 ? bits16 : kMostWeightBits16),
-                 need = bytesPerSecond / 1'000'000 * law.latencyNanoseconds / 1'000;
+// The oQh matrix tile's (gguf_matrix_trellis_*): a 64-input unit of each
+// simdgroup's 16-column strip, its simdgroups' as the tile stages its weights
+// or not (trellis_tile_threads).
+constexpr uint64_t trellisBytesInFlight(uint32_t bits16, bool staged) noexcept {
+  return uint64_t{trellis_tile_threads(staged) / 32} * 16 * 64 * bits16 / (16 * 8);
+}
+
+// The split of a matrix tile's grid that keeps `bytes` in flight unsplit on a
+// device of `bytesPerSecond` (MatrixLaw).
+uint32_t lawSplits(const MatrixLaw &law, uint64_t bytes, uint32_t k, uint64_t bytesPerSecond) {
+  const uint64_t need = bytesPerSecond / 1'000'000 * law.latencyNanoseconds / 1'000;
   uint32_t splits = 1;
-  while (splits < law.maximumSplits && grid * splits * inFlight < need && k / (2 * splits) >= law.partitionInputs &&
+  while (splits < law.maximumSplits && bytes * splits < need && k / (2 * splits) >= law.partitionInputs &&
          (k / 32) % (2 * splits) == 0)
     splits *= 2;
   return splits;
+}
+
+// The matrix tile's split of a unit of `bits16` sixteenths of a bit per
+// weight (MatrixLaw); a unit of no known bits as the most a format stores.
+uint32_t matrixSplits(const MatrixLaw &law, uint32_t n, uint32_t k, uint32_t bits16, uint64_t bytesPerSecond) {
+  return lawSplits(law, n / GGUF_COLUMN_COLUMNS * matrixBytesInFlight(bits16 ? bits16 : kMostWeightBits16), k,
+                   bytesPerSecond);
 }
 
 // The waves of a dispatch of `groups` threadgroups of a staged tile on
@@ -389,6 +402,25 @@ LinearConfig selectProjection(const KernelCalibration &calibration, Int8Activati
 // take also has each staged configuration's int8 form where decodeInt8 takes
 // it at its splits, or at the most fewer that keep whole PQ2_0 blocks, as a
 // plan of the unit's own bits per weight may split.
+// An oQh projection runs the matrix tile (gguf_matrix_trellis_*), which
+// decodes its tiles, up to a decode tile's rows, K split by the matrix law at
+// the code's bits (the law of the family's own matrix tile, or kMatrixLaw on a
+// family whose oQh tile stages its weights, trellisStaged); a prompt chunk of
+// more rows runs the prefill tile (gguf_prefill_trellis_*) unsplit, which
+// decodes each weight once for a tile of GGUF_PREFILL_ROWS rows and reads each
+// row once for its output block. K holds a 64-input unit for each simdgroup
+// along it (Projection checks a whole 64-input unit per part); the plan
+// refuses an epilogue but the residual (LinearPlan).
+LinearConfig trellisProjection(const KernelCalibration &calibration, LinearWorkload w, uint32_t bits16) noexcept {
+  const ProjectionCalibration &p = calibration.projection;
+  const auto [n, k] = w.matrix;
+  if (w.rows > kMaximumDecodeTileRows) return {.tile = LinearTile::GgufPrefill, .splits = 1};
+  return {.tile = LinearTile::GgufMatrix,
+          .splits = lawSplits(p.matrixSplits.value_or(kMatrixLaw),
+                              n / TRELLIS_OUTPUT_BLOCK * trellisBytesInFlight(bits16, trellisStaged(calibration)), k,
+                              calibration.memoryBytesPerSecond)};
+}
+
 std::vector<LinearConfig> decodeConfigurations(const KernelCalibration &calibration, Int8Activations int8Activations,
                                                StepKind step, LinearWorkload w, const UnitFormats &unit) {
   const ProjectionCalibration &p = calibration.projection;
@@ -512,16 +544,6 @@ MoeConfig selectMoe(const KernelCalibration &calibration, Int8Activations int8Ac
   const uint64_t routes = uint64_t{rows} * shape.expertsPerToken;
   MoeConfig config;
   config.ggufRouterTile = selectFloatTile(calibration, rows, shape.experts, routerFormat);
-  if (shape.trellisExperts && calibration.projection.matrixSplits) {
-    // Use register tiles for verified steps and for prefill until
-    // the larger staged tiles have enough work.
-    if (step == StepKind::Decode || rows <= kMaximumDecodeTileRows || !shape.canStageTrellis(rows)) {
-      config.trellisMatrix = true;
-      config.narrowRows = 0;
-      return config;
-    }
-    config.trellisRegisters = true;
-  }
   config.int8Passes = shape.int8Experts && int8PrefillPaths(calibration, int8Activations, step) &&
                       rows > kMaximumDecodeTileRows && routes >= uint64_t{kInt8PassRoutesPerExpert} * shape.experts;
   // A step of at most the device's narrow rows reads its rows in place
@@ -604,6 +626,17 @@ MoeConfig selectMoe(const KernelCalibration &calibration, Int8Activations int8Ac
                          shape.hiddenSize / GGUF_TILE_COLUMNS <= MOE_CHAINED_MAX_DOWN_COLUMNS;
   if (chainable) config.gateUpPartitions = config.downPartitions;
   config.chainedPasses = chainable;
+  // A trellis block's passes (ops/MoE.cpp addTrellisExperts) gather every step, in one K partition, apart, on the
+  // tiles of whole 16-row fragments: a decode step's 8-row tiles become 16-row ones, which hold each expert's routes
+  // of up to 16 rows as one tile.
+  if (shape.trellisExperts) {
+    config.trellisStaged = trellisStaged(calibration);
+    config.narrowRows = 0;
+    config.int8Passes = false;
+    config.chainedPasses = false;
+    config.gateUpPartitions = config.downPartitions = 1;
+    if (config.expertTile == MoeExpertTile::M8) config.expertTile = MoeExpertTile::M16;
+  }
   return config;
 }
 

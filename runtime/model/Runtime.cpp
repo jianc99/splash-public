@@ -867,7 +867,7 @@ struct Runtime::Impl {
     mostStepRows = geometry.target.stepRows();
     if (model.expertStore())
       mostStepRows = std::min(mostStepRows, ExpertStore::cycleRows());
-    const auto starts = geometry.target.projectionStarts(operators.calibration().projection);
+    const auto starts = geometry.target.projectionStarts();
     const ops::DecodeRowKernels rowKernels = std::visit([&](const auto &layout) {
       return ops::DecodeRowKernels{.messageGates = layout.messageGates(),
                                    .blockResidualMixes = layout.blockResidualMixes(),

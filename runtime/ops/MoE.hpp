@@ -98,15 +98,8 @@ struct MoeShape final {
   // (kernels/common/softcapped_swiglu.h); 0 for silu(gate) * up.
   uint32_t gateSoftcap = 0;
   uint32_t upSoftcap = 0;
-  // At least one layer uses trellis experts.
+  // At least one layer uses trellis experts (ops/MoE.cpp addTrellisExperts).
   bool trellisExperts = false;
-
-  // Stage narrow experts once the routed work averages a quarter tile.
-  // Their rotated down input fits in the grouped input buffer.
-  [[nodiscard]] constexpr bool canStageTrellis(uint32_t rows) const noexcept {
-    return rows >= TRELLIS_PREFILL_ROWS && expertIntermediateSize <= hiddenSize / 2 &&
-           uint64_t{rows} * expertsPerToken >= uint64_t{experts} * (TRELLIS_PREFILL_ROWS / 4);
-  }
 
   [[nodiscard]] constexpr bool valid() const noexcept {
     // Experts of an intermediate width that fills 64-column tiles, and a
@@ -323,6 +316,20 @@ public:
          shape.sharedSlices * ((rows + tileRows - 1) / tileRows);
 }
 
+// A trellis block's expert passes (ops/MoE.cpp addTrellisExperts, kernels/shared/trellis_moe.metal): the grouped
+// rows they rotate (a row per route, and 15 more, which a tile's last 16-row fragment may read past its live rows) and
+// the grouped input those take: the rows of the wider pass input, 16-byte aligned, then their block sums, a sum per
+// TRELLIS_ROTATION_MIN inputs at most.
+[[nodiscard]] constexpr uint64_t trellisGroupedRows(MoeShape shape, uint32_t rows, uint32_t tileRows) noexcept {
+  return uint64_t{rows} * shape.routesPerToken() + (tileRows > 16 ? tileRows : 16) - 1;
+}
+[[nodiscard]] constexpr uint64_t trellisGroupedBytes(MoeShape shape, uint32_t rows, uint32_t tileRows) noexcept {
+  const uint64_t grouped = trellisGroupedRows(shape, rows, tileRows);
+  const uint32_t widest =
+      shape.hiddenSize > shape.expertIntermediateSize ? shape.hiddenSize : shape.expertIntermediateSize;
+  return (grouped * widest * 2 + 15) / 16 * 16 + grouped * (widest / TRELLIS_ROTATION_MIN) * sizeof(float);
+}
+
 struct MoeWorkspace final {
   uint64_t selectedExpertsBytes = 0;
   uint64_t routingWeightsBytes = 0;
@@ -442,10 +449,9 @@ struct MoeConfig final {
   // one K partition count for both passes and at most
   // MOE_CHAINED_MAX_DOWN_COLUMNS down column tiles (selectMoe).
   bool chainedPasses = false;
-  // Trellis layers gather one BF16 row per route and use 16-row register tiles.
-  bool trellisMatrix = false;
-  // The long 32-row pass can keep the GGUF right operand in registers.
-  bool trellisRegisters = false;
+  // A trellis block's passes stage their decoded weights in threadgroup
+  // memory (kernels/shared/trellis_moe.metal's `s` instances, ops::trellisStaged).
+  bool trellisStaged = false;
   bool operator==(const MoeConfig &) const = default;
 };
 

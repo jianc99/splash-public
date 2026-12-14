@@ -534,7 +534,9 @@ void checkMixedTrellisExperts() {
     model::QwenTargetGeometry geometry(layout, {});
     geometry.finish(blocks, head);
     const auto plan = plans.moe(geometry.moeShape(), geometry.moeRouterFormat, 8, ops::StepKind::Decode);
-    require(plan.configuration().trellisMatrix == matrix, "wrong shared plan for Qwen4 experts");
+    require(plan.shape().trellisExperts == matrix &&
+                (!matrix || (plan.tileRows() >= 16 && !plan.configuration().narrowRows)),
+            "wrong shared plan for Qwen4 experts");
     return plan;
   };
   check(&plain, &plain, false);
@@ -546,7 +548,7 @@ void checkMixedTrellisExperts() {
   // check the dispatch each one entered before binding the missing table.
   rejects([&] { ops::MoE::addExpertOutputs(graph, {}, trellis, mixed); }, "an address table needs a buffer",
           "a trellis layer skipped its expert chunks under a mixed plan");
-  require(graph.dispatches().back().pipelineName == "moe_trellis_rotate_bf16", "mixed plan lost trellis experts");
+  require(graph.dispatches().back().pipelineName == "moe_trellis_rotate_b2048", "mixed plan lost trellis experts");
   rejects([&] { ops::MoE::addExpertOutputs(graph, {}, plain, mixed); }, "an address table needs a buffer",
           "an affine layer skipped its expert chunks under a mixed plan");
   require(graph.dispatches().back().pipelineName.starts_with("moe_expert_gguf"), "mixed plan lost affine experts");

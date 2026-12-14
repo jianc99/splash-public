@@ -1285,7 +1285,7 @@ ExpertStore::ExpertStore(metal::MetalBackend &backend, StreamedBlocks streamed, 
       const auto columns = static_cast<uint32_t>(projection.columns);
       if (projection.trellisCode)
         size.routed[z] = {{}, {}, {}, rows, columns, 0, GGUF_FMT_COUNT, ops::QuantizedSegment::Layout::Trellis,
-                          projection.trellisCode, projection.rotIn, TRELLIS_THREADS};
+                          projection.trellisCode, projection.rotIn, TRELLIS_OUTPUT_BLOCK};
       else
         size.routed[z] = ops::QuantizedSegment::planes(projection.format, rows, columns, {}, {}, {});
     }

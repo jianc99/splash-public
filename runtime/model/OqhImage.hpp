@@ -23,8 +23,9 @@ inline constexpr uint32_t kOqhImageType = 0x3348514f;
 
 [[nodiscard]] inline std::optional<GgufTensorDescriptor>
 oqhDescriptor(uint32_t code, uint32_t outputs, uint32_t inputs, uint32_t experts, uint32_t rotIn, uint32_t rotOut) {
-  if (!trellis_words(code) || !outputs || !inputs || !experts || outputs % experts || inputs % 32 ||
-      rotIn != std::min(TRELLIS_SCRATCH, inputs & -inputs) || rotOut != TRELLIS_THREADS || (outputs / experts) % rotOut)
+  if (!trellis_words(code) || !outputs || !inputs || !experts || outputs % experts || inputs % 64 ||
+      inputs / 64 < trellis_tile_parts(false) || rotIn != std::min(TRELLIS_ROTATION_MAX, inputs & -inputs) ||
+      rotOut != TRELLIS_OUTPUT_BLOCK || (outputs / experts) % rotOut)
     return std::nullopt;
   const uint64_t tiles = uint64_t{outputs / 16} * (inputs / 16);
   return GgufTensorDescriptor{.type = kOqhImageType,

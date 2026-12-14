@@ -1,11 +1,14 @@
 #pragma once
 
 #include "metal/MetalBackend.hpp"
+#include "metal/abi/Gguf.h"
 #include "metal/abi/QuantFormat.h"
 
+#include <algorithm>
 #include <compare>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <initializer_list>
 #include <optional>
 #include <span>
@@ -88,8 +91,10 @@ struct ProjectionShape final {
   uint32_t loraValues = 0;
   // The vocabulary head can receive an update in place in its FP32 output.
   bool float32Output = false;
-  // Trellis reads unpadded BF16 rows directly, without a GGUF scratch table.
+  // Its quantized segments are oQh tensors (QuantizedSegment::Layout::Trellis),
+  // whose input rotation covers blocks of rotationBlock inputs.
   bool trellis = false;
+  uint32_t rotationBlock = 0;
   auto operator<=>(const ProjectionShape &) const = default;
 };
 
@@ -97,9 +102,14 @@ struct ProjectionShape final {
 // projection whose weights were stored for rotated inputs multiplies H (D x)
 // of its input x in its quantized segments, its float segments x itself; a
 // token table stored rotated gathers its rows as D (H r). D is one int8 sign
-// per input.
+// per input. An oQh projection's (Projection with trellis segments) rotates
+// blocks of `block` inputs, the largest power of two dividing K up to
+// TRELLIS_ROTATION_MAX, and reads D as bits: its segments' first K / 32 sign
+// words, which they share.
 struct InputRotation final {
   metal::MetalBuffer signs;
+  uint32_t block = GGUF_ROTATION_BLOCK;
+  bool bits = false;
   [[nodiscard]] explicit operator bool() const noexcept { return static_cast<bool>(signs); }
 };
 
@@ -220,6 +230,19 @@ public:
         throw std::invalid_argument("a projection cannot mix trellis and GGUF planes");
       covered += s.outputSize;
     }
+    if (!isTrellis()) return;
+    // oQh segments of one input share its rotation: the block and the input
+    // sign words their planes 1 begin with, which the first segment's lends.
+    const QuantizedSegment &first = weights_.segments.front();
+    for (const QuantizedSegment &s : weights_.segments) {
+      if (s.isFloat()) continue;
+      if (s.rotIn != first.rotIn)
+        throw std::invalid_argument("trellis segments of one projection take one input rotation");
+      const void *a = first.plane1.contents(), *b = s.plane1.contents();
+      if (a && b && std::memcmp(a, b, input / 8) != 0)
+        throw std::invalid_argument("trellis segments of one projection take the same input signs");
+    }
+    rotation = {first.plane1, first.rotIn, true};
   }
 
   [[nodiscard]] const BlockWeights &blocks() const noexcept { return weights_; }
@@ -227,9 +250,15 @@ public:
     return !weights_.segments.empty() && weights_.segments.front().isTrellis();
   }
   [[nodiscard]] ProjectionShape shape() const noexcept {
-    if (isTrellis())
-      return {.outputSize = outputSize, .inputSize = inputSize, .registerFormats = false, .prefillInt8Formats = false,
-              .float32Output = destination == FloatOutput::Float32, .trellis = true};
+    if (isTrellis()) {
+      // Bits per weight in sixteenths: a code's words per 256-weight tile, times two.
+      uint32_t bits16 = 0;
+      for (const QuantizedSegment &s : weights_.segments) bits16 = std::max(bits16, 2 * s.trellisCode);
+      return {.outputSize = outputSize, .inputSize = inputSize, .rotated = true, .registerFormats = false,
+              .weightBits16 = bits16, .prefillInt8Formats = false, .planOutputs = planOutputs_,
+              .float32Output = destination == FloatOutput::Float32, .trellis = true,
+              .rotationBlock = rotation.block};
+    }
     bool registerFormats = true, prefillInt8Formats = true, decodeInt8Formats = true;
     FormatClassifier classes;
     // The quantized segments' weights and the bytes of their native blocks.
