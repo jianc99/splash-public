@@ -1,5 +1,6 @@
 #pragma once
 
+#include "DecayedSums.hpp"
 #include "engine/Types.hpp"
 #include "model/CommandCost.hpp"
 #include "model/LatencyHistogram.hpp"
@@ -27,20 +28,45 @@ enum class Phase : uint8_t {
   Failed,
 };
 
-// What the scheduler plans with: decode's share of contended prefill time, the
-// time G a prefill unit may take while lanes of its priority or a higher one
-// decode, the most of a contended unit's time its commands' fixed part may
-// take, a long prompt's while others wait (unitMilliseconds), the share of
-// prefill time overdue long prompts may lead, the time a decode cycle may take
-// beside a prefill of its priority or a higher one, and what one prefill
-// command of the model may hold.
+// G's default, --decode-gap's: the server's too, which a server test holds to
+// this (dev/tests/server/test_serve_options.py).
+inline constexpr double kDefaultDecodeGapMilliseconds = 500.0;
+
+// What the scheduler plans with, which a start sets (EngineConfig::scheduling)
+// and the scheduler's constructor checks.
 struct SchedulerConfig final {
+  // --decode-share: decode time owed for each unit of time a prefill runs
+  // while requests of equal or higher priority decode, nonnegative and
+  // finite. At 0.5 a stream keeps about a third of its solo rate through a
+  // long prefill, which meanwhile takes 1.5x as long; zero alternates one
+  // command of each kind.
   double decodeShare = 0.5;
-  double decodeGapMilliseconds = 500.0;
+  // --decode-gap, G: the longest a prefill unit (a command, or one pass of
+  // it) may take while requests of equal or higher priority decode, as its
+  // commands' measured cost puts it; a unit takes longer only where one layer
+  // of a group does, its fixed part would take more than prefillFixedShare
+  // of G (Scheduler::unitMilliseconds), a cut at its floor does, with the
+  // Neural Engine FFN split at least its least rows, or a rest runs whole:
+  // within a tenth past the unit's time, or with the split below its least
+  // rows (Scheduler::cutRows). While a prefill of the decoding lanes' own
+  // priority waits, G bounds their decode cycle too, by its step's predicted
+  // cost (BatchPlan::cycleBoundMilliseconds), where the runtime's step tables
+  // price its rows (StepCosts::choose): not the cycles of a target whose
+  // experts stream, which its cost line sizes, of --verify-rows all, of a lane
+  // count no table prices, or a forced step's (warmup's, a measurement's or a
+  // test's). Finite and positive.
+  double decodeGapMilliseconds = kDefaultDecodeGapMilliseconds;
+  // The most of a contended prefill unit's time, above none and at most all,
+  // its commands' fixed part may take: where it would take more of G, the
+  // unit takes the time it takes this share of, a long prompt's only while
+  // another request waits to prefill. No option sets it: every start keeps
+  // it, and only tests vary it.
   double prefillFixedShare = 0.125;
+  // The most of prefill time, above none and at most all of it, that overdue
+  // long prompts may take leading lanes that would lead them otherwise,
+  // however many wait. No option sets it: every start keeps it, and only
+  // tests vary it.
   double longPromptShare = 0.35;
-  double decodeCycleBoundMilliseconds = 500.0;
-  model::CommandLimits limits;
 };
 
 struct RequestSpec final {
@@ -127,13 +153,10 @@ struct SchedulerSnapshot final {
   uint64_t decodeBatches = 0;
   std::array<uint64_t, model::ExecutionLimits::maximumBatchWidth>
       decodeBatchesByWidth{};
-  // The decode gap target contended prefill work is sized by (G), the time
-  // contended prefill units are cut to now, a long prompt's while others wait
-  // (Scheduler::unitMilliseconds), the share of prefill time overdue long
-  // prompts may lead, and the time a decode cycle may take beside such prefill
-  // (infinite for none).
-  double decodeGapTargetMilliseconds = 0.0, unitTargetMilliseconds = 0.0, longPromptShare = 0.0,
-         decodeCycleBoundMilliseconds = 0.0;
+  // The decode gap target contended prefill work is sized by (G), and the
+  // time contended prefill units are cut to now, a long prompt's while others
+  // wait (Scheduler::unitMilliseconds).
+  double decodeGapTargetMilliseconds = 0.0, unitTargetMilliseconds = 0.0;
   // The wall time of each prefill unit, a command or one pass of it, that ran
   // while a lane of its priority or a higher one decoded: what the target
   // bounds, its quantiles within a millisecond (model::FineLatencyHistogram).
@@ -163,14 +186,11 @@ struct SchedulerSnapshot final {
 
 // What a prefill command costs: a fixed part, a part a row and a part a
 // query-key pair over its attention layers (CommandWork::attentionPairs),
-// fitted as model::CostLine fits a decode cycle's rows, over one more
-// regressor: least squares over the latest such commands, each weighing kDecay
-// times the next (about the last 33), the fixed part and the pair's part shrunk
-// toward none as much as kPriorCommands commands spread by a tile's rows and
-// pairs would pull them, a command counted at most twice the larger of its
-// line's price and the mean. Where their rows barely vary, which leaves the
-// fixed part to the prior, the line runs through their mean at about none of
-// it.
+// fitted over the latest such commands as DecayedSums fits a cost, the
+// fixed part and the pair's part shrunk toward none as much as kPriorSamples
+// commands spread by a tile's rows and pairs would pull them. Where their
+// rows barely vary, which leaves the fixed part to the prior, the line runs
+// through their mean at about none of it.
 class PrefillCost final {
 public:
   struct Line final {
@@ -179,7 +199,6 @@ public:
       return fixed + row * double(rows) + pair * double(pairs);
     }
   };
-  static constexpr double kDecay = 0.97, kPriorCommands = 5.0;
   // None before a command.
   [[nodiscard]] std::optional<Line> line() const noexcept;
   void observe(uint64_t rows, uint64_t pairs, double milliseconds) noexcept;
@@ -187,7 +206,8 @@ public:
 private:
   // The decayed sums of 1, the rows R, the pairs P, the time t, and RR,
   // RP, PP, Rt and Pt.
-  std::array<double, 9> sums_{};
+  using Sums = DecayedSums<9>;
+  Sums sums_;
 };
 
 // One single-owner scheduling policy.
@@ -246,12 +266,26 @@ public:
   // where only commands of a few rows have run, whose time a row says nothing
   // of a chunk's.
   static constexpr double kMostOvertakenMilliseconds = 120'000.0;
+  // The fewest rows the pair bound halves a lane's command to, and a
+  // contended unit's floor (cutRows).
+  static constexpr uint32_t kMinimumPrefillRows = 64;
+  // The rows G holds before any command was measured (lineOf).
+  static constexpr uint32_t kUnmeasuredRows = 512;
+  // A contended rest the line puts within a tenth past a unit's time runs
+  // whole: in two halves its prompt's first token would wait out a decode
+  // command and the first half's debt more, and the second half another
+  // fixed part.
+  static constexpr double kWholeRest = 1.1;
 
-  Scheduler(SchedulerConfig config, const model::PrefillWorkSource &work);
+  // `limits`: what one prefill command of the model may hold.
+  Scheduler(SchedulerConfig config, const model::CommandLimits &limits, const model::PrefillWorkSource &work);
   // What one prefill command may hold from the next plan on, before any
   // request: a Neural Engine split joined the model's commands
-  // (model::RuntimeModel::setAneFfn).
-  void setLimits(const model::CommandLimits &limits) noexcept { config_.limits = limits; }
+  // (model::RuntimeModel::setAneFfn). Its one caller passes the model's
+  // limits (Engine::refreshCommandLimits), whose faster path takes a row at
+  // least as the constructor requires: model::commandLimits and the
+  // CommandLimits default give it one where no split joined.
+  void setLimits(const model::CommandLimits &limits) noexcept { limits_ = limits; }
 
   void submit(RequestSpec request);
   // At each tick: a request in no command in flight gains the time since the
@@ -474,8 +508,9 @@ private:
   // scaled up by these rows and pairs where more, never down (a command's
   // fixed part does not shrink with its rows); every layer its own pass
   // before any command was measured. Its later passes may be sized from its
-  // own passes (nextPass). Passes keep this pricing for now, not their cost
-  // line's (groupCost_).
+  // own passes (nextPass). A pass holds whole layers, so passes are sized by
+  // the time a layer took; a cost line (groupCost_) prices a whole command,
+  // its layers together, and sizes no pass.
   [[nodiscard]] uint32_t passesFor(std::span<const model::PrefillLane> lanes, bool group) const;
   // The fewest passes of `layers` layers whose every pass holds no more
   // layers than fit in G at `layerMilliseconds` a layer, at least one.
@@ -533,6 +568,7 @@ private:
   static void promptCompleted(Request &request) noexcept;
 
   SchedulerConfig config_;
+  model::CommandLimits limits_;
   const model::PrefillWorkSource &work_;
   std::unordered_map<uint64_t, Request> requests_;
   std::optional<BatchPlan> active_;
@@ -579,7 +615,7 @@ private:
   // its attention).
   struct Measured final {
     uint32_t rows = 0;
-    uint64_t pairs = 0, attentionPairs = 0;
+    uint64_t layerPairs = 0, attentionPairs = 0;
     double milliseconds = 0.0;
     double heaviestMilliseconds = 0.0;
     double layerMilliseconds = 0.0;

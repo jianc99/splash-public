@@ -11,6 +11,7 @@ import tempfile
 import threading
 import time
 import unittest
+import zlib
 from pathlib import Path
 from unittest import mock
 
@@ -37,7 +38,7 @@ def status(t, rows=0, tokens=0, **fields):
         "scheduler": {
             "prefill_rows": rows,
             "prefill_batches": 0,
-            "long_prompt_share": 0.35,
+            "prefill_unit_target_ms": 500,
         },
         "metrics": {"decode_output_tokens": tokens, "metal_failures": 0},
         "metal": {"healthy": True},
@@ -182,6 +183,31 @@ def finished(target, seconds=30):
     return tuple(outcome)
 
 
+class FakeTemplate:
+    """A fake server's chat template and tokenizer (/apply-template,
+    /tokenize): a line a message, each line `tokens` tokens of its hash but
+    the first `free` lines, which count none. As a template may (Qwen's
+    does), it renders no reasoning of the replies before a user message."""
+
+    def __init__(self, tokens=1, free=0):
+        self.tokens, self.free = tokens, free
+
+    def render(self, text):
+        messages = json.loads(text)["messages"]
+        lines = []
+        for index, message in enumerate(messages):
+            if message["role"] == "assistant" and any(
+                later["role"] == "user" for later in messages[index + 1 :]
+            ):
+                message = {k: v for k, v in message.items() if k != "reasoning_content"}
+            lines.append(json.dumps(message, sort_keys=True))
+        return "\n".join(lines)
+
+    def tokenize(self, text):
+        lines = text.split("\n")[self.free :]
+        return [zlib.crc32(line.encode()) for line in lines for _ in range(self.tokens)]
+
+
 class StreamingServer:
     """A server on 127.0.0.1 streaming each chat completion, status 200, as
     server.py does: the role chunk, then the events answer(body) returns
@@ -191,7 +217,9 @@ class StreamingServer:
     one for whose body refused(body) gives an error code a 503 of that code
     with Retry-After 1, as server.py answers a request past its capacity
     (frontend_overloaded) or one its engine could not take; /status what
-    status() returns, idle; POST /v1/memory/release what release() returns."""
+    status() returns, idle; POST /v1/memory/release what release() returns;
+    POST /apply-template and /tokenize what `template` renders and
+    tokenizes (FakeTemplate)."""
 
     def __init__(
         self,
@@ -200,7 +228,10 @@ class StreamingServer:
         dropped=lambda body: False,
         refused=lambda body: None,
         release=dict,
+        template=None,
     ):
+        template = template or FakeTemplate()
+
         class Handler(http.server.BaseHTTPRequestHandler):
             def log_message(self, *args):
                 pass
@@ -224,6 +255,13 @@ class StreamingServer:
                 body = self.rfile.read(int(self.headers["Content-Length"])).decode()
                 if self.path == "/v1/memory/release":
                     self.send_json(release())
+                    return
+                if self.path == "/apply-template":
+                    self.send_json({"prompt": template.render(body)})
+                    return
+                if self.path == "/tokenize":
+                    content = json.loads(body)["content"]
+                    self.send_json({"tokens": template.tokenize(content)})
                     return
                 if dropped(body):
                     self.close()
@@ -856,6 +894,36 @@ class CheckTests(unittest.TestCase):
         self.assertFalse([f for f in result["failures"] if f.startswith("G9")])
         self.assertIn("G9: the longest wait for memory 45000 ms", result["notes"])
 
+    def test_the_estimates_scheduler_is_the_engines(self):
+        # first_token_waits models the engine's scheduler: a long prompt is
+        # one of more uncached tokens than a prefill chunk
+        # (runtime/metal/abi/ExecutionGeometry.h), and the overdue rule's lanes
+        # and most time and the default shares are Scheduler.hpp's.
+        root = Path(__file__).resolve().parents[3]
+        geometry = (root / "runtime/metal/abi/ExecutionGeometry.h").read_text()
+        scheduler = (root / "runtime/engine/Scheduler.hpp").read_text()
+
+        def value(pattern, source):
+            (found,) = re.findall(pattern, source)
+            return float(found.replace("'", ""))
+
+        self.assertEqual(
+            (
+                value(r"#define SPLASH_PREFILL_TOKEN_BUDGET (\d+)u", geometry),
+                value(r"kOvertakeLanes = (\d+);", scheduler),
+                value(r"kMostOvertakenMilliseconds = ([\d']+\.\d+);", scheduler) / 1000,
+                value(r"double decodeShare = ([\d.]+);", scheduler),
+                value(r"double longPromptShare = ([\d.]+);", scheduler),
+            ),
+            (
+                check.CHUNK_TOKENS,
+                check.OVERTAKE_LANES,
+                check.MOST_OVERTAKEN_S,
+                check.DECODE_SHARE,
+                check.LONG_PROMPT_SHARE,
+            ),
+        )
+
     def test_a_clients_own_last_request_is_not_in_flight(self):
         # A send is kept to 0.1 s and an answer to 0.01 s, so w0's second
         # request reads as sent at 90.0 s, before its first was answered at
@@ -997,9 +1065,10 @@ class CheckTests(unittest.TestCase):
         # may take the prefill time the long-prompt share of 0.35 leaves
         # while its 9,000 prefill, at most 1 / 0.35 - 1 times them, 16,714:
         # four count whole and twenty as that many; the one sent after its
-        # first token counts not at all, nor does any where the server holds
-        # long prompts to no share. Its own 9,000 give later arrivals the two
-        # minutes at four lanes.
+        # first token counts not at all, nor does any on a server older than
+        # 1.9.0, which reports no prefill unit target and holds long prompts
+        # to no share. Its own 9,000 give later arrivals the two minutes at
+        # four lanes.
         def requests(shorter):
             return [
                 {"tag": "w0-r1", "start": 0.0, "t": 90.0, "ttft": 15.0, "prompt": 9000},
@@ -1027,13 +1096,13 @@ class CheckTests(unittest.TestCase):
                 for t in range(0, 181, 60)
             ]
 
-        unshared = samples()
-        for sample in unshared:
-            del sample["status"]["scheduler"]["long_prompt_share"]
+        older = samples()
+        for sample in older:
+            del sample["status"]["scheduler"]["prefill_unit_target_ms"]
         for name, shorter, observed, counted in (
             ("four", 4, samples(), 4000),
             ("twenty", 20, samples(), 9000 / 0.35 - 9000),
-            ("no share", 20, unshared, 0),
+            ("older server", 20, older, 0),
         ):
             with self.subTest(name):
                 run = churn_run(self.directory, name, requests(shorter), observed)
@@ -1897,19 +1966,21 @@ def usage_event(prompt, cached, deduplicated=0):
 
 class FakeCachingServer:
     """What a conversation scenario's fake server answers and reports. Each
-    request is answered with a reasoning, a sentence and, unless `calls` is
-    false, one read_file call, and counts a prompt of 1,000 tokens per
-    message it holds past its first, all but the last 1,000 cached. /status
+    request is answered with a reasoning, a sentence and, where calls(its
+    number, from 1) holds, one read_file call, and counts a prompt of 1,000
+    tokens per message it holds past its first, as its template tokenizes
+    it, all but the last 1,000 cached. /status
     counts, per request answered, 10 MiB written, of them two KV pages of
     1 MiB copied ahead and the rest one state, and after `requests`
     requests 1 MiB more at each of its next reads past the first, up to
     `late`."""
 
-    def __init__(self, requests=0, late=0, calls=True):
+    def __init__(self, requests=0, late=0, calls=lambda number: True):
         self.lock = threading.Lock()
         self.bodies: list[dict] = []
         self.requests, self.late, self.calls = requests, late, calls
         self.reads_after = 0
+        self.template = FakeTemplate(tokens=1000, free=1)
 
     def answer(self, text):
         body = json.loads(text)
@@ -1921,7 +1992,7 @@ class FakeCachingServer:
         return [
             reasoning_event(f"Thought {number}."),
             content_event(f"Reply {number}."),
-            *(call if self.calls else []),
+            *(call if self.calls(number) else []),
             usage_event(prompt, prompt - 1000, deduplicated=32),
         ]
 
@@ -1983,7 +2054,9 @@ class ConversationScenarioTests(unittest.TestCase):
         ]
 
     def run_scenario(self, scenario, fake, label, **options):
-        with StreamingServer(fake.answer, fake.status) as server:
+        with StreamingServer(
+            fake.answer, fake.status, template=fake.template
+        ) as server:
             return scenario(
                 server.port,
                 self.directory,
@@ -2084,9 +2157,32 @@ class ConversationScenarioTests(unittest.TestCase):
         )
         self.assertTrue(all(r["calls"] == 1 and r["reasoning"] == 5 for r in requests))
         self.assertTrue(all(r["deduplicated"] == 32 for r in requests))
+        # Each prompt, as the server tokenizes it, extends the previous one.
+        self.assertEqual(
+            [(r["prompt"], r["tokenized"], r["shared"]) for r in requests],
+            [(1000, 1000, None)] * 2
+            + [(3000, 3000, 1000)] * 2
+            + [(5000, 5000, 3000)] * 2,
+        )
+
+    def test_a_turn_records_what_its_prompt_shares_with_the_previous(self):
+        # Replies 1 and 3 call the tool and reply 2 does not: its part goes
+        # back as the user's message, before which the template renders no
+        # reply's reasoning (FakeTemplate). Turn 2's prompt so changes from
+        # reply 1 on: of turn 1's 3,000 tokens it shares the task's 1,000.
+        fake = FakeCachingServer(calls=lambda number: number != 2)
+        self.run_scenario(clients.run_agent, fake, "a", conversations=1, turns=4)
+        self.assertEqual(
+            [
+                (r["prompt"], r["tokenized"], r["shared"])
+                for r in self.events("a", "request")
+            ],
+            [(1000, 1000, None), (3000, 3000, 1000), (5000, 5000, 1000)]
+            + [(7000, 7000, 5000)],
+        )
 
     def test_a_reply_without_a_call_gets_its_part_as_the_users_message(self):
-        fake = FakeCachingServer(calls=False)
+        fake = FakeCachingServer(calls=lambda number: False)
         self.run_scenario(clients.run_agent, fake, "a", conversations=1, turns=2)
         before, after = fake.of(0)
         reply, part = after[len(before) :]
@@ -2262,6 +2358,8 @@ class ConversationScenarioTests(unittest.TestCase):
                 "turn_kind": "first" if turn == 0 else "loop",
                 "conv": conv,
                 "prompt": prompt,
+                "tokenized": prompt,
+                "shared": None if turn == 0 else prompt - 2000,
                 "cached": cached,
                 "ttft_ms": ttft_ms,
             }
@@ -2310,8 +2408,9 @@ class ConversationScenarioTests(unittest.TestCase):
                 self.assertEqual(
                     failures,
                     [
-                        "conversation: turn 2, conversation 1 found 0 of its "
-                        "previous 6000 prompt tokens cached, under 90%",
+                        "conversation: turn 2, conversation 1 found 0 of the 6000 "
+                        "tokens its prompt shares with its previous one of 6000 "
+                        "cached, under 90%",
                         "conversation: turn 2's first tokens took 60.0 s, past "
                         "3 x 6.0 s, its 4000 new tokens at the run's median pace",
                     ],
@@ -2327,8 +2426,8 @@ class ConversationScenarioTests(unittest.TestCase):
             (
                 96,
                 [
-                    "conversation: turn 1, conversation 0 found 96 of its previous "
-                    "143 prompt tokens cached, under 90%"
+                    "conversation: turn 1, conversation 0 found 96 of the 143 tokens "
+                    "its prompt shares with its previous one of 143 cached, under 90%"
                 ],
             ),
         ):
@@ -2339,11 +2438,13 @@ class ConversationScenarioTests(unittest.TestCase):
                     "turn_kind": kind,
                     "conv": 0,
                     "prompt": prompt,
+                    "tokenized": prompt,
+                    "shared": shared,
                     "cached": found,
                     "ttft_ms": 100,
                 }
-                for turn, (kind, prompt, found) in enumerate(
-                    (("first", 143, 0), ("loop", 317, cached))
+                for turn, (kind, prompt, shared, found) in enumerate(
+                    (("first", 143, None, 0), ("loop", 317, 143, cached))
                 )
             ]
             label = f"short{cached}"
@@ -2358,6 +2459,198 @@ class ConversationScenarioTests(unittest.TestCase):
             with self.subTest(cached=cached):
                 self.assertEqual(
                     check.conversation_failures(check.Run(directory, label)), failures
+                )
+
+    def test_a_turn_is_judged_by_what_its_prompt_shares_with_the_previous(self):
+        """Conversation 10 of an agent run on the M6: its turn 2 prompt
+        shares 1,298 tokens with turn 1's 2,408, as its template renders
+        reply 0 otherwise once a user message follows reply 1, and it found
+        the 1,280 of them that fill whole KV pages cached, all the cache could
+        hold: it passes, though under 90% of the previous prompt. Its turn 3
+        extends turn 2's prompt and found 10,720 of its 11,961 tokens, under
+        90% of their whole pages: a loss, which fails. A request whose prompt
+        the client tokenized to another count than the server's, or a run
+        whose requests record no shared tokens, cannot be judged."""
+        directory = Path(self.directory)
+        turns = (
+            (1300, None, 0),
+            (2408, 1300, 1280),
+            (11961, 1298, 1280),
+            (13200, 11961, 10720),
+        )
+
+        def requests(changes=None):
+            for turn, (prompt, shared, cached) in enumerate(turns):
+                yield {
+                    "kind": "request",
+                    "turn": turn,
+                    "turn_kind": "first" if turn == 0 else "loop",
+                    "conv": 10,
+                    "prompt": prompt,
+                    "tokenized": prompt,
+                    "shared": shared,
+                    "cached": cached,
+                    "ttft_ms": 1000,
+                    **(changes or {}).get(turn, {}),
+                }
+            yield {"kind": "end", "t": 100}
+
+        def checked(label, records):
+            write_jsonl(directory / f"{label}.events.jsonl", list(records))
+            write_jsonl(
+                directory / f"{label}.status.jsonl",
+                [{"t": 0, "status": {"kv": {"block_tokens": 32}}}],
+            )
+            (directory / f"{label}.out").write_text("DONE\n")
+            (directory / f"{label}.meta.json").write_text(
+                json.dumps({"scenario": "agent", "build_id": "b1"})
+            )
+            result = check.check_run(check.Run(directory, label))
+            return result["invalid"], result["failures"]
+
+        self.assertEqual(
+            checked("shared", requests()),
+            (
+                [],
+                [
+                    "conversation: turn 3, conversation 10 found 10720 of the 11961 "
+                    "tokens its prompt shares with its previous one of 11961 "
+                    "cached, under 90%"
+                ],
+            ),
+        )
+        self.assertEqual(
+            checked("tokenized", requests({2: {"tokenized": 11958}})),
+            (
+                [
+                    "conversation: turn 2, conversation 10's prompt tokenized to "
+                    "11958 tokens, not the server's 11961"
+                ],
+                [],
+            ),
+        )
+        unshared = (
+            {key: value for key, value in record.items() if key != "shared"}
+            for record in requests()
+        )
+        self.assertEqual(
+            checked("unshared", unshared),
+            (
+                [
+                    "conversation: growing requests without the tokens their "
+                    "prompts share with their previous ones"
+                ],
+                [],
+            ),
+        )
+
+    def test_a_tag_a_reply_spelled_counts_as_the_server_counted_it(self):
+        """Conversation 0 of a 64-conversation agent run of Qwen4 on a Mac
+        Studio. Its first reply spelled a tag, which the server, reading it
+        as the text a client sent, counted as 2 tokens more than the client
+        in every later prompt. Each of those prompts holds every token the
+        client read of the one before and shares all of that one, as the
+        server counted it: turn 2 the 5,808 tokens of turn 1's prompt, of
+        which the client read 5,806. The run is judged, and a turn that lost
+        those tokens fails. What no such tag accounts for is not judged: a
+        prompt the client tokenized to more tokens than the server's, a
+        conversation's first prompt whose counts differ, and a prompt that
+        does not hold all of its previous one where either's counts
+        differ."""
+        directory = Path(self.directory)
+        turns = (
+            (3025, 3025, None, 2976),
+            (5808, 5806, 3025, 3008),
+            (8985, 8983, 5806, 5792),
+            (11935, 11933, 8983, 8960),
+        )
+
+        def run(label, changes=None):
+            records = [
+                {
+                    "kind": "request",
+                    "turn": turn,
+                    "turn_kind": "first" if turn == 0 else "loop",
+                    "conv": 0,
+                    "prompt": prompt,
+                    "tokenized": tokenized,
+                    "shared": shared,
+                    "cached": cached,
+                    "ttft_ms": 1000,
+                    **(changes or {}).get(turn, {}),
+                }
+                for turn, (prompt, tokenized, shared, cached) in enumerate(turns)
+            ]
+            write_jsonl(directory / f"{label}.events.jsonl", records)
+            write_jsonl(
+                directory / f"{label}.status.jsonl",
+                [{"t": 0, "status": {"kv": {"block_tokens": 32}}}],
+            )
+            (directory / f"{label}.out").write_text("DONE\n")
+            (directory / f"{label}.meta.json").write_text(
+                json.dumps({"scenario": "agent", "build_id": "b1"})
+            )
+            return check.Run(directory, label)
+
+        judged = check.growing_turns(run("judged"))
+        self.assertEqual(
+            [
+                (turn["requests"][0]["shared"], turn["new"])
+                for _, turn in sorted(judged.items())
+            ],
+            [(3025, 2783), (5808, 3177), (8985, 2950)],
+        )
+        prompt = "conversation: turn {}, conversation 0's prompt"
+        unknown = [
+            f"{prompt.format(3)} does not hold all of its previous one, which "
+            "tokenized to 8983 tokens, not the server's 8985: the tokens they "
+            "share are unknown"
+        ]
+        for label, changes, invalid, failures in (
+            ("spelled", None, [], []),
+            (
+                "lost",
+                {2: {"cached": 2976}},
+                [],
+                [
+                    "conversation: turn 2, conversation 0 found 2976 of the 5808 "
+                    "tokens its prompt shares with its previous one of 5808 "
+                    "cached, under 90%"
+                ],
+            ),
+            (
+                "more",
+                {3: {"tokenized": 11936}},
+                [
+                    f"{prompt.format(3)} tokenized to 11936 tokens, not the "
+                    "server's 11935"
+                ],
+                [],
+            ),
+            (
+                "first",
+                {0: {"tokenized": 3023}},
+                [f"{prompt.format(0)} tokenized to 3023 tokens, not the server's 3025"],
+                [],
+            ),
+            (
+                "apart",
+                {1: {"shared": 1298}},
+                [f"{prompt.format(1)} tokenized to 5806 tokens, not the server's 5808"],
+                [],
+            ),
+            ("dropped", {3: {"tokenized": 11935, "shared": 1298}}, unknown, []),
+            (
+                "shorter",
+                {3: {"prompt": 8984, "tokenized": 8984, "cached": 8960}},
+                unknown,
+                [],
+            ),
+        ):
+            with self.subTest(label):
+                result = check.check_run(run(label, changes))
+                self.assertEqual(
+                    (result["invalid"], result["failures"]), (invalid, failures)
                 )
 
     def test_the_check_notes_what_a_run_measured(self):
@@ -2422,9 +2715,8 @@ class ConversationScenarioTests(unittest.TestCase):
             ]
 
         with mock.patch.object(clients, "DRIFT_EVERY", 3):
-            self.run_scenario(
-                clients.run_drift, mock.Mock(answer=answer, status=status), "d", turns=7
-            )
+            fake = mock.Mock(answer=answer, status=status, template=FakeTemplate(100))
+            self.run_scenario(clients.run_drift, fake, "d", turns=7)
         self.assertEqual(
             [r["turn_kind"] for r in self.events("d", "request")],
             ["first", "loop", "fresh", "loop", "loop", "loop", "fresh", "loop", "loop"],
@@ -3915,7 +4207,7 @@ class LoadScenarioTests(unittest.TestCase):
         self.assertIsNone(clients.next_request(session, FakeReply()))
 
     def test_a_run_without_max_tokens_sends_none(self):
-        fake = FakeCachingServer(calls=False)
+        fake = FakeCachingServer(calls=lambda number: False)
         with mock.patch.object(clients, "LOAD_CUT_SHARE", 0):
             requests, summary, result = self.load(
                 fake.answer,

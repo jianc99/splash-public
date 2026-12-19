@@ -45,9 +45,6 @@ using test::require;
 
 constexpr uint64_t kSlotBytes = 1'382'400;  // a Flash-Next expert as the store streams it
 constexpr uint32_t kTokensPerCommand = 8;   // DFlash2 commits 7.93-7.98 tokens a lane command (TimingProfile.cpp)
-// A contended rest within this many of a unit's time runs whole
-// (Scheduler.cpp).
-constexpr double kWholeRest = 1.1;
 
 // --- The machine ----------------------------------------------------------------------------------------------
 
@@ -648,13 +645,16 @@ struct TimedHarness final {
   std::map<uint64_t, double> submitted;
 };
 
-// The 27B's 64K prompt beside two decoders: past its first three units each
-// takes at most a tenth past a unit's time, a decoder's gap holds one unit and
-// a decode command, and the prompt slows by what its units pay of the
-// profile's 132 ms a command (kDense27B). Beside a longer prompt that waits,
-// and in its last chunk, a unit's time is eight times those, which pay that
-// part an eighth of it, and it prefills 13% slower than alone; with none
-// waiting it is G until then, and it prefills a third slower.
+// The 27B's 64K prompt beside two decoders: each unit takes at most a tenth
+// past a unit's time, or for one of its first three, which a cost line of few
+// commands cuts, past the time that a unit cut before any command ran,
+// Scheduler::kUnmeasuredRows rows, takes where it starts, where that is
+// longer; a decoder's gap holds one unit and a decode command, so no more than
+// those bounds; and the prompt slows by what its units pay of the profile's
+// 132 ms a command (kDense27B). Beside a longer prompt that waits, and in its
+// last chunk, a unit's time is eight times those, which pay that part an
+// eighth of it, and it prefills 13% slower than alone; with none waiting it is
+// G until then, and it prefills a third slower.
 constexpr double kLongPromptSlowdown = 1.15, kLoneLongPromptSlowdown = 1.4;
 void testLongPromptBesideTwoDecoders() {
   const test::TimingProfile &profile = test::kDense27B;
@@ -673,7 +673,8 @@ void testLongPromptBesideTwoDecoders() {
     served.harness.runUntil([&] { return served.ttft(3).has_value(); }, "the long prompt did not prefill");
     const double gap = served.harness.engine.snapshot().scheduler.decodeGapTargetMilliseconds;
     const double longer = std::max(gap, (profile.turnaroundMilliseconds + profile.chunkMilliseconds) /
-                                            engine::EngineConfig{}.prefillFixedShare);
+                                            engine::SchedulerConfig{}.prefillFixedShare);
+    const test::TimedWork priced(profile);
     double decode = 0.0, longest = 0.0;
     uint32_t units = 0, left = 65'536;
     for (size_t index = first; index < served.harness.commands().size(); ++index) {
@@ -685,10 +686,14 @@ void testLongPromptBesideTwoDecoders() {
       longest = std::max(longest, command.wallMilliseconds);
       ++units;
       const double unit = waits || left <= model::ExecutionLimits::prefillTokenBudget ? longer : gap;
+      const model::PrefillLane unmeasured{.position = 65'536 - left, .rows = engine::Scheduler::kUnmeasuredRows};
+      const double most =
+          engine::Scheduler::kWholeRest *
+          (units <= 3 ? std::max(unit, priced.times({&unmeasured, 1}, 0, 1).wallMilliseconds) : unit);
       left -= command.rows.front();
-      require(!decoders || units <= 3 || command.wallMilliseconds <= kWholeRest * unit,
+      require(!decoders || command.wallMilliseconds <= most,
               "unit " + std::to_string(units) + " of the long prompt took " +
-                  std::to_string(command.wallMilliseconds) + " ms");
+                  std::to_string(command.wallMilliseconds) + " ms, more than " + std::to_string(most));
     }
     if (decoders)
       for (const uint64_t decoder : {1u, 2u})
@@ -1044,7 +1049,7 @@ void testALoadMixBoundsItsUnits() {
     };
     const double gap = level.scheduler.decodeGapTargetMilliseconds;
     for (const engine::UnitCause cause : {engine::UnitCause::Cut, engine::UnitCause::Floor, engine::UnitCause::Rest})
-      require(mac->profile->splitRows || of(cause).p99Milliseconds <= kWholeRest * gap,
+      require(mac->profile->splitRows || of(cause).p99Milliseconds <= engine::Scheduler::kWholeRest * gap,
               name + ": contended units of a cause took " + std::to_string(of(cause).p99Milliseconds) +
                   " ms at their p99");
     require(level.shortCommands <= level.captureCuts,
@@ -1062,11 +1067,12 @@ void testALoadMixBoundsItsUnits() {
             name + ": a decode gap of " + std::to_string(level.longestGap) + " ms held more than its longest unit, " +
                 std::to_string(contended) + " ms, and a decode command");
     const double longest = std::max(contended, of(engine::UnitCause::Uncontended).maximumMilliseconds);
-    require(longPrompts(level) <= engine::EngineConfig{}.longPromptShare * level.prefillMilliseconds + longest,
+    require(longPrompts(level) <= engine::SchedulerConfig{}.longPromptShare * level.prefillMilliseconds + longest,
             name + ": overdue long prompts led " + std::to_string(longPrompts(level)) + " ms of " +
                 std::to_string(level.prefillMilliseconds) + " ms of prefill");
     const std::vector<double> &shorts = level.firstTokens[static_cast<size_t>(LoadRole::Short)];
-    const double overdue = (engine::Scheduler::kOvertakeLanes - 1) * gap * (1.0 + engine::EngineConfig{}.decodeShare);
+    const double overdue =
+        (engine::Scheduler::kOvertakeLanes - 1) * gap * (1.0 + engine::SchedulerConfig{}.decodeShare);
     require(quantile(shorts, 0.99) <= overdue + kMeanWaits * mean(shorts),
             name + ": the short prompts' first tokens came at a p99 of " + std::to_string(quantile(shorts, 0.99)) +
                 " ms and a mean of " + std::to_string(mean(shorts)) + " ms");
@@ -1682,7 +1688,7 @@ void testTwoColdPromptsShareTheLongPromptShare() {
   }
   for (const engine::SchedulerSnapshot::Units &units : harness.engine.snapshot().scheduler.units)
     taken += units.longPromptMilliseconds;
-  const double share = engine::EngineConfig{}.longPromptShare;
+  const double share = engine::SchedulerConfig{}.longPromptShare;
   require(std::max(ahead, taken) <= share * prefill + longest && *served.ttft(1) < *served.ttft(2),
           "the cold prompts led " + std::to_string(ahead) + " ms of " + std::to_string(prefill) +
               " ms of prefill, long, ahead of a waiting prompt, " + std::to_string(taken) +
