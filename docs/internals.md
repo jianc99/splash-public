@@ -2936,7 +2936,7 @@ can fund the retry, within the engine's limit.
 The exchange takes only cache that leaves at no loss: a copied page or
 state, a dead leaf, a reply's opportunistic state. It is all or nothing:
 short of the whole payment it takes none of it. Cache that would pay once
-written is written first (`MemoryGovernor::exchangeFits`,
+written is written first (`MemoryGovernor::exchangeFitsElseWritesAhead`,
 `Cache::writeAhead`): the uncopied leaves a state restores through, the
 oldest first, each with the chain above it that leaves with it, as far as
 the exchange lacks. The start is short meanwhile, as any refused start:
@@ -2963,9 +2963,10 @@ writes can then hold units beyond the window. Restores can require
 rebuilding a shared tail. They and the other lanes keep the full charge.
 
 A Resident start that takes all its buffers from the pool still needs KV
-(`Engine::pooledStartFits`). Under pressure it waits if the host cannot
-be measured or reports critical pressure. Otherwise the engine checks the
-pages and buffers available now, even if a cancellation just returned them.
+(`Engine::pooledStartFitsElseWritesAhead`). Under pressure it waits if the
+host cannot be measured or reports critical pressure. Otherwise the engine
+checks the pages and buffers available now, even if a cancellation just
+returned them.
 
 - The lane can start even with a host deficit if its projected tokens fit
   in pages already held or free, it needs no new replay state, and it adds
