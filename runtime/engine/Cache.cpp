@@ -1080,7 +1080,8 @@ std::optional<Cache::WalkUnit> Cache::nextUnit(const Walk &walk, WalkCursor &cur
       // state in RAM in a page scan alone (the others take the state first):
       // at no loss those with a copy, and those a demotion writes where the
       // tier takes writes and the walk can wait for one (reclaimKvLeaf); lost
-      // the others where the tier takes none.
+      // the others where the tier takes none. writeAhead tests leaves by this
+      // class and nextStepUnit's kept, for what a walk takes once written.
       const bool demotes = takesCacheWrites() && walk.timing == ReclaimTiming::CanWait && !cursor.demotionsHeld;
       const KvCache::LeafWalk leaves{
           .inUse = inUse, .withStateInRam = scope.pagesOnly, .copiedOnly = pass == Pass::NoLoss && !demotes};
@@ -2729,6 +2730,9 @@ void Cache::writeAhead(const VictimQuery &query) {
   if (!tier_ || !takesCacheWrites())
     return;
   Walk walk = walkFor(query);
+  // The claim waits for no write, so its walk is immediate, and an immediate
+  // walk demotes no chain above a leaf (demoteChainsAbove): this one starts
+  // the writes the claim lacks, and keeps what the claim's walk keeps.
   walk.timing = ReclaimTiming::CanWait;
   const auto landing = [&] {
     const std::array<uint32_t, kv::kPageForms> pages = demotedPages();
@@ -2738,7 +2742,9 @@ void Cache::writeAhead(const VictimQuery &query) {
     return bytes;
   };
   const auto enough = [&] { return landing() >= query.lackingBytes; };
-  // The leaves a state not in RAM restores through, by recency.
+  // The leaves a state not in RAM restores through, by recency, uncopied and
+  // not kept: what the claim's walk takes once they are written, as long as
+  // this test stays its leaf pass's (nextUnit's class, nextStepUnit's kept).
   const KvCache::LeafWalk leaves{};
   for (std::optional<CacheEvictionCandidate> leaf = kv_.leafCandidate(leaves, 0); leaf && !enough();) {
     const uint64_t block = leaf->id;
