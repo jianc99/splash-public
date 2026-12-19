@@ -1,5 +1,4 @@
 #include "metal/kernels/common/attention_gate.h"
-#include "metal/kernels/common/lane_bindings.h"
 #include "metal/kernels/common/sparse_attention_tile.h"
 
 // Sparse attention (metal/abi/PagedAttention.h): the block lists a tile's
@@ -100,13 +99,6 @@ kernel void attention_block_lists(device const uint *mask [[buffer(0)]],
     counts[s.list + index] = min(before, p.stride);
 }
 
-// The entries of list `index` of the bound lists, at most its stride, or
-// without a stride (no lists bound) the blocks of the part's history.
-inline uint splash_sparse_list_count(device const uint *counts, uint stride, uint index,
-                                     uint first_position, uint active_rows) {
-  return stride ? min(counts[index], stride) : splash_sparse_history_blocks(first_position, active_rows);
-}
-
 // A part's list, null without a stride, the locations of its entries where
 // the split binds them (an array of the lists' shape: a list's locations sit
 // where the list does), and its entries' count.
@@ -133,16 +125,17 @@ inline SplashSparseList splash_sparse_list(device const uint *lists, device cons
 // this one-dimensional order better than a two-dimensional one (x the KV
 // head, y the split), which ran up to 1.7x slower on most grids of more than
 // 32 splits. The located split reads each entry's block where the list's
-// locations name. Every split binds the step's tree rows after the page
-// tables and the command's layout after them, as the dense split does, and
-// after the lists' counts the row masks of a tree's rows that attend through
-// them (ops::AttentionBlocks::rowMasks, a word per row of the command at the
-// tree rows' places); the reduce binds the layout after its output.
+// locations name. Every split binds the step's tree rows after its
+// statistics and the command's layout after them, as the dense split does,
+// and after the lists' counts the row masks of a tree's rows that attend
+// through them (ops::AttentionBlocks::rowMasks, a word per row of the command
+// at the tree rows' places), and reaches the command's page tables after its
+// parameters; the reduce binds the layout after its output.
 #define SPARSE_SPLIT_BODY(Heads, Group, HeadDim, CacheElement, Located,        \
-                          Locations, LocationPages, Places)                    \
+                          Locations, LocationPages)                            \
     constexpr uint Parts = SPLASH_SPARSE_PARTS;                                \
     constexpr uint Rows = SPLASH_ATTENTION_LIST_ROWS;                          \
-    threadgroup SplashSparseScratch<CacheElement, Rows * Group, HeadDim>       \
+    threadgroup SplashSparseScratch<CacheElement, Group, Rows, HeadDim>        \
         scratch;                                                               \
     const uint s = splash_attention_sequence_of_tile(params, group.y);         \
     constant SplashAttentionSequence &sequence = params.sequence[s];           \
@@ -164,10 +157,9 @@ inline SplashSparseList splash_sparse_list(device const uint *lists, device cons
     splash_sparse_attention_tile<Heads, Group, Rows, HeadDim, CacheElement,    \
                                  Located>(                                     \
         queries + tile.offset + ulong(first_row) * Group * HeadDim,            \
-        SPLASH_LANE_BINDING(s, page_table0, page_table1, page_table2,          \
-                            page_table3, page_table4, page_table5, page_table6, page_table7),                                      \
+        splash_attention_page_table(page_tables, params, s),                   \
         params.kv, kv_head, first_position, first_row, part_rows,              \
-        list.entries, list.count, list.locations, LocationPages, Places,       \
+        list.entries, list.count, list.locations, LocationPages,               \
         tile.splits, split, partials, statistics, tile.first_slot + split,     \
         scratch, splash_attention_tree(params, sequence, rows, tree,           \
                                        first_position),                        \
@@ -182,47 +174,39 @@ inline SplashSparseList splash_sparse_list(device const uint *lists, device cons
       device bfloat *queries [[buffer(0)]],                                    \
       device float *partials [[buffer(1)]],                                    \
       device float *statistics [[buffer(2)]],                                  \
-      device const SplashKvPage *page_table0 [[buffer(3)]],                    \
-      device const SplashKvPage *page_table1 [[buffer(4)]],                    \
-      device const SplashKvPage *page_table2 [[buffer(5)]],                    \
-      device const SplashKvPage *page_table3 [[buffer(6)]], device const SplashKvPage *page_table4 [[buffer(7)]], device const SplashKvPage *page_table5 [[buffer(8)]], device const SplashKvPage *page_table6 [[buffer(9)]], device const SplashKvPage *page_table7 [[buffer(10)]],                    \
-      device const SplashTreeRow *tree [[buffer(11)]],                          \
-      device const SplashLaneRows *layout [[buffer(12)]],                       \
-      device const uint *lists [[buffer(13)]],                                  \
-      device const uint *counts [[buffer(14)]],                                \
-      device const uint *row_masks [[buffer(15)]],                             \
-      constant SplashAttentionParams &params [[buffer(16)]],                   \
+      device const SplashTreeRow *tree [[buffer(3)]],                          \
+      device const SplashLaneRows *layout [[buffer(4)]],                       \
+      device const uint *lists [[buffer(5)]],                                  \
+      device const uint *counts [[buffer(6)]],                                 \
+      device const uint *row_masks [[buffer(7)]],                              \
+      constant SplashAttentionParams &params [[buffer(8)]],                    \
+      constant ulong *page_tables [[buffer(9)]],                               \
       uint3 group [[threadgroup_position_in_grid]],                            \
       uint thread_index [[thread_index_in_threadgroup]]) {                     \
     SPARSE_SPLIT_BODY(Heads, Group, HeadDim, CacheElement, false,              \
-                      nullptr, nullptr, nullptr)                               \
+                      nullptr, nullptr)                                        \
   }
 
 // The located split binds the lists' locations and their pages after the
-// row masks. The places of a step's blocks take threadgroup memory of their
-// own.
+// row masks.
 #define SPARSE_LOCATED_SPLIT(Name, Heads, Group, HeadDim, CacheElement)        \
   kernel void Name(                                                            \
       device bfloat *queries [[buffer(0)]],                                    \
       device float *partials [[buffer(1)]],                                    \
       device float *statistics [[buffer(2)]],                                  \
-      device const SplashKvPage *page_table0 [[buffer(3)]],                    \
-      device const SplashKvPage *page_table1 [[buffer(4)]],                    \
-      device const SplashKvPage *page_table2 [[buffer(5)]],                    \
-      device const SplashKvPage *page_table3 [[buffer(6)]], device const SplashKvPage *page_table4 [[buffer(7)]], device const SplashKvPage *page_table5 [[buffer(8)]], device const SplashKvPage *page_table6 [[buffer(9)]], device const SplashKvPage *page_table7 [[buffer(10)]],                    \
-      device const SplashTreeRow *tree [[buffer(11)]],                          \
-      device const SplashLaneRows *layout [[buffer(12)]],                       \
-      device const uint *lists [[buffer(13)]],                                  \
-      device const uint *counts [[buffer(14)]],                                \
-      device const uint *row_masks [[buffer(15)]],                             \
-      device const uint *locations [[buffer(16)]],                             \
-      device const SplashKvPage *location_pages [[buffer(17)]],                \
-      constant SplashAttentionParams &params [[buffer(18)]],                   \
+      device const SplashTreeRow *tree [[buffer(3)]],                          \
+      device const SplashLaneRows *layout [[buffer(4)]],                       \
+      device const uint *lists [[buffer(5)]],                                  \
+      device const uint *counts [[buffer(6)]],                                 \
+      device const uint *row_masks [[buffer(7)]],                              \
+      device const uint *locations [[buffer(8)]],                              \
+      device const SplashKvPage *location_pages [[buffer(9)]],                 \
+      constant SplashAttentionParams &params [[buffer(10)]],                   \
+      constant ulong *page_tables [[buffer(11)]],                              \
       uint3 group [[threadgroup_position_in_grid]],                            \
       uint thread_index [[thread_index_in_threadgroup]]) {                     \
-    threadgroup uint places[SplashSparseStep<CacheElement>::Blocks];           \
     SPARSE_SPLIT_BODY(Heads, Group, HeadDim, CacheElement, true,               \
-                      locations, location_pages, places)                       \
+                      locations, location_pages)                               \
   }
 // Each geometry's split, and its split that reads located blocks.
 #define SPARSE_SPLITS(Format, Suffix, Heads, Group, HeadDim, CacheElement)                            \
