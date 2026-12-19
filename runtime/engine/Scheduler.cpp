@@ -76,8 +76,6 @@ Scheduler::Scheduler(SchedulerConfig config, const model::CommandLimits &limits,
     throw std::invalid_argument("decode share must be nonnegative and finite");
   if (!std::isfinite(config_.decodeGapMilliseconds) || config_.decodeGapMilliseconds <= 0.0)
     throw std::invalid_argument("the decode gap target must be positive and finite");
-  if (!(config_.prefillFixedShare > 0.0 && config_.prefillFixedShare <= 1.0))
-    throw std::invalid_argument("the prefill fixed share must be above none and at most all");
   if (!(config_.longPromptShare > 0.0 && config_.longPromptShare <= 1.0))
     throw std::invalid_argument("the long-prompt share must be above none and at most all");
   if (!limits_.commandRows || !limits_.maximumPasses)
@@ -621,7 +619,7 @@ void PrefillCost::observe(uint64_t rows, uint64_t pairs, double milliseconds) no
 PrefillCost::Line Scheduler::lineOf(uint64_t rows) const {
   const bool faster = rows >= limits_.minimumUnitRows;
   const std::optional<PrefillCost::Line> own = costs_[faster].line(), other = costs_[!faster].line();
-  return own ? *own : other ? *other : PrefillCost::Line{.row = config_.decodeGapMilliseconds / kUnmeasuredRows};
+  return own ? *own : other ? *other : PrefillCost::Line{.row = config_.decodeGapMilliseconds / kFloorRows};
 }
 
 double Scheduler::predicted(std::span<const model::PrefillLane> lanes) const {
@@ -650,35 +648,20 @@ uint32_t Scheduler::rowsWithin(model::PrefillLane lane, double milliseconds, uin
   return std::max(within(1, std::min(tiles, faster - 1)), within(faster, tiles));
 }
 
-double Scheduler::unitMilliseconds() const {
-  return std::max(config_.decodeGapMilliseconds,
-                  lineOf(limits_.minimumUnitRows).fixed / config_.prefillFixedShare);
-}
-
-bool Scheduler::othersWait(const Request &leader) const {
-  return std::ranges::any_of(requests_, [&](const auto &entry) {
-    const Request &other = entry.second;
-    return &other != &leader && !other.suspended && waitsToPrefill(other);
-  });
-}
-
-std::pair<uint32_t, UnitCause> Scheduler::cutRows(const Lane &leader, uint32_t most, double time) const {
-  // The floor: kMinimumPrefillRows, and with the Neural Engine FFN split its
-  // least rows, so that the split takes a contended prompt's commands as it
-  // takes its chunks.
-  const uint32_t least = limits_.minimumUnitRows, floor = std::max(kMinimumPrefillRows, tilesUp(least));
-  const uint32_t fits = rowsWithin({leader.processed, 0, leader.shape.indexPages}, time, most);
+std::pair<uint32_t, UnitCause> Scheduler::cutRows(const Lane &leader, uint32_t most) const {
+  // The cut as its declaration states it: floor, unit, then the rest's cases.
+  const uint32_t least = limits_.minimumUnitRows, floor = std::max(kFloorRows, tilesUp(least));
+  const double gap = config_.decodeGapMilliseconds;
+  const uint32_t fits = rowsWithin({leader.processed, 0, leader.shape.indexPages}, gap, most);
   const uint32_t unit = std::min(std::max(fits, floor), most);
-  // A rest the line puts within a tenth past the unit's time runs whole, one
-  // past that which two units hold in two even halves of the split's least
-  // rows or more; a rest the unit would leave below those runs with it.
   const uint32_t remaining = leader.remaining();
+  const model::PrefillLane cut{leader.processed, unit, leader.shape.indexPages};
   const model::PrefillLane rest{leader.processed, remaining, leader.shape.indexPages};
-  const bool whole = predicted({&rest, 1}) <= kWholeRest * time;
+  const bool whole = predicted({&rest, 1}) <= kWholeRest * std::max(gap, predicted({&cut, 1}));
   const uint32_t half = tilesUp((remaining + 1) / 2);
   if (whole && remaining <= most)
     return {remaining, UnitCause::Rest};
-  if (!whole && remaining <= 2 * fits && half + least <= remaining)
+  if (!whole && remaining <= 2 * fits && half >= floor && half + least <= remaining)
     return {half, UnitCause::Rest};
   if (unit < remaining && remaining - unit < least && remaining <= most)
     return {remaining, UnitCause::Rest};
@@ -724,24 +707,14 @@ std::optional<Scheduler::Planned> Scheduler::planPrefill(std::vector<Lane> ready
     lanes.front().rows = tilesDown(lanes.front().rows / 2, leader.remaining());
   // Joiners never take a unit past its rows, those its chunks end with empty
   // included: a group's or a chunk, a promotion's while a request of a higher
-  // own priority waits behind it; nor a cut one past its time or its
-  // leader's.
+  // own priority waits behind it; nor a cut one past G or its leader's time.
   const uint32_t unitRows = bounded(*leader.request) ? kChunk : groupRows(leader);
   uint32_t rows = std::min(unitRows, lanes.front().rows);
-  double time = 0.0;
-  if (cut) {
-    // A long prompt that none waits behind keeps to G: a longer unit would
-    // spare it alone part of its prefill, and the next prompt to come, as every
-    // decoding lane, would wait it out. A promoted one takes the longer unit,
-    // the one command its promotion buys.
-    const Request &request = *leader.request;
-    time = longPrompt(leader) && !request.promoted() && !othersWait(request) ? config_.decodeGapMilliseconds
-                                                                             : unitMilliseconds();
-    std::tie(rows, result.unit.cause) = cutRows(leader, rows, time);
-  }
+  if (cut)
+    std::tie(rows, result.unit.cause) = cutRows(leader, rows);
   result.boundCuts += rows < lanes.front().rows;
   lanes.front().rows = rows;
-  const double budget = cut ? std::max(time, predicted(lanes)) : 0.0;
+  const double budget = cut ? std::max(config_.decodeGapMilliseconds, predicted(lanes)) : 0.0;
   uint32_t passes = passesFor(lanes, group);
   const auto indexPageLanes = [&](const std::vector<model::PrefillLane> &with, std::span<const Lane> of,
                                   uint32_t passes) {
@@ -996,12 +969,12 @@ void Scheduler::complete(const BatchPlan &plan, std::span<const StepResult> resu
   }
   // The next unit waits for decoders whose memory lands (waitsForDecoders)
   // until this one has ended for as long as it took, at most the decode gap
-  // target: a unit beside a decoder is sized to that, where the command that
-  // ended a decoder's own prompt ran whole (in ragged-scheduler's case 5,000
-  // ms for 2,048 rows, where the unit after it, the 200 rows G holds at that
-  // time a row, takes 488). A unit that ran while the decoder was left out
-  // sets it too, though it owes nothing more: it is the unit in that
-  // decoder's gap. An untimed one leaves no wait.
+  // target, the time a unit beside a decoder is cut for, though the floor's
+  // rows may take longer: the command that ended a decoder's own prompt ran
+  // whole (in ragged-scheduler's case 5,000 ms for 2,048 rows, where the unit
+  // after it, cut to the floor's 512, takes 1,250). A unit that ran while the
+  // decoder was left out sets it too, though it owes nothing more: it is the
+  // unit in that decoder's gap. An untimed one leaves no wait.
   if (prefill)
     waitEndMilliseconds_ = now + (timed ? std::min(wallMilliseconds, config_.decodeGapMilliseconds) : 0.0);
   // An intermediate pass can still be discarded. Reset the wait and
@@ -1102,7 +1075,6 @@ uint32_t Scheduler::promptProcessed(uint64_t id) const {
 
 SchedulerSnapshot Scheduler::snapshot() const noexcept {
   SchedulerSnapshot result = counters_;
-  result.unitTargetMilliseconds = unitMilliseconds();
   result.contendedPrefill = contendedPrefill_.snapshot();
   for (size_t cause = 0; cause < kUnitCauses; ++cause)
     result.units[cause].milliseconds = unitTimes_[cause].snapshot();

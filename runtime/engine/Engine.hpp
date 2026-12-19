@@ -735,7 +735,10 @@ private:
   // The start's extra KV and replay costs beside the lanes in service.
   [[nodiscard]] StartExchange startExchange(const Request &start);
   void refreshWantedChains();
-  [[nodiscard]] bool pooledStartFits(const Request *start, const ClaimSpec &spec, ClaimId claim);
+  // Whether a start that takes all its buffers from the pool may go on under
+  // pressure: the cache that frees at once pays for its projection, or else
+  // the writes of what would pay start (exchangeFitsElseWritesAhead).
+  [[nodiscard]] bool pooledStartFitsElseWritesAhead(const Request *start, const ClaimSpec &spec, ClaimId claim);
   // laneDemand in bytes, the Full pages at a Full page's bytes.
   [[nodiscard]] uint64_t laneDemandBytes() const;
   // The highest priority among the lanes in service, none without one.

@@ -38,7 +38,7 @@ def status(t, rows=0, tokens=0, **fields):
         "scheduler": {
             "prefill_rows": rows,
             "prefill_batches": 0,
-            "prefill_unit_target_ms": 500,
+            "prefill_unit_causes": {},
         },
         "metrics": {"decode_output_tokens": tokens, "metal_failures": 0},
         "metal": {"healthy": True},
@@ -1066,9 +1066,9 @@ class CheckTests(unittest.TestCase):
         # while its 9,000 prefill, at most 1 / 0.35 - 1 times them, 16,714:
         # four count whole and twenty as that many; the one sent after its
         # first token counts not at all, nor does any on a server older than
-        # 1.9.0, which reports no prefill unit target and holds long prompts
-        # to no share. Its own 9,000 give later arrivals the two minutes at
-        # four lanes.
+        # 1.9.0, which reports no prefill units by what sized them and holds
+        # long prompts to no share. Its own 9,000 give later arrivals the two
+        # minutes at four lanes.
         def requests(shorter):
             return [
                 {"tag": "w0-r1", "start": 0.0, "t": 90.0, "ttft": 15.0, "prompt": 9000},
@@ -1098,7 +1098,7 @@ class CheckTests(unittest.TestCase):
 
         older = samples()
         for sample in older:
-            del sample["status"]["scheduler"]["prefill_unit_target_ms"]
+            del sample["status"]["scheduler"]["prefill_unit_causes"]
         for name, shorter, observed, counted in (
             ("four", 4, samples(), 4000),
             ("twenty", 20, samples(), 9000 / 0.35 - 9000),
@@ -3918,12 +3918,13 @@ class LoadScenarioTests(unittest.TestCase):
         ]
         self.assertEqual(check.gap_bound(statuses), (500, 110.0))
 
-    def test_with_the_split_on_its_floors_units_set_the_units_target(self):
+    def test_the_floors_units_set_the_units_target(self):
         # Every server has a G of 500 ms and a decode cycle of 80 ms, and its
         # units took 1,050 ms at p99: those its floor sized 900 ms and its
-        # rests 1,100. Where the Neural Engine split takes 517 rows and more
-        # (N=8) their target is 1,100 ms; without the split (N=4) it is
-        # 575 ms, as it is with it where its floor's units took no more (N=2).
+        # rests 1,100. Their target is 1,100 ms, the split's floor's where the
+        # Neural Engine split takes 517 rows and more (N=8) and the floor's
+        # without the split (N=4); where the floor's units took no more than
+        # 575 ms it is that (N=2).
         def served(least, floor=900, rest=1100):
             return {
                 "ane_ffn__minimum_rows": least,
@@ -3940,11 +3941,10 @@ class LoadScenarioTests(unittest.TestCase):
         self.level(8, [0.0, 100.0, 1250.0], **served(517))
         result = self.judged()
         self.assertEqual(result["invalid"] + result["failures"], [])
-        floor = "the split's 517-row floor's units at p99"
         for n, gap, target in (
             (2, 600, "575 ms, 1.15 G"),
-            (4, 1150, "575 ms, 1.15 G"),
-            (8, 1150, f"1100 ms, {floor}"),
+            (4, 1150, "1100 ms, the floor's units at p99"),
+            (8, 1150, "1100 ms, the split's 517-row floor's units at p99"),
         ):
             self.assertIn(
                 f"l-n{n}: client gaps 2, p99 {gap:.1f} ms, max {gap:.1f} ms, "
