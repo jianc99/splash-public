@@ -407,8 +407,6 @@ inline void splash_attention_chunk_split(
       auto keys = key_tokens(tensors.keys);
       qk.run(query_rows, keys, scores);
     }
-    // The step before's weights are read: this step's may take their place.
-    threadgroup_barrier(mem_flags::mem_threadgroup);
     // The scales of the keys or values of run j of the lane's columns.
     const auto token_scales = [&](device const float *scales, ushort j) __attribute__((always_inline)) {
       if constexpr (Quantized)
@@ -522,6 +520,12 @@ inline void splash_attention_chunk_split(
       auto values = value_columns(addressing.page(page_table[first + p]).values + simd_group * 32 * N);
       pv.run(weights, values, running);
     }
+    // Past the products a barrier, before the lanes go on: the next step's
+    // weights take these' place, and without it the driver of macOS 26.5
+    // (Apple10) gave whole rows of a part wrong outputs, though nothing else
+    // the lanes do from here on races by the language's rules. The step's
+    // scores, of device operands, need none before their weights.
+    threadgroup_barrier(mem_flags::mem_threadgroup);
     return true;
   };
   // The first step sets every row's reference, which a later pass goes on from.
