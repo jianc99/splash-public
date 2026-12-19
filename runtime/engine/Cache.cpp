@@ -2203,7 +2203,6 @@ Cache::ReclaimReach Cache::reach(const Walk &walk, ReclaimClass upTo) const {
   // only then too.
   std::vector<uint64_t> unwaited;
   const uint64_t writing = states_.writingBlock();
-  const uint64_t staged = states.staged;
   if (canDiscard && writing && kv_.contains(writing)) {
     // Copied pages may leave above a disk-only writer. The first
     // uncopied ancestor would need dropDiskSubtree, which refuses it.
@@ -2238,8 +2237,9 @@ Cache::ReclaimReach Cache::reach(const Walk &walk, ReclaimClass upTo) const {
   // state's landing and the written/later extent maths are skipped.
   const auto price = [&](const ReleasedUnits &released, bool nowOnly) {
     ReclaimReach counted = taken;
-    const KvCache::PageReach pages = kv_.pageReach(mask, reused, unwaited, staged, released.now, released.written,
-                                                   takesCacheWrites(), released.staged, unitsKeptHere);
+    const KvCache::PageReach pages =
+        kv_.pageReach(mask, reused, unwaited, states.staged, released.now, released.written, takesCacheWrites(),
+                      released.staged, unitsKeptHere);
     // A page scan takes a state only where it sits on the leaf that goes next
     // (Cache::nextUnit): of those that free now, the RAM copies at a block that
     // frees now.
@@ -2393,7 +2393,7 @@ Cache::ReclaimReach Cache::reach(const Walk &walk, ReclaimClass upTo) const {
     return now.pages >= walk.pages + stepPages;
   };
   using Enough = std::function<bool(const ReleasedUnits &)>;
-  return price(releasedUnits(walk, upTo, staged, countsBounded_ ? Enough{covers} : Enough{}), false);
+  return price(releasedUnits(walk, upTo, states.staged, countsBounded_ ? Enough{covers} : Enough{}), false);
 }
 
 std::optional<engine::Victim> Cache::reclaimUnit(const Walk &walk, ReclaimPhase phase, const ReclaimReach &ordinary,
