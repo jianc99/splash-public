@@ -679,6 +679,7 @@ class LauncherTests(unittest.TestCase):
             "--reasoning-effort",
             "--ple-file-cache",
             "--expert-file-cache",
+            "--prefill-checkpoints",
         }
         self.assertIn("--max-memory", flags)
         table = Path(launcher.__file__).resolve().parents[1] / (

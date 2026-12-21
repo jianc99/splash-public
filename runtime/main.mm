@@ -155,7 +155,7 @@ void printUsage(std::string_view executable) {
       " [--kv-format int8|bf16|nvfp4|q4_gs32_zpf16] [--state-format fp32|bf16] [--cached-states int8|exact] [--decode-share SHARE]"
       " [--decode-gap MS] [--gpu-share PERCENT]"
       " [--max-image-patches PATCHES] [--max-video-bytes BYTES] [--persistent-cache on|off] [--cache-dir DIRECTORY]"
-      " [--max-cache-disk-writes BYTES] [--cache-history-spacing TOKENS]"
+      " [--max-cache-disk-writes BYTES] [--cache-history-spacing TOKENS] [--prefill-checkpoints COUNT]"
       " [--idle-release SECONDS|off] [--idle-sleep prevent|allow] [--ane on|off]"
       " [--activations auto|bf16] [--weights original|auto] [--relaunch-context TOKENS]"
       " [--ple-memory BYTES|auto|off] [--ple-file-cache on|off|auto]"
@@ -255,6 +255,7 @@ bootstrapConfig(const engine::NativeArguments &arguments) {
   config.resources.int8Activations = arguments.int8Activations;
   config.resources.weights = arguments.weights;
   config.nativeLoop.engine.maxContext = arguments.maxContext;
+  config.nativeLoop.engine.prefillCheckpointsKept = arguments.prefillCheckpoints;
   config.nativeLoop.engine.scheduling.decodeShare = arguments.decodeShare;
   config.nativeLoop.engine.scheduling.decodeGapMilliseconds = arguments.decodeGapMilliseconds;
   config.nativeLoop.gpuSharePercent = arguments.gpuSharePercent;

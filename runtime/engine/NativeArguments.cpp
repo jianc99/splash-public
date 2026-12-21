@@ -181,6 +181,10 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
           result.cacheHistorySpacingTokens < Cache::kSparseHistoryFloorTokens)
         throw UsageError("--cache-history-spacing requires a token count of at least " +
                          std::to_string(Cache::kSparseHistoryFloorTokens));
+    } else if (option == "--prefill-checkpoints") {
+      if (!parsePositive(value, result.prefillCheckpoints) || result.prefillCheckpoints > kMostPrefillCheckpoints)
+        throw UsageError("--prefill-checkpoints requires an integer in [1, " +
+                         std::to_string(kMostPrefillCheckpoints) + "]");
     } else if (option == "--cache-dir") {
       if (value.empty())
         throw UsageError("--cache-dir requires a directory");

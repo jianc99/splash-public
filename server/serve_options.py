@@ -391,6 +391,25 @@ def parse_concurrent_requests(value):
     return requests
 
 
+# The rolling checkpoints --prefill-checkpoints keeps unless set, the
+# engine's own (EngineConfig::prefillCheckpointsKept), and the most, as the
+# engine takes it (kMostPrefillCheckpoints).
+DEFAULT_PREFILL_CHECKPOINTS = 1
+MAX_PREFILL_CHECKPOINTS = 64
+
+
+def parse_prefill_checkpoints(value):
+    try:
+        checkpoints = int(value)
+    except ValueError:
+        checkpoints = 0
+    if not 1 <= checkpoints <= MAX_PREFILL_CHECKPOINTS:
+        raise argparse.ArgumentTypeError(
+            f"must be a number of checkpoints from 1 to {MAX_PREFILL_CHECKPOINTS}"
+        )
+    return checkpoints
+
+
 def parse_decode_share(value):
     try:
         share = float(value)
@@ -920,6 +939,22 @@ SERVE_OPTIONS = (
             "smaller spacing recomputes less and writes more (default: 8K)",
         ),
         engine=EngineArgument("--cache-history-spacing"),
+    ),
+    ServeOption(
+        "--prefill-checkpoints",
+        "cache",
+        dict(
+            type=parse_prefill_checkpoints,
+            default=DEFAULT_PREFILL_CHECKPOINTS,
+            metavar="COUNT",
+            help="how many of the checkpoints a long prompt's prefill makes, "
+            "one per 4K tokens, stay cached behind it, from 1 to "
+            f"{MAX_PREFILL_CHECKPOINTS}: a request that leaves that prompt in "
+            "its middle resumes from the nearest one kept, so more recompute "
+            "less and each holds a state in memory until memory runs short "
+            f"(default: {DEFAULT_PREFILL_CHECKPOINTS}, the last)",
+        ),
+        engine=EngineArgument("--prefill-checkpoints"),
     ),
     ServeOption(
         "--persistent-cache",

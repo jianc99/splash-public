@@ -244,6 +244,11 @@ OPTIONS = {
             ["--max-cache-disk-writes=auto"],
         ],
     ),
+    "--prefill-checkpoints": values(
+        "--prefill-checkpoints",
+        {"1": 1, "4": 4, "64": 64},
+        ("0", "-1", "65", "1.5", "four", ""),
+    ),
     "--cache-history-spacing": (
         [
             (["--cache-history-spacing=8K", "--max-cache-disk=0"], 8192),
@@ -425,6 +430,23 @@ class ServeOptionsTests(unittest.TestCase):
             (
                 serve_options.DEFAULT_CACHE_HISTORY_SPACING,
                 serve_options.MIN_CACHE_HISTORY_SPACING,
+            ),
+        )
+
+    def test_prefill_checkpoints_are_the_engines(self):
+        # The server leaves --prefill-checkpoints out at its default, so that
+        # default must be the engine's, and its most the engine's most
+        # (runtime/engine/Engine.hpp).
+        source = (ROOT / "runtime/engine/Engine.hpp").read_text()
+        most = int(re.search(r"kMostPrefillCheckpoints = (\d+);", source)[1])
+        kept = int(
+            re.search(r"uint32_t prefillCheckpointsKept = (\d+);", source)[1]
+        )
+        self.assertEqual(
+            (kept, most),
+            (
+                serve_options.DEFAULT_PREFILL_CHECKPOINTS,
+                serve_options.MAX_PREFILL_CHECKPOINTS,
             ),
         )
 

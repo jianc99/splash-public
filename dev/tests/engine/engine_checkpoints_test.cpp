@@ -1185,6 +1185,49 @@ void testSecondConversationResumesFromTheLastCheckpoint() {
           "the third conversation did not resume from the junction");
 }
 
+// A prefill that keeps more than its last checkpoint
+// (EngineConfig::prefillCheckpointsKept) leaves the one a later checkpoint
+// replaces cached, and retires the oldest once it and the lane's own would
+// pass that count: a prompt that leaves a cached one in its middle resumes
+// from the nearest kept, and one that leaves it before them from the start.
+void testPrefillKeepsItsLastCheckpointsWhenAsked() {
+  test::EngineHarness h({.pages = 1024,
+                         .engine = {.prefillCheckpointsKept = 2},
+                         .shape = [](Executor &shape) { shape.maximumLanes = 1; }});
+  engine::Cache &resources = h.cache;
+  Executor &executor = h.model;
+  Events &events = h.events;
+  engine::Engine &engine = h.engine;
+  // A 16500-token document, then 201 tokens of the request's own:
+  // checkpoints at 4096, 8192 and 12288, the replay state at 16672.
+  std::vector<uint32_t> document(16500);
+  std::iota(document.begin(), document.end(), 1);
+  const auto leaving = [&](uint32_t shared, uint32_t first) {
+    std::vector<uint32_t> prompt(document.begin(), document.begin() + shared);
+    prompt.resize(shared + 201);
+    std::iota(prompt.begin() + shared, prompt.end(), first);
+    return prompt;
+  };
+  engine.submit(request(1, leaving(16500, 100'000)));
+  h.runUntilIdle();
+  const auto counters = engine.snapshot();
+  require(counters.checkpointPublications == 3 &&
+              counters.resources.stateCache.checkpointRetirements == 1 &&
+              counters.resources.stateCache.checkpointEntries == 2,
+          "the prefill did not keep its last two checkpoints");
+  require(resources.probe(leaving(10000, 200'000), {}).cachedTokens() == 8192,
+          "a prompt that leaves between the kept checkpoints found none below it");
+  require(resources.probe(leaving(6000, 200'000), {}).cachedTokens() == 0,
+          "a checkpoint outlived the count the prefill keeps");
+
+  const uint32_t computed = executor.prefillRows;
+  engine.submit(request(2, leaving(10000, 200'000)));
+  h.runUntilIdle();
+  require(events.starts.back() == 8192 && executor.restored == 8192 &&
+              executor.prefillRows - computed == 10201 - 8192 && events.failedCount == 0,
+          "the request that left the document in its middle did not resume from the kept checkpoint");
+}
+
 // A prompt that shares less than one checkpoint interval with a cached one
 // finds no checkpoint below where they part, and one shorter than an
 // interval plans none: such a request starts from the start and keeps no
@@ -1709,6 +1752,7 @@ std::span<const test::TestCase> checkpointsTests() {
       {"testRefusedStateTakesTheCheckpointAfterItsCommand", testRefusedStateTakesTheCheckpointAfterItsCommand},
       {"testJunctionRetiresEarlierProgressPoint", testJunctionRetiresEarlierProgressPoint},
       {"testSecondConversationResumesFromTheLastCheckpoint", testSecondConversationResumesFromTheLastCheckpoint},
+      {"testPrefillKeepsItsLastCheckpointsWhenAsked", testPrefillKeepsItsLastCheckpointsWhenAsked},
       {"testShortSharedPrefixFindsAndKeepsNoCheckpoint", testShortSharedPrefixFindsAndKeepsNoCheckpoint},
       {"testKeptCheckpointGoesFirstUnderPressure", testKeptCheckpointGoesFirstUnderPressure},
       {"testSharedCheckpointSurvivesPeerReplayPoint", testSharedCheckpointSurvivesPeerReplayPoint},

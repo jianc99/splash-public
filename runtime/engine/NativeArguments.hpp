@@ -48,6 +48,10 @@ struct NativeArguments final {
   // --cache-history-spacing TOKENS: how far apart sparse history writes a
   // conversation's earlier turns, from Cache::kSparseHistoryFloorTokens.
   uint32_t cacheHistorySpacingTokens = Cache::kSparseHistoryTokens;
+  // --prefill-checkpoints COUNT: the rolling checkpoints of a prompt its
+  // prefill leaves cached, 1 to kMostPrefillCheckpoints
+  // (EngineConfig::prefillCheckpointsKept).
+  uint32_t prefillCheckpoints = EngineConfig{}.prefillCheckpointsKept;
   // --persistent-cache on|off: whether the cache tier keeps its files for the
   // next process, instead of temporary ones.
   bool persistentCache = false;
