@@ -1007,6 +1007,8 @@ void checkSplitCounts(metal::MetalBackend &backend, kv::Format format, bool int8
       checkOutput(data, staging, describe(data, "lanes") + " of " + std::to_string(splits) + " splits");
     }
   };
+  // Keep many full pages and a masked tail in the same split.
+  counts(makeCase(backend, format, int8Queries, kWhole, 1, kLaneRows, {4091}), std::array<uint32_t, 1>{1});
   // 85 of three lanes are as many as a dispatch lists.
   constexpr std::array<uint32_t, 9> laneCounts{1, 2, 3, 7, 17, 18, 19, 32, SPLASH_ATTENTION_DISPATCH_SPLITS / 3};
   counts(makeCase(backend, format, int8Queries, kWindowed, 3, kLaneRows, {4097, kWindow + 3, 10000}), laneCounts);
@@ -1750,6 +1752,7 @@ int main(int argc, char **argv) {
       constexpr auto q4 = kv::Format::Q4;
       checkQ4Edges(backend);
       checkPrefill(backend, q4, false, kWhole, 31, 517, {129});
+      checkPrefill(backend, q4, false, kWhole, 8191, 35, {17});
       checkVerify(backend, q4, false, kWhole, std::array<uint32_t, 4>{0, 31, 1000, 4097});
       checkTreeVerify(backend, q4, false, kWhole, std::array<uint32_t, 4>{0, 31, 1000, 2047});
       checkRaggedTreeVerify(backend, q4, false, kWhole, {1000, 31, 40, 2, 3, 2047, 11, 0});
@@ -1780,6 +1783,10 @@ int main(int argc, char **argv) {
       for (const uint32_t history : {31U, 32U, kWindow - 1, kWindow, kWindow + 1, kWindow + 32})
         for (const uint32_t rows : {1U, 8U, 33U})
           checkPrefill(backend, format, int8Queries, kWindowed, history, rows);
+      // A short, unaligned split beyond the window catches premature
+      // reuse of PV weights on Apple10 without shader validation.
+      for (uint32_t repeat = 0; repeat < (format == kv::Format::BFloat16 ? 4u : 1u); ++repeat)
+        checkPrefill(backend, format, int8Queries, kWindowed, 4130, 35, {17});
       checkPrefill(backend, format, int8Queries, kWindowed, 4103, 2048, {509});
       checkPrefill(backend, format, int8Queries, kWindowed, kWindow + 188, 1057, {31, 512});
       checkPrefill(backend, format, int8Queries, kWindowed, kWindow - 7, 13, {1, 3});
