@@ -15,22 +15,32 @@ inline half2 staged_linear(uint pair, float s, float m) {
   if constexpr (F::Zero) return half2(code * s);
   else return half2(fma(code, float2(s), float2(m)));
 }
-// A pair of unsigned codes is already two half subnormals, each code times 2^-24. The caller scales k.s by 2^24
-// (staged_linear_coef) and includes any zero point in k.m.
+// A pair of unsigned codes is already two half subnormals, each code times 2^-24: on dequant_linear_coef's
+// coefficients one multiply-add decodes four of them, without staged_linear's or and subtraction for each pair.
 template <class F>
 inline void dequant_linear_chunk(typename F::Chunk q, QuantCoef k, thread half4 &lo, thread half4 &hi) {
   const uint4 codes = F::codes(q);
   lo = half4(fma(float4(as_type<half4>(codes.xy)), float4(k.s.x), float4(k.m.x)));
   hi = half4(fma(float4(as_type<half4>(codes.zw)), float4(k.s.y), float4(k.m.y)));
 }
-// The coefficients dequant_linear_chunk takes, of a linear format without a zero point: a scale times 2^24 is exact,
-// so fma(code * 2^-24, s * 2^24, m) has the bits of staged_linear's fma(code, s, m), without its or and subtraction
-// for each pair of codes.
+// The coefficients dequant_linear_chunk takes, of a linear format's: its scale times 2^24 and, of a format with a zero
+// point, minus that scale times the zero point as m, a power of two in every such format decoded so. Both are exact,
+// so fma(code * 2^-24, s * 2^24, m) has the bits of staged_linear's value.
 template <class F>
-inline QuantCoef staged_linear_coef(QuantCoef k) {
-  if constexpr (F::Kind == QuantLinear && F::Zero == 0) k.s *= 0x1p24f;
+inline QuantCoef dequant_linear_coef(QuantCoef k) {
+  if constexpr (F::Zero) k.m = -k.s * float(F::Zero);
+  k.s *= 0x1p24f;
   return k;
 }
+// Whether a staged or column tile decodes F's chunks so (Wide: a staged tile of 32 rows or more): the linear formats
+// without a zero point, except on the wide tiles those of 8-bit codes, read there as bytes (dequant_chunk), and Q5_K.
+// Decoded so, Q5_K's prefill tile left the fp64 bound of its sums under Metal shader validation on Apple9 (an M4), at
+// 136 to 200 rows with the up-with-gate epilogue, though never without validation, and on Apple10 and Apple11 not
+// under it either; Q4_K's and Q5_1's hold there.
+template <class F, bool Wide> struct StagedHalfCodes {
+  static constexpr constant bool value = F::Kind == QuantLinear && F::Zero == 0 &&
+                                         !(Wide && (QuantWideCodes<F>::value || F::Id == GGUF_FMT_Q5K));
+};
 // One chunk of a group, its coefficients `k` (F::coef of the group's meta and, where its scale is in every chunk, of
 // any of its chunks): lo its pairs 0, 1 (elements 4c..4c+3 of a chunk c), hi its pairs 2, 3 (elements 16+4c..16+4c+3),
 // each value rounded once to half. The matrix tile decodes the chunk a lane's fragment elements hold alone.
@@ -42,10 +52,8 @@ inline void dequant_chunk(typename F::Chunk q, QuantCoef k, threadgroup half2 *t
       // matching staged_linear's 1024 + code - 1024 bit for bit without pair unpacking.
       lo = half4(fma(float4(as_type<uchar4>(q.x)), float4(k.s.x), float4(k.m.x)));
       hi = half4(fma(float4(as_type<uchar4>(q.y)), float4(k.s.y), float4(k.m.y)));
-    } else if constexpr (F::Zero == 0 && !(WideDirect && F::Id == GGUF_FMT_Q5K)) {
-      // Q5_K keeps staged_linear on the wide tiles: decoded as halves there, its prefill tile's sums left
-      // the fp64 bound under Metal shader validation on Apple9 (an M4), where Q4_K's hold.
-      dequant_linear_chunk<F>(q, Prescaled ? k : staged_linear_coef<F>(k), lo, hi);
+    } else if constexpr (StagedHalfCodes<F, WideDirect>::value) {
+      dequant_linear_chunk<F>(q, Prescaled ? k : dequant_linear_coef<F>(k), lo, hi);
     } else {
       const uint4 p = F::codes(q);
       lo = half4(staged_linear<F>(p.x, k.s.x, k.m.x), staged_linear<F>(p.y, k.s.x, k.m.x));
@@ -82,9 +90,8 @@ template <class F, bool WideDirect = false, class Sink>
 inline void dequant32_chunks(typename F::Payload w, typename F::Meta meta, ushort j, threadgroup half2 *tl, Sink sink) {
   QuantCoef k;
   if constexpr (F::ScaleInChunk) k = F::coef(meta, F::chunk(w, 0)); else k = F::coef(meta, j);
-  constexpr bool Prescale = F::Kind == QuantLinear && F::Zero == 0 &&
-                            !(WideDirect && (QuantWideCodes<F>::value || F::Id == GGUF_FMT_Q5K));
-  if constexpr (Prescale) k = staged_linear_coef<F>(k);
+  constexpr bool Prescale = StagedHalfCodes<F, WideDirect>::value;
+  if constexpr (Prescale) k = dequant_linear_coef<F>(k);
 #pragma unroll
   for (ushort c = 0; c < 4; ++c) {
     half4 lo, hi;

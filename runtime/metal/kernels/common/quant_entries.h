@@ -4,10 +4,12 @@
 // The grid lookup formats read by entry. Their planes code eight elements as one: entry l = 0..3 of a group is elements
 // 8l..8l+7, with one grid index (IQ3_XXS two, of four elements each) and one sign index or delta, where a chunk
 // (quant_formats.h) is half of two entries. Four lanes that share a group by chunk parse and look up every entry twice,
-// by entry once.
+// by entry once. IQ3_XXS's and IQ2_XXS's planes are in chunk order with the signs expanded (metal/abi/QuantFormat.h):
+// entry l's grid indices and sign bits are the low (l < 2) or high bytes and nibbles of chunks 2 (l & 1) and
+// 2 (l & 1) + 1.
 //   decode(plane0, plane1, d, l, lo, hi): elements 8l..8l+3 and 8l+4..8l+7 of the group, the values dequant_chunk gives
-// (kernels/common/gguf_staged.h), with d the scale the group's own codes multiply: the meta unit's half, or in IQ1_M,
-// whose groups have none, the scale of the entry's half group.
+// (kernels/common/gguf_staged.h), with d the scale the group's own codes multiply: the meta unit's half, or in IQ3_XXS,
+// IQ2_XXS and IQ1_M, whose groups have none (the meta unit holds their scales), the scale of the entry's half group.
 template <class F> struct QuantEntries { static constexpr constant bool value = false; };
 // d of entry l of group j of the meta unit.
 template <class F> inline float quant_entry_scale(typename F::Meta m, ushort j, ushort l) {

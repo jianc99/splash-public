@@ -463,6 +463,13 @@ void checkEpsilons(metal::MetalBackend &backend) {
     (void)ops::Normalization::addRmsResidualRms(graph, four, last, from(2 * kRow), next, from(3 * kRow), kWidth, 2);
   },
           "a norm's stream, rows and output share bytes", "a fused post norm wrote its output over its stream");
+  // A norm's kernels load and store a row four values at a time: a width of
+  // whole vectors.
+  const char *vectors = "an RMS norm takes rows of whole four-column vectors";
+  rejects([&] { ops::Normalization::addRms(graph, four, next, output, kWidth - 2, 2); }, vectors,
+          "a norm took a row of a part of a vector");
+  rejects([&] { ops::Normalization::addRmsResidual(graph, output, last, four, kWidth - 2, 2); }, vectors,
+          "a norm on a residual took a row of a part of a vector");
   // A norm writes fp32 rows of fp32 rows alone, and no table of them.
   const char *floatOutput = "a norm writes fp32 rows of fp32 rows alone, without a table";
   rejects([&] { ops::Normalization::addRms(graph, rows, last, {rows, ops::FloatOutput::Float32}, kWidth, 1); },

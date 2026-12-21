@@ -30,8 +30,19 @@
 //   IQ3_S word c: bits 0..7 and 8..15 the low grid index bits of elements
 //     4c..4c+3 and 16+4c..16+4c+3, 16..23 the sign bits of slots 8c..8c+7,
 //     24 and 25 the two ninth index bits, 26..29 the group's scale.
-//   IQ3_XXS, IQ2 and IQ1 keep the group's native bytes, whose grid entries
-//     span four or eight elements and so several chunks: its block_*'s fields
+//   IQ3_XXS halfword c: bits 0..7 and 8..15 the grid indices of elements
+//     4c..4c+3 and 16+4c..16+4c+3; then byte 8 + c the sign bits of slots
+//     8c..8c+7. IQ2_XXS bytes 0..3: the grid indices of its eight-element
+//     entries 0, 2, 1 and 3 (entry l: elements 8l..8l+7), so that halfword h
+//     holds the two that chunks 2h and 2h + 1 each take half of; then byte
+//     4 + c the sign bits of slots 8c..8c+7. Their native blocks hold the
+//     signs as a 7-bit sign index per eight elements, the eighth sign the
+//     parity of the seven, and a group's 4-bit scale above its four indices:
+//     the repack expands the signs, so that a chunk's are a byte of its own,
+//     and gathers a block's eight scales into its meta unit, group j's at
+//     bits 4j of the word after d and two zero bytes.
+//   IQ2_XS, IQ2_S and IQ1 keep the group's native bytes, whose grid entries
+//     span eight elements and so several chunks: its block_*'s fields
 //     for the group's 32 elements, split between the planes as its row below
 //     states. kernels/common/quant_formats.h decodes a chunk from them.
 //
@@ -219,8 +230,8 @@ QUANT_CONSTANT QuantFormat kQuantFormats[GGUF_FMT_COUNT] = {
     {8, 32, 34, 32, 0, 2, 1, "q80"},      // meta: d
     {21, 256, 110, 16, 0, 2, 8, "iq3s"},  // plane0 also holds signs, qh and the scale; meta: d
     {10, 256, 84, 8, 0, 20, 8, "q2k"},    // meta: d, dmin, the 16 scale bytes
-    {18, 256, 98, 12, 0, 8, 8, "iq3xxs"},  // plane0: chunk ushort qs pairs (0..7) + expanded sign bytes (8..11); meta: d, 0, packed 4-bit scales
-    {16, 256, 66, 8, 0, 8, 8, "iq2xxs"},  // plane0: paired grid indices (0..3) + expanded sign bytes (4..7); meta: d, 0, packed 4-bit scales
+    {18, 256, 98, 12, 0, 8, 8, "iq3xxs"}, // plane0: qs, then sign bytes, by chunk; meta: d, 0, 0, 8 scale nibbles
+    {16, 256, 66, 8, 0, 8, 8, "iq2xxs"},  // plane0: the grid indices, then sign bytes, by chunk; meta as IQ3_XXS
     {17, 256, 74, 8, 1, 2, 8, "iq2xs"},   // plane0: the four qs; plane1: the scales byte; meta: d
     {22, 256, 82, 8, 2, 2, 8, "iq2s"},    // plane0: qs, then signs; plane1: qh, then the scales byte; meta: d
     {19, 256, 50, 4, 2, 2, 8, "iq1s"},    // plane0: qs; plane1: qh; meta: d

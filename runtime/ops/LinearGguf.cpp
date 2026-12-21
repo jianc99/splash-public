@@ -125,12 +125,9 @@ GgufDecodeFusedParams decodeFusedSegments(const LinearPlan &plan, std::span<cons
                        plan, order, bindings);
 }
 
-// Specializes the last dispatch's pipeline to the formats of its segments, or
-// an oQh pipeline to their codes (function constants GGUF_CONSTANT_FORMAT0-2,
-// kernels/common/gguf_segments.h fused_formats, trellis_codes): each once,
-// ascending, the last repeated to three, so the dispatches of one format set
-// share a pipeline, which builds and holds registers for those alone.
-void specializeFormats(metal::CommandGraph &graph, std::span<const uint32_t> ids) {
+// A pipeline's three format constants for `ids`: each once, ascending, the last
+// repeated to three.
+std::array<uint32_t, kFusedSegments> pipelineFormats(std::span<const uint32_t> ids) {
   if (ids.empty() || ids.size() > kFusedSegments)
     throw std::invalid_argument("a pipeline decodes one to three formats");
   std::array<uint32_t, kFusedSegments> formats{};
@@ -138,24 +135,31 @@ void specializeFormats(metal::CommandGraph &graph, std::span<const uint32_t> ids
   std::sort(formats.begin(), last);
   const auto distinct = std::unique(formats.begin(), last);
   std::fill(distinct, formats.end(), distinct[-1]);
+  return formats;
+}
+// The formats its segments' kernels read (QuantizedSegment::kernelFormat).
+metal::InlineVector<uint32_t, kFusedSegments> kernelFormats(std::span<const QuantizedSegment *const> segments) {
+  metal::InlineVector<uint32_t, kFusedSegments> formats;
+  for (const QuantizedSegment *s : segments) formats.push_back(s->kernelFormat());
+  return formats;
+}
+// Specializes the last dispatch's pipeline to the formats of its segments, or
+// an oQh pipeline to their codes (function constants GGUF_CONSTANT_FORMAT0-2,
+// kernels/common/gguf_segments.h fused_formats, trellis_codes): pipelineFormats,
+// so the dispatches of one format set share a pipeline, which builds and holds
+// registers for those alone.
+void specializeFormats(metal::CommandGraph &graph, std::span<const uint32_t> ids) {
+  const std::array<uint32_t, kFusedSegments> formats = pipelineFormats(ids);
   graph.specialize({{GGUF_CONSTANT_FORMAT0, formats[0]}, {GGUF_CONSTANT_FORMAT1, formats[1]},
                     {GGUF_CONSTANT_FORMAT2, formats[2]}});
 }
 void specializeFormats(metal::CommandGraph &graph, std::span<const QuantizedSegment *const> segments) {
-  metal::InlineVector<uint32_t, kFusedSegments> formats;
-  for (const QuantizedSegment *s : segments) formats.push_back(s->kernelFormat());
-  specializeFormats(graph, formats);
+  specializeFormats(graph, kernelFormats(segments));
 }
+// A fused decode's formats, as specializeFormats names them, and its destination's precision.
 void specializeFusedDecode(metal::CommandGraph &graph, std::span<const QuantizedSegment *const> segments,
                            FloatOutput destination) {
-  if (segments.empty() || segments.size() > kFusedSegments)
-    throw std::invalid_argument("a pipeline decodes one to three formats");
-  std::array<uint32_t, kFusedSegments> formats{};
-  auto last = formats.begin();
-  for (const QuantizedSegment *s : segments) *last++ = s->formatId;
-  std::sort(formats.begin(), last);
-  const auto distinct = std::unique(formats.begin(), last);
-  std::fill(distinct, formats.end(), distinct[-1]);
+  const std::array<uint32_t, kFusedSegments> formats = pipelineFormats(kernelFormats(segments));
   graph.specialize({{GGUF_CONSTANT_FORMAT0, formats[0]},
                     {GGUF_CONSTANT_FORMAT1, formats[1]},
                     {GGUF_CONSTANT_FORMAT2, formats[2]},

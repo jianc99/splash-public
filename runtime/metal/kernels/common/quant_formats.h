@@ -279,7 +279,8 @@ struct FmtQ2K {
 // makes the count of negated elements even (llama.cpp's ksigns_iq2xs).
 inline uint quant_signs7(uint index) { return index | (popcount(index) & 1) << 7; }
 // The sign bits of chunk c from a word of four 7-bit sign indices, index l at bits 7l covering elements 8l..8l+7
-// (IQ2_XXS, IQ3_XXS): elements 4c..4c+3 are half c & 1 of index c >> 1, 16+4c..16+4c+3 of index 2 + (c >> 1).
+// (IQ2_XXS, IQ3_XXS): elements 4c..4c+3 are half c & 1 of index c >> 1, 16+4c..16+4c+3 of index 2 + (c >> 1). The
+// repack stores them as the chunk's sign byte (kernels/shared/gguf_repack.metal), which the two formats read.
 inline uint quant_chunk_signs7(uint word, ushort c) {
   const uint l = 7u * (c >> 1), h = 4u * (c & 1);
   return ((quant_signs7((word >> l) & 127) >> h) & 0xF) | ((quant_signs7((word >> (l + 14)) & 127) >> h) & 0xF) << 4;
@@ -294,9 +295,13 @@ inline QuantCoef quant_iq2_coef(ushort d, uint scales) {
   const float s = float(as_type<half>(d));
   return {float2(s * float(1 + 2 * (scales & 0xF)) * 0.125f, s * float(1 + 2 * ((scales >> 4) & 0xF)) * 0.125f)};
 }
-// IQ3_XXS: single 12-byte plane0 holds chunk c's two 8-bit grid indices (qs[c], qs[4+c]) as an aligned ushort at
-// 2*c and its pre-expanded 8 sign bits at byte 8+c; meta holds half d (mt.x) and eight 4-bit group scales in mt.y.
-// value = d * (1 + 2 * scale) / 4 * signed grid value.
+// IQ3_XXS: plane0 the group's 12 bytes, halfword c the 8-bit grid indices of chunk c's pairs 0, 1 (bits 0..7: qs[c],
+// elements 4c..4c+3) and 2, 3 (8..15: qs[4 + c], elements 16+4c..16+4c+3), then byte 8 + c chunk c's sign bits, which
+// the repack expands from the group's word of four 7-bit sign indices (quant_chunk_signs7); meta half d, two zero
+// bytes, then a word of the super-block's eight 4-bit group scales (bits 28..31 of the groups' sign words), group
+// j's at bits 4j. value = d * (1 + 2 * scale) / 4 * signed grid value. A chunk is IQ3_S's word without ninth index
+// bits or a scale, read from its own halfword and sign byte: in the native word its signs are halves of two sign
+// indices, the high halves with the indices' parities.
 struct FmtIQ3XXS {
   QUANT_FORMAT(GGUF_FMT_IQ3XXS, QuantGrid, 0, 32, false);
   struct Payload { uint a0; uint a1; uint b; }; typedef uint Chunk; typedef uint2 Meta;
@@ -318,9 +323,11 @@ struct FmtIQ3XXS {
     return {float2(float(as_type<half>(ushort(mt.x & 0xFFFFu))) * float(1u + 2u * ((mt.y >> (4u * j)) & 0xFu)) * 0.25f)};
   }
 };
-// IQ2_XXS: single 8-byte plane0 holds paired grid indices (qs[0],qs[2],qs[1],qs[3]) at bytes 0..3 and pre-expanded
-// chunk sign bytes at 4..7; meta holds half d (mt.x) and eight 4-bit group scales in mt.y.
-// value = d * (1 + 2 * scale) / 8 * signed grid value.
+// IQ2_XXS: plane0 the group's 8 bytes, bytes 0..3 the 8-bit grid indices of its eight-element entries 0, 2, 1 and 3
+// (entry l: elements 8l..8l+7), so that halfword c >> 1 holds the two of chunk c, then byte 4 + c chunk c's sign bits
+// as IQ3_XXS's; meta as IQ3_XXS's. value = d * (1 + 2 * scale) / 8 * signed grid value. A chunk holds half c & 1 of
+// entries c >> 1 (pairs 0, 1) and 2 + (c >> 1) (pairs 2, 3): their indices at bits 0..7 and 8..15, the chunk's sign
+// bits at 16..23 and the half at 24.
 struct FmtIQ2XXS {
   QUANT_FORMAT(GGUF_FMT_IQ2XXS, QuantGrid, 0, 32, false);
   struct Payload { uint2 a; }; typedef uint Chunk; typedef uint2 Meta;

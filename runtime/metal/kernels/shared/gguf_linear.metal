@@ -274,7 +274,7 @@ template [[host_name("gguf_decode_pq20_m32_gate_up")]] kernel GgufDecodeGateUpKe
     gguf_store_sums<R>(acc, p.splits, group.y, partials, counters + p.offset[s] / GGUF_TILE_COLUMNS + local,       \
                        p.out_stride, column0, simd_group * 32 + simd_lane, &arrival,                               \
                        [&](uint row, uint column, float v) {                                                       \
-                         gguf_decode_store(output, v, nullptr, ulong(row) * p.out_stride + column0 + column,       \
+                         gguf_decode_store(output, v, ulong(row) * p.out_stride + column0 + column,                \
                                            kDecodeEpilogue);                                                       \
                        });                                                                                         \
   }
@@ -685,8 +685,7 @@ kernel void gguf_decode_int8_fused(device char *input [[buffer(0)]], GGUF_SEGMEN
   gguf_store_sums<Rows>(sums, p.splits, group.y, partials, counters + p.offset[s] / GGUF_TILE_COLUMNS + local,
                         stride, column0, simd_group * 32 + simd_lane, &arrival,
                         [=](uint row, uint column, float v) {
-                          gguf_decode_store(output, v, nullptr, ulong(row) * stride + column0 + column,
-                                            kDecodeEpilogue);
+                          gguf_decode_store(output, v, ulong(row) * stride + column0 + column, kDecodeEpilogue);
                         });
 }
 // A gate/up pair in one pass, as gguf_decode_gate_up runs the bf16 pair: grid (32-column tiles, K partitions), one

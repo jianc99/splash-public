@@ -90,10 +90,7 @@ inline void matrix_sums(device const bfloat *x, uint input_size, device uchar *w
       QuantCoef k;
       if constexpr (F::ScaleInChunk) k = F::coef(m, q); else k = F::coef(m, ushort(g % F::MetaGroups));
       half4 lo, hi;
-      if constexpr (F::Id == GGUF_FMT_Q4K) {
-        k.s *= 0x1p24f;
-        dequant_linear_chunk<F>(q, k, lo, hi);
-      } else dequant_chunk<F>(q, k, tl, lo, hi);
+      dequant_chunk<F>(q, k, tl, lo, hi);
 #pragma unroll
       for (ushort i = 0; i < 4; ++i) {
         first[4 * j + i] = lo[i];
