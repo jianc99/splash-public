@@ -617,7 +617,7 @@ void PrefillCost::observe(uint64_t rows, uint64_t pairs, double milliseconds) no
 }
 
 PrefillCost::Line Scheduler::lineOf(uint64_t rows) const {
-  const bool faster = rows >= limits_.minimumUnitRows;
+  const bool faster = split(rows);
   const std::optional<PrefillCost::Line> own = costs_[faster].line(), other = costs_[!faster].line();
   return own ? *own : other ? *other : PrefillCost::Line{.row = config_.decodeGapMilliseconds / kFloorRows};
 }
@@ -934,7 +934,7 @@ void Scheduler::complete(const BatchPlan &plan, std::span<const StepResult> resu
       measured_ = command_;
       PrefillCost &cost = unit_.cause == UnitCause::GroupPass
                               ? groupCost_
-                              : costs_[command_.rows >= limits_.minimumUnitRows];
+                              : costs_[split(command_.rows)];
       cost.observe(command_.rows, command_.attentionPairs, command_.milliseconds);
     }
     // Whether or not it sizes anything, a command whose rows took a finite

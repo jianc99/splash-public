@@ -809,16 +809,28 @@ public:
   // whole, and moves a spilled block back to a Full page and restores it
   // whole when no other request holds it and no transfer moves it; else it
   // holds it spilled too.
+  // A lane reading its private window leaves Full pages for its first
+  // work through workEnd, in addition to those held for earlier claims.
   [[nodiscard]] TokenAdmission restoreRequest(uint64_t requestId,
                                               const CacheLookup &lookup,
-                                              std::array<uint32_t, kv::kPageForms> held = {});
+                                              std::array<uint32_t, kv::kPageForms> held = {},
+                                              uint64_t workEnd = 0);
   [[nodiscard]] KvRestoreStatus kvRestoreStatus(uint64_t requestId) const;
 
-  // Admit tokenCount tokens. Work writes through min(writtenTokens, tokenCount).
-  // Clear new blocks it won't fill: even a masked BF16 value left by a previous
-  // owner contributes 0 x NaN. Leave held[form] free for higher-ranked claims,
-  // waiting only while returning pages can cover the shortfall. Release passed
-  // window units first to stay within kvWindowFloorBlocks.
+  // Gives the request pages for its first tokenCount tokens, which the work
+  // they are for writes below writtenTokens, all of them unless said
+  // otherwise. A new page with a row the work does not write comes cleared:
+  // attention weighs the rows past the request's end by zero, and a BF16
+  // value is read as stored, so a non-finite one the page's previous holder
+  // left there would reach the request as 0 x NaN. A block the work is to
+  // fill whole is not cleared here; where a replan then leaves it short, the
+  // cut that first writes it clears it (cutPageTable). `held[form]`, the free
+  // pages of the form waiting claims ranked above the request hold, stay
+  // free (KvPool::acquirePages): a request refused the pages waits
+  // (Pending) only while those on their way back cover what the free pages
+  // beyond them do not. With a window, it first lets go of the units its
+  // window passed, as a cut does, and holds the plan's floor at most
+  // (kvWindowFloorBlocks): its window's, its open page's and its new blocks'.
   [[nodiscard]] TokenAdmission
   ensureTokens(uint64_t requestId, uint64_t tokenCount,
                uint64_t writtenTokens = std::numeric_limits<uint64_t>::max(),
@@ -826,9 +838,18 @@ public:
   // The request's page list as it is now, at the revision and first change
   // its next cut gives it.
   [[nodiscard]] PageTableState pageTable(uint64_t requestId) const;
-  // A command sees one revision for all changes since the last cut, from the
-  // earliest changed page. Release passed units before cutting. On a prefill's
-  // first pass give the actual range: a replan can leave a reserved block short.
+  // The page list a command of the request reads, once per lane and
+  // command: every change since the last cut makes one new revision, which
+  // differs from the last from the first page any of them changed, with its
+  // sources cut from there. A command reads only a cut list: another change
+  // before the next cut stays in the same revision. With a window, the
+  // lane first lets go of the units of the blocks its window has passed
+  // since it last did (leavePassedUnits), each table entry made absent
+  // before its pages go. A prefill's first pass gives the range it writes,
+  // `rows` rows from `position`: a replan can shorten a reservation whose
+  // last block came uncleared because the work was to fill it (ensureTokens),
+  // so the block that range ends in is cleared here, with its window pages,
+  // unless an earlier command wrote its beginning.
   [[nodiscard]] PageTableView cutPageTable(uint64_t requestId, uint64_t position = 0, uint32_t rows = 0);
 
   // Canonicalizes every newly complete Page32 block. A block whose parent,
@@ -1886,6 +1907,8 @@ private:
     std::shared_ptr<KvDiskSlot> into;
   };
   [[nodiscard]] CopyParts copyParts(uint64_t block, kv::Components want = kAnyParts) const;
+  template <class Predicate>
+  [[nodiscard]] bool anyOnStatePath(uint64_t block, const Predicate &matches) const;
   // A state at the block is history: of the states below it that supersede
   // it, the nearest down each path, there is exactly one, and no running
   // request still resumes from the block (its chain ends before that state,

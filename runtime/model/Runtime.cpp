@@ -4710,7 +4710,12 @@ Runtime::snapshotToDisk(uint64_t requestId, std::function<void()> completion) {
   return impl_->states.snapshotToDisk(residentLane(requestId), std::move(completion));
 }
 
-CommandLimits Runtime::commandLimits() const noexcept { return impl_->limits; }
+CommandLimits Runtime::commandLimits() const noexcept {
+  CommandLimits limits = impl_->limits;
+  if (impl_->aneFfn && !impl_->aneFfn->splits(limits.minimumUnitRows))
+    limits.minimumUnitRows = 1;
+  return limits;
+}
 
 CommandWork Runtime::prefillWork(std::span<const PrefillLane> lanes, uint32_t first, uint32_t passesLeft) const {
   return impl_->prefillWork(lanes, first, passesLeft);

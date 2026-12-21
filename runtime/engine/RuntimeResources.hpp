@@ -163,8 +163,12 @@ struct RuntimeResourcesConfig {
   // through the file cache as the host allows (model::tableFileCacheOf,
   // model::SparseRowStoreOptions::fileCache); off, uncached.
   model::TableFileCache pleFileCache = model::TableFileCache::Auto;
-  // --expert-memory: a fixed size streams routed experts unless all fit.
-  // Auto follows the memory plan; off loads all experts with their layers.
+  // --expert-memory: a MoE target's routed experts stream from their files
+  // through a store of exactly a size (its slots, staging and tables), all
+  // of it its floor, so it neither grows nor gives memory back; or load with
+  // their layers (off); auto leaves them to the memory plan, the floor to the
+  // store. A size that holds every expert loads them with their layers and
+  // says it is ignored, and so does a dense target.
   StreamedSetting expertMemory;
   // --expert-file-cache: allow cached reads of streamed experts on decode.
   bool expertFileCache = false;

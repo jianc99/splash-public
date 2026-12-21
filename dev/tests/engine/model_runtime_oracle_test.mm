@@ -7209,7 +7209,7 @@ public:
       metal::CommandGraph graph;
       for (uint32_t layer = 0; layer < layout_.attentionLayers; ++layer) {
         static_cast<void>(
-            reads.prefill(graph, layer, 0, firstPage, endPage - firstPage, {tables_[0], kv_.layers()[layer]}));
+            reads.prefill(graph, layer, 0, firstPage, endPage - firstPage, {tables_[0], kv_.layers()[layer]}, {}, 0));
         reads.layerEnd(graph, layer);
       }
       static_cast<void>(backend_.submitCommandAsync(graph.command()).wait());
