@@ -214,6 +214,8 @@ void testServerCommandLines(const char *path) {
       {"expert_memory_off", [](NativeArguments &read) { read.expertMemory = {StreamedSetting::Mode::Off, 0}; }},
       // Auto is the engine's default, which the server leaves out.
       {"expert_memory_auto", [](NativeArguments &) {}},
+      {"expert_file_cache", [](NativeArguments &read) { read.expertFileCache = true; }},
+      {"expert_file_cache_off", [](NativeArguments &) {}},
       {"sparse_kv_memory", [](NativeArguments &read) { read.sparseKvMemory = 1200 * (kGiB >> 10); }},
   };
   // Every field but the model inspected from the directory, whose RoPE
@@ -293,6 +295,10 @@ void testPleFileCacheDefault() {
   const ModelDirectory model;
   constexpr uint64_t kGiB = uint64_t{1} << 30;
   using enum model::TableFileCache;
+  require(!parse(model, {"auto", "auto"}).expertFileCache &&
+              !parse(model, {"auto", "auto", "--expert-file-cache", "off"}).expertFileCache &&
+              !engine::RuntimeResourcesConfig{}.expertFileCache && !model::ModelLoadOptions{}.expertFileCache,
+          "--expert-file-cache must default to off");
   const model::TableFileCache asked = parse(model, {"auto", "auto"}).pleFileCache;
   require(asked == Auto && engine::RuntimeResourcesConfig{}.pleFileCache == Auto &&
               model::ModelLoadOptions{}.tableFileCache == Auto,
@@ -374,6 +380,8 @@ void testRefusals() {
     refuses({"auto", "auto", "--ple-memory", size}, "--ple-memory requires a positive byte count, auto or off");
   for (const char *value : {"AUTO", "ON", "1", ""})
     refuses({"auto", "auto", "--ple-file-cache", value}, "--ple-file-cache requires on, off or auto");
+  for (const char *value : {"auto", "ON", "true", ""})
+    refuses({"auto", "auto", "--expert-file-cache", value}, "--expert-file-cache requires on or off");
   for (const char *size : {"0", "16G", "Auto", ""})
     refuses({"auto", "auto", "--expert-memory", size},
             "--expert-memory requires a positive byte count, auto or off");

@@ -199,6 +199,11 @@ OPTIONS = {
         },
         ("0", "bad", "-2G"),
     ),
+    "--expert-file-cache": values(
+        "--expert-file-cache",
+        {"off": "off", "on": "on"},
+        ("", "auto", "ON", "true"),
+    ),
     "--sparse-kv-memory": values(
         "--sparse-kv-memory",
         {"auto": None, "AUTO": None, "1200M": 1200 * 1024**2},

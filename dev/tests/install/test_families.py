@@ -17,6 +17,7 @@ ROOT = Path(__file__).resolve().parents[3]
 UNUSABLE = {
     "Qwen3.8-27B": {
         "--expert-memory",
+        "--expert-file-cache",
         "--ple-memory",
         "--ple-file-cache",
         "--sparse-kv-memory",
@@ -74,6 +75,7 @@ UNUSABLE = {
     # budget caps from its header; it has no recurrent state.
     "Muse-Glimmer-1.5-30B": {
         "--expert-memory",
+        "--expert-file-cache",
         "--state-format",
         "--cached-states",
         "--ple-memory",

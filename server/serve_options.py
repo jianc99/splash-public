@@ -775,6 +775,22 @@ SERVE_OPTIONS = (
         needs="experts",
     ),
     ServeOption(
+        "--expert-file-cache",
+        "memory",
+        dict(
+            choices=("off", "on"),
+            default="off",
+            help="whether the reads of streamed experts a decode step waits "
+            "for go through the macOS file cache while memory pressure is "
+            "normal (default: off): on keeps them as reclaimable file pages "
+            "outside --max-memory, up to about the size of the expert files, "
+            "so an expert read before is no SSD read, and a read that finds "
+            "no page can take longer; see streamed experts",
+        ),
+        engine=EngineArgument("--expert-file-cache"),
+        needs="experts",
+    ),
+    ServeOption(
         "--sparse-kv-memory",
         "memory",
         dict(
