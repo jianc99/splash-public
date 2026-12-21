@@ -1495,13 +1495,14 @@ void Engine::discardPendingStateBoundaries(Request &active) noexcept {
   active.stateBoundaryCursor = 0;
 }
 
-bool Engine::checkpointShared(const Request &active) const {
-  const auto point = active.latestCheckpoint;
+bool Engine::checkpointShared(const Request &active, StateCheckpoint point) const {
+  const auto same = [&](StateCheckpoint held) {
+    return held.kvBlock == point.kvBlock && held.publication == point.publication;
+  };
   return point && std::any_of(requests_.begin(), requests_.end(), [&](const auto &entry) {
            const auto &peer = entry.second;
            return &peer != &active && !peer.finalized &&
-                  peer.latestCheckpoint.kvBlock == point.kvBlock &&
-                  peer.latestCheckpoint.publication == point.publication;
+                  (same(peer.latestCheckpoint) || std::ranges::any_of(peer.keptCheckpoints, same));
          });
 }
 
@@ -1523,6 +1524,24 @@ bool Engine::retireCheckpoint(Request &active) {
     return false;
   active.latestCheckpoint = {};
   return true;
+}
+
+void Engine::rollCheckpoint(Request &active, bool kept) {
+  const StateCheckpoint previous = active.latestCheckpoint;
+  // A peer's recovery point is the peer's to keep or retire.
+  if (!kept || config_.prefillCheckpointsKept <= 1 || !previous || checkpointShared(active)) {
+    static_cast<void>(retireCheckpoint(active));
+    return;
+  }
+  active.latestCheckpoint = {};
+  active.keptCheckpoints.push_back(previous);
+  // One a reclaim took meanwhile is gone already, which retiring it allows;
+  // one a peer resumed from is the peer's to retire, and stays cached.
+  if (active.keptCheckpoints.size() >= config_.prefillCheckpointsKept) {
+    if (!checkpointShared(active, active.keptCheckpoints.front()))
+      static_cast<void>(cache_.retireCheckpointState(active.keptCheckpoints.front()));
+    active.keptCheckpoints.erase(active.keptCheckpoints.begin());
+  }
 }
 
 void Engine::publishCommittedBlocks(Request &active, uint32_t committedTokens) {
@@ -1706,9 +1725,12 @@ bool Engine::publishStateBoundary(Request &active, Request::StateBoundary object
   // whose head ends in text of its own does not share the head's last
   // page. The lane holds it until this state is published; a refused
   // publication leaves it the lane's recovery point, unless it retired
-  // above to give this state its buffers.
+  // above to give this state its buffers. A prompt's next rolling
+  // checkpoint leaves it cached instead where the prefill keeps more than
+  // one (rollCheckpoint): a junction retires it as before, and so does a
+  // reply's checkpoint, which lies past the prompt.
   if (!keeps)
-    static_cast<void>(retireCheckpoint(active));
+    rollCheckpoint(active, checkpoint && objective.tokens < promptReplayBoundary(active));
   active.latestCheckpoint = checkpoint ? cache_.checkpointState(block)
                                        : StateCheckpoint{};
   // The head's state goes to write-behind as a head, which new conversations

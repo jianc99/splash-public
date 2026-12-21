@@ -32,6 +32,9 @@ inline constexpr uint32_t kPrefillCheckpointTokens =
 static_assert(kPrefillCheckpointTokens >= model::ExecutionLimits::draftContextTokens &&
                   kPrefillCheckpointTokens % KvCache::pageTokens == 0,
               "a prefill checkpoint interval spans a draft window and whole KV pages");
+// The most rolling checkpoints a prefill leaves cached
+// (EngineConfig::prefillCheckpointsKept, --prefill-checkpoints).
+inline constexpr uint32_t kMostPrefillCheckpoints = 64;
 // How long a request waits for memory before it fails, and a resident
 // drain lasts, by default.
 inline constexpr double kResourceWaitTimeoutMilliseconds = 30000.0;
@@ -82,6 +85,10 @@ struct EngineConfig final {
   SchedulerConfig scheduling;
   // The prefill checkpoint interval and the resource wait limit.
   uint32_t prefillCheckpointTokens = kPrefillCheckpointTokens;
+  // The rolling checkpoints of a prompt its prefill leaves cached, the
+  // lane's own among them, from 1 to kMostPrefillCheckpoints
+  // (Engine::rollCheckpoint).
+  uint32_t prefillCheckpointsKept = 1;
   double resourceWaitTimeoutMilliseconds = kResourceWaitTimeoutMilliseconds;
   // The governor that admits the engine's memory and whose ledger holds
   // the requests' claims on it (ClaimHandle), which connectToGovernor sets.
@@ -465,7 +472,9 @@ private:
       uint32_t tokens = 0;
       // A rolling checkpoint, the lane's own progress, retired once the next
       // one or a junction is published, which takes its buffers, if it needs
-      // them, only after its command has completed; the prompt's replay point
+      // them, only after its command has completed, unless the prefill keeps
+      // more than one (EngineConfig::prefillCheckpointsKept): then the next
+      // one leaves it cached (rollCheckpoint). The prompt's replay point
       // and the head's state leave the last one before them cached when their
       // own state fits beside it (keepsCheckpoint). Otherwise a state a later
       // request resumes from.
@@ -589,14 +598,28 @@ private:
     // constrained lane's under its first mask; a lane in prefill holds what
     // it held when its replay began.
     bool suspendedWithAnchor = false;
-    // A start's prompt is fixed while it waits. Refresh the cache probe
-    // each pass, but compare prompts just once per producer admission.
+    // Made from exactTokens and the request's prompt identity, which do not
+    // change while the request waits; refreshed each pass and dropped once
+    // it starts.
     std::optional<CacheProbe> admissionProbe;
-    std::pair<uint64_t, uint32_t> sharedPrefix{};  // producer admission, shared tokens
+    // While it waits to start: the admission of the producer its prompt was
+    // last compared with (Request::admission) and the tokens of the prefix
+    // they share (sharedPrefillBoundary), which hold while that admission
+    // stands: its wait compares the prompts again only for a producer of
+    // another admission (awaitedSharedBoundary). Dropped once it starts.
+    std::pair<uint64_t, uint32_t> sharedPrefix{};
     std::vector<StateBoundary> stateBoundaries;
     size_t stateBoundaryCursor = 0;
-    uint64_t peersThrough = 0;  // submissions considered for shared boundaries
+    // The submissions counted (EngineSnapshot::submitted) when it last looked
+    // among its peers for shared boundaries (addSharedPrefillBoundaries).
+    uint64_t peersThrough = 0;
     StateCheckpoint latestCheckpoint;
+    // The rolling checkpoints of its prompt that a later one replaced and
+    // that stay cached, oldest first, at most
+    // EngineConfig::prefillCheckpointsKept less the lane's own
+    // (rollCheckpoint): no lane's recovery point, so a reclaim takes each as
+    // it takes any checkpoint, and a later request resumes from one.
+    std::vector<StateCheckpoint> keptCheckpoints;
     // The page its reply's capture claim was refused at (reserveReplyCapture).
     uint32_t captureRefusedAt = 0;
     // Its prompt rendered an earlier reply back (CacheLookup::rendersReply):
@@ -921,8 +944,13 @@ private:
   [[nodiscard]] DraftContextPlan
   pendingDraftStatePlan(const Request &request, uint32_t stateBoundary) const;
   void discardPendingStateBoundaries(Request &request) noexcept;
-  // Another unfinished lane holds this lane's recovery point as its own.
-  [[nodiscard]] bool checkpointShared(const Request &request) const;
+  // Another unfinished lane holds this lane's recovery point as its own, or
+  // holds `point`, a checkpoint this lane kept (rollCheckpoint), as its
+  // recovery point or among those it keeps.
+  [[nodiscard]] bool checkpointShared(const Request &request) const {
+    return checkpointShared(request, request.latestCheckpoint);
+  }
+  [[nodiscard]] bool checkpointShared(const Request &request, StateCheckpoint point) const;
   // The lane's recovery point is still cached, in either tier, and no reader
   // pins it: a reclaim could take it.
   [[nodiscard]] bool checkpointReclaimable(const Request &request) const;
@@ -931,6 +959,11 @@ private:
   // meanwhile.
   [[nodiscard]] bool checkpointPinned(const Request &request) const;
   [[nodiscard]] bool retireCheckpoint(Request &request);
+  // The lane's checkpoint gives way to the state just published: it retires,
+  // or, `kept` and with EngineConfig::prefillCheckpointsKept above one, stays
+  // cached among the request's kept ones, the oldest of which retires once
+  // they and the lane's own would pass that count.
+  void rollCheckpoint(Request &request, bool kept);
   // Publishes the request's complete blocks up to committedTokens and keeps
   // the tokens of those found cached for its next command to read.
   void publishCommittedBlocks(Request &request, uint32_t committedTokens);

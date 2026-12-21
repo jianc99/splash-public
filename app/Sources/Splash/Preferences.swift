@@ -208,9 +208,10 @@ struct ServeSettings: Equatable {
 /// and how its value is chosen. `all` holds every option `splash serve` takes but those the app
 /// sets itself (`--model`, `--model-dir`, `--offline`), those of one model rather than every
 /// start (`--revision`, `--draft-model`, `--draft-revision`, `--mmproj`, `--lora`, `--chat-template-file`)
-/// and `--reasoning-effort`, `--ple-file-cache` and `--expert-file-cache`, left to the command line. `--loop-adapter`
-/// takes the adapters of Looped-Qwen4-35B-A3B's repository, which only Qwen4-35B-A3B runs and a
-/// start fetches before the server starts offline (`Server`).
+/// and `--reasoning-effort`, `--ple-file-cache`, `--expert-file-cache` and
+/// `--prefill-checkpoints`, which are left to the command line. `--loop-adapter` takes the
+/// adapters of Looped-Qwen4-35B-A3B's repository, which only Qwen4-35B-A3B runs and a start
+/// fetches before the server starts offline (`Server`).
 struct LaunchOption: Identifiable, Sendable {
     enum Section: String, CaseIterable {
         case main = "Launch Options", memory = "Memory", cache = "SSD Cache"

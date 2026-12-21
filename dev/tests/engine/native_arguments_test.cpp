@@ -117,6 +117,8 @@ void testServerCommandLines(const char *path) {
       {"disk", [](NativeArguments &read) { read.maxCacheDisk = {.bytes = 5 * kGiB}; }},
       {"disk_writes", [](NativeArguments &read) { read.maxCacheDiskWritesBytes = 200 * kGiB; }},
       {"history_spacing", [](NativeArguments &read) { read.cacheHistorySpacingTokens = 16384; }},
+      {"prefill_checkpoints", [](NativeArguments &read) { read.prefillCheckpoints = 4; }},
+      {"prefill_checkpoints_default", [](NativeArguments &read) { read.prefillCheckpoints = 1; }},
       {"persistent_auto", [](NativeArguments &read) { read.persistentCache = true; }},
       {"persistent",
        [](NativeArguments &read) {
@@ -229,6 +231,7 @@ void testServerCommandLines(const char *path) {
            read.maxCacheDisk.bytes == meant.maxCacheDisk.bytes &&
            read.maxCacheDiskWritesBytes == meant.maxCacheDiskWritesBytes &&
            read.cacheHistorySpacingTokens == meant.cacheHistorySpacingTokens &&
+           read.prefillCheckpoints == meant.prefillCheckpoints &&
            read.persistentCache == meant.persistentCache && read.cacheRoot == meant.cacheRoot &&
            read.kvFormat == meant.kvFormat && read.stateFormat == meant.stateFormat &&
            read.exactCachedStates == meant.exactCachedStates &&
@@ -239,7 +242,8 @@ void testServerCommandLines(const char *path) {
            read.preventIdleSleep == meant.preventIdleSleep &&
            read.neuralEngine == meant.neuralEngine && read.recalibrateAne == meant.recalibrateAne &&
            read.pleMemory == meant.pleMemory && read.pleFileCache == meant.pleFileCache &&
-           read.expertMemory == meant.expertMemory && read.sparseKvMemory == meant.sparseKvMemory &&
+           read.expertMemory == meant.expertMemory && read.expertFileCache == meant.expertFileCache &&
+           read.sparseKvMemory == meant.sparseKvMemory &&
            read.kvSpillAlways == meant.kvSpillAlways &&
            read.verifyRows == meant.verifyRows && read.int8Activations == meant.int8Activations &&
            read.weights == meant.weights && read.lanes == meant.lanes;
@@ -414,6 +418,13 @@ void testRefusals() {
           "--cache-history-spacing requires an SSD cache, which MAX_CACHE_DISK_BYTES 0 turns off");
   require(parse(model, {"auto", "auto", "--cache-history-spacing", "4096"}).cacheHistorySpacingTokens == 4096,
           "--cache-history-spacing did not take its floor");
+  require(parse(model, {"auto", "auto"}).prefillCheckpoints == 1 && engine::EngineConfig{}.prefillCheckpointsKept == 1,
+          "--prefill-checkpoints must default to the last checkpoint alone");
+  require(parse(model, {"auto", "auto", "--prefill-checkpoints", "64"}).prefillCheckpoints ==
+              engine::kMostPrefillCheckpoints,
+          "--prefill-checkpoints did not take its most");
+  for (const char *count : {"0", "65", "1.5", "four", ""})
+    refuses({"auto", "auto", "--prefill-checkpoints", count}, "--prefill-checkpoints requires an integer in [1, 64]");
   refuses({"auto", "auto", "--max-memory", "32G"},
           "unexpected argument --max-memory");
   for (const char *memory : {"0", "32G", "-1"})

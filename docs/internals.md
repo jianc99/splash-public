@@ -3683,6 +3683,12 @@ published, which takes its buffers, when memory refuses others, only after its
 command has completed: a request whose command is cancelled, expires or fails
 keeps it, and a retry resumes there. One only on the SSD retires when that
 state lands.
+With `--prefill-checkpoints` above 1 a prompt's next checkpoint leaves the one
+before it cached instead, as disposable as the last, and the oldest of those
+retires once they and the lane's own would pass that count: a request that
+leaves the prompt in its middle resumes from the nearest one kept, where the
+default finds only the last. A junction, and a reply's checkpoints, retire
+theirs as before.
 The last stays cached once the replay point is published: a later request that
 shares the prompt up to it, such as another conversation with the same long
 system prompt, resumes there instead of from the start. So does the last one
