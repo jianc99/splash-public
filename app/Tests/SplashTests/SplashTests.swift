@@ -249,18 +249,22 @@ struct ServeSettingsTests {
     /// `kv_formats` names: any other model, or one whose family is not known yet, starts on 8-bit,
     /// and its menu leaves the choice out.
     @Test func fourBitKvGoesOnlyToAFamilyTrainedWithIt() {
-        var qwen4 = Self.moe, flashNext = Self.moe
-        qwen4.kvFormats = ["int8", "bf16", "nvfp4"]
-        flashNext.kvFormats = ["int8", "bf16"]
-        let fourBit = ServeSettings(values: ["--kv-format": "nvfp4"])
+        let qwen4 = ModelFamily(kvFormats: ["int8", "bf16", "nvfp4"])
+        let muse = ModelFamily(kvFormats: ["int8", "bf16", "q4_gs32_zpf16"])
+        let flashNext = ModelFamily(kvFormats: ["int8", "bf16"])
         let plain = ["serve", "--model", "a/b", "--port", "8000", "--offline"]
-        #expect(fourBit.usable(by: qwen4).serveArguments(model: "a/b") == plain + ["--kv-format", "nvfp4"])
-        #expect(fourBit.usable(by: flashNext).serveArguments(model: "a/b") == plain)
-        #expect(fourBit.usable(by: .unknown).serveArguments(model: "a/b") == plain)
-        #expect(flashNext.refusal("--kv-format", "nvfp4") == "The model picked was not trained with this KV cache; it starts on 8-bit.")
-        #expect(qwen4.refusal("--kv-format", "nvfp4") == nil && flashNext.refusal("--kv-format", "bf16") == nil)
         let option = LaunchOption.all.first { $0.flag == "--kv-format" }
-        #expect(option?.choices(for: qwen4).map(\.value) == ["bf16", "nvfp4"])
+        for (family, other, format) in [(qwen4, muse, "nvfp4"), (muse, qwen4, "q4_gs32_zpf16")] {
+            let fourBit = ServeSettings(values: ["--kv-format": format])
+            #expect(family.refusal("--kv-format", format) == nil)
+            #expect(fourBit.usable(by: family).serveArguments(model: "a/b") == plain + ["--kv-format", format])
+            #expect(option?.choices(for: family).map(\.value) == ["bf16", format])
+            for unsupported in [other, flashNext, .unknown] {
+                #expect(fourBit.usable(by: unsupported).serveArguments(model: "a/b") == plain)
+                #expect(unsupported.refusal("--kv-format", format) == "The model picked was not trained with this KV cache; it starts on 8-bit.")
+            }
+        }
+        #expect(flashNext.refusal("--kv-format", "bf16") == nil)
         #expect(option?.choices(for: flashNext).map(\.value) == ["bf16"])
     }
 

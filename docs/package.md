@@ -117,7 +117,7 @@ For both downloaded and local models, **LoRA Adapter** and **Draft Model**
 each offer **Choose Local Folder…** and **Download from Hugging Face…**.
 Enter `owner/repo` or paste the Hugging Face repository URL for a
 [PEFT adapter](models.md#lora-adapters) or a
-[BF16 DFlash2 draft](models.md#drafts). For an adapter in a subfolder,
+[compatible DFlash2 draft](models.md#drafts). For an adapter in a subfolder,
 append its path, for example `owner/repo:de/peft`. The menu also lists
 previous downloads so other models can reuse them.
 

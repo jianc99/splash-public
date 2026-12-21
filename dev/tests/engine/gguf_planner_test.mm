@@ -1604,8 +1604,8 @@ void checkMuseGlimmer(const std::filesystem::path &directory) {
 // times the logits' multiplier. Only the BF16 one loads otherwise under
 // --weights auto. Its MLX conversions, by mlx-vlm's names, plan as the same
 // tensors by transformers' names do, queries and a gate of two formats as
-// two tensors. A missing norm, a norm or queries of another shape and an MLX
-// conversion's head named lm_head are refused by name.
+// two tensors. A missing norm, a norm or queries of another shape and ambiguous
+// or incomplete MLX heads are refused by name.
 void checkMuseGlimmerCheckpoints(const std::filesystem::path &directory) {
   using model::gguf::Float16Weights;
   const model::MuseGlimmerLayout g = museGlimmerLayout(256, 256, 256);
@@ -1736,10 +1736,24 @@ void checkMuseGlimmerCheckpoints(const std::filesystem::path &directory) {
             mlxQueries->sources[1].name == "language_model.model.layers.0.self_attn.gate_proj" &&
             !model::weightModes(plan, mlxCheckpoint).differ,
         "planner lays out an MLX Muse Glimmer conversion as the same tensors by transformers' names");
-  std::vector<splash::test::SyntheticTensor> topHead = mlx;
-  for (splash::test::SyntheticTensor &tensor : topHead)
-    if (tensor.name.starts_with("language_model.lm_head.")) tensor.name = tensor.name.substr(15);
-  refuses("language_model.lm_head", topHead, "missing source tensor: ", "whose MLX head is named lm_head");
+  auto topHead = rootHead(mlx);
+  const auto duplicate = [&](const std::string &plane) {
+    for (const auto &tensor : mlx)
+      if (tensor.name == "language_model.lm_head." + plane) topHead.push_back(tensor);
+  };
+  duplicate("biases");
+  refuses("lm_head", topHead, "holds both", "with a stray nested head bias");
+  duplicate("weight");
+  duplicate("scales");
+  refuses("lm_head", topHead, "holds both", "with both head names");
+  topHead = rootHead(mlx);
+  std::erase_if(topHead, [](const auto &tensor) { return tensor.name == "lm_head.scales"; });
+  refuses("lm_head", topHead, "needs affine", "without the root head scales");
+
+  topHead = rootHead(mlx);
+  for (auto &tensor : topHead)
+    if (tensor.name == "lm_head.scales") tensor.dtype = "U8";
+  refuses("lm_head", topHead, "needs affine", "with a non-affine root head");
 
   // An MLX conversion of 8-bit queries beside a 4-bit gate in a layer (as
   // avi0n's and VisualInference's give a layer's attention more bits): its

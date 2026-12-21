@@ -121,7 +121,7 @@ up to 1,048,576 tokens when memory permits. To override a setting, pass it to
 | `--max-context 100K` | Set the context limit. |
 | `--max-concurrent-requests 16` | Answer up to 16 requests at once. Default: 4, at most 64. |
 | `--language-only` | Skip vision and serve text only. |
-| `--kv-format bf16` | Use BF16 KV cache (Qwen4: also `nvfp4`). Default: INT8. |
+| `--kv-format bf16` | Use BF16 KV cache, or 4-bit with `nvfp4` (Qwen4) or `q4_gs32_zpf16` (Muse Glimmer). Default: INT8. |
 | `--state-format bf16` | Use BF16 recurrent states, half the size. Default: FP32. |
 | `--cached-states exact` | Cache recurrent states unquantized. Default: INT8. |
 | `--activations bf16` | Use BF16 activations. |
