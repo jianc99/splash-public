@@ -1297,8 +1297,17 @@ Exact-prefix caching reuses model work while the server runs, and across
 restarts with `--persistent-cache` ([persistent cache](server.md#persistent-cache)).
 Chat requests also reuse tokenized history at literal message-end boundaries,
 with images and with tags a message quotes as without, where the family's
-boundary is one added token of the tokenizer and no other holds it. This
-process-local cache retains the newest prefix of up to four conversations a
+boundary is one added token of the tokenizer and no other holds it.
+For prompts with more than 32,768 characters left to encode (through the last
+message end, past any cached prompt they extend) and without quoted tags, the
+server can also reuse part of a message at a known BPE boundary if the next
+character still matches: such prompts encode in segments of at least 32,768
+characters, each ending after a word that a space follows or a newline that a
+word follows, and a later such prompt reuses them up to a segment end. This
+applies to byte-level BPE tokenizers whose splits are Qwen's, Inkling 2's or
+Flint's pattern (a GGUF's `qwen35`, `qwen4`, `inkling2`, `llama4` and `flint`
+profiles) and whose added tokens hold no space or newline.
+This process-local cache retains the newest prefix of up to four conversations a
 lane (`--max-concurrent-requests`), sixteen at the default four, in storage
 sized for four prompts of the served context however Python stores their text
 (24 bytes a token) and however many lanes there are, and a request reuses only
