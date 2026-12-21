@@ -4,10 +4,12 @@
 // The grid lookup formats read by entry. Their planes code eight elements as one: entry l = 0..3 of a group is elements
 // 8l..8l+7, with one grid index (IQ3_XXS two, of four elements each) and one sign index or delta, where a chunk
 // (quant_formats.h) is half of two entries. Four lanes that share a group by chunk parse and look up every entry twice,
-// by entry once.
+// by entry once. IQ3_XXS's and IQ2_XXS's planes are in chunk order with the signs expanded (metal/abi/QuantFormat.h):
+// entry l's grid indices and sign bits are the low (l < 2) or high bytes and nibbles of chunks 2 (l & 1) and
+// 2 (l & 1) + 1.
 //   decode(plane0, plane1, d, l, lo, hi): elements 8l..8l+3 and 8l+4..8l+7 of the group, the values dequant_chunk gives
-// (kernels/common/gguf_staged.h), with d the scale the group's own codes multiply: the meta unit's half, or in IQ1_M,
-// whose groups have none, the scale of the entry's half group.
+// (kernels/common/gguf_staged.h), with d the scale the group's own codes multiply: the meta unit's half, or in IQ3_XXS,
+// IQ2_XXS and IQ1_M, whose groups have none (the meta unit holds their scales), the scale of the entry's half group.
 template <class F> struct QuantEntries { static constexpr constant bool value = false; };
 // d of entry l of group j of the meta unit.
 template <class F> inline float quant_entry_scale(typename F::Meta m, ushort j, ushort l) {
@@ -31,18 +33,19 @@ inline void quant_iq1_entry(uint grid, bool negative, float s, thread half4 &lo,
 }
 template <> struct QuantEntries<FmtIQ3XXS> {
   static constexpr constant bool value = true;
-  static void decode(device uchar *p0, device uchar *p1, float d, ushort l, thread half4 &lo, thread half4 &hi) {
-    const uint i = *((device ushort *)(p0 + 2 * l)), w = *((device uint *)p1);
-    quant_signed_entry(uint2(kIQ3XXSGrid[i & 0xFF], kIQ3XXSGrid[i >> 8]), quant_signs7((w >> (7 * l)) & 127),
-                       d * float(1 + 2 * (w >> 28)) * 0.25f, lo, hi);
+  static void decode(device uchar *p0, device uchar *, float d, ushort l, thread half4 &lo, thread half4 &hi) {
+    const uint base = 4u * (l & 1u) + (l >> 1u);
+    const uint sw = uint(*((device ushort *)(p0 + 8u + 2u * (l & 1u)))) >> (4u * (l >> 1u));
+    quant_signed_entry(uint2(kIQ3XXSGrid[p0[base]], kIQ3XXSGrid[p0[base + 2u]]),
+                       (sw & 0xFu) | ((sw >> 4u) & 0xF0u), d, lo, hi);
   }
 };
 template <> struct QuantEntries<FmtIQ2XXS> {
   static constexpr constant bool value = true;
   static void decode(device uchar *p0, device uchar *, float d, ushort l, thread half4 &lo, thread half4 &hi) {
-    const uint w = *((device uint *)(p0 + 4));
-    quant_signed_entry(as_type<uint2>(kIQ2XXSGrid[p0[l]]), quant_signs7((w >> (7 * l)) & 127),
-                       d * float(1 + 2 * (w >> 28)) * 0.125f, lo, hi);
+    const uint sw = uint(*((device ushort *)(p0 + 4u + 2u * (l & 1u)))) >> (4u * (l >> 1u));
+    quant_signed_entry(as_type<uint2>(kIQ2XXSGrid[p0[2u * (l & 1u) + (l >> 1u)]]),
+                       (sw & 0xFu) | ((sw >> 4u) & 0xF0u), d, lo, hi);
   }
 };
 template <> struct QuantEntries<FmtIQ2XS> {

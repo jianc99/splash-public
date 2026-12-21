@@ -133,7 +133,8 @@ public:
   // input's own (Muse Glimmer's token norm). Also writes the consumer's
   // `layout` table into `scratch` when it is not Plain (bf16 output alone),
   // and throws when `scratch` cannot hold it; returns what the scratch then
-  // describes.
+  // describes. Throws unless `width` is a multiple of four, the values its
+  // kernels load and store at a time.
   static PreparedInput addRms(metal::CommandGraph &graph, NormRows input, const NormWeights &weight,
                               NormRows output, uint32_t width, uint32_t rows, LinearScratch scratch = {},
                               LinearInput layout = LinearInput::Plain);
@@ -141,7 +142,8 @@ public:
   // rows of `width` in `rows`, a projection's output written without its
   // residual, normed and scaled by `weight`, added to its row of `stream`,
   // the fp32 residual stream, in place: the stream is never rounded. `rows`
-  // holds none of the stream's bytes.
+  // holds none of the stream's bytes, and `width` is a multiple of four, as
+  // addRms takes it.
   static void addRmsResidual(metal::CommandGraph &graph, metal::MetalBuffer rows, const NormWeights &weight,
                              metal::MetalBuffer stream, uint32_t width, uint32_t rowCount);
   // addRmsResidual, then the norm the next sublayer reads of the stream

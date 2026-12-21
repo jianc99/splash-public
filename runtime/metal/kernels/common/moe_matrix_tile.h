@@ -31,12 +31,10 @@ constant constexpr bool kMoeStagesScales = F::Id == GGUF_FMT_Q4K || F::Id == GGU
                                            F::Id == GGUF_FMT_Q2K || F::Id == GGUF_FMT_NVFP4;
 
 // The coefficients moe_dequant_chunk takes, of the format's: a linear format's codes are the low bits of halves there,
-// which hold 2^-24 times a code exactly, so its scale is 2^24 times as large and its code offset part of m, exactly.
+// which hold 2^-24 times a code exactly, so its scale is 2^24 times as large and its code offset part of m, exactly
+// (dequant_linear_coef). A format read by entry keeps its own.
 template <class F> inline QuantCoef moe_chunk_coef(QuantCoef k) {
-  if constexpr (F::Kind == QuantLinear && !QuantEntries<F>::value) {
-    if constexpr (F::Zero) k.m = -k.s * float(F::Zero);
-    k.s *= 0x1p24f;
-  }
+  if constexpr (F::Kind == QuantLinear && !QuantEntries<F>::value) k = dequant_linear_coef<F>(k);
   return k;
 }
 // dequant_chunk on moe_chunk_coef's coefficients, the same values: each code pair is two halves as it stands, not

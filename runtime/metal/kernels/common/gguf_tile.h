@@ -26,6 +26,11 @@ inline void gguf_decode_store(device bfloat *output, float v, device const bfloa
   else if (epilogue == GGUF_DECODE_UP_WITH_GATE) output[at] = gguf_epilogue<EpUpWithGate>(v, aux, at);
   else output[at] = gguf_epilogue<EpNone>(v, aux, at);
 }
+// The same for a dispatch that takes no epilogue's operand (the fused kernels): bf16 rows or fp32 ones.
+inline void gguf_decode_store(device bfloat *output, float v, ulong at, uint epilogue) {
+  if (epilogue == GGUF_DECODE_FLOAT32) reinterpret_cast<device float *>(output)[at] = v;
+  else output[at] = bfloat(v);
+}
 
 // A hyper-connection mix as an up projection's epilogue (ops::LinearEpilogue::HyperMix): the running sum over the
 // streams of normalized * sigmoid(the bf16 gate), and its mean, as hyper_connection_mix computes them under Metal's

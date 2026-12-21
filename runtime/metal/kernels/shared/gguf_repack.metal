@@ -2,6 +2,7 @@
 #include "metal/abi/GgufRepack.h"
 #include "metal/abi/MoE.h"
 #include "metal/kernels/common/moe_expert_chunk.h"
+#include "metal/kernels/common/quant_formats.h"
 #include <metal_stdlib>
 
 using namespace metal;
@@ -83,6 +84,22 @@ static inline void gguf_repack_nibbles(device const uchar *codes, uint j, device
   uchar lo[32];
   for (uint e = 0; e < 32; ++e) lo[quant_slot(e)] = (codes[16 * j + e / 2] >> (4 * (e % 2))) & 15;
   gguf_store_bits(lo, 4, out0);
+}
+// The four sign bytes of a group of IQ3_XXS or IQ2_XXS from the four bytes at `aux`, its word of four 7-bit sign
+// indices (index l at bits 7l: elements 8l..8l+7) and the group's 4-bit scale (bits 28..31), read by byte: blocks of
+// 98 and 66 bytes do not keep the word on a word boundary. Byte c is the sign bits of chunk c (quant_chunk_signs7,
+// kernels/common/quant_formats.h), bit 2p + i that of element i of pair p, which the decodes read as stored.
+static inline void gguf_repack_signs7(device const uchar *aux, device uchar *dst) {
+  const uint word = uint(aux[0]) | uint(aux[1]) << 8 | uint(aux[2]) << 16 | uint(aux[3]) << 24;
+  for (ushort c = 0; c < 4; ++c) dst[c] = uchar(quant_chunk_signs7(word, c));
+}
+// The meta unit of an IQ3_XXS or IQ2_XXS block, whose group g has its 4-bit scale in bits 28..31 of the sign word at
+// byte `aux + stride * g`: the half d, two zero bytes, then a word of the eight scales, group g's at bits 4g.
+static inline void gguf_repack_xxs_meta(device const uchar *blk, uint aux, uint stride, device uchar *meta) {
+  uint scales = 0;
+  for (uint g = 0; g < 8; ++g) scales |= uint(blk[aux + stride * g + 3] >> 4) << (4 * g);
+  meta[0] = blk[0]; meta[1] = blk[1]; meta[2] = 0; meta[3] = 0;
+  *(device uint *)(meta + 4) = scales;
 }
 // Where group g of row n of a tensor of G groups a row in format f writes: its plane0 and plane1 units and its
 // block's meta unit, each plane [rows / QUANT_TILE_ROWS][units][QUANT_TILE_ROWS].
@@ -204,7 +221,24 @@ static inline void gguf_repack_group(device const uchar *row, uint fmt, uint G, 
       if (j == 0) *((device float *)meta) = 1.0f;
       break;
     }
-    case GGUF_FMT_IQ3XXS: case GGUF_FMT_IQ2XXS: case GGUF_FMT_IQ2XS:   // {d, qs[64 | 32], signs and scales[32] | scales[8]}
+    case GGUF_FMT_IQ3XXS: {   // {d, qs[64], signs and scales[32]}: halfword c the grid indices of chunk c, qs[c]
+                              // (elements 4c..4c+3) and qs[4 + c] (16+4c..16+4c+3), then the four sign bytes
+      device const uchar *qs = blk + 2 + 8 * j;
+      for (uint c = 0; c < 4; ++c) ((device ushort *)out0)[c] = ushort(qs[c]) | (ushort(qs[4 + c]) << 8);
+      gguf_repack_signs7(blk + 66 + 4 * j, out0 + 8);
+      if (j == 0) gguf_repack_xxs_meta(blk, 66, 4, meta);
+      break;
+    }
+    case GGUF_FMT_IQ2XXS: {   // {d, {qs[4], signs and scale}[8]}: the grid indices of entries 0, 2, 1 and 3 (entry
+                              // l: elements 8l..8l+7), halfword h those chunks 2h and 2h + 1 each read half of,
+                              // then the four sign bytes
+      device const uchar *gp = blk + 2 + 8 * j;
+      out0[0] = gp[0]; out0[1] = gp[2]; out0[2] = gp[1]; out0[3] = gp[3];
+      gguf_repack_signs7(blk + 6 + 8 * j, out0 + 4);
+      if (j == 0) gguf_repack_xxs_meta(blk, 6, 8, meta);
+      break;
+    }
+    case GGUF_FMT_IQ2XS:   // {d, qs[32], scales[8]}
       gguf_copy_native(blk, j, f, 2, 66, 0, out0, out1, meta);
       break;
     case GGUF_FMT_IQ1S:   // {d, qs[32], qh[8] (16-bit)}

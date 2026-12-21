@@ -25,6 +25,14 @@ std::string_view epsilonSuffix(double epsilon) {
   throw std::invalid_argument(text.str());
 }
 
+// The RMS norm kernels load and store a row four values at a time
+// (kernels/shared/normalization.metal), each row whole vectors from a
+// vector's boundary: a width that is a multiple of four, as every model's is.
+void requireWholeVectors(uint32_t width) {
+  if (width % 4)
+    throw std::invalid_argument("an RMS norm takes rows of whole four-column vectors");
+}
+
 } // namespace
 
 std::string normKernel(std::string_view name, const NormWeights &weights, uint32_t width) {
@@ -63,6 +71,7 @@ RmsNormEpilogueParams RmsNormEpilogue::params(uint32_t rows, uint32_t width, uin
 PreparedInput Normalization::addRms(metal::CommandGraph &graph, NormRows input, const NormWeights &weight,
                                     NormRows output, uint32_t width, uint32_t rows, LinearScratch scratch,
                                     LinearInput layout) {
+  requireWholeVectors(width);
   const uint64_t values = uint64_t{rows} * width;
   requireBytes(input.buffer, values * elementBytes(input.element), "norm input");
   requireBytes(output.buffer, values * elementBytes(output.element), "norm output");
@@ -83,7 +92,7 @@ PreparedInput Normalization::addRms(metal::CommandGraph &graph, NormRows input, 
   // The staged kernel is compiled for bf16 rows and SPLASH_RMS_EPSILON alone:
   // another norm runs norm_rms at any size.
   if (!floatInput && weight.epsilon == SPLASH_RMS_EPSILON && rows <= SPLASH_STAGED_NORM_ROWS &&
-      width <= SPLASH_STAGED_NORM_WIDTH && width % 4 == 0)
+      width <= SPLASH_STAGED_NORM_WIDTH)
     graph.add(normKernel("norm_rms_staged", weight, width), {std::move(input.buffer), weight.buffer, output.buffer},
               width, {rows, 1, 1}, {SPLASH_STAGED_NORM_THREADS, 1, 1});
   else
@@ -94,6 +103,7 @@ PreparedInput Normalization::addRms(metal::CommandGraph &graph, NormRows input, 
 
 void Normalization::addRmsResidual(metal::CommandGraph &graph, metal::MetalBuffer rows, const NormWeights &weight,
                                    metal::MetalBuffer stream, uint32_t width, uint32_t rowCount) {
+  requireWholeVectors(width);
   const uint64_t values = uint64_t{rowCount} * width;
   const uint64_t rowBytes = values * sizeof(uint16_t), streamBytes = values * sizeof(float);
   requireBytes(rows, rowBytes, "norm rows");
