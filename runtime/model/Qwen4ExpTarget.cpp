@@ -139,7 +139,6 @@ std::vector<metal::MetalBuffer> Qwen4ExpTarget::addPrefill(metal::CommandGraph &
     PrefillStep &step = steps[index];
     planAttention(step);
     step.indexOffsets = offsets;
-    step.singleStep = steps.size() == 1;
     step.rangeFirst = layers.first;
     step.rangeEnd = layers.end;
     if (const QwenTargetDecodeBuffers *d = step.decode) {

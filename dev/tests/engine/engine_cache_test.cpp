@@ -371,6 +371,8 @@ void testProbeRefreshFollowsTheGraph() {
     require(cache.pollTransfers() && tier.restores == 2 &&
                 cache.kvRestoreStatus(2) == KvRestoreStatus::Failed,
             "the failed read was not reported");
+    require(probe.restoredChain().size() == 2,
+            "a live tip hid its poisoned ancestor from the waiting start");
     const uint64_t before = cache.snapshot().lookup.probeHashedBlocks;
     cache.refresh(probe, fixture.prompt, {});
     require(probe.cachedTokens() == 0 &&
@@ -5956,6 +5958,28 @@ void testWritersKeepTheirPages() {
   cache.checkInvariants();
 }
 
+// Leave the start one page short for the restore and its first work.
+// A retry must not read the same tail into fresh pages over and over.
+void checkWindowReadAdmission(Windowed &windowed, const test::TestKvTier &tier,
+                              uint64_t id, const CacheLookup &lookup, uint32_t restorePages) {
+  auto &cache = windowed.cache;
+  const uint32_t limit = 16;
+  const auto budget = std::exchange(windowed.storage.budgetPages, limit);
+  const uint32_t free = limit - cache.snapshot().pool.pagesPrefix;
+  const uint32_t before = tier.restores;
+  for (uint32_t rows : {1u, KvCache::pageTokens, KvCache::pageTokens + 1}) {
+    const uint32_t workPages = (rows > KvCache::pageTokens ? 2u : 1u) * Windowed::kBlockPages;
+    const uint32_t held = free - restorePages - workPages + 1;
+    const auto denied = cache.restoreRequest(id, lookup, {held, 0}, lookup.resumeBoundary() + rows);
+    require(!denied.granted() && denied.additionalPages == restorePages + workPages &&
+                denied.keptPages[0] == held + restorePages + workPages && tier.restores == before &&
+                cache.kvRestoreStatus(id) == KvRestoreStatus::None && cache.pageTable(id).pages.empty(),
+            "a refused start launched a window read or lost its first work's page claim");
+    cache.checkInvariants();
+  }
+  windowed.storage.budgetPages = budget;
+}
+
 // A windowed block's window unit lives while a state's tail holds it: a request's growth takes a base page and a
 // window unit a block, its tables name them by logical page, a published block owns its base page, and its unit
 // only within a state's tail; a request that resumes holds the units of the tail alone; a demotion writes the parts
@@ -6034,6 +6058,7 @@ void testWindowUnitsGoWithTheirBlocks() {
   tier.blocks.clear();
   cache.beginRequest(2);
   CacheLookup lookup = cache.lookup(prompt, {});
+  checkWindowReadAdmission(windowed, tier, 2, lookup, 3 + 2 * Windowed::kUnitPages);
   require(lookup.state && lookup.resumeBoundary() == 3 * KvCache::pageTokens && admitRestore(cache, 2, lookup).granted(),
           "the chain did not restore");
   const PageTableState restored = cache.pageTable(2);
@@ -7477,6 +7502,7 @@ void testAPointOnTheSsdHoldsItsWindowAsPartsOrUnits() {
     // The resume reads the state and the tail's window parts alone.
     cache.beginRequest(2);
     CacheLookup resume = cache.lookup(prompt, {});
+    checkWindowReadAdmission(windowed, tier, 2, resume, 2 * Windowed::kUnitPages);
     require(resume.state && resume.resumeBoundary() == 4 * KvCache::pageTokens &&
                 admitRestore(cache, 2, resume).granted(),
             how + "the demoted point did not resume");
