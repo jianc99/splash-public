@@ -535,9 +535,10 @@ extension LaunchOption {
             section: .memory, kind: .choice(standard: "Original", choices: [("auto", "Auto")], custom: nil)),
         LaunchOption(
             flag: "--kv-format", title: "KV cache",
-            help: "How the model keeps what it has read in memory. 16-bit takes twice the memory. 4-bit is for Qwen4-35B-A3B, which was trained with it, and takes a little over half.",
+            help: "How the model keeps what it has read in memory. 16-bit takes twice the memory. Where available, 4-bit saves memory on long conversations. Muse Glimmer keeps its sliding windows in 16 bits.",
             section: .memory,
-            kind: .choice(standard: "8-bit", choices: [("bf16", "16-bit"), ("nvfp4", "4-bit")], custom: nil)),
+            kind: .choice(standard: "8-bit", choices: [("bf16", "16-bit"), ("nvfp4", "4-bit"), ("q4_gs32_zpf16", "4-bit")],
+                          custom: nil)),
         LaunchOption(
             flag: "--state-format", title: "Active state precision",
             help: "Precision of recurrent states for requests in progress. Using 16 bits halves their memory use, so more requests can run at once.",

@@ -1,6 +1,6 @@
 // The history stream of a prefill whose pages hold only their index
-// (model::KvHistoryStream), on Qwen3.8-Flash-Next's attention at three
-// layers, int8 and bf16, with one staging buffer and with two: each layer's
+// (model::KvHistoryStream), on three layers of sparse attention in every
+// format its pages take, with one staging buffer and with two: each layer's
 // staged pages hold the pool's bytes, its Index pages read from their tier
 // copies (the pool's K/V of them overwritten and their entries absent), its
 // Full pages and the command's chunks copied on the GPU, every layer checked
@@ -478,7 +478,8 @@ int main(int argc, const char *argv[]) {
     try {
       MetalBackend backend(argv[1]);
       for (const kv::FormatFacts &facts : kv::kFormatFacts)
-        for (const uint32_t buffers : {1u, 2u}) streams(backend, facts.format, buffers);
+        if (layoutOf(facts.format).valid())
+          for (const uint32_t buffers : {1u, 2u}) streams(backend, facts.format, buffers);
       for (const uint32_t buffers : {1u, 2u}) passesStageWhatOneCommandStages(backend, buffers);
       reservesItsShortfall(backend);
       lifecycle(backend);

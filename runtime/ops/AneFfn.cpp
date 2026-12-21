@@ -260,7 +260,7 @@ AneFfn::Planes::Planes(const Projection &projection) {
   const QuantizedSegment &segment = projection.blocks().segments.front();
   requireSegmentPlanes(segment, "ANE FFN projection");
   groups = projection.inputSize / 32;
-  format = segment.formatId;
+  format = segment.kernelFormat();
   buffers = {segment.plane0, segment.plane1Slot(), segment.meta};
 }
 

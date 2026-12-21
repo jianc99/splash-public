@@ -619,6 +619,36 @@ void testNewPagesTheWorkDoesNotFillComeCleared() {
   cache.endRequest(1);
 }
 
+// A new tail block needs its base and every window page cleared, even
+// where the reservation ends on a block boundary but the replay stops early.
+void testWindowedTailPagesComeCleared() {
+  for (const auto format : {kv::Format::Int8, kv::Format::BFloat16, kv::Format::Q4}) {
+    const kv::Layout layout{52, 2, 128, format, 0, false, 2047, 0x7777777777777};
+    const uint32_t unit = layout.windowUnitPages();
+    test::TestKvStorage storage{64, layout.bytesPerModelPage(), 4};
+    KvPool pool(storage, 0);
+    engine::Cache cache(pool, nullptr, nullptr, std::nullopt, CacheWindowPolicy{layout.windowPages(), unit});
+    std::ranges::fill(storage.content, 7);
+    cache.beginRequest(1);
+    cache.beginRequest(2);
+    require(cache.ensureTokens(1, 32).granted() && storage.cleared.empty(), "a full block was cleared");
+    require(cache.ensureTokens(1, 48).granted() && cache.ensureTokens(2, 64, 48).granted(),
+            "a windowed tail was not admitted");
+    require(storage.cleared.size() == 2 * (1 + unit), "a tail was not cleared once per page");
+    for (const uint64_t id : {1u, 2u}) {
+      const auto table = cache.pageTable(id);
+      const auto check = [&](std::span<const uint32_t> pages) {
+        require(pages.size() == 2 && storage.content.at(pages[0]) == 7 && storage.content.at(pages[1]) == 0,
+                "a full page was cleared or a tail page was left stale");
+      };
+      check(table.pages);
+      require(table.windows.size() == unit, "a tail block lost a window page");
+      for (const auto &window : table.windows) check(window);
+      cache.endRequest(id);
+    }
+  }
+}
+
 void testCacheLookupAndOneTokenReplay() {
   CacheFixture fixture;
   fixture.publish(0);
@@ -8207,7 +8237,7 @@ void testHostReclaimOfOverlappingWindows() {
                                    held.window->windowUnits, held.kvTier.demotions, boundaries};
     return std::pair{result, visits};
   };
-  for (const auto &[window, unit] : {std::pair{16u, 3u}, {32u, 5u}, {64u, 3u}}) {
+  for (const auto &[window, unit] : {std::pair{16u, 3u}, {32u, 5u}, {64u, 3u}, {64u, 10u}}) {
     const auto [actual, visits] = run(32, window, unit, false);
     const auto [reference, full] = run(32, window, unit, true);
     require(actual == reference, "a fast head changed a host claim or a later turn's prefix");
@@ -10838,6 +10868,7 @@ int main() {
     testProbeCannotCrossCaches();
     testPageTableReportsWhatChanged();
     testNewPagesTheWorkDoesNotFillComeCleared();
+    testWindowedTailPagesComeCleared();
     testCacheLookupAndOneTokenReplay();
     testLazyJunctionMaterialization();
     testLazyJunctionOnlyAtABranchPoint();

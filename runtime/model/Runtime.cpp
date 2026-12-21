@@ -3288,10 +3288,12 @@ struct Runtime::Impl {
     // One commit a page of a block, each moving the rows of the slots it
     // holds through that page's tables.
     std::vector<MetalBuffer> tables(lanes);
-    for (uint32_t page = 0; page < kvPages.layout().blockPages(); ++page) {
+    const kv::Layout layout = kvPages.layout();
+    for (uint32_t page = 0; page < layout.blockPages(); ++page) {
       for (uint32_t lane = 0; lane < lanes; ++lane)
         tables[lane] = laneTables(entries[lane]->stateLane).pages[page];
-      targetModel->addKvPathCommit(graph, kvPages.layout(), kvPages.layout().usedSlots(page), kvPages.extentPages(),
+      targetModel->addKvPathCommit(graph, layout.forPage(page), layout.usedSlots(page),
+                                   kvPages.layerExtentPages(),
                                    ops::laneTable({tables}), std::span(committed).first(lanes), step.laneCap,
                                    decodeArena->batchSlice(DecodeTensor::RetainedRows, lanes));
     }
