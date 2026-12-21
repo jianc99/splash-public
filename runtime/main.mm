@@ -159,7 +159,7 @@ void printUsage(std::string_view executable) {
       " [--idle-release SECONDS|off] [--idle-sleep prevent|allow] [--ane on|off]"
       " [--activations auto|bf16] [--weights original|auto] [--relaunch-context TOKENS]"
       " [--ple-memory BYTES|auto|off] [--ple-file-cache on|off|auto]"
-      " [--expert-memory BYTES|auto|off] [--sparse-kv-memory BYTES|auto]"
+      " [--expert-memory BYTES|auto|off] [--expert-file-cache on|off] [--sparse-kv-memory BYTES|auto]"
       " [--kv-spill always] [--verify-rows auto|all]"
       " [--max-concurrent-requests REQUESTS]");
   writeStderrLine("       " + command + " model-check mlx-affine none|safetensors CONFIG [SHARDS] [DRAFT_CONFIG]");
@@ -247,6 +247,7 @@ bootstrapConfig(const engine::NativeArguments &arguments) {
   config.resources.pleMemory = arguments.pleMemory;
   config.resources.pleFileCache = arguments.pleFileCache;
   config.resources.expertMemory = arguments.expertMemory;
+  config.resources.expertFileCache = arguments.expertFileCache;
   config.resources.sparseKvMemory = arguments.sparseKvMemory;
   config.resources.kvSpillAlways = arguments.kvSpillAlways;
   config.resources.verifyRows = arguments.verifyRows;

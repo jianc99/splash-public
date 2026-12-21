@@ -2804,18 +2804,52 @@ struct Runtime::Impl {
     return buffers;
   }
 
+  // The draft's positions serve both its layers and the target's commit
+  // to the draft ring, even on a step without neural proposals.
+  void encodeDraftPositions(CommandGraph &graph, uint32_t lanes) const {
+    addRopeTables(graph, {}, 0, decodeArena->batchSlice(DecodeTensor::DraftPositions, lanes), lanes * kDecodeRows, {},
+                  {}, decodeArena->batchSlice(DecodeTensor::DraftRopeCos, lanes),
+                  decodeArena->batchSlice(DecodeTensor::DraftRopeSin, lanes));
+  }
+
   // The draft's inputs of `lanes` lanes from the rows the host
   // (prepareDecodeLane) or a tail (ops::DraftAttention::addAhead) wrote: the
   // RoPE tables of its positions, the draft's rows alone (the target's follow
   // the layout the cycle's selector writes: encodeBatchVerifyInput), the
   // embedding of its input tokens and the mask rows its block fills.
   void encodeDraftInputs(CommandGraph &graph, uint32_t lanes) const {
-    addRopeTables(graph, {}, 0, decodeArena->batchSlice(DecodeTensor::DraftPositions, lanes), lanes * kDecodeRows, {},
-                  {}, decodeArena->batchSlice(DecodeTensor::DraftRopeCos, lanes),
-                  decodeArena->batchSlice(DecodeTensor::DraftRopeSin, lanes));
+    encodeDraftPositions(graph, lanes);
     targetModel->addDraftEmbedding(graph, decodeArena->batchSlice(DecodeTensor::DraftInputTokens, lanes),
                                    decodeArena->batchSlice(DecodeTensor::DraftHidden0, lanes), lanes * kDraftRows);
     draftModel.addMaskRows(graph, decodeArena->batchSlice(DecodeTensor::DraftHidden0, lanes), lanes);
+  }
+
+  // A forced chain grows no draft children. Its scores and caps are one,
+  // its rows have no draft draws or probabilities. As in draft_select_tree,
+  // a sampled lane keeps the stop row and a greedy lane stops before it.
+  void writeForcedTree(uint32_t lane, const ops::DraftTreeLane &plan) {
+    auto d = [&](DecodeTensor tensor) { return decodeArena->get(lane, tensor); };
+    const auto *chain = contents<uint32_t>(d(DecodeTensor::ChainTokens), "forced chain");
+    auto *tokens = contents<uint32_t>(d(DecodeTensor::DraftTreeTokens), "tree tokens");
+    auto *tree = contents<ops::TreeRow>(d(DecodeTensor::DraftTrees), "tree");
+    auto *scores = contents<float>(d(DecodeTensor::DraftTreeScores), "tree scores");
+    uint32_t size = 0;
+    for (uint32_t i = 0; i <= plan.chain; ++i) {
+      const uint32_t token = i ? chain[i - 1] : plan.anchor;
+      const bool stop = i && isStopToken(geometry, token);
+      if (stop && !plan.temperature)
+        break;
+      tokens[i] = token;
+      tree[i] = {(2u << i) - 1u, static_cast<uint16_t>(i ? i - 1 : SPLASH_TREE_ROOT), static_cast<uint16_t>(i)};
+      scores[2 * i] = i ? -1.0F : 1.0F;
+      scores[2 * i + 1] = 1.0F;
+      ++size;
+      if (stop)
+        break;
+    }
+    *contents<uint32_t>(d(DecodeTensor::DraftTreeSizes), "tree size") = size;
+    std::fill_n(contents<uint8_t>(d(DecodeTensor::DraftTreeDraws), "draws"), size * SPLASH_TREE_CHILDREN, uint8_t{0xff});
+    std::fill_n(contents<float>(d(DecodeTensor::DraftTreeCaps), "caps"), size, 1.0F);
   }
 
   // The draft step of a decode cycle: its inputs and its layers, over the
@@ -2840,7 +2874,7 @@ struct Runtime::Impl {
     std::array<uint32_t, kLaneCount> cacheLengths{};
     for (uint32_t lane = 0; lane < lanes; ++lane)
       cacheLengths[lane] = static_cast<uint32_t>(logicalPositions[lane]);
-    const DFlashDecodeBuffers buffers = draftDecodeBuffers(entries);
+    bool grammarOnly = true;
     std::array<ops::DraftTreeLane, kLaneCount> trees{};
     std::array<std::span<const uint32_t>, kLaneCount> tokens{};
     for (uint32_t lane = 0; lane < lanes; ++lane) {
@@ -2856,6 +2890,7 @@ struct Runtime::Impl {
       // lane's grammar finds each row's mask along the row's path
       // (ConstrainedDecodeTicket).
       tree.children = proposals[lane].forced ? 0 : SPLASH_TREE_CHILDREN;
+      grammarOnly = grammarOnly && proposals[lane].forced && entry.constraint == ConstraintMode::TokenMask;
       tree.chain = std::min(proposals[lane].chain, tree.depth);
       entry.lookupChain.resize(std::min<size_t>(entry.lookupChain.size(), tree.chain));
       // Its draft steps' estimates are its policy's acceptance model's, a
@@ -2878,16 +2913,6 @@ struct Runtime::Impl {
       }
 #endif
     }
-    const DFlashDraftStep draft = draftModel.step(std::span(cacheLengths).first(lanes),
-                                                  std::span(tokens).first(lanes), std::span(trees).first(lanes));
-    if (layers == DraftLayers::Run) {
-      encodeDraftInputs(graph, lanes);
-      const MetalBuffer lengths = decodeArena->get(0, DecodeTensor::DraftAttentionLengths);
-      ops::DraftAttention::writeLengths(lengths, draft.cacheLengths,
-                                        operators.draftAttention(geometry.draft.attentionShape(), lanes));
-      draftModel.addLayers(graph, buffers, lanes, lengths);
-    }
-    draftModel.addHead(graph, buffers, draft);
     const ops::DraftSelectorBuffers selection{
         d(DecodeTensor::Logits),          d(DecodeTensor::TopPartialIds),   d(DecodeTensor::TopPartialValues),
         d(DecodeTensor::Candidates),      d(DecodeTensor::Unary),           d(DecodeTensor::SelectorHidden),
@@ -2896,7 +2921,27 @@ struct Runtime::Impl {
         d(DecodeTensor::DraftTreeDraws),  d(DecodeTensor::DraftTreeNext),   d(DecodeTensor::DraftTreeCaps),
         d(DecodeTensor::InputTokens),     d(DecodeTensor::TreeRows),        d(DecodeTensor::LaneLayout),
         d(DecodeTensor::VerifySources)};
-    draftModel.addSelection(graph, selection, draft);
+    // Only skip a whole batch of forced grammar lanes. An ordinary or
+    // mixed batch keeps its draft, including its probabilities and draws.
+    if (grammarOnly) {
+      if (layers == DraftLayers::Run)
+        encodeDraftPositions(graph, lanes);
+      for (uint32_t lane = 0; lane < lanes; ++lane)
+        writeForcedTree(lane, trees[lane]);
+    } else {
+      const DFlashDecodeBuffers buffers = draftDecodeBuffers(entries);
+      const DFlashDraftStep draft = draftModel.step(std::span(cacheLengths).first(lanes),
+                                                    std::span(tokens).first(lanes), std::span(trees).first(lanes));
+      if (layers == DraftLayers::Run) {
+        encodeDraftInputs(graph, lanes);
+        const MetalBuffer lengths = decodeArena->get(0, DecodeTensor::DraftAttentionLengths);
+        ops::DraftAttention::writeLengths(lengths, draft.cacheLengths,
+                                          operators.draftAttention(geometry.draft.attentionShape(), lanes));
+        draftModel.addLayers(graph, buffers, lanes, lengths);
+      }
+      draftModel.addHead(graph, buffers, draft);
+      draftModel.addSelection(graph, selection, draft);
+    }
     ops::DraftSelector::addVerifyRows(graph, selection, step, floor);
   }
 

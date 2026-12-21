@@ -4825,7 +4825,7 @@ void requireConstrainedLaneTakesTheMasksItAskedFor(model::Runtime &executor,
 // block's rows it verifies its anchor and the run, which its mask request
 // simulates as a chain.
 void requireForcedChainGrowsNoTree(model::Runtime &executor, const model::ModelDescriptor &descriptor,
-                                   std::span<const uint32_t> seed) {
+                                   std::span<const uint32_t> seed, std::optional<float> stopTemperature = {}) {
   constexpr uint32_t kPromptTokens = 64, kBudget = 16;
   const uint32_t maskWords = targetTokens->maskWords();
   const ops::StopTokens stops =
@@ -4845,6 +4845,11 @@ void requireForcedChainGrowsNoTree(model::Runtime &executor, const model::ModelD
       run.push_back(token);
   EngineRequest request = makeRequest(941, prompt, kBudget);
   request.constraint = ConstraintMode::TokenMask;
+  if (stopTemperature) {
+    if (stops.tokens().empty()) return;
+    run.back() = stops.tokens().front();
+    request.sampling = {.temperature = *stopTemperature, .topP = 0.95F, .topK = 20, .seed = 211};
+  }
   const std::vector<uint32_t> pages = pageRange(40, requestPages(kPromptTokens + kBudget));
   beginCold(executor, request, 0);
   require(prefillChunk(executor, request.id, 0, prompt, pages).nextDecodeStage == DecodeStage::ApplyInitialMask,
@@ -4871,7 +4876,9 @@ void requireForcedChainGrowsNoTree(model::Runtime &executor, const model::ModelD
   model::RuntimeInstrumentation::forceStepRows(executor, model::ExecutionLimits::targetVerifyRows);
   PendingMaskedDecode next = beginMaskedDecodeOne(executor, request.id, kPromptTokens + 1, pages);
   const ModelMaskRequest asked = next.maskRequests.at(0);
-  bool chain = asked.simulationTokens == run;
+  // As in a tree that the draft grows, a greedy lane has no stop row.
+  const bool omitsStop = stopTemperature && *stopTemperature == 0;
+  bool chain = std::ranges::equal(asked.simulationTokens, std::span(run).first(run.size() - omitsStop));
   for (size_t row = 1; row < asked.parents.size(); ++row) chain = chain && asked.parents[row] == row - 1;
   require(chain, "a lane's forced run grew a tree beside it: its mask request simulated " +
                      std::to_string(asked.simulationTokens.size()) + " rows");
@@ -4885,7 +4892,8 @@ void requireForcedChainGrowsNoTree(model::Runtime &executor, const model::ModelD
   provideMask(executor, request.id, runWords);
   const std::vector<ModelStepResult> done = finishMaskedDecode(std::move(next));
   model::RuntimeInstrumentation::forceStepRows(executor, std::nullopt);
-  require(done.size() == 1 && done[0].failure.empty() && done[0].outputTokens.size() == run.size(),
+  require(done.size() == 1 && done[0].failure.empty() && done[0].outputTokens == run &&
+              done[0].finished == stopTemperature.has_value(),
           "a lane did not retain its forced run");
   executor.end(request.id);
   std::cout << "forced_chain_grows_no_tree=PASS rows=" << asked.simulationTokens.size() << "\n";
@@ -8460,6 +8468,8 @@ int main(int argc, char **argv) {
                                         samplingSeedTokens, prompt128);
     requireConstrainedLaneTakesTheMasksItAskedFor(executor, model.descriptor, samplingSeedTokens);
     requireForcedChainGrowsNoTree(executor, model.descriptor, samplingSeedTokens);
+    requireForcedChainGrowsNoTree(executor, model.descriptor, samplingSeedTokens, 0.0F);
+    requireForcedChainGrowsNoTree(executor, model.descriptor, samplingSeedTokens, 0.7F);
     requireGrammarChainsAreVerified(executor, model.descriptor, samplingSeedTokens);
     requireThinkingBudgetClosesThinking(executor);
     requireThinkingBudgetKeepsLookupChains(executor);
