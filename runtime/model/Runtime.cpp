@@ -627,6 +627,7 @@ struct Runtime::Impl {
   // tables an earlier start measured (StepCosts::kStale), and whether this
   // start measured a table, whose set replaces the kept one.
   bool warmedUp = false, measuredSteps = false;
+  bool preparedVision = false;
   // The fewest rows of each class of a decode step's kernels, up to the most
   // rows a step runs in one pass (ops::ExecutionPlans::decodeRowClasses),
   // which no lane count changes.
@@ -2085,7 +2086,8 @@ struct Runtime::Impl {
   // the command is `atEnd`. Each chunk's rows go into its slot of the arena:
   // their tokens and RoPE positions, and the draft positions of the rows the
   // DFlash2 draft captures.
-  std::vector<PrefillChunk> preparePrefill(std::span<const ModelBatchItem> items, std::span<Request *> entries) {
+  std::vector<PrefillChunk> preparePrefill(std::span<const ModelBatchItem> items, std::span<Request *> entries,
+                                           bool begins) {
     std::vector<PrefillChunk> chunks(1);
     // A chunk holds kPrefillRows rows, and ends after the whole attention
     // tiles of a lane's rows that run past it (model::chunkPartRows, as
@@ -2141,6 +2143,7 @@ struct Runtime::Impl {
         // A next part starts from the lengths a commit of this part's rows
         // would leave; the completion folds the last part's (prefillAsync).
         if (offset < item.tokenCount) {
+          if (begins) part.clearSplitTail(kvPages, end);
           lengths.targetTokens = partEnd;
           for (const DispatchDraftCaptureSpan &span : sequence.captures)
             lengths = advanceDraftContext(lengths, partEnd, span.absoluteBegin, span.absoluteEnd, span.resetDraftState,
@@ -2468,7 +2471,7 @@ struct Runtime::Impl {
                                                 std::span<const ModelBatchItem> items, std::span<Request *> entries,
                                                 SpilledKvReads &reads, QwenPrefillLayers layers) {
     const bool begins = !layers.first, ends = layers.end == geometry.target.layers;
-    const std::vector<PrefillChunk> chunks = preparePrefill(items, entries);
+    const std::vector<PrefillChunk> chunks = preparePrefill(items, entries, begins);
     const uint32_t lanes = static_cast<uint32_t>(items.size());
     // Each lane's parts, (chunk, sequence) in order.
     std::vector<std::vector<std::pair<uint32_t, uint32_t>>> parts(lanes);
@@ -4925,6 +4928,16 @@ std::string Runtime::activationsDescription(uint32_t contextTokens) const {
 WarmupStepResult Runtime::warmupPrefill(uint32_t rows) {
   if (!rows || rows > kPrefillRows)
     throw std::invalid_argument("invalid prefill warmup row count");
+  // No warmup encodes an image, as a prompt with one does: a model's first
+  // image created its tower's pipelines while serving. So the first prefill
+  // warmup of a model with vision also creates, encoding none, those an
+  // image of any size encodes with (ops::ImageEncoder::preparePipelines):
+  // once for the runtime, and before the warmup's lane allocates its state,
+  // by when the encoder and the buffers the preparation makes are freed.
+  if (!impl_->preparedVision && impl_->model.descriptor.hasVision()) {
+    ops::ImageEncoder::preparePipelines(impl_->backend, impl_->model.vision.tensors);
+    impl_->preparedVision = true;
+  }
   constexpr uint64_t id = warmupId(WarmupRequests::Prefill);
   double wallSeconds = 0.0;
   std::vector<WarmupLaneResult> lanes;
@@ -4976,12 +4989,6 @@ WarmupStepResult Runtime::warmupPrefill(uint32_t rows) {
     // So each prefill warmup also creates the pipelines of its chunk after the
     // longest history.
     impl_->prepareLongestPrefill(impl_->request(id), rows);
-    // No warmup encodes an image, as a prompt with one does: a model's first
-    // image created its tower's pipelines while serving. So each prefill
-    // warmup of a model with vision also creates, encoding none, those an
-    // image of any size encodes with.
-    if (impl_->model.descriptor.hasVision())
-      ops::ImageEncoder::preparePipelines(impl_->backend, impl_->model.vision.tensors);
     end(id);
   } catch (...) {
     end(id);

@@ -436,9 +436,16 @@ void Cache::leavePassedUnits(Request &active) {
     }
 }
 
-PageTableView Cache::cutPageTable(uint64_t requestId) {
+PageTableView Cache::cutPageTable(uint64_t requestId, uint64_t position, uint32_t rows) {
   Request &active = request(requestId);
   leavePassedUnits(active);
+  // A shortened prefill first touches this block if its tail fits in these
+  // rows. Never clear a block whose beginning an earlier command wrote.
+  const uint64_t end = position + rows, block = end / KvCache::pageTokens, tail = end % KvCache::pageTokens;
+  if (tail && tail <= rows && block < active.unclearedEnd) {
+    pool_.clearPage(active.pages[block]);
+    for (const auto &table : active.windows) pool_.clearPage(table[block]);
+  }
   if (active.dirtyFrom) {
     ++active.revision;
     active.firstChanged = *active.dirtyFrom;
@@ -659,8 +666,7 @@ bool Cache::retireCheckpointState(StateCheckpoint checkpoint) noexcept {
 TokenAdmission Cache::ensureTokens(uint64_t requestId, uint64_t tokenCount,
                                    uint64_t writtenTokens, std::array<uint32_t, kv::kPageForms> held) {
   Request &active = request(requestId);
-  const uint64_t needed64 =
-      (tokenCount + KvCache::pageTokens - 1) / KvCache::pageTokens;
+  const uint64_t needed64 = (tokenCount + KvCache::pageTokens - 1) / KvCache::pageTokens;
   if (needed64 > std::numeric_limits<uint32_t>::max())
     throw std::invalid_argument("KV target exceeds the page id range");
   const uint32_t needed = static_cast<uint32_t>(needed64);
@@ -677,10 +683,10 @@ TokenAdmission Cache::ensureTokens(uint64_t requestId, uint64_t tokenCount,
   const TokenAdmission admission = admitPages(count * blockPages, acquired, kv::PageForm::Full, kept);
   if (!admission.granted())
     return admission;
-  const uint64_t written = std::min(writtenTokens, tokenCount);
-  for (uint32_t index = 0; index < acquired.size(); ++index)
-    if (uint64_t{previousSize + index / blockPages + 1} * KvCache::pageTokens > written)
-      pool_.clearPage(acquired[index]);
+  const auto full = static_cast<uint32_t>(std::min(writtenTokens, tokenCount) / KvCache::pageTokens);
+  if (full > previousSize) active.unclearedEnd = full;
+  for (uint32_t index = (std::max(full, previousSize) - previousSize) * blockPages; index < acquired.size(); ++index)
+    pool_.clearPage(acquired[index]);
   for (uint32_t block = 0; block < count; ++block) {
     active.pages.push_back(acquired[block * blockPages]);
     for (uint32_t table = 0; table < active.windows.size(); ++table)

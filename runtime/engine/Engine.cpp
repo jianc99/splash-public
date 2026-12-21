@@ -1902,7 +1902,7 @@ Engine::Prepared Engine::prepare(const BatchPlan &plan, std::vector<ModelBatchIt
     item.requestId = active.request.id;
     item.logicalPosition = prefill ? scheduled.promptOffset : active.exactTokens.size();
     item.tokenCount = scheduled.tokenCount;
-    setPageTable(item, cache_.cutPageTable(active.request.id));
+    setPageTable(item, cache_.cutPageTable(active.request.id, item.logicalPosition, item.tokenCount));
     if (prefill)
       item.inputTokens =
           std::span<const uint32_t>(active.exactTokens)

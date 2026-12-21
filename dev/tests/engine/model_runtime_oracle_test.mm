@@ -1630,6 +1630,20 @@ void requireStatesCapturedInsideCommands(model::Runtime &executor, const kv::Pag
   // command that captures the states (--ane-ffn-fault).
   if (aneFfn)
     std::cout << "evaluations_before_capturing_command=" << aneFfn->served().evaluations << '\n';
+  // A mixed window page can hold non-finite BF16 values left by its
+  // previous use as packed codes. The first ANE step must ignore the
+  // unwritten tail even when the second step fills the rest of the page.
+  if (aneFfn && pages.layout().mixed()) {
+    const uint32_t cut = split + aneFfn->firstStepRows(end - split);
+    if (cut % kv::kPageTokens) {
+      const uint32_t base = capturingPages.at(cut / kv::kPageTokens);
+      for (uint32_t layer = 0; layer < pages.layout().attentionLayers; ++layer)
+        if (pages.layout().windowed(layer)) {
+          const auto page = pageOfLayer(pages.layout(), base, layer);
+          std::ranges::fill(pages.layerSpans(page, layer)[SPLASH_KV_VALUES], std::byte{0xff});
+        }
+    }
+  }
   const auto [capturing, capturingSplit] = prefill(402, split, shorter.subspan(split), capturingPages, capturedAt);
   const std::vector<uint8_t> after = bytesOf(states.window(1));
   require(states.metadata(0).lengths == states.metadata(1).lengths, "capturing states changed the lane's lengths");
