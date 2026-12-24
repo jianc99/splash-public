@@ -162,6 +162,14 @@ public:
   [[nodiscard]] bool spare(uint64_t kvBlock) const noexcept {
     return has(kvBlock, [](const Entry &at) { return at.checkpoint && !at.lastUsed; });
   }
+  // A prompt resumed from it, and others of its conversation may.
+  void noteResumed(uint64_t kvBlock) noexcept {
+    if (const auto found = entries_.find(kvBlock); found != entries_.end())
+      found->second.resumed = true;
+  }
+  [[nodiscard]] bool resumed(uint64_t kvBlock) const noexcept {
+    return has(kvBlock, [](const Entry &at) { return at.resumed; });
+  }
   // Pinned: retireCheckpointState refuses it.
   [[nodiscard]] bool checkpointPinned(StateCheckpoint checkpoint) const noexcept {
     return has(checkpoint.kvBlock, [&](const Entry &at) {
@@ -332,6 +340,7 @@ private:
     // The last restore through the state; the later of this and lastUsed orders the disk copies.
     uint64_t copyUsed = 0;
     bool checkpoint = false;
+    bool resumed = false;
     Reply reply = Reply::None;
     bool invalid = false;
     uint64_t publication = 0;

@@ -471,7 +471,7 @@ public:
             continue;
           captures.push_back({item.requestId, capture.tokens, stored});
           if (dynamic_cast<Borrowed *>(capture.reservation.get())) {
-            staged = capture.tokens;
+            staged = {capture.tokens, staged[0]};
           } else {
             if (item.requestId == borrower)
               borrower = 0;
@@ -594,21 +594,26 @@ public:
   bool lendPrefill = false;
   struct Borrowed final : StateReservation {};
   uint64_t borrower = 0;
-  uint32_t staged = 0;
+  // The last page and the one before it.
+  std::array<uint32_t, 2> staged{};
   std::shared_ptr<StateReservation> borrowReply(uint64_t id) override {
     if (!lendPrefill || laneFootprintBytes < State().bytes())
       return {};
     if (borrower != id)
-      staged = 0;
+      staged = {};
     borrower = id;
+    staged[1] = 0;
     return std::make_shared<Borrowed>();
   }
-  uint32_t stagedReply(uint64_t id) const noexcept override { return id == borrower ? staged : 0; }
-  std::shared_ptr<const CompositeState> finishReply(uint64_t id, const std::function<void(uint64_t)> &fund) override {
-    if (!stagedReply(id))
+  uint32_t stagedReply(uint64_t id, uint32_t upTo = kNewest) const noexcept override {
+    return id != borrower ? 0 : staged[0] <= upTo ? staged[0] : staged[1] <= upTo ? staged[1] : 0;
+  }
+  std::shared_ptr<const CompositeState> finishReply(uint64_t id, uint32_t tokens,
+                                                    const std::function<void(uint64_t)> &fund) override {
+    if (!tokens || stagedReply(id, tokens) != tokens)
       return {};
     if (!fund) {
-      staged = 0;
+      staged = {staged[0] == tokens ? 0 : staged[0], 0};
       return stateReused() ? restoredCopy() : nullptr;
     }
     auto &entry = requests.at(id);

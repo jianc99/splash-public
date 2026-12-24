@@ -811,13 +811,14 @@ public:
   reserveState(uint64_t requestId, uint32_t tokens, metal::AllocationFailure &refusal) = 0;
   // Whether decode cycles capture states, for which their lanes keep the draft windows current.
   [[nodiscard]] virtual bool capturesInDecode() const noexcept { return false; }
-  // A lone decode may keep its reply's last page in unused prefill memory until the next prefill, suspension or end.
-  // finishReply saves that page: without `fund` in idle buffers alone, with it just before end(), as it frees the lane
-  // first.
+  // A lone decode may keep its reply's last two pages in unused prefill memory until the next prefill, suspension or
+  // end. stagedReply is the newest of them that holds at most `upTo` tokens, zero without one. finishReply saves one:
+  // without `fund` in idle buffers alone, with it just before end(), as it frees the lane first.
   [[nodiscard]] virtual std::shared_ptr<StateReservation> borrowReply(uint64_t) { return {}; }
-  [[nodiscard]] virtual uint32_t stagedReply(uint64_t) const noexcept { return 0; }
+  static constexpr uint32_t kNewest = std::numeric_limits<uint32_t>::max();
+  [[nodiscard]] virtual uint32_t stagedReply(uint64_t, uint32_t /*upTo*/ = kNewest) const noexcept { return 0; }
   [[nodiscard]] virtual std::shared_ptr<const CompositeState>
-  finishReply(uint64_t, const std::function<void(uint64_t)> &) { return {}; }
+  finishReply(uint64_t, uint32_t /*tokens*/, const std::function<void(uint64_t)> &) { return {}; }
   // Copies the state at the request's current page boundary. Null when the governor refuses; the caller may retry.
   [[nodiscard]] virtual std::shared_ptr<const CompositeState> snapshot(uint64_t requestId) = 0;
   // Bytes that staging `pages` pages of history would allocate now.

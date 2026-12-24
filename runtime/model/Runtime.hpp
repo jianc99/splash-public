@@ -54,9 +54,9 @@ public:
   reserveState(uint64_t requestId, uint32_t tokens, metal::AllocationFailure &refusal) override;
   [[nodiscard]] bool capturesInDecode() const noexcept override;
   [[nodiscard]] std::shared_ptr<StateReservation> borrowReply(uint64_t requestId) override;
-  [[nodiscard]] uint32_t stagedReply(uint64_t requestId) const noexcept override;
+  [[nodiscard]] uint32_t stagedReply(uint64_t requestId, uint32_t upTo = kNewest) const noexcept override;
   [[nodiscard]] std::shared_ptr<const CompositeState>
-  finishReply(uint64_t requestId, const std::function<void(uint64_t)> &fund) override;
+  finishReply(uint64_t requestId, uint32_t tokens, const std::function<void(uint64_t)> &fund) override;
   [[nodiscard]] std::shared_ptr<const CompositeState>
   snapshot(uint64_t requestId) override;
   [[nodiscard]] bool canSnapshotToDisk() const noexcept override;

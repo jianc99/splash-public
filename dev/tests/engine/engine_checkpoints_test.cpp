@@ -265,7 +265,8 @@ std::vector<uint32_t> replyWithCalls(test::EngineHarness &h, uint64_t id, const 
 }
 
 // A next prompt that writes a reply's first call otherwise, from its tag on or past it, resumes from the last page before
-// it; one that holds the reply as it came resumes from its end and drops that state. A message without a call keeps none.
+// it, and so does another; one that holds the reply as it came resumes from its end and drops that state, unless a prompt
+// resumed from it. A message without a call keeps none.
 void testAReplyWhoseCallChangesResumesBeforeIt() {
   constexpr uint32_t kPrompt = 97;
   for (const uint32_t header : {0U, 12U})
@@ -291,7 +292,10 @@ void testAReplyWhoseCallChangesResumesBeforeIt() {
           next[kPrompt + call + call / 2 % 2] = 5;
           const uint32_t before = (kPrompt + call) / KvCache::pageTokens * KvCache::pageTokens;
           replyWithCalls(h, 2, next, 1, {}, named);
-          require(h.events.starts.back() == (named ? before : 64),
+          replyWithCalls(h, 4, held, 1, {}, named);
+          next[kPrompt + call + call / 2 % 2] = 6;
+          const uint32_t resumed = named ? before : 64;
+          require(h.events.starts[1] == resumed && h.cache.lookup(next, {}).resumeBoundary() == resumed,
                   "a call changed at " + std::to_string(call) + " resumed elsewhere than before it");
         } else {
           replyWithCalls(h, 2, next, 1, {}, named);
@@ -348,11 +352,11 @@ void testTheStateBeforeACallCostsNoOther() {
   }
 }
 
-// In a full cache the state before a call stays beside the reply's last page, however the reply ends, and no other
-// conversation loses a state for it.
+// In a full cache, and where the host refuses the reply's captures from its second page on, the state before a call
+// stays beside the reply's last page, however the reply ends, and no other conversation loses a state for it.
 void testAFullCacheKeepsTheStateBeforeACall() {
-  enum class End { Complete, Cancelled, Joined };
-  for (const End end : {End::Complete, End::Cancelled, End::Joined}) {
+  enum class End { Complete, Refused, Cancelled, Joined };
+  for (const End end : {End::Complete, End::Refused, End::Cancelled, End::Joined}) {
     const auto points = [&](bool named) {
       test::EngineHarness h({.pages = 512, .pageBytes = 1, .extentPages = 16,
                              .memory = test::FakeMemory::Config{}, .limits = {.limitBytes = 1024}});
@@ -363,6 +367,9 @@ void testAFullCacheKeepsTheStateBeforeACall() {
       std::vector<std::vector<uint32_t>> idle;
       for (uint32_t talk = 1; talk <= 12; ++talk)
         idle.push_back(replyWithCalls(h, talk, std::vector<uint32_t>(97, 100 + talk), 70, {}, named));
+      h.model.reservationFailure = metal::AllocationFailure::HostPressure;
+      if (end == End::Refused)
+        h.model.reservationRoom = [&] { return h.events.outputs[20].size() < 40; };
       std::vector<uint32_t> held =
           replyWithCalls(h, 20, std::vector<uint32_t>(97, 9), 240, {{100, kCallTag}}, named, kCallTag, [&] {
             h.runUntil([&] { return h.events.outputs[20].size() >= 200; }, "the reply did not go on past its call");

@@ -1073,6 +1073,8 @@ void Engine::completeAdmission(Request &active, CacheLookup &lookup,
   // A resume passes through its own reply, so only a start shows this.
   if (!resuming) {
     active.rendersReplies = lookup.rendersReply;
+    if (lookup.state)
+      cache_.noteResumed(lookup.state->kvBlock());
     cache_.retireSpare(active.request.id);
   }
   if (lookup.state) {
@@ -2110,13 +2112,13 @@ uint32_t Engine::promptTokensHeld(uint64_t kvTokens) noexcept {
 }
 
 void Engine::settleStaged(Request &active) {
-  const uint32_t at = model_.stagedReply(active.request.id);
+  const uint32_t at = model_.stagedReply(active.request.id, active.beforeCall ? model_.kNewest : active.callAt);
   const StateCheckpoint last = active.latestCheckpoint;
-  if (!at || at > active.publishedTokens || (!active.beforeCall && at > active.callAt) || !last ||
+  if (!at || at > active.publishedTokens || !last ||
       cache_.checkpointState(last.kvBlock) != last || cache_.stateDepth(last.kvBlock) <= active.promptTokens ||
       checkpointPinned(active) || !retireCheckpoint(active))
     return;
-  if (std::shared_ptr<const CompositeState> state = model_.finishReply(active.request.id, {}))
+  if (std::shared_ptr<const CompositeState> state = model_.finishReply(active.request.id, at, {}))
     static_cast<void>(publishReply(active, at, std::move(state), true, active.lastTokenMilliseconds.value_or(0)));
 }
 
@@ -2132,7 +2134,7 @@ bool Engine::saveStagedReply(Request &active) {
   std::shared_ptr<const CompositeState> saved;
   static_cast<void>(allocate(
       [&] {
-        saved = model_.finishReply(id, governor().returningLane());
+        saved = model_.finishReply(id, at, governor().returningLane());
         return StateBuffers{.ok = saved != nullptr};
       },
       {.cls = ClaimClass::Optional, .finishingLane = true, .timing = NeedTiming::Immediate}, Refusal::SettledOnce));

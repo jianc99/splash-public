@@ -416,7 +416,17 @@ struct Runtime::Impl {
     MetalBuffer window;
     QwenLogicalLengths lengths;
   };
-  std::shared_ptr<ReplyDraft> replyDraft;
+  // By slot: the last two pages.
+  std::array<std::shared_ptr<ReplyDraft>, 2> replyDrafts;
+  // The newest that holds at most `tokens`.
+  [[nodiscard]] std::shared_ptr<ReplyDraft> *stagedDraft(uint32_t tokens = Model::kNewest) {
+    std::shared_ptr<ReplyDraft> *newest = nullptr;
+    for (auto &draft : replyDrafts)
+      if (draft && draft->lengths.targetTokens <= tokens &&
+          (!newest || draft->lengths.targetTokens > (*newest)->lengths.targetTokens))
+        newest = &draft;
+    return newest;
+  }
 
   struct DecodeLaneResult final {
     Request *request = nullptr;
@@ -961,8 +971,8 @@ struct Runtime::Impl {
   }
 
   void releaseLane(Request &entry) {
-    if (replyDraft && replyDraft->requestId == entry.id)
-      replyDraft.reset();
+    if (const auto *draft = stagedDraft(); draft && (*draft)->requestId == entry.id)
+      replyDrafts = {};
     if (entry.resultInvalid)
       states.clearDraftRings(entry.stateLane);
     states.releaseLane(entry.stateLane, entry.id);
@@ -3137,11 +3147,11 @@ struct Runtime::Impl {
       if (laneResult.captureLengths.targetTokens <= nextLength) {
         if (laneResult.capture) {
           result.capturedStates.push_back(states.seal(*laneResult.capture, laneResult.captureLengths));
-          if (replyDraft && replyDraft->requestId == entry.id)
-            replyDraft.reset();
+          if (const auto *draft = stagedDraft(); draft && (*draft)->requestId == entry.id)
+            replyDrafts = {};
         } else if (laneResult.draft) {
-          replyDraft = laneResult.draft;
-          replyDraft->lengths = laneResult.captureLengths;
+          laneResult.draft->lengths = laneResult.captureLengths;
+          replyDrafts[laneResult.draft->slot] = laneResult.draft;
         }
       }
     }
@@ -3499,7 +3509,7 @@ Runtime::prefillAsync(const BatchPlan &plan,
                       std::function<void()> completion) {
   impl_->requireCommand(plan, items);
   validatePlan(plan, items, WorkKind::Prefill);
-  impl_->replyDraft.reset();
+  impl_->replyDrafts = {};
   if (plan.decodeStage != DecodeStage::Regular) {
     throw std::invalid_argument("Qwen prefill cannot resume a mask plan");
   }
@@ -3959,7 +3969,9 @@ std::shared_ptr<StateReservation> Runtime::borrowReply(uint64_t requestId) {
   const uint64_t cell = layout.target.cachedCellBytes();
   if (!cell || cell > layout.target.runningCellBytes())
     return {};
-  const uint32_t slot = impl_->replyDraft ? impl_->replyDraft->slot ^ 1 : 0;
+  const auto *newest = impl_->stagedDraft();
+  const uint32_t slot = newest ? (*newest)->slot ^ 1 : 0;
+  impl_->replyDrafts[slot].reset();
   auto &backend = impl_->backend;
   const auto space = impl_->prefillArena->borrowTarget(backend, alignUp(layout.cachedBytes()), slot);
   if (!space)
@@ -3972,16 +3984,16 @@ std::shared_ptr<StateReservation> Runtime::borrowReply(uint64_t requestId) {
   return draft;
 }
 
-uint32_t Runtime::stagedReply(uint64_t requestId) const noexcept {
-  const auto &draft = impl_->replyDraft;
-  return draft && draft->requestId == requestId ? static_cast<uint32_t>(draft->lengths.targetTokens) : 0;
+uint32_t Runtime::stagedReply(uint64_t requestId, uint32_t upTo) const noexcept {
+  const auto *draft = impl_->stagedDraft(upTo);
+  return draft && (*draft)->requestId == requestId ? static_cast<uint32_t>((*draft)->lengths.targetTokens) : 0;
 }
 
 std::shared_ptr<const CompositeState>
-Runtime::finishReply(uint64_t requestId, const std::function<void(uint64_t)> &fund) {
-  if (!stagedReply(requestId))
+Runtime::finishReply(uint64_t requestId, uint32_t tokens, const std::function<void(uint64_t)> &fund) {
+  if (!tokens || stagedReply(requestId, tokens) != tokens)
     return {};
-  auto draft = std::exchange(impl_->replyDraft, {});
+  auto draft = std::exchange(*impl_->stagedDraft(tokens), {});
   if (fund) {
     // The decode ticket has drained, but a speculative next draft may still read the departing lane's rings.
     impl_->dropDraftAhead();

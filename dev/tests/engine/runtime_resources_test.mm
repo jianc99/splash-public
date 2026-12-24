@@ -2245,7 +2245,7 @@ void testABorrowedReplyRestoresLikeAnOrdinaryCapture(const char *metallibPath) {
     if (borrow) {
       const test::ClaimScope ending(governor, {.cls = ClaimClass::Optional, .finishingLane = true,
                                                .timing = NeedTiming::Immediate});
-      state = runtime->finishReply(id, idle ? std::function<void(uint64_t)>{} : governor.returningLane());
+      state = runtime->finishReply(id, boundary, idle ? std::function<void(uint64_t)>{} : governor.returningLane());
       require(resources->backend().refreshMemoryStats().allocatedBytes <= before,
               "a borrowed capture grew past its lane's charge");
     }

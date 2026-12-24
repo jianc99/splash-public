@@ -601,7 +601,8 @@ public:
   void markReply(StateCheckpoint checkpoint, StateCache::Reply kind, bool spare = false) noexcept {
     states_.markReply(checkpoint, kind, spare);
   }
-  // Drops one spare, of this request's chain where one is named; whether it had one.
+  void noteResumed(uint64_t block) noexcept { states_.noteResumed(block); }
+  // Drops one spare, of this request's chain that no prompt resumed from where one is named; whether it had one.
   bool retireSpare(std::optional<uint64_t> requestId = std::nullopt) noexcept;
   [[nodiscard]] bool checkpointPinned(StateCheckpoint checkpoint) const noexcept {
     return states_.checkpointPinned(checkpoint);

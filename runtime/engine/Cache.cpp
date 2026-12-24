@@ -1212,7 +1212,7 @@ size_t Cache::depthOnChain(uint64_t requestId, uint64_t block) const {
 bool Cache::retireSpare(std::optional<uint64_t> requestId) noexcept {
   for (auto next = states_.checkpointCandidate(); next && states_.spare(next->id);
        next = states_.checkpointCandidate(next))
-    if (!requestId || depthOnChain(*requestId, next->id))
+    if (!requestId || (!states_.resumed(next->id) && depthOnChain(*requestId, next->id)))
       return states_.retireCheckpointState(states_.checkpointState(next->id));
   return false;
 }

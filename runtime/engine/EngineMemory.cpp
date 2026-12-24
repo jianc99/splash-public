@@ -764,8 +764,8 @@ void Engine::reserveReplyCapture(Request &active, std::vector<StateCapture> &sta
   const uint32_t output = active.outputLimit - (held - active.promptTokens);
   if (page - held > std::min(model::ExecutionLimits::targetVerifyRows, output))
     return;
-  // The memory prefill lends holds two pages, so the last before a call leaves it.
-  if (model_.stagedReply(active.request.id) <= active.callAt)
+  // The memory prefill lends holds two pages, so the last before a call leaves it before the second after it.
+  if (!active.beforeCall)
     settleStaged(active);
   // Claim once a page, and spare the running lanes' recovery points. A reply one page past a resident prompt state does
   // not trade the prompt's earlier recovery point for its own.
