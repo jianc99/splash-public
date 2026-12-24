@@ -785,18 +785,11 @@ def growing_requests(run: Run):
 def shared_tokens(record: dict, before: dict) -> int | None:
     """The tokens a growing request's prompt shares with that of `before`,
     its conversation's previous one, as the server counts them. The client
-    counts the tokens /tokenize reads in both prompts (clients.Turns'
-    `shared`): the server's, as long as the server counted each prompt as
-    the client did. The counts part once a reply's text spells a tag of the
-    tokenizer, as that of a model that opens a second think block does: sent
-    back, the tag is text a client sent, which the server encodes as its
-    characters and /tokenize reads as the one token (docs/api.md), in that
-    prompt and every later one of its conversation. Of two prompts whose
-    counts so part, the later shares the whole earlier one, as the server
-    counted it, where it holds every token the client read of it and is no
-    shorter to the server: the most the two can share, so that a turn judged
-    by it never passes on less. Where it does not, how many of the tags the
-    two share is unknown: None."""
+    counts what /tokenize reads, and the counts part once a reply reads
+    otherwise to the server (docs/api.md): its text spells a tag, or the model
+    generated it as other tokens than its text encodes to. The later prompt
+    then shares the whole earlier one where it holds every token the client
+    read of it and is no shorter to the server; else the count is unknown."""
     if all(each["tokenized"] == each["prompt"] for each in (record, before)):
         return record["shared"]
     if record["shared"] == before["tokenized"] and before["prompt"] <= record["prompt"]:
@@ -834,14 +827,10 @@ def unjudged(run: Run) -> list[str]:
     most that length; a growing turn's request lacks its prompt's tokens or,
     after its conversation's first, how many of them it shares with the
     previous one's (clients.Turns), as a run recorded before those does; or
-    the client tokenized a prompt to another count than the server's
-    (clients.prompt_tokens) where no tag that a reply spelled accounts for
-    it, or where it leaves the tokens two prompts share unknown
-    (shared_tokens): to more tokens than the server's, which counts such a
-    tag as more; in a conversation's first prompt, which holds no reply; or
-    in one of two consecutive prompts of which the later does not hold all
-    of the earlier. Of each conversation the first such prompt is named:
-    what its later ones share follows from it."""
+    the client tokenized a prompt to another count than the server's where no
+    reply accounts for it, in a conversation's first prompt, or where the
+    tokens it shares are unknown (shared_tokens). Of each conversation the
+    first such prompt is named."""
     requests = [e for e in run.events if e.get("kind") == "request"]
     if not requests or any(
         type(e.get("prompt")) is not int
@@ -867,9 +856,7 @@ def unjudged(run: Run) -> list[str]:
             continue
         prompt = f"conversation: turn {e['turn']}, conversation {e['conv']}'s prompt"
         apart = before is not None and shared_tokens(e, before) is None
-        if e["tokenized"] > e["prompt"] or (
-            e["tokenized"] < e["prompt"] and (before is None or apart)
-        ):
+        if e["tokenized"] != e["prompt"] and (before is None or apart):
             reasons.append(
                 f"{prompt} tokenized to {e['tokenized']} tokens, not the server's "
                 f"{e['prompt']}"
