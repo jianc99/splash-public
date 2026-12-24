@@ -274,6 +274,14 @@ class UpdateTest(unittest.TestCase):
         self.assertEqual(self.downloads, [GGUF])
         self.assertEqual(self.ranges, [])
 
+    def test_the_copy_is_looked_for_in_the_repositorys_own_cache(self):
+        """components._repair downloads into a folder of its own."""
+        self.publish(GGUF, gguf, CHANGED)
+        for cache, copy in ((self.cache, EARLIER), (self.root / "apart", None)):
+            repository = hub.Repository(REPO, COMMIT, {GGUF}, cache=cache)
+            found = delta.cached_copy(repository, GGUF)
+            self.assertEqual(found and found[0], copy)
+
     def test_the_copy_is_cloned_where_the_volume_can(self):
         self.publish(GGUF, gguf, CHANGED)
         clones = []

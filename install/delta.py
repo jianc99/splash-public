@@ -46,8 +46,8 @@ def update(repo, name, reserve=0) -> bool:
 
 def cached_copy(repo, name):
     """(commit, file) of the newest other snapshot of repo that holds name, or None."""
-    for commit in hub.cached_snapshots(repo.name):
-        path = hub.snapshot(repo.name, commit) / name
+    for commit in hub.cached_snapshots(repo.name, repo.cache):
+        path = hub.snapshot(repo.name, commit, repo.cache) / name
         if commit != repo.revision and path.is_file():
             return commit, path.resolve()
     return None

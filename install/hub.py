@@ -5,8 +5,10 @@ from __future__ import annotations
 
 import errno
 import fcntl
+import functools
 import hashlib
 import importlib.util
+import inspect
 import json
 import os
 import shutil
@@ -87,11 +89,13 @@ LOG_PROGRESS_SECONDS = 30
 # Seconds a download's caller waits on it at a time, the longest Ctrl+C
 # takes to reach that caller (_interruptible).
 INTERRUPT_INTERVAL = 0.1
-# Seconds Xet is looked at a time, the looks it is judged by, twice the 300 s after which
-# hf_xet replaces a silent connection, and how many times sooner HTTPS must bring a file
-# for Xet to be left (_watch_xet).
+# Seconds after which hf_xet replaces a silent connection, and HTTPS taken for its pace
+# ends (_resume_https).
+XET_SILENCE = 300
+# Seconds Xet is looked at a time, the looks it is judged by, and how many times sooner
+# HTTPS must bring a file for Xet to be left (_watch_xet).
 XET_LOOK = 30
-XET_LOOKS = 20
+XET_LOOKS = 2 * XET_SILENCE // XET_LOOK
 XET_MARGIN = 2
 
 # Whether Repository.download reports its progress as JSON lines on stdout,
@@ -219,16 +223,16 @@ def cached_repositories() -> list[str]:
     )
 
 
-def snapshot(repo_id: str, commit: str) -> Path:
-    return folder(repo_id) / "snapshots" / commit
+def snapshot(repo_id: str, commit: str, cache=None) -> Path:
+    return folder(repo_id, cache) / "snapshots" / commit
 
 
-def cached_snapshots(repo_id: str) -> list[str]:
+def cached_snapshots(repo_id: str, cache=None) -> list[str]:
     """The commits of repo_id whose snapshots the Hub cache holds, the one
     whose folder changed last first."""
     snapshots = [
         path
-        for path in (folder(repo_id) / "snapshots").glob("*")
+        for path in (folder(repo_id, cache) / "snapshots").glob("*")
         if models.is_hex_digest(path.name, 40) and path.is_dir()
     ]
     snapshots.sort(key=lambda path: path.stat().st_mtime_ns, reverse=True)
@@ -1173,12 +1177,41 @@ def _https_pace(repo, name):
     return 0.0
 
 
+def _resume_https():
+    """Have huggingface_hub's HTTPS wait for a line that is away and go on from the bytes
+    that came, as hf_xet does, until XET_SILENCE brought none: it would delete them."""
+    import httpx
+    from huggingface_hub import file_download
+    from socksio.exceptions import SOCKSError
+
+    http_get = inspect.unwrap(file_download.http_get)
+
+    @functools.wraps(http_get)
+    def resume(url, temp_file, *, tqdm_class, **options):
+        if "_tqdm_bar" in options:  # http_get's own call, after some breaks.
+            return http_get(url, temp_file, **options)
+        bar = (tqdm_class or _network_counter())(total=options["expected_size"])
+        options["_tqdm_bar"], came = bar, None
+        while True:
+            try:
+                return http_get(url, temp_file, resume_size=temp_file.tell(), **options)
+            except (httpx.HTTPError, SOCKSError) as error:
+                if temp_file.tell() != came:
+                    came, since = temp_file.tell(), time.monotonic()
+                silent = time.monotonic() - since > XET_SILENCE
+                if silent or failure_kind(error) in ("auth", "not_found"):
+                    raise
+            time.sleep(1)
+
+    file_download.http_get = resume
+
+
 def _fetch(repo, names, counted, margin=XET_MARGIN):
     """snapshot_download of repo's names: over Xet one file at a time, as four can make
     the Hub answer 429, the largest first; one that fails, or is much slower than HTTPS,
     goes on over HTTPS, for the rest of the process but for files over 50 GB, which only
-    Xet brings. HTTPS breaks at a drop that hf_xet waits out: taken for its pace, it gives
-    way to Xet again, and must then be twice as much faster."""
+    Xet brings. HTTPS that was taken for its pace and fails gives way to Xet again, and
+    must then be twice as much faster."""
     global left_xet
     from huggingface_hub import constants, snapshot_download
 
@@ -1232,6 +1265,8 @@ def _fetch(repo, names, counted, margin=XET_MARGIN):
             f"cannot download {repo.name} without Xet, which alone brings files over "
             "50 GB: unset HF_HUB_DISABLE_XET"
         )
+    if left_xet == XET_SLOWER:
+        _resume_https()
     try:
         return download(names, xet=False)
     except network_errors() as error:

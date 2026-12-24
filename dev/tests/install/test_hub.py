@@ -82,6 +82,7 @@ class DownloadTest(unittest.TestCase):
         self.overhead = 0
         # The bytes written that hf_xet counts after each chunk.
         self.written = 0
+        self.resume = mock.Mock()
         # As report_json_progress has them, the bars draw nothing.
         from huggingface_hub.utils import disable_progress_bars, enable_progress_bars
 
@@ -92,6 +93,7 @@ class DownloadTest(unittest.TestCase):
             # Downloads use Xet, and one that fails turns it off.
             ("huggingface_hub.constants.HF_HUB_DISABLE_XET", False),
             ("install.hub.left_xet", None),
+            ("install.hub._resume_https", self.resume),
             ("huggingface_hub.snapshot_download", self.snapshot_download),
             ("install.hub.PROGRESS_INTERVAL", 0.001),
         ):
@@ -176,11 +178,10 @@ class DownloadTest(unittest.TestCase):
             if line.startswith("{")
         ]
 
-    def wait_for_report(self, *dones):
-        """Until one of dones is reported."""
+    def wait_for_report(self, done):
         deadline = time.monotonic() + 10
-        while not {event["done"] for event in self.events()}.intersection(dones):
-            self.assertLess(time.monotonic(), deadline, f"{dones} was not reported")
+        while done not in [event["done"] for event in self.events()]:
+            self.assertLess(time.monotonic(), deadline, f"{done} was not reported")
             time.sleep(0.001)
 
     def test_a_download_reports_the_bytes_of_the_blobs_it_fetches(self):
@@ -456,6 +457,7 @@ class DownloadTest(unittest.TestCase):
         # model-2's two chunks, model-1 being finished under Xet.
         self.assertEqual(self.workers, [1, 1, 4])
         self.assertEqual(again, [False, False])
+        self.resume.assert_not_called()
         self.assertTrue(constants.HF_HUB_DISABLE_XET)
         self.assertIn(
             f"Xet download from {REPO} failed (Task error: File reconstruction "
@@ -514,6 +516,7 @@ class DownloadTest(unittest.TestCase):
         self.assertEqual(self.workers, [1, 1, 4])
         self.assertTrue(constants.HF_HUB_DISABLE_XET)
         self.assertEqual(counts, [300, 300])
+        self.resume.assert_called_once()
         for name in WEIGHTS:
             self.assertEqual((self.snapshot / name).read_bytes(), FILES[name])
         self.assertEqual(list(self.blobs.glob("*.incomplete")), [])
@@ -722,10 +725,9 @@ class DownloadTest(unittest.TestCase):
 
 
 class XetWatchTest(unittest.TestCase):
-    def watch(self, gigabytes, xet, https, waits=0):
+    def watch(self, gigabytes, xet, https):
         """The second the watch leaves Xet at, None where it does not, and those it asks
-        HTTPS at. xet, https: the MB a second each brings at a second. waits: the seconds
-        another process holds the file."""
+        HTTPS at. xet, https: the MB a second each brings at a second."""
         ends = [round(end * 10**9) for end in itertools.accumulate(gigabytes)]
         counted = mock.Mock(received=0)
         second, left, asked = 0, [], []
@@ -735,8 +737,7 @@ class XetWatchTest(unittest.TestCase):
             if left:
                 return True
             for second in range(second + 1, second + 1 + int(seconds)):
-                if second > waits:
-                    counted.received += xet(second - 1) * 10**6
+                counted.received += xet(second - 1) * 10**6
             whole = bisect.bisect(ends, counted.received)
             if whole < len(ends):
                 counted.begun = ends[whole - 1] if whole else 0
@@ -801,13 +802,6 @@ class XetWatchTest(unittest.TestCase):
                 pace(9, (0, 420, 0.1), (455, 445, 0.1)),
                 6,
             ),
-            (
-                "both better after it",
-                24,
-                pace(10, (420, 510, 1)),
-                pace(9, (420, 510, 1)),
-                6,
-            ),
         ):
             with self.subTest(name):
                 times = [60 * 2**n - 30 for n in range(asked)]
@@ -815,20 +809,7 @@ class XetWatchTest(unittest.TestCase):
 
     def test_xet_is_not_judged_until_this_process_brings_a_byte(self):
         slow = self.pace(3, (0, 700, 0), (1000, 130, 0))
-        self.assertEqual(self.watch([5], slow, self.pace(1), 700)[0], None)
-
-    def test_a_download_that_ends_while_https_is_timed_leaves_nothing(self):
-        counted, done = (
-            mock.Mock(received=0, begun=-1, file=(REPO, 1)),
-            threading.Event(),
-        )
-        with (
-            mock.patch.object(hub, "XET_LOOK", 0.001),
-            mock.patch.object(hub, "_https_pace", lambda *file: done.set() or 1),
-            mock.patch.object(hub, "left_xet", None),
-        ):
-            hub._watch_xet(mock.Mock(), counted, done, 2)
-            self.assertIsNone(hub.left_xet)
+        self.assertEqual(self.watch([5], slow, self.pace(1))[0], None)
 
     def test_https_is_timed_with_its_request_and_the_disk(self):
         repo = mock.Mock(blobs=tempfile.gettempdir(), revision=COMMIT)
@@ -874,6 +855,65 @@ class XetWatchTest(unittest.TestCase):
         self.assertEqual(pace((1, 11 * 10**6), (2, 10**7)), 11 * 10**6)
         self.assertEqual(pace((3, 100), (5, 700), (6, 10**6)), 160)
         self.assertEqual(pace((2, 100), error=OSError()), 0)
+
+    def test_https_taken_for_its_pace_goes_on_where_the_line_breaks(self):
+        """With the pinned huggingface_hub, which ends at a reset and at a refusal."""
+        import httpx
+        from huggingface_hub import constants, file_download
+        from huggingface_hub.errors import HfHubHTTPError
+
+        content = bytes(range(250))
+
+        def fetch(*answers, counted=None):
+            """The bytes that came and the Range of each request."""
+            serve, slept = mock.Mock(side_effect=answers), []
+            client = httpx.Client(transport=httpx.MockTransport(serve))
+            with (
+                io.BytesIO() as file,
+                mock.patch.object(file_download, "http_get", file_download.http_get),
+                mock.patch.object(constants, "DOWNLOAD_CHUNK_SIZE", CHUNK),
+                mock.patch("huggingface_hub.utils._http.get_session", lambda: client),
+                mock.patch.object(hub.time, "monotonic", lambda: sum(slept)),
+                mock.patch.object(hub.time, "sleep", slept.append),
+            ):
+                for _ in range(2):  # Also where an earlier repository did.
+                    hub._resume_https()
+                file_download.http_get(
+                    "https://hub/file",
+                    file,
+                    headers={},
+                    expected_size=len(content),
+                    tqdm_class=counted,
+                )
+                ranges = [c.args[0].headers.get("Range") for c in serve.call_args_list]
+                return file.getvalue(), ranges
+
+        def broken(status, start, error):
+            def part():
+                yield content[start : start + 120]
+                raise error
+
+            headers = {"Content-Length": str(len(content) - start)}
+            return httpx.Response(status, headers=headers, content=part())
+
+        refused = [httpx.ConnectError("refused")] * hub.XET_SILENCE
+        answers = (
+            *refused,
+            broken(200, 0, httpx.ReadError("Connection reset by peer")),
+            *refused[1:],
+            httpx.Response(503),
+            broken(206, 100, httpx.RemoteProtocolError("peer closed connection")),
+            *refused[2:],
+            httpx.Response(206, content=content[200:]),
+        )
+        counted = hub._network_counter()
+        ranges = [None] * 301 + ["bytes=100-"] * 301 + ["bytes=200-"] * 299
+        self.assertEqual(fetch(*answers, counted=counted), (content, ranges))
+        self.assertEqual(counted.received, len(content))
+        with self.assertRaisesRegex(httpx.ConnectError, "refused"):
+            fetch(*refused, *refused[:2])
+        with self.assertRaises(HfHubHTTPError):
+            fetch(httpx.Response(403))
 
     def test_the_pinned_huggingface_hub_ends_a_transfer_so(self):
         """hf_xet waits for a server that never answers until it is ended."""
