@@ -1165,18 +1165,19 @@ def _watch_xet(repo, counted, done):
         paces.append(came / XET_SLOT)
         if len(paces) < due:
             continue
-        looks, margin = paces[-XET_SLOTS:], 1
+        looks, margin, until = paces[-XET_SLOTS:], 1, begun
         if max(looks) >= XET_CRAWL or counted.received - counted.begun >= XET_KEPT:
             if len(paces) < XET_WINDOW:
                 continue
-            looks, margin, begun = paces[-XET_WINDOW:], XET_MARGIN, time.monotonic()
+            looks, margin, until = paces[-XET_WINDOW:], XET_MARGIN, time.monotonic()
         # No less than the last: the line may just have recovered.
         pace = max(sum(looks) / len(looks), looks[-1])
         # The seconds HTTPS may take.
         left = (counted.fetch - counted.received) / pace / margin
-        left -= begun - counted.asked[name]
+        left -= until - counted.asked[name]
         if left > 0:
-            if _https_pace(repo, name) * left > counted.fetch - counted.begun:
+            whole = _https_pace(repo, name) * left > counted.fetch - counted.begun
+            if whole and not done.is_set():
                 break
             due = len(paces) + XET_SLOTS
     left_xet = XET_SLOWER
@@ -1218,6 +1219,7 @@ def _fetch(repo, names, counted):
     HTTPS taken for its pace gives way to Xet again where it fails."""
     global left_xet
     from huggingface_hub import constants, snapshot_download
+    from huggingface_hub.utils._xet import abort_xet_session
 
     def download(files, xet):
         constants.HF_HUB_DISABLE_XET = not xet
@@ -1239,6 +1241,7 @@ def _fetch(repo, names, counted):
             flush=True,
         )
         _remove_partial_files(repo.blobs)
+        abort_xet_session()  # One that got no token fails each later file.
 
     files = {name: size for name in names for size, _ in repo.missing([name])}
     large = [n for n in files if files[n] > constants.MAX_HTTP_DOWNLOAD_SIZE]
@@ -1258,14 +1261,12 @@ def _fetch(repo, names, counted):
             if not left_xet:
                 return download(names, xet=True)
         except failures as error:
-            kind = failure_kind(error)
-            if kind in ("auth", "not_found", "disk"):
+            if failure_kind(error) in ("auth", "not_found", "disk"):
                 raise  # HTTPS would meet it too.
             if counted.file[0] in large:
                 raise models.ModelError(
                     f"Xet download from {repo.name} failed ({reason(error)}), and HTTPS "
-                    "brings no file over 50 GB: try again",
-                    kind=kind,
+                    "brings no file over 50 GB: try again"
                 ) from error
             left_xet = left_xet or f"failed ({reason(error)})"
         finally:

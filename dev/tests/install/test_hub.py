@@ -450,7 +450,10 @@ class DownloadTest(unittest.TestCase):
                     left.write_bytes(b"2" * CHUNK)
                     raise error
 
-            with self.subTest(error):
+            with (
+                self.subTest(error),
+                mock.patch("huggingface_hub.utils._xet.abort_xet_session") as end,
+            ):
                 hub.left_xet, constants.HF_HUB_DISABLE_XET = None, False
                 self.done, self.after_chunk = 0, refuse
                 self.workers.clear()
@@ -464,6 +467,7 @@ class DownloadTest(unittest.TestCase):
                 self.assertEqual(self.workers, [1, 1, 4])
                 self.assertEqual(again, [False, False])
                 self.assertTrue(constants.HF_HUB_DISABLE_XET)
+                end.assert_called_once()
                 self.assertIn(
                     f"Xet download from {REPO} failed ({error}); downloading over HTTPS.",
                     self.stdout.getvalue(),
@@ -745,10 +749,11 @@ class DownloadTest(unittest.TestCase):
 
 
 class XetWatchTest(unittest.TestCase):
-    def watch(self, gigabytes, xet, https, earlier=0):
+    def watch(self, gigabytes, xet, https, earlier=0, ended=False):
         """The second the watch leaves Xet at, None where it does not, and those it asks
         HTTPS at. gigabytes: the files' sizes; xet, https: the MB a second each brings at a
-        second; earlier: the seconds other goes at the first file took."""
+        second; earlier: the seconds other goes at the first file took; ended: whether the
+        download ends while HTTPS is timed."""
         ends = [round(end * 10**9) for end in itertools.accumulate(gigabytes)]
         counted = mock.Mock(received=0, begun=0, fetch=ends[-1], asked={0: -earlier})
         counted.file = 0, ends[0], 0
@@ -756,7 +761,7 @@ class XetWatchTest(unittest.TestCase):
 
         def look(seconds):
             nonlocal second
-            if left:
+            if left or ended and asked:
                 return True
             for second in range(second + 1, second + 1 + int(seconds)):
                 counted.received += xet(second - 1) * 10**6
@@ -779,7 +784,8 @@ class XetWatchTest(unittest.TestCase):
                 lambda: left.append(second),
             ),
         ):
-            hub._watch_xet(mock.Mock(), counted, mock.Mock(wait=look))
+            done = mock.Mock(wait=look, is_set=lambda: ended)
+            hub._watch_xet(mock.Mock(), counted, done)
             self.assertEqual(bool(left), hub.left_xet == hub.XET_SLOWER)
         return (left or [None])[0], asked
 
@@ -809,17 +815,22 @@ class XetWatchTest(unittest.TestCase):
 
     def test_any_other_transfer_stays_on_xet(self):
         pace, ever = self.pace, 10**9
-        slow = pace(20, (0, 599, 0.1))
+        slow, late = pace(20, (0, 599, 0.1)), pace(10, (19, ever, 0.04))
         for name, gigabytes, xet, https, asked in (
             ("a healthy one", 60, pace(2), pace(100), []),
             ("not fifty times sooner", 7, pace(0.2), pace(50), [600, 660]),
             ("a crawl HTTPS shares", 0.005, pace(0.04), pace(0.04), [60, 120]),
-            ("the end of a file", 24, pace(40, (599, ever, 0.02)), pace(5), []),
+            ("a crawl at 190 of 200 MB", 0.2, late, pace(0.5), [90, 150, 210]),
+            ("a crawl at 24 GB", 24, pace(40, (599, ever, 0.02)), pace(5), []),
             ("one that recovers", 24, slow, slow, []),
             ("one silent for long", 5, pace(2, (500, 1200, 0)), pace(9), []),
         ):
             with self.subTest(name):
                 self.assertEqual(self.watch([gigabytes], xet, https), (None, asked))
+
+    def test_a_download_that_ends_while_https_is_timed_leaves_nothing(self):
+        crawl, https = self.pace(0.04), self.pace(5)
+        self.assertEqual(self.watch([1], crawl, https, ended=True), (None, [60]))
 
     def test_what_earlier_goes_took_counts_to_https(self):
         crawl, https = self.pace(0.04), self.pace(0.05)
@@ -830,7 +841,7 @@ class XetWatchTest(unittest.TestCase):
         repo = mock.Mock(revision=COMMIT)
         repo.name = REPO
 
-        def pace(*chunks, error=None):
+        def pace(*chunks, error=None, refused=None):
             """chunks: (the second each comes at, its bytes), asked for in one second."""
             second = 0
 
@@ -844,7 +855,9 @@ class XetWatchTest(unittest.TestCase):
             def ask(*args, **options):
                 nonlocal second
                 second += 1
-                return contextlib.nullcontext(mock.Mock(iter_bytes=serve))
+                answer = mock.Mock(iter_bytes=serve)
+                answer.raise_for_status.side_effect = refused
+                return contextlib.nullcontext(answer)
 
             stream = mock.Mock(side_effect=ask)
             with (
@@ -864,6 +877,7 @@ class XetWatchTest(unittest.TestCase):
         # Three seconds are enough.
         self.assertEqual(pace((3, 100), (5, 700), (6, 10**6)), 160)
         self.assertEqual(pace((2, 100), error=OSError()), 0)
+        self.assertEqual(pace((2, 100), refused=OSError()), 0)
 
     def test_the_pinned_huggingface_hub_ends_a_transfer_so(self):
         """hf_xet waits for a server that never answers until it is ended. Ended while it

@@ -214,6 +214,21 @@ which the app words by its kind and `splash serve` records as its start's
 failure. It is an interface between Splash's front ends and its installer, not
 a public one.
 
+`hub._fetch` hands huggingface_hub the missing files, one at a time over Xet, the
+largest first, or four at once over HTTPS. Beside Xet, `hub._watch_xet` reads
+every 15 s how many bytes this process received; a slot that brought none does
+not count, as the line is down or another process holds the file. It times HTTPS
+(`hub._https_pace`), and leaves Xet for the rest of the process, by one of two
+rules. After four slots under 50 KB/s in a row, before 256 MB of the file came,
+HTTPS has to bring all that is missing sooner than Xet its rest. After ten
+minutes of slots at any pace it has to do so in a fiftieth of Xet's time, less
+what the file took so far: huggingface_hub deletes a file's bytes where the line
+drops, so an HTTPS that breaks off costs no more than that fiftieth, and a
+download HTTPS cannot help so much asks it nothing. What fails gives way to the
+other: Xet to HTTPS, whether its token's request failed or its transfer, but for
+a refused login, a missing file and a full disk, which HTTPS would meet too, and
+HTTPS that was taken for its pace to Xet, but for a full disk.
+
 huggingface_hub downloads on threads it joins, which finish their files
 before an interrupt reaches the program, so the download runs on a thread of
 its own (`hub._interruptible`) and Ctrl+C or SIGTERM stops the installer
