@@ -18,10 +18,8 @@ namespace splash::model {
 
 namespace {
 
-// The header weightFileHeader writes, which the first section follows.
 constexpr uint64_t kHeaderBytes = std::tuple_size_v<decltype(weightFileHeader({}, 0, 0))>;
 
-// Where the section after `offset` starts: the next section boundary.
 uint64_t sectionStart(uint64_t offset) {
     static_cast<void>(
         checkedAdd<WeightStoreError>(offset, kWeightFileAlignment - 1, "weight image section offset"));
@@ -37,9 +35,7 @@ struct WeightFile::Impl {
     WeightFileRecord record;
     uint64_t offset = kHeaderBytes;
 
-    // The `bytes` bytes at `offset` of the image as a reader parses them:
-    // its memory's, or, while it holds none, those its plan writes there;
-    // null where neither holds them.
+    // The image's bytes from its memory or, while it holds none, from its plan; null where neither holds them.
     [[nodiscard]] const uint8_t *parsed(uint64_t at, uint64_t bytes) const {
         if (const auto *contents = static_cast<const uint8_t *>(base.contents())) return contents + at;
         if (planned)
@@ -97,6 +93,10 @@ metal::MetalBuffer WeightFile::section(uint64_t bytes,
     return impl_->backend->view(impl_->base, start, bytes);
 }
 
+metal::MetalBuffer WeightFile::view(const metal::MetalBuffer &section, uint64_t offset, uint64_t bytes) const {
+    return impl_->backend->view(section, offset, bytes);
+}
+
 std::span<const uint8_t> WeightFile::read(uint64_t bytes, std::string_view label) {
     const uint64_t start = sectionStart(impl_->offset);
     static_cast<void>(section(bytes, label));
@@ -134,9 +134,7 @@ GgufTensorDescriptor readGgufDescriptor(WeightFile &file, std::string_view label
     return d;
 }
 
-// A tensor's rows as stored, rowBytes each, after a descriptor that names no
-// planes or meta units (model/GgufImageLayout.hpp): a float segment's rows or
-// a token table's.
+// A tensor's rows as stored; their descriptor names no planes or meta units (model/GgufImageLayout.hpp).
 metal::MetalBuffer readRows(WeightFile &file, const GgufTensorDescriptor &d, uint64_t rowBytes,
                             std::string_view label) {
     if (!rowBytes || d.p0 || d.p1 || d.metaBytes || d.metaGroups || d.plane1Bytes || d.metaTotalBytes ||
@@ -145,8 +143,7 @@ metal::MetalBuffer readRows(WeightFile &file, const GgufTensorDescriptor &d, uin
     return file.section(d.plane0Bytes, std::string(label) + "-rows");
 }
 
-// A float segment (ops::QuantizedSegment::rows): F32 or BF16 values, or the
-// native blocks of a quantized type.
+// F32 or BF16 values, or the native blocks of a quantized type.
 ops::QuantizedSegment readFloatRows(WeightFile &file, const GgufTensorDescriptor &d, std::string_view label) {
     const uint32_t format = d.type == ggml::kF32 ? ops::QuantizedSegment::kFloat32 : gguf_format_of(d.type);
     const uint64_t rowBytes = ops::QuantizedSegment::rowBytes(format, d.inputSize);
@@ -172,14 +169,13 @@ ops::QuantizedSegment readTrellis(WeightFile &file, const GgufTensorDescriptor &
 ops::QuantizedSegment readQuantizedSegment(WeightFile &file, std::string_view label, uint32_t experts) {
     const GgufTensorDescriptor d = readGgufDescriptor(file, label);
     if (d.type == kOqhImageType) return readTrellis(file, d, experts, label);
-    // F32 or BF16 values as stored, which no meta unit describes (a GGUF's F32
-    // alpha/beta, its QSA indexer); a repacked BF16 tensor has planes.
+    // BF16 values as stored have no meta units; a repacked BF16 tensor has planes.
     if (d.type == ggml::kF32 || (d.type == ggml::kBF16 && !d.metaGroups)) return readFloatRows(file, d, label);
     const uint32_t format = gguf_format_of(d.type);
     if (format == GGUF_FMT_COUNT)
         throw WeightStoreError("unsupported GGUF tensor type " + std::to_string(d.type));
-    const QuantFormat &layout = kQuantFormats[format];
-    // Quantized planes fill whole tiles; float tensors are rows as stored.
+    const bool uniform = format == GGUF_FMT_Q4K && d.metaBytes == QUANT_UNIFORM_META_BYTES;
+    const QuantFormat layout = quant_planes(uniform ? GGUF_FMT_Q4K_UNIFORM : format);
     if (d.outputSize % QUANT_TILE_ROWS || d.inputSize % ggufColumnUnit(layout))
         throw WeightStoreError("GGUF tensor shape is not tile aligned: " + std::string(label));
     const GgufPlaneBytes planes = ggufPlaneBytes(layout, d.outputSize, d.inputSize);
@@ -193,7 +189,7 @@ ops::QuantizedSegment readQuantizedSegment(WeightFile &file, std::string_view la
     metal::MetalBuffer meta = file.section(d.metaTotalBytes, std::string(label) + "-meta");
     auto result = ops::QuantizedSegment::planes(format, d.outputSize, d.inputSize, std::move(plane0),
                                                 std::move(plane1), std::move(meta));
-    result.uniformQ4K = file.uniformQ4K && format == GGUF_FMT_Q4K;
+    if (uniform) result.codes = ops::QuantizedSegment::Codes::Uniform;
     return result;
 }
 
@@ -211,12 +207,29 @@ ops::Projection readBlockProjection(WeightFile &file, uint32_t outputSize, uint3
     return {outputSize, inputSize, ops::BlockWeights{{std::move(segment)}}};
 }
 
+ops::Projection readHead(WeightFile &file, uint32_t vocabulary, uint32_t inputSize) {
+    ops::QuantizedSegment segment = readQuantizedSegment(file, "logits");
+    if (segment.outputSize != vocabulary || segment.inputSize != inputSize)
+        throw WeightStoreError("the head does not match the layout");
+    if (file.splitHead) {
+        const uint64_t groups = uint64_t{vocabulary} * inputSize / 32, leading = groups * QUANT_LEADING_BYTES;
+        const metal::MetalBuffer planes = segment.plane0;
+        segment.codes = ops::QuantizedSegment::Codes::Split;
+        segment.plane0 = file.view(planes, 0, leading);
+        segment.plane1 = file.view(planes, leading, groups * QUANT_TRAILING_BYTES);
+        segment.norms = file.section(uint64_t{vocabulary} * sizeof(float), "logits-norms");
+    }
+    ops::Projection head{vocabulary, inputSize, ops::BlockWeights{{std::move(segment)}}};
+    // bf16 logits would round near-ties together: their spacing is 0.125 at logits of 16 to 32.
+    head.destination = ops::FloatOutput::Float32;
+    return head;
+}
+
 ops::EmbeddingWeights readBlockEmbedding(WeightFile &file, uint32_t outputSize, uint32_t inputSize,
                                          std::string_view label) {
     const GgufTensorDescriptor d = readGgufDescriptor(file, label);
     if (d.outputSize != outputSize || d.inputSize != inputSize)
         throw WeightStoreError("GGUF embedding does not match the layout: " + std::string(label));
-    // Rows as stored, which the gather reads.
     const uint32_t format = gguf_format_of(d.type);
     const uint64_t rowBytes = quant_stored_row_bytes(format, d.inputSize);
     if (!rowBytes)
@@ -233,8 +246,7 @@ std::string weightManifestFingerprint(
                   return left.relativePath < right.relativePath;
               });
     std::ostringstream canonical;
-    // v2 names each image's loaded formats, so a build that loads a source in
-    // other formats than another never shares its persistent cache.
+    // v2 names each image's loaded formats, so builds that load a source in other formats share no persistent cache.
     canonical << "splash-packed-manifest-v2\n";
     for (const WeightFileRecord &record : sorted) {
         canonical << record.relativePath << '\t' << record.declaredBytes

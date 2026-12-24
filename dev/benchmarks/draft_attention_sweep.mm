@@ -1,19 +1,11 @@
-// The draft's attention core (DraftAttention::addDecode: the split and the
-// reduce), timed as a decode cycle runs it: a stream of `layers` layers of
-// distinct rings in one command, for each lane count and split count, so that
-// the attention law's costs of the draft's ring can be fitted on every core
-// count.
-// Kernel timings: the rings hold random values, every lane's cache at
-// `cache` tokens (past the window, its ring is full and wrapped).
+// Times the draft's attention core (DraftAttention::addDecode) by lanes and splits, to fit its attention law: `layers`
+// layers of distinct rings of random values in one command, every lane's cache at `cache` tokens.
 //
 //   draft-attention-sweep METALLIB [--lanes 1,2,4,8] [--splits 1,2,...,16]
 //                         [--cache 4096] [--layers 5] [--rounds 15]
 //
-// Prints for each lane count and split count the median and the least fused
-// GPU microseconds a layer over `rounds` rounds that run every split count
-// in turn, after a warm-up. A cycle's other kernels pass far more bytes between its
-// attention layers than a GPU's caches hold, so a run of many layers
-// (--layers 20) reads its rings from memory as a cycle does.
+// Prints the median and least GPU microseconds a layer over `rounds` interleaved rounds. With --layers 20 the rings
+// come from memory, as they do in a cycle.
 
 #include "metal/MetalBackend.hpp"
 #include "metal/abi/DraftAttention.h"

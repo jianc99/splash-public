@@ -60,8 +60,7 @@ planDraftContext(uint32_t replayBegin, uint32_t replayEnd,
     haveState = true;
   };
 
-  // A cache state at prompt end is the active state itself; do not describe or
-  // build the same physical state twice.
+  // A cache state at prompt end is the active state itself: do not build it twice.
   for (uint32_t boundary : materializationBoundaries) {
     if (boundary < replayEnd)
       addBoundary(boundary, DraftBoundaryPurpose::Materialization);
@@ -78,9 +77,7 @@ planDraftContext(uint32_t replayBegin, uint32_t replayEnd,
   return result;
 }
 
-// A dispatch holds at most two capture spans (DispatchDraftCapturePlan):
-// every span after the first is at least draftContextTokens long, so a third
-// would need a dispatch of more rows than the window, 2048.
+// A dispatch then holds at most two capture spans (DispatchDraftCapturePlan).
 static_assert(model::ExecutionLimits::prefillTokenBudget <= model::ExecutionLimits::draftContextTokens);
 
 DispatchDraftCapturePlan
