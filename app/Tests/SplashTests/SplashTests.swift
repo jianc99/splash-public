@@ -37,7 +37,7 @@ struct CatalogTests {
         #expect(catalog.name(of: "someone/Other-4bit") == "Other-4bit")
         #expect(Catalog.variant(of: "someone/Other-GGUF:Q8_0") == "Q8_0")
         #expect(Catalog.variant(of: "mlx-community/Other-4bit") == "MLX")
-        #expect(Catalog.variant(of: "someone/Other-4bit") == "Other-4bit")
+        #expect(Catalog.variant(of: "someone/Other-4bit") == "someone")
         // Model files on this Mac, by their folder.
         #expect(catalog.name(of: "/a/mlx-models/Qwen3-8B.gguf") == "Qwen3-8B")
         #expect(Catalog.variant(of: "/a/mlx-models/Qwen3-8B.gguf") == "mlx-models")
@@ -978,6 +978,16 @@ struct AppStateTests {
         #expect(again.components(.lora).isEmpty && again.components(.draft) == [draft])
         // Missing files must be diagnosed on start, never silently revert to an unadapted model.
         #expect(again.settings(for: hub).lora == adapter.path)
+        try FileManager.default.createDirectory(atPath: adapter.path, withIntermediateDirectories: false)
+        await again.refresh().value
+        #expect(again.components(.lora) == [adapter])
+        // Downloaded again where a listing did not find it, it is offered at once.
+        try FileManager.default.removeItem(atPath: adapter.path)
+        await again.refresh().value
+        again.downloadComponent(.lora, repo: repo, for: hub)
+        try await waitFor(!again.installer.running, "the adapter downloaded again")
+        await again.listed()
+        #expect(again.components(.lora) == [adapter])
 
         try "raise SystemExit(1)".write(to: script, atomically: true, encoding: .utf8)
         again.downloadComponent(.draft, repo: "owner/other", for: local.path)
@@ -1083,6 +1093,11 @@ struct AppStateTests {
         defer { try? FileManager.default.removeItem(at: fake.root) }
         try fake.install("a/b")
         try fake.install("c/d")
+        // The model alone names an installation with Text only too.
+        let models = Runtime(root: fake.root).models
+        let textOnly = models.appending(path: ".selections/\(Runtime.textOnlySelection("a/b"))")
+        try FileManager.default.createDirectory(at: textOnly.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try FileManager.default.moveItem(at: models.appending(path: "a/b"), to: textOnly)
         let state = fake.state()
         defer { state.quit() }
         await state.launch()
@@ -1090,12 +1105,11 @@ struct AppStateTests {
         #expect(state.isInstalled("a/b"))
         // An installer whose removal takes the model's installation away, as `remove` does.
         let installer = fake.root.appending(path: "install/models.py")
-        let models = Runtime(root: fake.root).models
         try """
         import json, shutil, sys
         if sys.argv[-1] != "remove" or sys.argv[-2] != "a/b":
             sys.exit(2)
-        shutil.rmtree("\(models.appending(path: "a/b").path)")
+        shutil.rmtree("\(textOnly.path)")
         print(json.dumps({"event": "removed", "bytes": 1}), flush=True)
         """.write(to: installer, atomically: true, encoding: .utf8)
         // Not while the launch still looks through the Hugging Face cache for models.
@@ -1135,12 +1149,14 @@ struct AppStateTests {
         try fake.install(model)
         try fake.install(other)
         let models = Runtime(root: fake.root).models
-        let selection = textOnly ? ".selections/" + Runtime.textOnlySelection(model) : model
-        let link = models.appending(path: selection)
+        let textOnlyLink = models.appending(path: ".selections/" + Runtime.textOnlySelection(model))
+        let link = textOnly ? textOnlyLink : models.appending(path: model)
         let assembly = fake.root.appending(path: "assembly")
         try manager.moveItem(at: models.appending(path: model), to: assembly)
-        try manager.createDirectory(at: link.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try manager.createSymbolicLink(at: link, withDestinationURL: assembly)
+        try manager.createDirectory(at: textOnlyLink.deletingLastPathComponent(), withIntermediateDirectories: true)
+        for each in Set([textOnlyLink, link]) {
+            try manager.createSymbolicLink(at: each, withDestinationURL: assembly)
+        }
 
         let state = fake.state()
         defer { state.quit() }
@@ -1169,7 +1185,8 @@ struct AppStateTests {
             #expect(state.modelFiles[other] == files)
         }
 
-        try await fail(after: "pass", listed: true)
+        // The model's own selection goes after the one with Text only.
+        try await fail(after: textOnly ? "pass" : "Path('\(textOnlyLink.path)').unlink()", listed: true)
         #expect(state.modelFiles[model] == files)
         try await fail(after: "link.unlink(); link.symlink_to('\(assembly.path)')", listed: true)
         #expect(state.modelFiles[model] == files)
@@ -1205,9 +1222,11 @@ struct AppStateTests {
         #expect(!state.server.unwatched)
     }
 
-    /// A model whose files are gone, as when its Hugging Face cache folder was deleted, is not on
-    /// this Mac: it leaves the list, and the pick of it falls to the first model listed, as for a
-    /// model taken off the list. Its files back, as installed again, it is listed and picked again.
+    /// A model whose files are gone, as when its Hugging Face cache folder was deleted, is offered
+    /// for download again with that folder, not its draft's gone too, and the pick of it falls to
+    /// the first model listed, as for a model taken off the list. Its files back, it is listed and
+    /// picked again. A disk that comes or goes lists the models again. Metadata derived from a GGUF
+    /// is no file to download again.
     @Test func listsOnlyInstallationsWhoseFilesAreOnThisMac() async throws {
         let manager = FileManager.default
         let folder = manager.temporaryDirectory.appending(path: "splash-installed-\(UUID().uuidString)")
@@ -1234,30 +1253,56 @@ struct AppStateTests {
             try manager.createSymbolicLink(at: runtime.models.appending(path: "owner/repo:\(variant)"), withDestinationURL: assembly)
         }
         let q2 = snapshot.appending(path: "Q2_0/m-00001-of-00001.gguf")
+        let draft = folder.appending(path: "hub/models--maker--draft/snapshots/def/model.safetensors")
         try install("IQ3_S", ["target/m-00001-of-00002.gguf": snapshot.appending(path: "IQ3_S/m-00001-of-00002.gguf"),
                               "target/m-00002-of-00002.gguf": snapshot.appending(path: "IQ3_S/m-00002-of-00002.gguf"),
                               "config.json": metadata])
-        try install("Q2_0", ["target/m-00001-of-00001.gguf": q2, "config.json": metadata])
+        try install("Q2_0", ["target/m-00001-of-00001.gguf": q2, "draft/model.safetensors": draft, "config.json": metadata])
         #expect(runtime.installedModels() == [InstalledModel(id: "owner/repo:IQ3_S", bytes: 3000),
-                                              InstalledModel(id: "owner/repo:Q2_0", bytes: 2000)])
+                                              InstalledModel(id: "owner/repo:Q2_0", bytes: 3000)])
         let state = AppState.forTests(in: folder, runtime: runtime)
         await state.listed()
         state.selection = "owner/repo:Q2_0"
         #expect(state.selection == "owner/repo:Q2_0")
 
         try manager.removeItem(at: q2.deletingLastPathComponent())
-        #expect(runtime.installedModels() == [InstalledModel(id: "owner/repo:IQ3_S", bytes: 3000)])
-        await state.refresh().value
+        try manager.removeItem(at: draft)
+        NSWorkspace.shared.notificationCenter.post(name: NSWorkspace.didUnmountNotification, object: nil)
+        await state.listed()
         #expect(state.installed.map(\.id) == ["owner/repo:IQ3_S"])
+        #expect(state.incomplete == [InstalledModel(id: "owner/repo:Q2_0", bytes: 3000,
+                                                    missingFrom: folder.appending(path: "hub/models--owner--repo").path)])
+        let words = IncompleteRow(model: state.incomplete[0]).words(state.catalog)
+        #expect(words.title == "repo · Files missing" && words.message.hasPrefix("owner/repo:Q2_0: files are gone from "))
         #expect(state.selection == "owner/repo:IQ3_S")
+        // Neither it nor one not installed goes by the name of the other variant alone.
+        #expect(["IQ3_S", "Q2_0", "Q8_0"].allSatisfy { state.displayName(of: "owner/repo:\($0)") == "repo (\($0))" })
         // Nothing of the installation is deleted.
         #expect(manager.fileExists(atPath: runtime.models.appending(path: "owner/repo:Q2_0/model.json").path))
 
         try manager.createDirectory(at: q2.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try Data(count: 1000).write(to: q2)
-        await state.refresh().value
-        #expect(state.installed.map(\.id) == ["owner/repo:IQ3_S", "owner/repo:Q2_0"])
+        for file in [q2, draft] { try Data(count: 1000).write(to: file) }
+        NSWorkspace.shared.notificationCenter.post(name: NSWorkspace.didMountNotification, object: nil)
+        await state.listed()
+        #expect(state.installed.map(\.id) == ["owner/repo:IQ3_S", "owner/repo:Q2_0"] && state.incomplete.isEmpty)
         #expect(state.selection == "owner/repo:Q2_0")
+
+        try manager.removeItem(at: metadata)
+        await state.refresh().value
+        #expect(state.installed.count == 2 && state.incomplete.isEmpty)
+    }
+
+    /// Models of one name go by the variant or owner that tells them apart, or by their IDs.
+    @Test func noTwoModelsGoByOneName() async throws {
+        let fake = try FakeRuntime("splash-names", launcher: "stepped_server")
+        defer { try? FileManager.default.removeItem(at: fake.root) }
+        let names = ["a/Big": "Big (a)", "b/Big": "Big (b)", "b/Big-GGUF:Q8": "Big (Q8)",
+                     "a/Big-GGUF:Q4": "Big (a/Big-GGUF:Q4)", "b/Big-GGUF:Q4": "Big (b/Big-GGUF:Q4)"]
+        for id in names.keys { try fake.install(id) }
+        let state = fake.state()
+        defer { state.quit() }
+        await state.listed()
+        for (id, name) in names { #expect(state.displayName(of: id) == name) }
     }
 
     /// Nothing starts before the app is ready or once it quits (`canStart`). The menu bar's panel
@@ -1883,8 +1928,6 @@ struct ChildRecordTests {
         #expect(Array(runtime.installCommand("a/b").suffix(4)) == ["--model", "a/b", "prepare", "--json-progress"])
         #expect(Array(runtime.installCommand("a/b", textOnly: true).suffix(5))
                 == ["--model", "a/b", "--language-only", "prepare", "--json-progress"])
-        #expect(Array(runtime.removeCommand("a/b", textOnly: true).suffix(4))
-                == ["--model", "a/b", "--language-only", "remove"])
     }
 
     /// A leftover server stops by itself once its app has ended, as SIGTERM stops it, and a
@@ -2024,16 +2067,16 @@ struct ModelFamilyTests {
 
     /// A model installed with Text only alone, as the app downloads one with it on, is listed by the
     /// selection link `install/models.py` gives it (`selection_link`, whose name for owner/repo:Q4
-    /// this pins), and its removal names that option; installed without it too, it is listed once,
-    /// and the model alone removes both. A selection of other options than the app's is not listed.
+    /// this pins); installed without it too, it is listed once. A selection of other options than the
+    /// app's is not listed.
     @Test func aModelInstalledWithTextOnlyAloneIsListed() throws {
         let root = FileManager.default.temporaryDirectory.appending(path: "splash-text-only-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: root) }
         let runtime = Runtime(root: root)
-        func record(_ link: String, model: String) throws {
+        func record(_ link: String, model: String, files: String = "{}") throws {
             let folder = runtime.models.appending(path: link)
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-            try #"{"model": "\#(model)", "family": "Gemma", "files": {}}"#
+            try #"{"model": "\#(model)", "family": "Gemma", "files": \#(files)}"#
                 .write(to: folder.appending(path: "model.json"), atomically: true, encoding: .utf8)
         }
         #expect(Runtime.textOnlySelection("owner/repo:Q4")
@@ -2044,18 +2087,21 @@ struct ModelFamilyTests {
         #expect(listed() == [["a/b:Q4", "text only"]])
         try record("a/b:Q4", model: "a/b:Q4")
         #expect(listed() == [["a/b:Q4", "named"]])
-        #expect(Array(runtime.removeCommand("a/b:Q4").suffix(3)) == ["--model", "a/b:Q4", "remove"])
+        try record("a/b:Q4", model: "a/b:Q4", files: #"{"target": {"path": "/gone/b.gguf", "bytes": 1}}"#)
+        #expect(listed() == [["a/b:Q4", "text only"]])
     }
 
     /// An installation made text only before Splash served its family's images awaits its vision
     /// tower, which an update takes in: its record names no tower and no reason, its family serves
-    /// images, and Text only is off. One whose repository has no tower Splash serves
-    /// (`vision_unavailable`), one that has its tower and one of a family without vision do not.
+    /// images, and Text only is off. So does one whose tower a release refused that read fewer
+    /// sources than the family's does now (`tower_sources`). One whose repository has no tower
+    /// Splash serves (`vision_unavailable`), one that has its tower and one of a family without
+    /// vision do not.
     @Test func anInstallationMadeBeforeItsFamilyServedImagesAwaitsItsTower() async throws {
         let fake = try FakeRuntime("splash-families", launcher: "stepped_server")
         defer { try? FileManager.default.removeItem(at: fake.root) }
         let runtime = Runtime(root: fake.root)
-        try #"print('{"Inkling-2-Mini": {"unusable": []}, "Flint": {"unusable": ["--language-only"]}}')"#
+        try #"print('{"Inkling-2-Mini": {"unusable": [], "tower_sources": 2}, "Flint": {"unusable": ["--language-only"], "tower_sources": 2}}')"#
             .write(to: runtime.root.appending(path: "install/families.py"), atomically: true, encoding: .utf8)
         func record(_ model: String, family: String, _ vision: String) throws {
             let folder = runtime.models.appending(path: model)
@@ -2065,15 +2111,17 @@ struct ModelFamilyTests {
         }
         try record("a/Inkling-GGUF:Q4", family: "Inkling-2-Mini", #""vision_format": "none""#)
         try record("b/Inkling-GGUF:Q4", family: "Inkling-2-Mini",
-                   #""vision_format": "none", "vision_unavailable": "its repository holds no projector""#)
+                   #""vision_format": "none", "vision_unavailable": "its repository holds no projector", "tower_sources": 2"#)
         try record("c/Inkling-GGUF:Q4", family: "Inkling-2-Mini", #""vision_format": "gguf""#)
         try record("d/Flint-GGUF:Q4", family: "Flint", #""vision_format": "none""#)
+        try record("e/Inkling-MLX", family: "Inkling-2-Mini",
+                   #""vision_format": "none", "vision_unavailable": "its vision tower: the vision tower is quantized""#)
         #expect(runtime.installedModels().filter(\.towerless).map(\.id) == ["a/Inkling-GGUF:Q4", "d/Flint-GGUF:Q4"])
         let state = fake.state()
         defer { state.quit() }
         await state.launch()
-        #expect(state.installed.count == 4)
-        #expect(state.awaitingVision.map(\.id) == ["a/Inkling-GGUF:Q4"])
+        #expect(state.installed.count == 5)
+        #expect(state.awaitingVision.map(\.id) == ["a/Inkling-GGUF:Q4", "e/Inkling-MLX"])
         await Snapshot.save("server-awaiting-vision", MainView().environment(state))
         state.options["--language-only"] = "true"
         #expect(state.awaitingVision.isEmpty)
@@ -2188,7 +2236,9 @@ struct ModelFamilyTests {
         let source: [String: Any] = ["path": file.path, "bytes": info.st_size, "mtime_ns": ns(info.st_mtimespec)]
         let record: [String: Any] = [
             "model": Runtime.localPath(file.path),
-            "family": family, "files": ["target": source], "quantizable_weights": true,
+            "family": family, "quantizable_weights": true,
+            // Its derived metadata was under the former name of a folder that `models` links to.
+            "files": ["target": source, "config.json": ["path": "/former/weights/.metadata/key/config.json", "bytes": 1, "mtime_ns": 1]],
             "reasoning": ["efforts": ["medium", "high"], "default": "medium"],
         ]
         try JSONSerialization.data(withJSONObject: record).write(to: folder.appending(path: "model.json"))
@@ -2599,7 +2649,7 @@ struct OutputTests {
         #expect(words(.checked(.unreachable)) == "Splash couldn’t check Q for updates / Hugging Face was not reachable. !")
         #expect(words(.checked(.kept)) == "Splash couldn’t update Q / It kept the installed version. !")
         #expect(words(.deleted(freed: 15_000_000_000)) == "Deleted Q / Freed 15 GB.")
-        #expect(words(.deleted(freed: 0)) == "Deleted Q / Its files stayed: other models or tools use them.")
+        #expect(words(.deleted(freed: 0)) == "Deleted Q / It freed no space: its files weren’t found, or other models or tools may use them.")
     }
 
     @Test func readsDownloadEvents() {

@@ -77,9 +77,8 @@ def fast_liveness_probe(test):
 
 
 class StuckEngine(FakeProcess):
-    """An engine that ignores SIGTERM and exits `exit_after` seconds after
-    SIGKILL (None: only once released). Its wait() blocks as Popen's does,
-    until it exits or the timeout passes."""
+    """An engine that ignores SIGTERM and exits `exit_after` seconds after SIGKILL,
+    None: once released. Its wait() blocks as Popen's does."""
 
     def __init__(self, exit_after=None, order=None):
         super().__init__()
@@ -143,10 +142,8 @@ def engine_factory(first, order=None):
 
 
 class StallingPipe:
-    """The write end of an OS pipe, as an engine's stdin: the first write
-    that finds the pipe full sets `stalled` and holds its writer there,
-    within the write, until `release` is set (5 s at most), so that a test
-    sees the writer hold its write lock as long as it needs."""
+    """An engine's stdin: the first write that finds the pipe full sets `stalled` and
+    holds its writer until `release` is set, 5 s at most."""
 
     def __init__(self, fd):
         self._file = os.fdopen(fd, "wb", buffering=0)
@@ -279,9 +276,7 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual(len(factory.made), 2)
 
     def test_start_spawns_the_engine_and_returns_before_its_ready(self):
-        """The server starts the engine and loads its tokenizer meanwhile:
-        start() spawns it without waiting for Ready, and wait_ready() then
-        waits for that same engine."""
+        """The server loads its tokenizer meanwhile."""
         process = FakeProcess(initial_output=b"")
         made = []
 
@@ -299,9 +294,7 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual(made, [process])
 
     def test_a_relaunch_after_a_start_ready_before_its_wait_starts_an_engine(self):
-        """The engine start() began is Ready before the server waits for it;
-        the first wait takes that start, so a wait after the engine fails
-        starts a new one."""
+        """The first wait takes the start that start() began."""
         factory = FakeFactory()
         runtime = engine_runtime.MultiplexedRuntime(process_factory=factory)
         self.addCleanup(runtime.close)
@@ -315,10 +308,7 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual(len(factory.processes), 2)
 
     def test_serving_held_fences_no_failure_until_its_caller_is_done(self):
-        """serving_held answers whether the engine serves with the state lock
-        held while its caller acts on the answer: an engine whose output ends
-        then is fenced only once the caller is done, and one that failed
-        answers that it does not serve."""
+        """It answers with the state lock held."""
         factory = FakeFactory()
         runtime = engine_runtime.MultiplexedRuntime(process_factory=factory)
         self.addCleanup(runtime.close)
@@ -638,9 +628,7 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual(result.reason, wire.FinishReason.LENGTH)
 
     def test_bounded_length_done_ends_short_of_the_logical_max(self):
-        # A bound of the engine's own, the SSD cache's quota or the memory a
-        # lone lane could not grow past, ends a request before its logical
-        # maximum; a bounded end at that maximum breaks the protocol.
+        # A bounded end at the logical maximum breaks the protocol.
         for completion, valid in ((2, True), (3, False)):
             with self.subTest(completion=completion):
                 factory = FakeFactory()
@@ -1603,9 +1591,7 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual(launches, [expected])
 
     def test_a_gpu_share_is_answered_by_the_correlated_status_and_kept(self):
-        # The share written to the engine is the one a relaunched engine
-        # starts with (gpu_share), answered or not: the engine takes its
-        # frames in order, so one it has not answered yet it takes later.
+        # Answered or not: the engine takes its frames in order.
         answering = threading.Event()
         answering.set()
 
@@ -1984,9 +1970,7 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual(len(order), 2)
 
     def test_a_relaunch_serving_less_context_is_served(self):
-        """What the runtime serves follows the latest engine's Ready, kept
-        while the next relaunches; the relaunch command asks for the first
-        engine's context."""
+        """The relaunch command asks for the first engine's context."""
         factory = FakeFactory()
         runtime = engine_runtime.MultiplexedRuntime(
             process_factory=factory, eager_start=True
@@ -2006,9 +1990,7 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual(runtime._first_ready, READY)
 
     def test_the_first_engines_warming_is_heard_before_its_ready(self):
-        """The server's start learns that its engine holds its weights and
-        warms up, and each step of its warm-up that ends; a relaunched
-        engine's warm-up is a recovery and is not reported."""
+        """A relaunched engine's warm-up is a recovery and is not reported."""
         warming = (wire.WarmingEvent(0, 9), wire.WarmingEvent(1, 9))
         factory = FakeFactory(
             initial_output=b"".join(map(native_peer.serialize_event, warming))
@@ -2068,8 +2050,7 @@ class RuntimeTests(unittest.TestCase):
         )
 
     def test_a_relaunch_should_be_ready_a_start_after_its_spawn(self):
-        # An engine's start runs from its spawn to Ready. A relaunch spawns
-        # once the engine before has exited and should take as long as the
+        # It spawns once the engine before has exited, and should take as long as the
         # latest start.
         factory = FakeFactory(initial_output=b"")
         runtime = engine_runtime.MultiplexedRuntime(process_factory=factory)
@@ -2089,10 +2070,8 @@ class RuntimeTests(unittest.TestCase):
         self.assertLessEqual(first_start, elapsed)
         self.assertIsNone(runtime.spawned_at)
 
-        # The engine fails and ignores SIGTERM; killed past the shutdown
-        # grace, by the failure's fallback and by the relaunch, it exits only
-        # when the test lets it, as one slow to give its memory back. Until
-        # then no relaunch spawns beside it.
+        # The engine exits only when the test lets it, as one slow to give its memory
+        # back: no relaunch spawns beside it.
         old = factory.processes[0]
         killed = []
         with (
@@ -2225,10 +2204,8 @@ class RuntimeTests(unittest.TestCase):
             runtime.submit(request(150))
 
     def test_an_engines_failure_says_how_it_ended(self):
-        """An engine's output ends as it exits: its failure says how it
-        ended, by the signal or its exit status, to the failure listener after
-        Ready and from wait_ready before it, whence the console, the serve
-        record and the app take it."""
+        """By the signal or its exit status, to the failure listener and from
+        wait_ready."""
         ready = (
             f"sys.stdout.buffer.write(n.serialize_event({READY_SOURCE})); "
             "sys.stdout.buffer.flush(); "
@@ -2303,9 +2280,7 @@ class RuntimeTests(unittest.TestCase):
         factory.processes[0].close_stdout()
 
         def finalize(call):
-            # The frontend finalizer raises the failure and returns. Whatever
-            # the runtime keeps of that failure must not keep the call, and
-            # with it what the call keeps of its request, alive.
+            # What the runtime keeps of that failure must not keep the call alive.
             try:
                 call.result(1.0)
             except engine_runtime.EngineUnhealthy as failure:
@@ -2345,10 +2320,8 @@ class RuntimeTests(unittest.TestCase):
             runtime.close()
 
     def test_a_start_that_fails_leaves_the_crash_trace_of_the_engine_before(self):
-        """A start that fails was sent nothing, writes waiting for Ready, so
-        it writes no trace: relaunches the host refuses memory, retried
-        without limit, leave the trace of the crash before them, which the
-        ring would otherwise drop for the newest four."""
+        """It was sent nothing; relaunches refused memory would otherwise push a crash's
+        trace out of the ring."""
         factory = FakeFactory()
         refused = wire.StartFailedEvent(
             wire.StartFailureKind.HOST_MEMORY,
@@ -2540,9 +2513,7 @@ class RuntimeTests(unittest.TestCase):
                 self.assertIs(type(caught.exception), kind)
 
     def test_an_engine_starts_while_the_servers_stderr_stops_draining(self):
-        # The engine writes a line at each request's first token, on its loop.
-        # Here it writes 160 KB before its Ready: on a server stderr that
-        # nobody reads, a pipe of 64 KiB, they would block it before Ready.
+        # It writes 160 KB before its Ready, more than a pipe nobody reads holds.
         engine = (
             "import sys; from dev.tests import native_peer as n; "
             "from server import protocol as w; "
@@ -2583,13 +2554,8 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual(child.stdout.readline(), "True\n")
 
     def test_an_engines_last_lines_come_before_its_failure(self):
-        # An engine says on stderr why it failed as it exits, and what it
-        # saved as it stops once the server fails it. A stop signal only ends
-        # its loop (main.mm): these take SIGTERM only where they wait for it.
-        # The first two end their stdout, which fails them, 0.3 s before their
-        # line: after Ready, which the failure listener reports, or before,
-        # which wait_ready raises. The third sends Ready, then bytes that start
-        # no frame, for which the server fails it.
+        # The first two end their stdout, which fails them, 0.3 s before their line,
+        # after Ready or before it; the third sends bytes that start no frame.
         cause = "error: native transport stopped after an engine failure (test)"
         ready = (
             f"sys.stdout.buffer.write(n.serialize_event({READY_SOURCE})); "
@@ -2651,12 +2617,8 @@ class RuntimeTests(unittest.TestCase):
                 self.assertRegex(lines[1], r"^\d{2}:\d{2}:\d{2} Engine failed$")
 
     def test_a_hung_engines_failure_waits_for_nothing_and_its_report_1_s(self):
-        # The server fails an engine whose loop hangs: it sends bytes that
-        # start no frame for its request, ignores SIGTERM, keeps its stderr
-        # open and says why 0.5 s later. The request's terminal and the
-        # failure listener, which schedules the restart (backend._failed),
-        # come at once; the report, printed then, is written after the
-        # engine's line, once the console's second has passed.
+        # It ignores SIGTERM and says why 0.5 s later; only the printed report waits for
+        # that line.
         cause = "error: the loop stopped answering (test)"
         engine = "\n".join(
             (
@@ -3107,9 +3069,8 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual(second.absolute_deadline_unix_micros, engine_runtime._MAX_U64)
 
     def test_wire_deadline_is_never_later_than_the_servers(self):
-        # Every clock read takes 5 ms of one true time. The engine reads its
-        # clocks the other way round, so a cancel at the server's deadline
-        # finds the engine's passed and counts a timeout.
+        # Every clock read takes 5 ms, and the engine reads its clocks the other way
+        # round.
         now = [0.0]
 
         def read(offset):
@@ -3362,9 +3323,8 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual(runtime.restart_count, 1)
 
     def test_a_broken_pipe_leaves_the_failure_to_the_reader(self):
-        """A write that finds the engine dead before the reader has read the
-        engine's last output leaves the failure to the reader, which reports
-        every request that engine started (supervision.Quarantine)."""
+        """The reader reports every request that engine started
+        (supervision.Quarantine)."""
         factory = FakeFactory()
         runtime = engine_runtime.MultiplexedRuntime(
             process_factory=factory, eager_start=True
@@ -3398,9 +3358,7 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual(str(writer.exception), "native protocol reached EOF")
 
     def test_a_cancel_after_the_engine_exited_leaves_the_failure_to_the_reader(self):
-        """A write that finds the engine exited, as a cancel or a token-mask
-        response may, leaves the failure to the reader as a broken pipe does:
-        the reader reports every request that engine started."""
+        """As a broken pipe does."""
         factory = FakeFactory()
         runtime = engine_runtime.MultiplexedRuntime(
             process_factory=factory, eager_start=True
@@ -3438,9 +3396,6 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual(str(ended.exception), "the engine crashed with SIGSEGV")
 
     def test_a_write_waits_for_the_reader_no_longer_than_its_deadline(self):
-        """A write that finds the engine gone waits for the reader at most
-        until its caller's deadline, then raises what it met and still leaves
-        the failure to the reader."""
         factory = FakeFactory()
         runtime = engine_runtime.MultiplexedRuntime(
             process_factory=factory, eager_start=True

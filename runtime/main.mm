@@ -45,9 +45,7 @@
 namespace splash {
 namespace {
 
-// One observer spans bootstrap and serving. The dispatch queue only records
-// pressure and wakes control; all allocation/reclaim decisions stay on the
-// native thread. RAII also covers failed or interrupted startup.
+// The dispatch queue only records pressure and wakes control; the native thread decides on allocation and reclaim.
 class MemoryPressureMonitor final {
 public:
   explicit MemoryPressureMonitor(std::function<void()> notify)
@@ -80,8 +78,7 @@ public:
       dispatch_sync(queue_, ^{});
       throw std::runtime_error("unable to create memory-pressure timer");
     }
-    // Notifications are coarse. The same safe-point control handler also
-    // samples live host headroom twice a second, without dispatch-thread IO.
+    // Notifications are coarse, so the control handler also samples host headroom twice a second.
     dispatch_source_set_timer(
         timer_, dispatch_time(DISPATCH_TIME_NOW, 500 * NSEC_PER_MSEC),
         500 * NSEC_PER_MSEC, 100 * NSEC_PER_MSEC);
@@ -96,8 +93,7 @@ public:
   MemoryPressureMonitor(const MemoryPressureMonitor &) = delete;
   MemoryPressureMonitor &operator=(const MemoryPressureMonitor &) = delete;
   [[nodiscard]] engine::MemoryPressure pressure() const noexcept {
-    // Notifications select individual processes and may arrive late. Sample
-    // the current system level at the same safe points as host availability.
+    // Notifications select individual processes and may arrive late, so sample the system level.
     return engine::querySystemMemoryPressure().value_or(
         pending_->load(std::memory_order_acquire));
   }
@@ -109,10 +105,7 @@ private:
   dispatch_source_t timer_;
 };
 
-// Keeps the Mac from sleeping automatically while held, as `caffeinate -i`
-// does: the display may still sleep, and the lid, the Sleep command or a low
-// battery still sleep the Mac; requests continue when it wakes. Without the
-// assertion the engine serves on and says so once.
+// Prevents idle sleep while held, as `caffeinate -i` does; without the assertion the engine serves on.
 class IdleSleepAssertion final {
 public:
   IdleSleepAssertion() = default;
@@ -170,10 +163,7 @@ void printUsage(std::string_view executable) {
   writeStderrLine("       " + command + " video-frames VIDEO_FILE");
 }
 
-// Reports the exception in flight on stderr, as every command ends on one,
-// and returns its exit status from sysexits(3): EX_USAGE, after the usage,
-// for a command line; EX_DATAERR for a model root it cannot serve; EX_IOERR
-// for an I/O failure; else EX_SOFTWARE.
+// Reports the exception in flight on stderr and returns its exit status from sysexits(3).
 int reportFailure(std::string_view executable) {
   try {
     throw;
@@ -211,7 +201,7 @@ std::filesystem::path executablePath() {
   return path;
 }
 
-// Splash's caches in the home directory; empty without one.
+// Empty without a home directory.
 std::filesystem::path splashCaches() {
   const char *home = std::getenv("HOME");
   return home && *home ? std::filesystem::path(home) / "Library/Caches/Splash"
@@ -261,15 +251,9 @@ bootstrapConfig(const engine::NativeArguments &arguments) {
   return config;
 }
 
-// The time the newest restore points of a persistent cache get to reach the
-// disk once the transport has ended, before the cache closes; the server
-// waits supervision::kStop for the engine to exit.
 constexpr auto kFlushBudget = supervision::kFlush;
 
-// A clean close of a persistent cache, however the transport ended: the
-// newest restore points reach the disk, then the cache closes. An engine
-// that fails meanwhile writes nothing more, and its cache counts as ending
-// uncleanly.
+// Writes the newest restore points to disk, then closes the cache; one whose engine fails meanwhile ends uncleanly.
 void closePersistentCache(engine::FdTransport &transport,
                           engine::ServingRuntime &runtime) {
   engine::NativeRuntime &loop = runtime.nativeLoop();
@@ -286,12 +270,8 @@ void closePersistentCache(engine::FdTransport &transport,
                     "back on probation.");
 }
 
-// Ends a start that failed before Ready, as the exception in flight says: the
-// report and exit status of any failure (reportFailure), then the failure's
-// class in place of the ReadyEvent: Configuration for the command line, Model
-// for the model root it names, the bootstrap's (engine::startFailedEvent),
-// else Internal. The frame follows the report, so the server's line about it
-// follows the report too.
+// Ends a start that failed before Ready: the report on stderr first, then the StartFailed frame,
+// so that the server's line follows the report.
 int refuseStart(engine::FdTransport &transport, std::string_view executable) {
   const int exit = reportFailure(executable);
   using Kind = protocol::StartFailureKind;
@@ -317,10 +297,7 @@ int refuseStart(engine::FdTransport &transport, std::string_view executable) {
   return exit;
 }
 
-// serve-native. Its transport is the server's pipes, open before the command
-// line is read, so that every start that fails before Ready tells the server
-// why (refuseStart), and a start whose server has gone stops: the input's end
-// before run() requests a shutdown (FdTransport).
+// The transport opens before the command line is read, so that every failure before Ready reaches the server.
 int serveNative(int argc, char **argv) {
   if (const std::filesystem::path caches = splashCaches(); !caches.empty())
     reportLegacyWeightCache(caches / "weights");
@@ -369,14 +346,11 @@ int serveNative(int argc, char **argv) {
   } catch (const std::exception &) {
     return refuseStart(transport, argv[0]);
   }
-  // Ready follows the start, out of refuseStart's reach: the server takes a
-  // StartFailed after Ready for a protocol failure, so a failure from Ready
-  // on ends the process with its report alone.
+  // The server takes a StartFailed after Ready for a protocol failure, so from here a failure only reports.
   try {
     runtime->announceReady();
   } catch (const std::exception &) {
-    // A stop requested meanwhile ends the process as a stop: it cuts the
-    // Ready write short (FdTransport::writeAll), which is no failure.
+    // A stop requested meanwhile cuts the Ready write short (FdTransport::writeAll), which is no failure.
     if (transport.shutdownRequested())
       return static_cast<int>(engine::NativeProcessExit::CleanEof);
     throw;
@@ -399,9 +373,7 @@ int serveNative(int argc, char **argv) {
         (transport.failure().empty() ? runtime->nativeLoop().engineFailure()
                                      : transport.failure()) +
         ")");
-    // A command the backend gave up on may never complete; teardown would
-    // wait for it. The OS and the driver reclaim everything, as after
-    // SIGKILL.
+    // A command the backend gave up on may never complete, and teardown would wait for it.
     if (!runtime->resources().backend().healthy()) {
       writeStderrLine(
           "error: the Metal backend is unhealthy; exiting without teardown");
@@ -414,15 +386,13 @@ int serveNative(int argc, char **argv) {
         transport.failure() + ")");
     break;
   }
-  // Not only after CleanEof: a protocol or I/O failure leaves the engine
-  // healthy, and its newest restore points still reach the disk.
+  // Not only after CleanEof: a protocol or I/O failure leaves the engine healthy.
   if (runtime->resources().cache().persistent() && runtime->nativeLoop().engineHealthy())
     closePersistentCache(transport, *runtime);
   return static_cast<int>(exit);
 }
 
-// The engine's device rule, which the launcher runs before any download:
-// serve-native applies it only once the model is prepared.
+// The device rule, which the launcher runs before any download.
 int checkDevice(int argc) {
   if (argc != 2)
     throw engine::UsageError("device-check takes no arguments");
@@ -433,12 +403,10 @@ int checkDevice(int argc) {
   return static_cast<int>(engine::NativeProcessExit::EngineFailure);
 }
 
-// The engine's rules for an upstream model's configuration, which the
-// installer applies before any weight download: the family it describes, as
-// JSON, or the refusal (model::inspectSourceConfiguration).
+// The rules for an upstream model's configuration, which the installer runs before any weight download:
+// prints the family as JSON, or refuses.
 int checkModel(int argc, char **argv) {
-  // The draft's config, when given, follows the target's: its config, and
-  // the directory of its headers after it, which a GGUF always has.
+  // The draft's config follows the target's config and headers directory, which a GGUF always has.
   const bool headers = argc > 2 && (std::string_view(argv[2]) == "gguf" ||
                                     (argc > 5 && std::filesystem::is_directory(argv[5])));
   const int draftIndex = headers ? 6 : 5;
@@ -451,15 +419,7 @@ int checkModel(int argc, char **argv) {
   std::optional<model::gguf::WeightModes> weights;
   const std::string_view family = model::inspectSourceConfiguration(
       argv[2], argv[3], argv[4], draftIndex == 6 ? path(5) : std::nullopt, path(draftIndex), &weights);
-  // vision_prefixes: the prefixes a safetensors checkpoint gives a vision
-  // tower's tensors, which no target's tensor has, and by which the
-  // installer tells the tower's shards from the target's
-  // (model::visionTensorPrefixes); quantizable_weights: whether
-  // --weights auto loads any weight of the target in another format;
-  // weight_bytes: the bytes its weights load into under either;
-  // memory_budget_bytes: the most this Mac's GPU holds of a start without
-  // --max-memory, weights and all (the engine's automatic budget); these
-  // three absent where its headers were not given.
+  // The last three are absent without the checkpoint's headers; memory_budget_bytes is the automatic budget.
   json::Writer w;
   w.object([&] {
     w.field("family", family);
@@ -482,11 +442,7 @@ int checkModel(int argc, char **argv) {
   return 0;
 }
 
-// The tower of an upstream model's configuration checked from ROOT's
-// vision/, which the installer links the tower's files into: bound to their
-// headers alone, which it copies before any download, with `headers`
-// after ROOT; else prepared once from the downloaded files. Nothing but its
-// status, or the refusal (model::checkVisionSource).
+// Checks the tower in ROOT/vision, bound to its headers alone with `headers`, else prepared from the downloaded files.
 int checkVision(int argc, char **argv) {
   const bool headers = argc == 7 && std::string_view(argv[6]) == "headers";
   if (argc != 6 && !headers)
@@ -497,9 +453,7 @@ int checkVision(int argc, char **argv) {
   return 0;
 }
 
-// What each family's layout gives the options a start takes
-// (model::familyFacts), as JSON by family, which the installer reports to the
-// app (install/families.py).
+// Prints model::familyFacts as JSON by family, for install/families.py.
 int printFamilies(int argc) {
   if (argc != 2)
     throw engine::UsageError("families takes no arguments");
@@ -525,9 +479,7 @@ int printFamilies(int argc) {
   return 0;
 }
 
-// The frame indices of `line`, separated by spaces, as video-frames reads
-// them: ascending, a frame repeated as wanted, each below the video's
-// `frames`.
+// Parses ascending, repeatable frame indices, separated by spaces, each below `frames`.
 std::vector<uint64_t> frameIndices(std::string_view line, uint64_t frames) {
   std::vector<uint64_t> indices;
   for (const char *at = line.data(), *end = at + line.size(); at < end;) {
@@ -545,15 +497,8 @@ std::vector<uint64_t> frameIndices(std::string_view line, uint64_t frames) {
   return indices;
 }
 
-// The frames of a video file a client sent, which the server runs sandboxed
-// (server/video_worker.py), as it samples them: first one JSON line of the
-// video's frame count and rate (video::probe), then, for the frame indices
-// the line on stdin names (frameIndices), each frame (video::decode) as its
-// upright width and height (two little-endian uint32) and its RGB rows; the
-// server times a frame by its index, as the reference does. Everything goes
-// through stdout's stream, flushed after the line and after each frame,
-// which the server reads as it comes. A file it cannot take as a video ends
-// it with EX_DATAERR and the reason on stderr.
+// Prints a JSON line of the video's frame count and rate, then for each index read from stdin a frame:
+// width and height (little-endian uint32), then its RGB rows. The server runs it sandboxed (server/video_worker.py).
 int videoFrames(int argc, char **argv) {
   if (argc != 3)
     throw engine::UsageError("video-frames takes a video file");

@@ -8,20 +8,16 @@
 #include "ops/Normalization.hpp"
 #include "ops/Vision.hpp"
 
-#include <cstdint>
 #include <string_view>
 
 namespace splash::model {
 
-// The Qwen3.5 MoE architecture, whose families are sizes of it: Qwen3.6-35B-A3B
-// and Qwen3.5-122B-A10B (kFamilies).
+// The Qwen3.5 MoE architecture: Qwen3.6-35B-A3B and Qwen3.5-122B-A10B.
 struct Qwen3_6MoeLayout final : QwenHybridLayout {
-  // Its config's text model type and its GGUFs' architecture; a safetensors
-  // checkpoint of it loads too.
   static constexpr std::string_view modelType = "qwen3_5_moe_text";
   static constexpr std::string_view ggufArchitecture = "qwen35moe";
 
-  // Qwen3.6-35B-A3B's, its first family (kFamilies).
+  // Qwen3.6-35B-A3B's.
   constexpr Qwen3_6MoeLayout()
       : QwenHybridLayout{{.nativeContextTokens = 262'144,
                           .yarnContextTokens = 1'010'000,
@@ -51,12 +47,11 @@ struct Qwen3_6MoeLayout final : QwenHybridLayout {
                           .expertsPerToken = 8,
                           .expertIntermediateSize = 512},
                          "Qwen3.6-35B-A3B"} {}
-  // A family of the architecture.
   constexpr explicit Qwen3_6MoeLayout(const QwenHybridLayout &family) : QwenHybridLayout(family) {}
   bool operator==(const Qwen3_6MoeLayout &) const = default;
 };
 
-// Qwen3.5-122B-A10B and its fine-tunes, such as Ornith-1.5-122B.
+// Qwen3.5-122B-A10B and its fine-tunes.
 inline constexpr Qwen3_6MoeLayout kQwen3_5_122BLayout{
     QwenHybridLayout{{.nativeContextTokens = 262'144,
                       .yarnContextTokens = 1'010'000,
