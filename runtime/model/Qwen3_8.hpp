@@ -8,18 +8,14 @@
 #include "ops/Normalization.hpp"
 #include "ops/Vision.hpp"
 
-#include <cstdint>
 #include <string_view>
 
 namespace splash::model {
 
 struct Qwen3_8Layout final : QwenHybridLayout {
-  // Its config's text model type and its GGUFs' architecture; a safetensors
-  // checkpoint of it loads too.
   static constexpr std::string_view modelType = "qwen3_5_text";
   static constexpr std::string_view ggufArchitecture = "qwen35";
 
-  // Qwen3.8-27B's, its first family (kFamilies).
   constexpr Qwen3_8Layout()
       : QwenHybridLayout{{.nativeContextTokens = 262'144,
                           .yarnContextTokens = 1'010'000,
@@ -59,7 +55,6 @@ struct Qwen3_8LayerWeights final {
   ops::Projection downProjection;
 };
 
-// Its every layer's FFN is dense (QwenTarget.hpp's qwenMoeBlock).
 [[nodiscard]] const ops::BlockMoeWeights *qwenMoeBlock(const Qwen3_8LayerWeights &layer) noexcept;
 [[nodiscard]] std::optional<ops::SwiGluProjections> denseFfn(const Qwen3_8LayerWeights &layer) noexcept;
 

@@ -14,8 +14,7 @@ void WriteBehind::published(uint64_t block, uint32_t tokens, double now, bool he
   Point point{.block = block, .due = now + kDelayMilliseconds, .head = head};
   if (cache_.persistent())
     point.due = head || fallsDue(point) ? now : kNever;
-  // While copies wait for demand, and of the points not due, the queue keeps
-  // only those their conversations still resume from.
+  // Drops the points their conversations no longer resume from.
   std::erase_if(waiting_, [&](const Point &point) {
     const bool due = copying_ && point.due != kNever;
     if (due ? cache_.keepDuePoint(point.block) : cache_.newestPoint(point.block))
@@ -29,10 +28,7 @@ void WriteBehind::published(uint64_t block, uint32_t tokens, double now, bool he
 }
 
 bool WriteBehind::fallsDue(Point &point) const {
-  // A gone point settles at once and one being copied goes on. Its base is
-  // found by a walk of its chain only when the last one is no longer taken
-  // back, a point landed (settle) or a copy its chain holds went (run), and
-  // checked in O(1) a step.
+  // The chain is walked only once the last base is gone; checking a base is O(1).
   if (!cache_.chainLength(point.block) || cache_.stillTakenBack(point.block))
     return true;
   if (!point.base || !cache_.stillTakenBack(point.base)) {
@@ -73,9 +69,7 @@ bool WriteBehind::run(double now, uint64_t demandBytes, bool claimWaiting) {
     stopped_ = Stop::ClaimWaiting;
     return false;
   }
-  // A copy given up or lost under a state breaks the bases whose chains
-  // hold it, and those alone are found again (fallsDue): at a full quota
-  // nearly every copy given up lies under a state.
+  // A copy lost under a state breaks only the bases whose chains hold it.
   for (const uint64_t block : cache_.takeBrokenCopies())
     if (const uint32_t depth = cache_.chainLength(block))
       for (Point &point : waiting_)
@@ -122,11 +116,7 @@ bool WriteBehind::flush() {
 }
 
 std::optional<double> WriteBehind::nextWakeup() const {
-  // A stalled step goes on when the writes or restores it waits for land,
-  // which wakes the engine, or once the write budget has room again, which
-  // does not. A point in use waits for its request's end, a step of the
-  // engine, which runs this again. A claim that waits wakes the engine as
-  // what it waits for lands, and only a step changes the demand.
+  // Landed writes, a request's end and a claim's memory wake the engine; the write budget does not.
   if (!copying_ || stopped_ == Stop::ClaimWaiting || stopped_ == Stop::Covered)
     return std::nullopt;
   for (const Point &point : waiting_)

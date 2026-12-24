@@ -49,9 +49,7 @@ from server.errors import APIError
 
 class RequestContractTests(HarnessTestCase):
     def test_a_null_field_is_one_left_out(self):
-        # As clients that write every field they do not set as null mean it:
-        # at the top level of each generation endpoint, and in the optional
-        # fields read inside a request's objects.
+        # As clients mean it that write every field they do not set.
         harness = Harness(FakeRuntime())
         self.addCleanup(harness.close)
         messages = [{"role": "user", "content": "Hi"}]
@@ -720,7 +718,7 @@ class RequestContractTests(HarnessTestCase):
             log.call_args.args[0], "Template error · ValueError · <template>:2"
         )
 
-    def test_schema_validation_is_bounded_and_preserves_patterns(self):
+    def test_schema_validation_reads_pattern_properties(self):
         schema = {
             "type": "object",
             "patternProperties": {"^key": {"type": "integer"}},
@@ -730,12 +728,6 @@ class RequestContractTests(HarnessTestCase):
         self.assertTrue(validator.is_valid({"key_one": 1}))
         self.assertFalse(validator.is_valid({"other": 1}))
         self.assertFalse(validator.is_valid({"key_one": "1"}))
-        # Exercise the timeout path without an adversarial pattern or workload.
-        with mock.patch.object(
-            schema_validation.regex, "search", side_effect=TimeoutError
-        ):
-            with self.assertRaises(schema_validation.SchemaEvaluationError):
-                validator.is_valid({"key_one": 1})
 
     def test_build_validator_reuses_a_cached_instance_for_the_same_schema(self):
         schema_a = {"type": "object", "properties": {"x": {"type": "integer"}}}

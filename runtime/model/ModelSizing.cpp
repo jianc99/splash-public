@@ -16,12 +16,7 @@
 namespace splash::model {
 namespace {
 
-// The prompt whose table rows an automatic row cache holds, every id its
-// stages read: a cache hits only rows read before, and a 128K-token prompt
-// reads about 1.1M distinct rows of its 2M ids. A larger cache hits no more
-// often (Qwen3.8-Flash-Next, 256 MiB to 2 GiB), while each GiB more in the
-// expert store makes a 24 GB Mac decode 11-23% faster: the rest goes to the
-// experts.
+// The prompt whose table rows an automatic row cache holds.
 constexpr uint64_t kTableShareTokens = 128 * 1024;
 
 uint64_t loadedBytes(std::span<const gguf::Image> images) {
@@ -31,11 +26,7 @@ uint64_t loadedBytes(std::span<const gguf::Image> images) {
   return bytes;
 }
 
-// What a target of `layout` whose images `plan` plans for what streams
-// takes, while their sources are open: what loads while every part `streams`
-// lets stream does, and what each such part adds where it loads instead,
-// the routed experts' slot table with them. Its images begin with
-// `layerImages` layer images, the first MoE layer's `firstMoeLayer`.
+// What a target's weights take with every part `streams` lets stream, and what each such part adds where it loads.
 template <class Layout, class Plan>
 StreamableWeights targetWeights(const Layout &layout, const Plan &plan, gguf::PlanOptions streams,
                                 uint32_t layerImages, uint32_t firstMoeLayer) {
@@ -47,8 +38,7 @@ StreamableWeights targetWeights(const Layout &layout, const Plan &plan, gguf::Pl
   } catch (const GgufError &error) {
     if (!streams.streamTable)
       throw;
-    // A table that cannot stream loads with the weights; whatever else
-    // failed, the plan without it fails again.
+    // A table that cannot stream loads with the weights; any other failure recurs in the plan without it.
     result.tableRefusal = error.what();
     streams.streamTable = false;
     streamed = plan(streams);
@@ -77,6 +67,7 @@ StreamableWeights targetWeights(const Layout &layout, const Plan &plan, gguf::Pl
     blocks.blocks = gguf::streamedExperts(
         std::span(streamed).subspan(firstMoeLayer, layerImages - firstMoeLayer));
     result.expertMinimumBytes = ExpertStore::minimumBytes(blocks, layout.moeBlockShape());
+    result.expertWholeStoreBytes = ExpertStore::wholeBytes(blocks, layout.moeBlockShape());
   }
   return result;
 }
@@ -111,8 +102,6 @@ StreamableWeights streamableWeights(const std::filesystem::path &root, const Mod
     result.loadedBytes += loraAdapterBytes(
         root / "lora", *descriptor.lora,
         std::visit([](const auto &layout) { return loraTargetShapes(layout); }, descriptor.target));
-  // The tower's image as its source writes it: an Inkling mmproj's Q8_0
-  // projections make its image 329 MiB against the BF16 one's 610.
   if (const auto vision = planVisionLoader(root, descriptor)) result.loadedBytes += vision->image().bytes;
   return result;
 }

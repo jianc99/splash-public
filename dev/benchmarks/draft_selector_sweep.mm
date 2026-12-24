@@ -1,19 +1,12 @@
-// The draft selector's top-16 pass (draft_select_top16_sharded) alone and the
-// whole selector (DraftSelector::add: the top-16 pass, the edges and the
-// tree), timed as a decode cycle runs them, for each lane count and shard
-// count, so that the shard law (DraftSelector::shards) can be fitted on every
-// core count. Kernel timings: each lane's seven proposal rows of random logits
-// over Inkling-2-Mini's head (200,058 tokens in rows of 200,064 columns),
-// `repeats` selections a command, each over its own rows.
+// Times the draft selector's top-16 pass and the whole selector (DraftSelector::add) by lanes and shards, to fit
+// DraftSelector::shards: each lane's seven proposal rows of random logits over Inkling-2-Mini's head.
 //
 //   draft-selector-sweep METALLIB [--lanes 1,2,4,8] [--shards 2,4,8,16,32]
 //                        [--tokens 200058] [--stride 200064] [--repeats 4]
 //                        [--rounds 15]
 //
-// Prints for each lane count and shard count the median and the least fused
-// GPU microseconds a selection over `rounds` interleaved rounds after a
-// warm-up (timeInterleaved), of the top-16 pass and of the whole selector,
-// and the shards the law takes on this GPU at each lane count.
+// Prints the median and least GPU microseconds a selection over `rounds` interleaved rounds, and the shards the law
+// takes on this GPU.
 
 #include "metal/MetalBackend.hpp"
 #include "metal/abi/Sampling.h"
@@ -39,7 +32,6 @@ using namespace splash::ops;
 namespace {
 
 constexpr uint32_t kPositions = SPLASH_DRAFT_PROPOSAL_TOKENS;
-constexpr uint32_t kCandidates = SPLASH_DRAFT_CANDIDATES;
 constexpr uint32_t kRank = SPLASH_DRAFT_SELECTOR_RANK;
 constexpr uint32_t kLanes = SPLASH_MAXIMUM_BATCH_WIDTH;
 constexpr uint32_t kBlock = SPLASH_TARGET_VERIFY_ROWS;
@@ -182,10 +174,8 @@ int main(int argc, char **argv) {
              zeroed(backend, treeRows * sizeof(TreeRow), "draft tree row"),
              zeroed(backend, treeRows * 2 * sizeof(float), "draft tree score"),
              zeroed(backend, uint64_t{lanes} * sizeof(uint32_t), "draft tree size"),
-             zeroed(backend, treeRows * kChildren, "draft tree draw"),
-             zeroed(backend, treeRows * kCandidates * sizeof(float), "draft tree next"),
              zeroed(backend, treeRows * sizeof(float), "draft tree cap"),
-             {}, {}, {}, {}});
+             {}, {}, {}});
       std::vector<DraftTreeLane> trees;
       for (uint32_t lane = 0; lane < lanes; ++lane) trees.push_back({lane + 1, kBlock - 1, 0, kChildren});
       const uint32_t chosen = DraftSelector::shards(lanes, cores, calibration.draft.topThreadgroupsPerFourCores);

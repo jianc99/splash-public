@@ -196,13 +196,10 @@ class ConstraintCacheTests(unittest.TestCase):
         _, guidance = grammar_tokenizers()
         factory = constraints.ConstraintFactory(guidance, ready_for(guidance))
         unsatisfiable = {"type": "array", "minItems": 5, "maxItems": 2}
-        # More grammar symbols than the compiler can index make it panic, or
-        # refuse the grammar's size.
-        array = {"type": "array", "maxItems": tool_schema.MAX_GRAMMAR_BOUND}
-        oversized = {"properties": {f"p{i}": array for i in range(1000)}}
+        oversized = {"prefixItems": [{}] * 100_000}
         for schema, reason in (
             (unsatisfiable, "minItems (5) is greater than maxItems (2)"),
-            (oversized, "too large to compile|too big"),
+            (oversized, "schema too large"),
         ):
             with (
                 self.subTest(reason=reason),

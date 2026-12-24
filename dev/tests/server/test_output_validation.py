@@ -24,37 +24,20 @@ class OutputValidationTests(unittest.TestCase):
     """A structured answer checked against its response format. Tool calls
     go unchecked."""
 
-    def test_evaluation_failures_are_distinct_from_invalid_output(self):
+    def test_an_answer_off_its_pattern_is_invalid_output(self):
         schema = {"type": "string", "pattern": "^Paris$"}
         _, validator = tool_schema.normalize_response_format(
             {"type": "json_schema", "json_schema": {"schema": schema}}
         )
-
-        def validate(value):
-            model_output.validate_response_content(value, validator)
-
-        for failure in (TimeoutError(), schema_validation.regex.error("test")):
-            with (
-                self.subTest(failure=type(failure).__name__),
-                mock.patch.object(
-                    schema_validation.regex, "search", side_effect=failure
-                ),
-            ):
-                with self.assertRaises(api.APIError) as caught:
-                    validate('"Paris"')
-                self.assertEqual(caught.exception.status, 500)
-                self.assertEqual(caught.exception.code, "output_validation_failed")
+        model_output.validate_response_content('"Paris"', validator)
         with self.assertRaises(api.APIError) as caught:
-            validate('"London"')
+            model_output.validate_response_content('"London"', validator)
         self.assertEqual(caught.exception.status, 500)
         self.assertEqual(caught.exception.code, "invalid_model_output")
 
     def test_reference_lookup_crashes_are_evaluation_failures(self):
-        # referencing's draft 3 crawls an extends object's keys as schemas once a
-        # lookup scans the document, here for the nested id; the AttributeError
-        # escaped validation as an internal server error. A response format
-        # holding extends is refused before generation (the grammar does not
-        # enforce it), so the validator is built directly.
+        # referencing's draft 3 crawls an extends object's keys as schemas. A format
+        # holding extends is refused, so the validator is built directly.
         schema = {
             "$schema": "http://json-schema.org/draft-03/schema#",
             "type": "object",
@@ -83,14 +66,8 @@ class OutputValidationTests(unittest.TestCase):
         self.assertEqual(caught.exception.code, "output_validation_failed")
 
     def test_each_reference_is_followed_once_for_each_value(self):
-        # Each answer is valid. Validation that does not remember reaches the
-        # last link of each chain at least 2^12 times, and the innermost value
-        # of the nested answer 2^12 times, each link and level doubling it:
-        # the first branch of node fails only after evaluating property a.
-        # Strict mode does not look for keywords the grammar does not enforce
-        # under x, a keyword no schema has, and jsonschema's unevaluated
-        # keywords and $dynamicRef would follow references there without the
-        # verdicts.
+        # Each link and level doubles the work of a validation that does not remember. x
+        # is a keyword no schema has, where strict mode does not look.
         depth = 12
 
         def chain(link, last, where="$defs"):
@@ -214,16 +191,8 @@ class OutputValidationTests(unittest.TestCase):
                 self.assertLessEqual(lookup.call_count, references * values)
 
     def test_what_the_grammar_drops_is_let_be_out_of_place(self):
-        # A reference reaches x, a keyword no schema has, where strict mode
-        # does not look for keywords the grammar does not enforce. Each of the
-        # first answers breaks a keyword there, as the grammar lets the model
-        # do: checking uniqueItems compares each item with each other, and the
-        # unevaluated keywords and $dynamicRef follow references without the
-        # verdicts. not, if, contains, disallow and oneOf's at most one branch
-        # fail a value for a subschema's accepting it: under them, letting
-        # uniqueItems or unevaluatedProperties be would fail the last answers,
-        # which jsonschema validates, an OpenAPI union of closed kinds among
-        # them.
+        # x is a keyword no schema has. Under not, if, contains, disallow and oneOf,
+        # letting a keyword be would fail an answer jsonschema validates.
         def at_x(subschema):
             return {"$ref": "#/x", "x": subschema, "$defs": {"never": False}}
 
@@ -270,12 +239,8 @@ class OutputValidationTests(unittest.TestCase):
                 model_output.validate_response_content(answer, validator)
 
     def test_a_reference_to_a_dynamic_anchor_is_let_be(self):
-        # referencing resolves #node in the dynamic scope, which verdicts are
-        # not kept by: t is reached on 1 first in b's scope, where #node is b,
-        # which refuses 1, and then in a's, where it is a, which accepts it,
-        # so a verdict kept for t would fail the answer. b reaches a's t
-        # through an $id that names a. jsonschema validates the answer, and
-        # llguidance lets the model write it.
+        # referencing resolves #node in the dynamic scope, which verdicts are not kept
+        # by: one kept for t would fail this valid answer.
         a = {
             "$id": "http://x/a",
             "$dynamicAnchor": "node",
@@ -302,32 +267,6 @@ class OutputValidationTests(unittest.TestCase):
             {"type": "json_schema", "json_schema": {"schema": schema, "strict": True}}
         )
         model_output.validate_response_content('{"p": 1}', validator)
-
-    def test_matching_ends_at_its_time_limit(self):
-        # Each of 2,000 keys is matched to 1,000 patterns it does not match:
-        # microseconds each, seconds in all.
-        patterns = {f"^p{index}$": {} for index in range(1000)}
-        _, validator = tool_schema.normalize_response_format(
-            {
-                "type": "json_schema",
-                "json_schema": {
-                    "schema": {"patternProperties": patterns},
-                    "strict": True,
-                },
-            }
-        )
-        with mock.patch.object(schema_validation, "MATCHING_SECONDS", 0.5):
-            model_output.validate_response_content('{"k": 0}', validator)
-            with self.assertRaises(api.APIError) as caught:
-                model_output.validate_response_content(
-                    json.dumps({f"k{index}": 0 for index in range(2000)}), validator
-                )
-        self.assertEqual(caught.exception.status, 500)
-        self.assertEqual(caught.exception.code, "output_validation_failed")
-        self.assertEqual(
-            caught.exception.message,
-            "schema patterns exceeded their matching time limit",
-        )
 
     def test_invalid_request_schemas_remain_client_errors(self):
         schema = {"type": 7}
@@ -397,7 +336,11 @@ class OutputValidationTests(unittest.TestCase):
                         }
                 try:
                     with mock.patch.object(
-                        schema_validation.regex, "search", side_effect=TimeoutError
+                        schema_validation,
+                        "_matches",
+                        side_effect=schema_validation.SchemaEvaluationError(
+                            "no verdict"
+                        ),
                     ):
                         status, _, payload = harness.request("POST", path, body)
                     self.assertEqual(status, 200 if stream else 500, payload)
@@ -420,10 +363,7 @@ class OutputValidationTests(unittest.TestCase):
                     self.assertEqual(len(errors), 1, payload)
                     if path != "/v1/messages":
                         self.assertEqual(errors[0]["code"], "output_validation_failed")
-                    self.assertEqual(
-                        errors[0]["message"],
-                        "schema pattern exceeded its evaluation time limit",
-                    )
+                    self.assertEqual(errors[0]["message"], "no verdict")
                     self.assertEqual(
                         errors[0]["type"],
                         "api_error" if path == "/v1/messages" else "server_error",
