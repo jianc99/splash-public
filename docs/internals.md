@@ -4198,7 +4198,7 @@ open another message too, as Muse's and Inkling 2's, `Engine::followCall` holds
 the state before the newest such message until the next one opens or the reply
 ends, unless these tokens follow. The state becomes the spare when the next one
 is published, instead of retiring (`Engine::publishStateBoundary`), which takes
-no capture: one state more a reply that calls, 19.6 MiB on Qwen3.6-35B-A3B and
+no capture: one state more a reply that calls, 19.8 MiB on Qwen4-35B-A3B and
 46.9 MiB on Qwen3.8-27B, and on a windowed layout the units of its tail. A
 refused claim that a spare's buffers can meet, one for a state or for bytes past
 the engine's limit, takes the spares one by one before anything else is freed
