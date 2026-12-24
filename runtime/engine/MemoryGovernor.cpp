@@ -562,17 +562,18 @@ bool MemoryGovernor::controlPass(double nowMilliseconds) {
   beginPass(nowMilliseconds);
   const bool critical = hostRule_.level() == MemoryPressure::Critical;
   const bool due = nowMilliseconds >= nextHostPassMilliseconds_;
-  // The tier takes few writes at once, so a pass goes on as they land: once a settled second would pace them.
-  const bool goesOn = due || ledger_.returning().transfers < passTransfers_;
-  std::optional<FreeResult> pass;
+  const Returning back = ledger_.returning();
+  // The tier takes few writes at once, so what waits for them goes on as they land: a pass a second would pace them.
+  const bool goesOn = due || back.transfers < passTransfers_;
   const uint64_t refused = ledger_.hostRefusedWaitingBytes();
+  const uint64_t deficit = critical || !goesOn ? 0 : hostRule_.deficitBytes(refused, 0);
+  std::optional<FreeResult> pass;
   if (critical && due) {
     // One sized claim per settled second while critical pressure lasts.
     pass = hostPass(kHostMarginBytes + refused, refused != 0);
     nextHostPassMilliseconds_ = nowMilliseconds + kHostSettleMilliseconds;
-  } else if (!critical && goesOn) {
-    if (const uint64_t deficit = hostRule_.deficitBytes(refused, ledger_.returning().landingBytes))
-      pass = hostPass(std::min(kHostMarginBytes, deficit), refused != 0);
+  } else if (deficit > back.landingBytes) {
+    pass = hostPass(std::min(kHostMarginBytes, deficit - back.landingBytes), refused != 0);
   }
   if (pass)
     shortMilliseconds_ = nowMilliseconds;
@@ -580,7 +581,7 @@ bool MemoryGovernor::controlPass(double nowMilliseconds) {
   if (!pass && released_ && goesOn)
     pass = hostPass(std::numeric_limits<uint64_t>::max(), true);
   if (goesOn)
-    passTransfers_ = pass && pass->outcome == FreeOutcome::Pending ? ledger_.returning().transfers : 0;
+    passTransfers_ = (pass ? pass->outcome == FreeOutcome::Pending : deficit != 0) ? ledger_.returning().transfers : 0;
   // After the host's claim, so that growth never competes with what the host takes.
   if (!critical)
     ledger_.grow(roomBytes(), growthHost(true));
@@ -588,7 +589,6 @@ bool MemoryGovernor::controlPass(double nowMilliseconds) {
     // Only a pass that found nothing to take waives the band: then only other applications could return the rest.
     if (hostRule_.constrained())
       bandWaived_ = pass->outcome == FreeOutcome::Short;
-    // One that waits for landings is also judged again only once the host has settled, not at every loop iteration.
     if (pass->nowBytes || pass->laterBytes || pass->outcome == FreeOutcome::Pending)
       nextHostPassMilliseconds_ = nowMilliseconds + kHostSettleMilliseconds;
   }

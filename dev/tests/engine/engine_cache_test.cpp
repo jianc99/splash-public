@@ -8892,9 +8892,9 @@ void testRestoresReturnNothing() {
   auto control = std::make_shared<TransferControl>();
   control->ready = true;
   fixture.cache.publishCompositeState(fixture.blocks[3], std::make_shared<TieredState>(control), false);
-  require(reclaimStateBytes(fixture.cache) == 100 && fixture.cache.pollTransfers() &&
-              test::evictStep(fixture.cache).gave(),
-          "the leaf was not demoted");
+  require(reclaimStateBytes(fixture.cache) == 100 && fixture.cache.returning().transfers == 1 &&
+              fixture.cache.pollTransfers() && test::evictStep(fixture.cache).gave(),
+          "a state's write in flight was no transfer, or the leaf was not demoted");
   const Returning demoting = fixture.cache.returning();
   require(demoting.transfers == 1 && demoting.landingPages[static_cast<size_t>(kv::PageForm::Full)] == 1 &&
               !demoting.owedPages[static_cast<size_t>(kv::PageForm::Full)],

@@ -745,7 +745,7 @@ FreeResult MemoryLedger::free(ClaimId claimId, const Need &need, uint64_t freeBy
       result.outcome == FreeOutcome::Pending && nowSeconds_ - claim.waitingSinceSeconds < kQuietWaitSeconds;
   const bool logs = spec.requestId ? !metAtNoCost && !briefWait &&
                                          newDecision(claim, need, exempted ? kMetPastTheHost : decisionBit(result.outcome))
-                                   : run.has_value();
+                                   : run && (result.outcome != FreeOutcome::Pending || result.nowBytes || result.laterBytes);
   if (logs)
     log(spec, need, run ? &*run : nullptr, result, exempted);
   return result;

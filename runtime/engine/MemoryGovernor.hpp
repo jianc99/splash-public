@@ -286,7 +286,7 @@ private:
   double nextHostPassMilliseconds_ = 0.0;
   bool bandWaived_ = false;
   bool released_ = false;
-  // The transfers in flight after the last pass, while it waits for them.
+  // The transfers in flight at the last pass, while the host waits for them; 0 otherwise.
   uint32_t passTransfers_ = 0;
   // The time of the latest pass, and of the last that found the host short.
   double clockMilliseconds_ = 0.0;
