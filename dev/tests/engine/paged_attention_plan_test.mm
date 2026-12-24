@@ -428,8 +428,8 @@ void checkStepSplits(uint32_t queryHeads, kv::Layout layout) {
     const auto on = [&](uint32_t lanes, uint32_t cores) {
       return ops::PagedAttention::stepSlots(queryHeads, layout, lanes, test::onCores(kTileRow, cores));
     };
-    require(on(1, 10) == 10 && on(4, 10) == 13 && on(8, 10) == 17 && on(64, 10) == 128 && on(4, 40) == 43 && on(32, 80) == 108 &&
-                on(1, 256) == 128 && on(4, 256) == 256,
+    require(on(1, 10) == 10 && on(4, 10) == 13 && on(8, 10) == 17 && on(64, 10) == 128 && on(4, 40) == 43 &&
+                on(32, 80) == 108 && on(1, 256) == 128 && on(4, 256) == 256,
             "a sparse decode step's most splits are another count");
     return;
   }
@@ -2283,7 +2283,7 @@ void attentionBlocks(metal::MetalBackend &backend) {
     const auto treePlan = planOf(treeLanes, ops::StepKind::Decode, queryHeads, layout, kBf16,
                                  4 * ops::kAttentionSequenceSplits, kApple10On32Cores);
     const metal::MetalBuffer treeRows = buffer(16 * sizeof(SplashTreeRow)), rowMasks = buffer(16 * 4),
-                             treeLayout = buffer(2 * sizeof(SplashLaneRows));
+                             treeLayout = buffer(2 * sizeof(SplashLaneRows)), treeSplits = buffer(sizeof(SplashAttentionSplits));
     static_cast<SplashLaneRows *>(treeLayout.contents())[0] = {0, 8};
     static_cast<SplashLaneRows *>(treeLayout.contents())[1] = {8, 8};
     const auto attendTree = [&](metal::CommandGraph &graph, ops::AttentionBlocks blocks) {
@@ -2294,7 +2294,7 @@ void attentionBlocks(metal::MetalBackend &backend) {
       }
       (void)ops::PagedAttention::addAttention(graph, treePlan, staging, partials, statistics, treeLanes,
                                               ops::laneTable({std::array{table, table}}), histories,
-                                              {treeLayout, 16, treeRows}, {packed, hidden});
+                                              {treeLayout, 16, treeRows, treeSplits}, {packed, hidden});
     };
     metal::CommandGraph masked, listless, unmasked;
     attendTree(masked, {listBuffer, counts, entries, first, {}, {}, rowMasks});
