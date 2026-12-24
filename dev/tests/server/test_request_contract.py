@@ -49,9 +49,7 @@ from server.errors import APIError
 
 class RequestContractTests(HarnessTestCase):
     def test_a_null_field_is_one_left_out(self):
-        # As clients that write every field they do not set as null mean it:
-        # at the top level of each generation endpoint, and in the optional
-        # fields read inside a request's objects.
+        # As clients mean it that write every field they do not set.
         harness = Harness(FakeRuntime())
         self.addCleanup(harness.close)
         messages = [{"role": "user", "content": "Hi"}]

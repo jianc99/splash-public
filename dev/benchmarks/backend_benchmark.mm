@@ -611,7 +611,7 @@ void evictAllCompositeState(engine::Cache &resources) {
 }
 
 // `width` lanes of one prompt decoded together: under --verify-rows all
-// their outputs agree, every lane verifying every row of a draft's block;
+// their outputs agree, every lane verifying up to eight rows;
 // under auto the step their measured costs choose may give them other rows,
 // whose rounding may part them.
 DecodeThroughputMeasurement
@@ -1299,7 +1299,7 @@ int main(int argc, char **argv) {
     std::vector<std::string> performanceFailures;
     for (uint32_t width = 1; width <= lanes; ++width) {
       if (!std::ranges::binary_search(warmedWidths, width)) {
-        static_cast<void>(executor->prepareDecodeBatch(width));
+        executor->prepareDecodeBatches({&width, 1}, [](uint32_t) {});
         continue;
       }
       decodeWarmupWall.push_back(executor->warmupDecodeBatch(width).wallSeconds * 1000.0);

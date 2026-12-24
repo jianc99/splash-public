@@ -42,8 +42,7 @@ bool tickAt(test::EngineHarness &h, double now) {
   return h.tick();
 }
 
-// Ticks on from `now` until done() holds, as the harness runs
-// (EngineHarness::runUntil); `now` follows its clock.
+// Ticks on from `now` until done() holds, as the harness runs (EngineHarness::runUntil); `now` follows its clock.
 void tickUntil(test::EngineHarness &h, double &now, const std::function<bool()> &done, const char *message) {
   if (now > h.now())
     h.advanceTo(now);
@@ -51,16 +50,14 @@ void tickUntil(test::EngineHarness &h, double &now, const std::function<bool()> 
   now = h.now() + 1;
 }
 
-// Ticks as the harness runs until the engine has published `publications`
-// checkpoints.
+// Ticks as the harness runs until the engine has published `publications` checkpoints.
 void runUntilCheckpoint(test::EngineHarness &h, uint64_t publications) {
   h.runUntil([&] { return h.engine.snapshot().checkpointPublications >= publications; },
              "engine did not publish the expected checkpoint");
 }
 
-// The cost of losing a checkpoint is only the work since the nearest
-// earlier point. A waiting request's prefix is not idle, nor is any while
-// another request is in the engine, which the wanted chains may not name yet.
+// Losing a checkpoint costs only the work since the nearest earlier point. A waiting request's prefix is not idle, nor
+// is any while another request is in the engine, which the wanted chains may not name yet.
 void testRecoveryCostUsesOnlyUncoveredPages() {
   enum class Case { Cold, Nearby, Wanted, Contended };
   for (const auto which : {Case::Cold, Case::Nearby, Case::Wanted, Case::Contended}) {
@@ -122,10 +119,8 @@ struct PromptGrowth final {
   const std::vector<uint32_t> prompt = std::vector<uint32_t>(15975, 9);
 };
 
-// A state that saves the last 32 reply tokens must not displace 12K
-// of prefill. The oldest cold point can pay for the replay state, but
-// an arrival during that command needs its own point before control
-// can refresh the waiting chains.
+// A state of the last 32 reply tokens must not displace 12K of prefill: the oldest cold point pays for it, but an
+// arrival during that command keeps its own point.
 void testPromptGrowthKeepsProgressWithoutTakingAWaitingPrefix() {
   for (bool waiting : {false, true}) {
     PromptGrowth growth;
@@ -159,15 +154,13 @@ void testPromptGrowthKeepsProgressWithoutTakingAWaitingPrefix() {
   }
 }
 
-// The replay point's claim lets the ledger take a cheaper idle state for it
-// first. Where the ledger waits for a landing instead, the lane's checkpoint
-// gives the replay point its buffers, as where nothing cheaper is idle.
+// The replay point's claim takes a cheaper idle state for it first; where the ledger waits for a landing instead, the
+// lane's checkpoint gives its buffers.
 void testAReplayPointWaitingForALandingTakesTheCheckpoint() {
   PromptGrowth growth;
   test::EngineHarness &h = growth.h;
-  // A state's buffers landing, as a write in flight would return them, while
-  // the replay command's completion publishes its replay point: a tick the
-  // harness's checks of what is in flight do not follow.
+  // A state's buffers landing while the replay command's completion publishes its replay point, a tick the harness's
+  // checks do not follow.
   bool landing = false;
   h.governor->ledger().setReturning(
       [&] {
@@ -238,9 +231,8 @@ void testFirstReplyPageLeavesRoomForPromptEdits() {
   }
 }
 
-// With or without cold KV, the host can refuse growth from the start
-// or after one token. The reply takes no KV just to create a state. It
-// can borrow prefill space. Without that space the lane still finishes.
+// The host refuses growth from the start or after one token, with cold KV or without: the reply takes no KV just to
+// create a state, and the lane finishes either way.
 void testReplyCaptureUnderPressure() {
   enum class Source { None, Cold, MidReply, Debt };
   for (Source source : {Source::None, Source::Cold, Source::MidReply, Source::Debt}) {
@@ -366,9 +358,8 @@ void testBorrowedReplyHandoff() {
   }
 }
 
-// A first-turn client may render the whole reply, change it, or never
-// return. Keep its paid checkpoint only while idle with enough headroom.
-// The prompt must survive an edit, even after repeated host passes.
+// A first-turn client may render the whole reply, change it, or never return: its checkpoint stays only while idle with
+// enough headroom, and the prompt survives an edit.
 void testIdleReplyYieldsToTheNextRequestAndToReclaim() {
   enum class Next { Matches, Edited, LongIdle, Critical, Released, Other, Normal, Tiered, Persistent, Full, Known, Short, Invalid };
   for (Next next : {Next::Matches, Next::Edited, Next::LongIdle, Next::Critical,
@@ -696,8 +687,7 @@ void testRetryRetiresCheckpointAtDeeperJunction() {
               resources.snapshot().stateCache.entries == 2 &&
               resources.snapshot().stateCache.checkpointEntries == 0,
           "retry kept an earlier recovery point after publishing its junction");
-  // Past the junction it checkpoints at 24576, the last before its replay
-  // boundary, which stays.
+  // Past the junction it checkpoints at 24576, the last before its replay boundary, which stays.
   h.runUntilIdle();
   require(resources.snapshot().stateCache.entries == 4 &&
               resources.snapshot().stateCache.checkpointEntries == 1,
@@ -716,9 +706,8 @@ void testPinnedCheckpointSkipsReplacementButNotOrdinaryState() {
   require(pinned.resumeBoundary() == kPrefillCheckpointTokens,
           "fixture did not pin its checkpoint");
   h.runUntilIdle();
-  // The checkpoints at 8192 and 12288 cannot retire the pinned one: their
-  // commands capture them in pooled buffers, which go back unpublished.
-  // 16384 lies within one prefill chunk of the replay boundary at 17984.
+  // The pinned checkpoint cannot retire, so the captures at 8192 and 12288 go back unpublished. 16384 lies within one
+  // prefill chunk of the replay boundary at 17984.
   require(engine.snapshot().checkpointPublications == 1 &&
               engine.snapshot().checkpointPublicationFailures == 2 &&
               executor.reservationAttempts == 4 && executor.captures.size() == 4 &&
@@ -733,8 +722,7 @@ void testPinnedCheckpointSkipsReplacementButNotOrdinaryState() {
           "released recovery pin did not rejoin the lower-priority queue");
 }
 
-// A checkpoint whose predecessor a restore pins is not published, so it
-// takes buffers only from the pool or an admission: refused them, it
+// A checkpoint whose predecessor a restore pins takes buffers only from the pool or an admission: refused them, it
 // recycles no other lane's checkpoint, and its command ends there.
 void testPinnedPredecessorTakesNoRoomFromOtherStates() {
   test::EngineHarness h({.pages = 2048, .shape = [](Executor &shape) { shape.maximumLanes = 2; }});
@@ -775,9 +763,8 @@ void testPinnedPredecessorTakesNoRoomFromOtherStates() {
   h.runUntilIdle();
 }
 
-// A checkpoint whose predecessor a reader pins takes no room before its command:
-// unpinned while the command runs, it takes the predecessor's buffers after it;
-// still pinned, it is not published.
+// A checkpoint whose predecessor a reader pins takes no room before its command: unpinned meanwhile, it takes the
+// predecessor's buffers after it; still pinned, it is not published.
 void testPinnedPredecessorReleasedDuringTheCommand() {
   test::EngineHarness h({.pages = 1024, .shape = [](Executor &shape) { shape.maximumLanes = 1; }});
   engine::Cache &resources = h.cache;
@@ -792,8 +779,7 @@ void testPinnedPredecessorReleasedDuringTheCommand() {
     }
     return !memoryFull;
   };
-  // Checkpoints at 4096 and 8192: the command [6144, 8192) ends at the
-  // second.
+  // Checkpoints at 4096 and 8192: the command [6144, 8192) ends at the second.
   const std::vector<uint32_t> prompt(3 * kPrefillCheckpointTokens + 1, 43);
   engine.submit(request(1, prompt));
   double now = 1;
@@ -878,9 +864,8 @@ void testRollingHandleCannotRetirePromotedState() {
           "old rolling handle deleted a state promoted by another request");
 }
 
-// With room for it, the next checkpoint takes buffers of its own before its
-// command, beside the lane's checkpoint, and its command captures it; the
-// lane's checkpoint retires once the next one is published.
+// With room for it, the next checkpoint takes buffers of its own before its command, and the lane's checkpoint retires
+// once it is published.
 void testCheckpointRetiresOnceItsSuccessorIsPublished() {
   test::EngineHarness h({.pages = 1024, .shape = [](Executor &shape) { shape.maximumLanes = 1; }});
   engine::Cache &resources = h.cache;
@@ -907,9 +892,8 @@ void testCheckpointRetiresOnceItsSuccessorIsPublished() {
   h.runUntilIdle();
 }
 
-// A command that captures the lane's next checkpoint and is cancelled, expires or
-// fails publishes nothing and leaves the lane its checkpoint, even with memory
-// full; a retry resumes there.
+// A command that captures the lane's next checkpoint and is cancelled, expires or fails publishes nothing and leaves
+// the lane its checkpoint, even with memory full; a retry resumes there.
 void testInterruptedCommandKeepsTheLanesCheckpoint() {
   enum class End { Cancelled, Expired, Failed };
   for (const bool full : {false, true}) {
@@ -927,8 +911,7 @@ void testInterruptedCommandKeepsTheLanesCheckpoint() {
         }
         return !memoryFull;
       };
-      // Checkpoints at 4096, 8192 and 12288: the command [6144, 8192)
-      // captures the one at 8192.
+      // Checkpoints at 4096, 8192 and 12288: the command [6144, 8192) captures the one at 8192.
       const std::vector<uint32_t> prompt(18001, 24);
       auto first = request(1, prompt);
       first.deadlineMilliseconds = 1'000;
@@ -978,10 +961,8 @@ void testInterruptedCommandKeepsTheLanesCheckpoint() {
   }
 }
 
-// With memory full, a junction, checkpoint or replay point refused buffers before
-// its command takes no room a reclaim could make of the lane's checkpoint: the
-// command ends at its boundary and the state then takes the checkpoint's buffers.
-// No other state goes, and a cancel there leaves the checkpoint.
+// With memory full, a state refused buffers before its command takes the lane's checkpoint's after it, and no other
+// state goes; a cancel there leaves the checkpoint.
 void testRefusedStateTakesTheCheckpointAfterItsCommand() {
   enum class Kind { Junction, Checkpoint, ReplayPoint };
   for (const Kind kind : {Kind::Junction, Kind::Checkpoint, Kind::ReplayPoint}) {
@@ -999,17 +980,15 @@ void testRefusedStateTakesTheCheckpointAfterItsCommand() {
         }
         return !memoryFull;
       };
-      // States a reclaim could take: another conversation's checkpoint, the
-      // state the prompt resumes from at 64 and, for the junction, the state
-      // of the conversation that leaves the prompt at 6016.
+      // States a reclaim could take: another conversation's checkpoint, the one the prompt resumes from at 64 and, for
+      // the junction, the one of the conversation that leaves the prompt at 6016.
       const std::vector<uint32_t> other(25001, 41);
       engine.submit(request(1, other));
       runUntilCheckpoint(h, 1);
       engine.cancel(1, 0.0);
       h.runUntilIdle();
-      // Resuming at 64, the prompt's commands end at 2112, 4160, 6208 and
-      // 8256: the checkpoint at 4096 lies in the second, and the junction at
-      // 6016, the checkpoint at 8192 or the replay point at 6976 in the next.
+      // The prompt's commands end at 2112, 4160, 6208 and 8256: the checkpoint at 4096 lies in the second, and the
+      // junction at 6016, the checkpoint at 8192 or the replay point at 6976 in the next.
       const uint32_t length =
           kind == Kind::Junction ? 8001 : kind == Kind::Checkpoint ? 12001 : 7001;
       const uint32_t boundary =
@@ -1095,17 +1074,14 @@ void testRefusedStateTakesTheCheckpointAfterItsCommand() {
   }
 }
 
-// A junction is an ordinary state: publishing one retires the lane's
-// earlier progress point. Past it, the replay state finds no checkpoint of
-// the lane's to keep.
+// Publishing a junction, an ordinary state, retires the lane's earlier progress point, so the replay state finds no
+// checkpoint of the lane's to keep.
 void testJunctionRetiresEarlierProgressPoint() {
   test::EngineHarness h({.pages = 1024, .shape = [](Executor &shape) { shape.maximumLanes = 1; }});
   engine::Cache &resources = h.cache;
   engine::Engine &engine = h.engine;
   const std::vector<uint32_t> prompt(20001, 29);
-  // Another conversation leaves the prompt at 18432 and goes on to a state
-  // of its own: the request plans a junction at that branch point, past its
-  // checkpoint at 16384.
+  // Another conversation leaves the prompt at 18432, where the request plans a junction, past its checkpoint at 16384.
   std::vector<uint32_t> branch(prompt.begin(), prompt.begin() + 18432);
   branch.resize(18432 + KvCache::pageTokens, 30);
   resources.beginRequest(470);
@@ -1129,9 +1105,8 @@ void testJunctionRetiresEarlierProgressPoint() {
           "the request did not publish its replay state after the junction");
 }
 
-// Conversations sharing a long system prompt: the second resumes from the
-// first's kept last checkpoint, pins a junction where they part, which retires
-// that checkpoint, and the third resumes at the junction.
+// Of conversations sharing a long system prompt the second resumes from the first's kept last checkpoint and pins a
+// junction where they part, which retires that checkpoint; the third resumes at the junction.
 void testSecondConversationResumesFromTheLastCheckpoint() {
   test::EngineHarness h({.pages = 1024, .shape = [](Executor &shape) { shape.maximumLanes = 1; }});
   engine::Cache &resources = h.cache;
@@ -1157,8 +1132,7 @@ void testSecondConversationResumesFromTheLastCheckpoint() {
               counters.resources.stateCache.checkpointBytes == 64 &&
               counters.resources.stateCache.entries == 2,
           "the first conversation did not keep its last checkpoint");
-  // Only the last stays: a prompt that leaves the system prompt before 8192
-  // finds no state.
+  // Only the last stays: a prompt that leaves the system prompt before 8192 finds no state.
   std::vector<uint32_t> early(system.begin(), system.begin() + 6000);
   early.resize(6100, 7);
   require(resources.probe(early, {}).cachedTokens() == 0,
@@ -1185,10 +1159,8 @@ void testSecondConversationResumesFromTheLastCheckpoint() {
           "the third conversation did not resume from the junction");
 }
 
-// A prompt that shares less than one checkpoint interval with a cached one
-// finds no checkpoint below where they part, and one shorter than an
-// interval plans none: such a request starts from the start and keeps no
-// checkpoint.
+// A prompt that shares less than one checkpoint interval with a cached one finds no checkpoint below where they part,
+// and one shorter than an interval plans none.
 void testShortSharedPrefixFindsAndKeepsNoCheckpoint() {
   test::EngineHarness h({.pages = 1024, .shape = [](Executor &shape) { shape.maximumLanes = 1; }});
   Events &events = h.events;
@@ -1209,9 +1181,8 @@ void testShortSharedPrefixFindsAndKeepsNoCheckpoint() {
           "a short prompt resumed from or kept a checkpoint");
 }
 
-// The checkpoint a prompt keeps is as disposable as any: reclaim takes it
-// before an older ordinary state, and a later publication that finds no room
-// recycles it rather than an ordinary state, and is published.
+// The checkpoint a prompt keeps is as disposable as any: reclaim, and a later publication that finds no room, take it
+// before an ordinary state.
 void testKeptCheckpointGoesFirstUnderPressure() {
   GovernedHost host;
   test::EngineHarness h({.pages = 1024,
@@ -1261,9 +1232,8 @@ void testKeptCheckpointGoesFirstUnderPressure() {
           "a publication without room took an ordinary state before the kept checkpoint");
 }
 
-// Two lanes holding one checkpoint at 4096 as their recovery point: the first's
-// next checkpoint retires it only once the second's replay point is published;
-// refused, it stays the second's recovery point.
+// A checkpoint that is two lanes' recovery point retires with the first's progress only once the second's replay point
+// is published.
 void testSharedCheckpointSurvivesPeerReplayPoint() {
   for (const bool refused : {false, true}) {
     test::EngineHarness h({.pages = 2048, .shape = [](Executor &shape) { shape.maximumLanes = 2; }});
@@ -1277,9 +1247,8 @@ void testSharedCheckpointSurvivesPeerReplayPoint() {
     std::iota(first.begin(), first.end(), 1);
     engine.submit(request(1, first));
     runUntilCheckpoint(h, 1);
-    // The second follows the first to 6000, and its replay point lands at
-    // 6176: no state the first plans lies in what they share past 4096, so
-    // it does not wait for the first.
+    // The second follows the first to 6000, where the first plans no state past 4096, so it does not wait for the
+    // first.
     std::vector<uint32_t> second(first.begin(), first.begin() + 6000);
     second.resize(6201, 0);
     EngineRequest decoding = request(2, second);
@@ -1310,9 +1279,7 @@ void testSharedCheckpointSurvivesPeerReplayPoint() {
     executor.denyReservationAt.reset();
     tickUntil(h, now, [&] { return engine.snapshot().checkpointPublications == 2; },
               "the first lane did not reach its next checkpoint");
-    // Refused, the second lane still resumes from the shared checkpoint;
-    // otherwise its replay point does, and the first's own progress replaced
-    // the shared one.
+    // Refused, the second lane still resumes from the shared checkpoint; otherwise its replay point serves it.
     require(resources.probe(second, {}).cachedTokens() == (refused ? 4096U : 6176U) &&
                 resources.snapshot().stateCache.checkpointEntries == (refused ? 2U : 1U),
             "the first lane's next checkpoint retired the second lane's recovery point");
@@ -1370,8 +1337,7 @@ void testReplayPointWithoutRoomTakesItsOwnCheckpoint() {
             "fixture did not leave each lane its checkpoint");
     host.pause(true);
     memoryFull = full;
-    // Memory fills: the idle buffers the retired checkpoint at 4096 left in
-    // the pool went back to the host.
+    // Memory fills: the idle buffers the retired checkpoint at 4096 left in the pool went back to the host.
     if (full)
       *executor.evictedStateBytes = 0;
     tickUntil(h, now,
@@ -1404,17 +1370,14 @@ void dropDeepestState(engine::Cache &cache, const std::vector<uint32_t> &prompt)
   cache.invalidateState(block);
 }
 
-// A Background lane decodes `history` tokens past its prompt, and a Normal
-// request the host refuses memory beside it then takes its lane; the lane's
-// prompt replay point is lost while it waits, so it resumes from the
-// checkpoint before it.
+// A Background lane decodes `history` tokens past its prompt, loses its lane to a Normal request and its replay point
+// to a reclaim, and so resumes from the checkpoint before it.
 void suspendWithoutTheReplayPoint(test::EngineHarness &h, double &now, const std::vector<uint32_t> &prompt,
                                   uint32_t history) {
   Executor &executor = h.model;
   Events &events = h.events;
   engine::Engine &engine = h.engine;
-  // Its decode captures no state (Model::capturesInDecode), so the deepest
-  // state it holds is its replay point.
+  // Its decode captures no state (Model::capturesInDecode), so the deepest state it holds is its replay point.
   executor.decodeStateCaptures = false;
   executor.beginAllocationFailure = metal::AllocationFailure::HostPressure;
   executor.beginGrowthBlocked = [&executor] {
@@ -1430,18 +1393,16 @@ void suspendWithoutTheReplayPoint(test::EngineHarness &h, double &now, const std
   dropDeepestState(h.cache, prompt);
 }
 
-// A resumed lane's command that captures its replay point and the end of its
-// generated history past it keeps the checkpoint it resumed from cached beside
-// both: the state past the replay point takes no checkpoint's buffers.
+// A resumed lane's command that captures its replay point and the end of its history past it keeps the checkpoint it
+// resumed from cached beside both.
 void testStatePastTheReplayPointKeepsTheCheckpoint() {
   test::EngineHarness h({.pages = 1024, .shape = [](Executor &shape) { shape.maximumLanes = 1; }});
   engine::Cache &resources = h.cache;
   Executor &executor = h.model;
   engine::Engine &engine = h.engine;
   executor.decodeFinishes = false;
-  // Checkpoints at 4096 and 8192, the replay point at 12192. A history of 64
-  // tokens ends at 12256: the lane resumes from 8192, and its command
-  // [10240, 12265) captures both.
+  // Checkpoints at 4096 and 8192, the replay point at 12192, the history's end at 12256: the lane resumes from 8192,
+  // and its command [10240, 12265) captures both.
   std::vector<uint32_t> prompt(12201);
   std::iota(prompt.begin(), prompt.end(), 1);
   double now = 1;
@@ -1467,9 +1428,8 @@ void testStatePastTheReplayPointKeepsTheCheckpoint() {
   tickUntil(h, now, [&] { return idle(engine); }, "the lane did not finish");
 }
 
-// The prompt's replay point keeps the checkpoint before it beside buffers of
-// its own; refused them, it takes that checkpoint's rather than another
-// conversation's state, also when its own command captures the checkpoint.
+// Refused buffers of its own, the prompt's replay point takes the checkpoint before it rather than another
+// conversation's state, also when its own command captures that checkpoint.
 void testReplayPointWithoutRoomTakesTheCheckpointItsCommandCaptures() {
   GovernedHost host;
   test::EngineHarness h({.pages = 1024,
@@ -1489,18 +1449,16 @@ void testReplayPointWithoutRoomTakesTheCheckpointItsCommandCaptures() {
     }
     return !memoryFull;
   };
-  // A checkpoint at 3072, the replay point at 6656. A history of 1600 tokens
-  // ends at 8256: the lane resumes from 3072, and its command [5120, 7168)
-  // captures its checkpoint at 6144 and the replay point.
+  // A checkpoint at 3072, the replay point at 6656, the history's end at 8256: the lane resumes from 3072, and its
+  // command [5120, 7168) captures its checkpoint at 6144 and the replay point.
   std::vector<uint32_t> prompt(6657);
   std::iota(prompt.begin(), prompt.end(), 1);
   double now = 1;
   suspendWithoutTheReplayPoint(h, now, prompt, 1600);
   tickUntil(h, now, [&] { return events.usage.contains(2); },
             "the Normal request did not finish");
-  // Memory fills: a state's buffers come only from a state the cache lets
-  // go, and while the engine may not grow, from no free pages. One state's
-  // buffers are idle in the pool, and the checkpoint takes them.
+  // A state's buffers come only from a state the cache lets go. One state's are idle in the pool, and the checkpoint
+  // takes them.
   host.pause(true);
   memoryFull = true;
   *executor.evictedStateBytes = 64;
@@ -1591,8 +1549,7 @@ void testDefaultCheckpointRestoresLatestCommittedPrefix() {
               finished.completed == 1 && finished.cancelled == 1 &&
               events.failedCount == 0,
           "branch replayed before its latest checkpoint or failed completion");
-  // The checkpoint the branch resumed from is its prompt's last: it stays
-  // beside the replay state.
+  // The checkpoint the branch resumed from is its prompt's last: it stays beside the replay state.
   require(finished.checkpointPublications == 5 &&
               finished.replayStatePublications == 1 &&
               finished.resources.stateCache.entries == 2 &&
@@ -1602,10 +1559,7 @@ void testDefaultCheckpointRestoresLatestCommittedPrefix() {
           "branch completion did not keep its last checkpoint beside its replay state");
 }
 
-// A checkpoint costs a cached state, its capture and its draft window, so
-// none is planned within one prefill chunk of where a request resumes or of
-// its replay boundary: not for a follow-up resuming at 2976 whose replay
-// boundary is 4192, nor for one resuming at 4064.
+// No checkpoint is planned within one prefill chunk of where a request resumes or of its replay boundary.
 void testCheckpointsSkipNearResumeAndReplayBoundaries() {
   test::EngineHarness h({.pages = 1024, .shape = [](Executor &shape) { shape.maximumLanes = 1; }});
   Executor &executor = h.model;
@@ -1647,9 +1601,8 @@ void testCheckpointsSkipNearResumeAndReplayBoundaries() {
           "a request checkpointed within a chunk of the state it resumed from");
 }
 
-// A third request waits for the second's 960-token state. The joiner
-// reserved 30 full blocks but after the cut starts with just 40 tokens.
-// Its second block needs a clean tail in the base and every window page.
+// A third request waits for the second's 960-token state. The joiner reserved 30 full blocks but starts after the cut
+// with 40 tokens, so its second block needs a clean tail.
 void testReplannedPrefillClearsItsNewTail() {
   test::EngineHarness h({.pages = 512, .timing = &test::kDense27B, .window = CacheWindowPolicy{64, 10}});
   std::ranges::fill(h.storage.content, 0xffff);

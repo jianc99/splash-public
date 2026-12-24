@@ -3,10 +3,11 @@ import io
 import os
 import plistlib
 import re
+import shutil
 import subprocess
 import tempfile
 import unittest
-from contextlib import redirect_stderr
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
@@ -74,6 +75,33 @@ class PackageAppTests(unittest.TestCase):
                 self.assertRaisesRegex(RuntimeError, "shallow clone.*--unshallow"),
             ):
                 package_app.build_number()
+
+    def test_every_account_can_read_the_app_a_private_umask_built(self):
+        def runtime(root, _version):
+            (root / "launcher.py").touch()
+            (root / "splash").touch(mode=0o700)
+
+        steps = ("add_sparkle", "compile_icon", "copy_resources", "check_signed")
+        self.addCleanup(os.umask, os.umask(0o077))
+        with tempfile.TemporaryDirectory() as temporary:
+            products = Path(temporary)
+            shutil.copy("/usr/bin/true", products / "Splash")
+            with (
+                mock.patch.multiple(
+                    package_app,
+                    build_products=lambda: products,
+                    build_number=lambda: "1",
+                    sign=package_app.codesign,
+                    **dict.fromkeys(steps, mock.DEFAULT),
+                ),
+                mock.patch.object(package, "build_runtime", runtime),
+                redirect_stdout(io.StringIO()),
+            ):
+                app = package_app.build_app(products, "1.0.0", "26.4", "-")
+            for path in app.rglob("*"):
+                self.assertEqual(path.stat().st_mode & 0o044, 0o044, path)
+            engine = app / "Contents/Resources/splash/splash"
+            self.assertEqual(engine.stat().st_mode & 0o777, 0o755)
 
     def test_info_plist_describes_the_bundle_assemble_lays_out(self):
         # Without a release key; the next test adds the keys that come with one.
@@ -154,11 +182,8 @@ class PackageAppTests(unittest.TestCase):
         self.assertNotIn("SUEnableAutomaticChecks", info)
 
     def test_the_sparkle_public_key_is_the_release_keys(self):
-        # Every app shipped holds it and takes only updates its private half
-        # signed; Sparkle replaces it only from a disk image the app's own
-        # team signed, so a new key strands every app of an earlier team
-        # (docs/package.md, Moving to the organization account). RELEASE_KEY
-        # pins it, to be changed on purpose only.
+        # Every app shipped takes only updates its private half signed: a new key
+        # strands them (docs/package.md).
         self.assertEqual(package_app.SPARKLE_PUBLIC_KEY, RELEASE_KEY)
         # As generate_keys prints it: 32 bytes in base64. Sparkle refuses to
         # start with any other.
@@ -304,9 +329,8 @@ class PackageAppTests(unittest.TestCase):
                     package_app.check_signed(app)
 
     def signing_commands(self, identity):
-        """The commands sign runs for a runtime of three Mach-O files, a link
-        to one and a script, beside Sparkle.framework: runtime paths relative
-        to the runtime, the app as APP."""
+        """The commands sign runs for a runtime of three Mach-O files, a link to one and
+        a script, beside Sparkle.framework."""
         with tempfile.TemporaryDirectory() as temporary:
             app = Path(temporary) / "Splash.app"
             sparkle = app / "Contents/Frameworks/Sparkle.framework/Versions/B"

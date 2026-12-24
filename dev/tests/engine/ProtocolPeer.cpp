@@ -197,6 +197,7 @@ EngineEvent decodeEvent(FrameType type, Reader &in) {
     event.vocabularySize = in.u32();
     event.maskRows = in.u32();
     event.stopTokens = in.words(in.u32());
+    event.repliesFile = in.rest();
     return event;
   }
   case FrameType::Start: {
