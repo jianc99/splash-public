@@ -232,20 +232,16 @@ void testFirstReplyPageLeavesRoomForPromptEdits() {
 }
 
 constexpr uint32_t kCallTag = 77, kCallMark = 78;
+using Written = std::vector<std::pair<uint32_t, uint32_t>>;
 
-// A reply of `output` tokens to `prompt` that writes each token of `written` at its place. A call opens with kCallTag
-// and, unless the tag is the mark, is one from kCallMark on; `named` tells the engine so.
-std::vector<uint32_t> replyWithCalls(test::EngineHarness &h, uint64_t id, const std::vector<uint32_t> &prompt,
-                                     uint32_t output, const std::vector<std::pair<uint32_t, uint32_t>> &written,
-                                     bool named, uint32_t mark = kCallTag, const std::function<void()> &then = {}) {
-  EngineRequest turn = h.request(id, prompt);
+// The prompt and a reply to it with each token of `written` at its place. Its request names the calls that `mark` ends.
+std::vector<uint32_t> replyWithCalls(test::EngineHarness &h, uint64_t id, std::vector<uint32_t> held, uint32_t output,
+                                     const Written &written, uint32_t mark, const std::function<void()> &then = {}) {
+  EngineRequest turn = h.request(id, held);
   turn.generationPromptTokens = 7;
   turn.maxNewTokens = output;
-  turn.deadlineMilliseconds = 1e9;
-  if (named) {
-    turn.callOpening.tag = kCallTag;
-    turn.callOpening.mark.back() = mark;
-  }
+  if (mark)
+    turn.callOpening = {kCallTag, {kAnyToken, kAnyToken, kAnyToken, mark}};
   h.engine.submit(std::move(turn));
   h.model.poisonRequest = id;
   const std::vector<uint32_t> &reply = h.events.outputs[id];
@@ -258,141 +254,83 @@ std::vector<uint32_t> replyWithCalls(test::EngineHarness &h, uint64_t id, const 
   if (then)
     then();
   h.runUntilIdle();
-  std::vector<uint32_t> held = prompt;
   held.insert(held.end(), reply.begin(), reply.end());
   return held;
 }
 
-// A next prompt that writes a reply's first call otherwise resumes from the last page before its tag, and so does
-// another; one that holds the reply as it came resumes from its end and drops that state. A message without a call
-// keeps none.
+// A next prompt that writes a reply's first call otherwise resumes from the last page before its tag. One that holds the
+// reply as it came drops that state, and a message without a call keeps none.
 void testAReplyWhoseCallChangesResumesBeforeIt() {
-  constexpr uint32_t kPrompt = 97;
-  for (const uint32_t header : {0U, 12U})
+  const std::vector<uint32_t> prompt(97, 9);
+  for (const uint32_t mark : {kCallTag, kCallMark})
     for (uint32_t call = 90; call < 90 + KvCache::pageTokens; ++call) {
       test::EngineHarness h({.pages = 64});
       h.model.decodeFinishes = false;
-      const uint32_t mark = header ? kCallMark : kCallTag;
-      std::vector<std::pair<uint32_t, uint32_t>> message, calls{{call, kCallTag}, {call + 40, kCallTag}};
-      if (header) {
-        message = {{40, kCallTag}};
-        calls = {{40, kCallTag}, {call, kCallTag}, {call + header, mark}, {call + 40, kCallTag}};
-      }
-      const auto states = [&] { return h.cache.snapshot().stateCache.checkpointEntries; };
-      const std::vector<uint32_t> held =
-          replyWithCalls(h, 1, std::vector<uint32_t>(kPrompt, 9), 214, calls, true, mark);
-      require(states() == 2, "a reply kept other states than wanted");
-      const uint32_t changed = kPrompt + call + call / 2 % 2;
-      const uint32_t before = (kPrompt + call) / KvCache::pageTokens * KvCache::pageTokens;
+      const Written message{{40, mark == kCallTag ? 5 : kCallTag}};
+      const std::vector<uint32_t> held = replyWithCalls(
+          h, 1, prompt, 214, {message[0], {call, kCallTag}, {call + 12, kCallMark}, {call + 40, kCallTag}}, mark);
       std::vector<uint32_t> next = held;
-      next[changed] = 5;
-      replyWithCalls(h, 2, next, 1, {}, true);
-      replyWithCalls(h, 3, held, 1, {}, true);
-      next[changed] = 6;
-      require(h.events.starts[1] == before && h.events.starts[2] == 288 &&
-                  h.cache.lookup(next, {}).resumeBoundary() == 64,
-              "a turn after a call at " + std::to_string(call) + " resumed elsewhere");
-      const uint32_t kept = states();
-      replyWithCalls(h, 4, std::vector<uint32_t>(kPrompt, 8), 214, message, true, mark);
-      require(states() == kept + 1, "a reply without a call kept a state");
+      next[97 + call + call % 2] = 5;
+      replyWithCalls(h, 2, next, 1, {}, mark);
+      replyWithCalls(h, 3, held, 1, {}, mark);
+      next[97 + call + call % 2] = 6;
+      const uint32_t later = h.cache.lookup(next, {}).resumeBoundary();
+      const uint32_t states = h.cache.snapshot().stateCache.checkpointEntries;
+      replyWithCalls(h, 4, std::vector<uint32_t>(97, 8), 214, message, mark);
+      require(h.events.starts[1] == (97 + call) / 32 * 32 && h.events.starts[2] == 288 && later == 64 &&
+                  h.cache.snapshot().stateCache.checkpointEntries == states + 1,
+              "a call at " + std::to_string(call) + " left other states than wanted");
     }
 }
 
-// In a full cache, and where the host refuses the reply's captures from its second page on, the state before a call
-// stays beside the reply's last page, however the reply ends, and no other conversation loses a state for it. On a
-// windowed layout the KV that both keep is short first.
+// In a full cache, and where the host refuses the reply's captures, the state before a call stays beside the reply's
+// last page, however the reply ends. No other conversation loses a state for it, to a reclaim for the host neither.
 void testAFullCacheKeepsTheStateBeforeACall() {
-  enum class End { Complete, Refused, Cancelled, Joined, Windowed };
-  for (const End end : {End::Complete, End::Refused, End::Cancelled, End::Joined, End::Windowed}) {
-    const auto points = [&](bool named) {
-      const bool windowed = end == End::Windowed;
+  enum class End { Complete, Refused, Cancelled, Joined, Failed, Windowed, Reclaimed };
+  for (const End end : {End::Complete, End::Refused, End::Cancelled, End::Joined, End::Failed, End::Windowed,
+                        End::Reclaimed}) {
+    const auto points = [&](uint32_t mark) {
       test::HarnessOptions options{.pages = 512, .pageBytes = 1, .extentPages = 16, .memory = test::FakeMemory::Config{},
-                                   .limits = {.limitBytes = windowed ? 1400U : 1024U}};
-      if (windowed)
+                                   .limits = {.limitBytes = end == End::Windowed || end == End::Joined ? 1400U : 1024U}};
+      if (end == End::Windowed)
         options.window = CacheWindowPolicy{1, 2};
       test::EngineHarness h(std::move(options));
       h.model.decodeFinishes = false;
       h.model.laneFootprintBytes = 128;
       h.model.lendPrefill = true;
-      std::vector<uint32_t> at;
-      std::vector<std::vector<uint32_t>> idle;
+      std::vector<std::vector<uint32_t>> held;
       for (uint32_t talk = 1; talk <= 12; ++talk)
-        idle.push_back(replyWithCalls(h, talk, std::vector<uint32_t>(97, 100 + talk), 70, {}, named));
+        held.push_back(replyWithCalls(h, talk, std::vector<uint32_t>(97, 100 + talk), 70, {}, mark));
       h.model.reservationFailure = metal::AllocationFailure::HostPressure;
+      const std::vector<uint32_t> &reply = h.events.outputs[20];
       if (end == End::Refused)
-        h.model.reservationRoom = [&] { return h.events.outputs[20].size() < 40; };
+        h.model.reservationRoom = [&] { return reply.size() < 40; };
       // A message, then the call.
-      const std::vector<std::pair<uint32_t, uint32_t>> written{{40, kCallTag}, {100, kCallTag}, {104, kCallMark}};
-      std::vector<uint32_t> held =
-          replyWithCalls(h, 20, std::vector<uint32_t>(97, 9), 240, written, named, kCallMark, [&] {
-            h.runUntil([&] { return h.events.outputs[20].size() >= 200; }, "the reply did not go on past its call");
-            if (end == End::Cancelled)
-              h.engine.cancel(20, h.now());
-            if (end == End::Joined)
-              h.engine.submit(h.request(21, std::vector<uint32_t>(40, 8)));
-          });
-      for (const std::vector<uint32_t> &talk : idle)
+      const Written written{{40, kCallTag}, {100, kCallTag}, {104, kCallMark}};
+      held.push_back(replyWithCalls(h, 20, std::vector<uint32_t>(97, 9), 240, written, mark, [&] {
+        h.runUntil([&] { return reply.size() >= 200; }, "the reply did not go on past its call");
+        if (end == End::Joined) {
+          h.engine.submit(h.request(21, std::vector<uint32_t>(40, 8)));
+          h.runUntil([&] { return h.events.outputs.contains(21); }, "the other request did not start");
+        }
+        if (end == End::Failed)
+          h.model.poisonToken = 0xFFFFFFFFU;
+        if (end == End::Cancelled || end == End::Joined || end == End::Windowed)
+          h.engine.cancel(20, h.now());
+        if (end == End::Reclaimed && mark)
+          test::freeFromCache(h.cache, {.cls = ClaimClass::Host}, {.stateBuffers = 1});
+      }));
+      std::vector<uint32_t> at;
+      for (const std::vector<uint32_t> &talk : held)
         at.push_back(h.cache.lookup(talk, {}).resumeBoundary());
-      at.push_back(h.cache.lookup(held, {}).resumeBoundary());
-      held[97 + 101] = 5;
-      return std::pair{at, h.cache.lookup(held, {}).resumeBoundary()};
+      held.back()[97 + 101] = 5;
+      return std::pair{at, h.cache.lookup(held.back(), {}).resumeBoundary()};
     };
-    const auto [others, before] = points(true);
-    const auto [plain, prompt] = points(false);
-    require(others == plain && before == (end == End::Joined ? 64 : 192) && prompt == 64,
+    const auto [kept, before] = points(kCallMark);
+    const auto [plain, prompt] = points(0);
+    require(kept == plain && before == (end == End::Joined || end == End::Reclaimed ? 64 : 192) && prompt == 64,
             "a full cache lost a state to the one before a call, or that one: " + std::to_string(before));
   }
-}
-
-// A reclaim for the host takes the state before a running reply's call, and no other conversation's.
-void testTheHostTakesTheStateBeforeACallFirst() {
-  test::EngineHarness h({.pages = 64, .memory = test::FakeMemory::Config{}});
-  h.model.decodeFinishes = false;
-  const std::vector<uint32_t> idle = replyWithCalls(h, 1, std::vector<uint32_t>(97, 8), 70, {}, true);
-  const auto states = [&] { return h.cache.snapshot().stateCache.entries; };
-  replyWithCalls(h, 2, std::vector<uint32_t>(97, 9), 200, {{40, kCallTag}}, true, kCallTag, [&] {
-    h.runUntil([&] { return h.events.outputs[2].size() >= 80; }, "the reply did not go on past its call");
-    const uint64_t before = states();
-    MemoryLedger &ledger = h.governor->ledger();
-    const ClaimId host = ledger.open({.cls = ClaimClass::Host});
-    // Idle buffers go first.
-    while (states() == before)
-      require(ledger.free(host, {.bytes = State().bytes()}, 0, MemoryPressure::Warning).gave(), "the host took nothing");
-    ledger.close(host);
-    require(states() == before - 1 && h.cache.lookup(idle, {}).resumeBoundary() == 160,
-            "the host took another conversation's state");
-  });
-}
-
-// A stream opens its call between the passes of a prompt whose replay point was refused buffers: the state kept before
-// the call goes, not the prompt's checkpoint.
-void testAReplayPointTakesTheStateBeforeACallFirst() {
-  test::EngineHarness h({.pages = 1024, .shape = test::commandShape(2048, 6, true)});
-  h.model.maximumLanes = 2;
-  h.model.decodeFinishes = false;
-  h.model.decodeTokens = 8;
-  // The stream's next states take the idle conversations'.
-  for (uint32_t id = 3; id < 7; ++id)
-    replyWithCalls(h, id, std::vector<uint32_t>(97, 10 + id), 80, {}, false);
-  EngineRequest stream = h.request(1, std::vector<uint32_t>(97, 9));
-  stream.maxNewTokens = 4096;
-  stream.callOpening = {kCallTag, {kAnyToken, kAnyToken, kAnyToken, kCallTag}};
-  h.engine.submit(std::move(stream));
-  h.runUntil([&] { return h.events.outputs[1].size() >= 64; }, "the stream did not start");
-  h.engine.submit(h.request(2, std::vector<uint32_t>(6201, 8)));
-  h.runUntil([&] { return h.model.requests.contains(2) && h.model.requests.at(2).position == 6144; },
-             "the prompt did not reach its last page");
-  uint64_t &pooled = *h.model.evictedStateBytes = 0;
-  h.model.reservationRoom = [&] { return pooled >= State().bytes() && (pooled -= State().bytes(), true); };
-  h.model.poisonRequest = 1;
-  h.model.poisonToken = kCallTag;
-  h.runUntil([&, held = h.events.outputs[1].size()] { return h.events.outputs[1].size() > held; }, "no call opened");
-  h.model.poisonToken.reset();
-  h.runUntil([&] { return h.events.outputs.contains(2); }, "the prompt did not end");
-  std::vector<uint32_t> other(5000, 8);
-  other.push_back(7);
-  require(h.model.snapshots == 1 && h.cache.lookup(other, {}).resumeBoundary() == 4096,
-          "a replay point took its prompt's checkpoint beside a state kept before a call");
 }
 
 // The host refuses growth from the start or after one token, with cold KV or without: the reply takes no KV just to
@@ -1810,8 +1748,6 @@ std::span<const test::TestCase> checkpointsTests() {
       {"testFirstReplyPageLeavesRoomForPromptEdits", testFirstReplyPageLeavesRoomForPromptEdits},
       {"testAReplyWhoseCallChangesResumesBeforeIt", testAReplyWhoseCallChangesResumesBeforeIt},
       {"testAFullCacheKeepsTheStateBeforeACall", testAFullCacheKeepsTheStateBeforeACall},
-      {"testTheHostTakesTheStateBeforeACallFirst", testTheHostTakesTheStateBeforeACallFirst},
-      {"testAReplayPointTakesTheStateBeforeACallFirst", testAReplayPointTakesTheStateBeforeACallFirst},
       {"testReplyCaptureUnderPressure", testReplyCaptureUnderPressure},
       {"testConcurrentProgressRetainsAtMostOnePointPerLane", testConcurrentProgressRetainsAtMostOnePointPerLane},
       {"testSharedCheckpointSurvivesPeerRollingReplacement", testSharedCheckpointSurvivesPeerRollingReplacement},

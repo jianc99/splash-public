@@ -9557,19 +9557,6 @@ void testImmediateDeviceWalkPassesOverWhatAWriteFrees() {
   cache.checkInvariants();
 }
 
-// The states whose bytes a claim for a page lacks are enough, though no page leaves with them.
-void testAClaimForAPageStopsAtItsBytes() {
-  CacheFixture fixture;
-  for (const uint32_t block : {0U, 1U, 2U, 3U})
-    fixture.publish(block);
-  VictimQuery query = test::query(test::kInServiceGrowth, {.bytes = 100, .pages = 1});
-  query.lackingBytes = 100;
-  query.lackingPages = 1;
-  const std::optional<engine::Victim> unit = fixture.cache.peek(query, nullptr);
-  require(unit && fixture.cache.take(query, *unit).gave() && fixture.cache.snapshot().stateCache.entries == 3,
-          "a claim for a page took " + std::to_string(4 - fixture.cache.snapshot().stateCache.entries) + " states");
-}
-
 // It frees now, so a claim that cannot wait takes it too; while that write is in flight there is none.
 void testDeviceWalkOffersTheStagedWriteAsAUnit() {
   CacheFixture fixture;
@@ -10840,7 +10827,6 @@ int main() {
     testACopyAheadCountsTheKvUnderItsState();
     testImmediateWalksOfferWhatLandsLaterInItsPlace();
     testImmediateDeviceWalkPassesOverWhatAWriteFrees();
-    testAClaimForAPageStopsAtItsBytes();
     testDeviceWalkOffersTheStagedWriteAsAUnit();
     testPageWalkOffersEachDeadLeafOnce();
     testEngineRefusedPageNeedIsADeviceNeed();

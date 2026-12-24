@@ -599,7 +599,6 @@ public:
       kv_.noteReplyStart(chain[at], promptTokens % KvCache::pageTokens);
   }
   void markReply(StateCheckpoint checkpoint, StateCache::Reply kind) noexcept { states_.markReply(checkpoint, kind); }
-  // Whether a reclaim would next take a spare. retireSpare drops that one, retireSpares those a request went on past.
   [[nodiscard]] bool holdsSpare() const noexcept {
     const auto first = states_.checkpointCandidate();
     return first && states_.spare(first->id);

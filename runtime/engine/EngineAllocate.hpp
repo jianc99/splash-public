@@ -96,19 +96,19 @@ auto Engine::allocate(Attempt &&attempt, const ClaimSpec &spec, Refusal refusal)
     ledger.refused(claim.id, {});
     // Even a retry can start wholly from the pool after the previous attempt freed a state.
     if constexpr (std::is_same_v<Admission, StateAdmission>) {
-      denial.projection = !pooledStartFitsElseWritesAhead(start, spec, claim.id);
-      if (denial.projection)
+      if (!pooledStartFitsElseWritesAhead(start, spec, claim.id)) {
+        denial.projection = true;
         return StateAdmission{.failure = StateFailure::MemoryPressure};
+      }
     }
     return attempt();
   };
   Admission &admission = result.admission;
   admission = tryOnce();
-  // As if no spare were kept: its buffers meet a state's claim. One that the engine's limit refused first takes the KV
-  // tail of the page that a lent one replaced, then a spare's bytes.
+  // Spares go before anything else is freed, one at a time, where their buffers or bytes can meet the claim.
   constexpr bool forState = std::is_same_v<Admission, StateBuffers>;
   const Need &refused = ledger.claim(claim.id).refusal;
-  while (memoryDenied(admission) && (forState || (refused.bytes && !refused.hostRefused)) &&
+  while (!denial.projection && memoryDenied(admission) && (forState || (refused.bytes && !refused.hostRefused)) &&
          ((!forState && settleStaged()) || cache_.retireSpare())) {
     if constexpr (!forState)
       governor.fund(model_.releaseIdleBuffer(true));

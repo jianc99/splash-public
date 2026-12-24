@@ -1221,7 +1221,6 @@ void Cache::retireSpares(uint64_t requestId) noexcept {
 }
 
 bool Cache::recoveryPoint(uint64_t block) const {
-  // A spare is no lane's way back, though its page may be in use.
   return !states_.spare(block) && pool_.pageActive(kv_.page(block)) && !states_.onDisk(block) &&
          !states_.reclaimWrites(block) && !superseded(block);
 }
@@ -2337,11 +2336,6 @@ FreeResult Cache::take(const VictimQuery &query, const engine::Victim &victim) {
              !(step.stateBuffers && (query.need.lacksStateBuffers() || bytes));
     };
     const uint32_t extentsBefore = extentsElsewhere();
-    // A state that leaves gives its bytes through the model's pool.
-    const uint64_t statesBefore = states_.snapshot().bytes;
-    const auto freedBytes = [&](const FreeResult &so) {
-      return so.nowBytes + so.laterBytes + statesBefore - states_.snapshot().bytes;
-    };
     // Landings are settled once for the whole take: a later step may complete again an extent an earlier one cancelled.
     const uint64_t fillStart = walk.device ? landingFill(walk) : 0;
     const auto credited = [&] { return walk.device && query.rights.waitsForLandings ? returning().landingBytes : 0; };
@@ -2353,7 +2347,7 @@ FreeResult Cache::take(const VictimQuery &query, const engine::Victim &victim) {
       const uint64_t freed = bytes ? taken.nowBytes + taken.laterBytes : taken.pages;
       if (freed >= lacking || (budgeted ? freed >= counted : freed + most > counted) ||
           extentsElsewhere() > extentsBefore ||
-          (walk.inPlace && query.lackingBytes && freedBytes(taken) >= query.lackingBytes))
+          (walk.inPlace && query.lackingBytes && taken.nowBytes + taken.laterBytes >= query.lackingBytes))
         break;
       if (budgeted)
         stepBudget_ = counted - freed;

@@ -958,18 +958,23 @@ void testPreemptedReplyCheckpointIsDropped() {
 // A lane suspended with a reply WriteBehind::kMinimumTokens past its replay point keeps its newest reply state: a
 // reclaim writes it, once, and the lane, suspended mid-page, resumes from it.
 void testALongPreemptedReplyKeepsItsNewestState() {
-  test::EngineHarness h({.pages = 512});
+  test::EngineHarness h({.pages = 1024, .memory = test::FakeMemory::Config{}});
   Executor &executor = h.model;
   engine::Engine &engine = h.engine;
   executor.decodeFinishes = false;
+  executor.laneFootprintBytes = 512;
+  executor.lendPrefill = true;
   executor.offloadTier = std::make_shared<OffloadControl>();
   executor.offloadTier->ready = true;
   executor.restoreControl->ready = true;
   std::vector<uint32_t> prompt(60);
   std::iota(prompt.begin(), prompt.end(), 1);
   fillOtherLanes(engine);
-  engine.submit(conversationTurn(1, prompt, 2400));
-  h.runUntil([&] { return capturedAt(executor, 1, 2112) && h.events.outputs[1].size() >= 2112 - 60 + 10; },
+  EngineRequest turn = conversationTurn(1, prompt, 2265);
+  turn.callOpening = {77, {kAnyToken, kAnyToken, kAnyToken, 77}};
+  engine.submit(std::move(turn));
+  const std::vector<uint32_t> &reply = h.events.outputs[1];
+  h.runUntil([&] { return capturedAt(executor, 1, 2112) && reply.size() >= 2112 - 60 + 10; },
              "decode did not pass its page at 2112", 100'000);
   EngineRequest arriving = request(5, std::vector<uint32_t>(9, 5));
   arriving.priority = RequestPriority::Foreground;
@@ -984,9 +989,18 @@ void testALongPreemptedReplyKeepsItsNewestState() {
   h.runUntil([&] { return executor.restored != 0; }, "the reply did not resume", 100'000);
   require(executor.restored >= 2080, "the reply resumed at " + std::to_string(executor.restored) +
                                          ", not at its newest state");
-  for (const uint64_t id : {1, 11, 12, 13})
+  // Its state is left on the SSD alone, and the host refuses the captures of a page that a call opens in.
+  reclaimUpToInUse(h.cache);
+  executor.reservationFailure = metal::AllocationFailure::HostPressure;
+  executor.reservationRoom = [] { return false; };
+  executor.poisonRequest = 1;
+  for (const uint64_t id : {11, 12, 13})
     engine.cancel(id, 0.0);
+  h.runUntil([&] { return reply.size() == 2250; }, "the reply did not go on", 100'000);
+  executor.poisonToken = 77;
   h.runUntil([&] { return idle(engine); }, "the requests did not end", 100'000);
+  prompt.insert(prompt.end(), reply.begin(), reply.end());
+  require(h.cache.lookup(prompt, {}).resumeBoundary() == 2304, "the reply lost its last page");
 }
 
 // A running reply's checkpoint that reclaim takes is dropped rather than

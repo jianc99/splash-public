@@ -3118,8 +3118,9 @@ a copy up to a second old, in which a load writes gigabytes.
 ### Memory rules
 
 **Take order** (`MemoryLedger::Order`, `runtime/engine/MemoryLedger.cpp`).
-Every claim walks one order. A unit the claim's rights (`TakeRights`) do not
-take is skipped, not a stop:
+Every claim walks one order, once the spares that can meet it are gone
+([below](#replay-points-and-checkpoints)). A unit the claim's rights
+(`TakeRights`) do not take is skipped, not a stop:
 
 1. Idle state buffers beyond those the next lane starts from, and those
    too under macOS's critical pressure. A lone lane retrying a host-refused
@@ -3587,18 +3588,18 @@ Full pages. A resume refused so too goes on in Spill mode
 
 ### What a refused claim takes
 
-A refused claim lacks what it asked beyond the free room, plus the room
-claims ranked above it hold. The ledger first gives back what costs nothing,
-the idle state buffers. A claim that can wait then waits when what is landing
-meets its need: the transfers in flight and the copies its own lanes owe.
-Otherwise the ledger walks the take order ([above](#memory-rules)), which
+A refused claim lacks what it asked beyond the free room, plus the room claims
+ranked above it hold. After the spares, the ledger first gives back what costs
+nothing, the idle state buffers. A claim that can wait then waits when what is
+landing meets its need: the transfers in flight and the copies its own lanes
+owe. Otherwise the ledger walks the take order ([above](#memory-rules)), which
 takes what costs least first: a cached unit costs a prefill only if a request
 comes back for it, a rebuilt cache its rebuild, a write its SSD bandwidth and
 the wait for it, a store chunk SSD reads for as long as it stays away, and a
 unit in use its request's prompt again. Inside the cache's one order
-([below](#replay-points-and-checkpoints)), a claim that can wait takes the
-units that free now past an uncopied one before it waits for that unit's
-write, which stays at the head for copies ahead of need to make.
+([below](#replay-points-and-checkpoints)), a claim that can wait takes the units
+that free now past an uncopied one before it waits for that unit's write, which
+stays at the head for copies ahead of need to make.
 
 Reclaim writes every state it evicts to the SSD cache, checkpoints and points
 a conversation went on from too, but a reply's opportunistic state, which it
@@ -3852,8 +3853,8 @@ becomes the newest ordinary state; the older points on its chain keep their age.
 The cache gives up in one order, written once (`Cache::phaseAfter`), which the
 walk and its count both read:
 
-1. the checkpoints no running lane recovers from, oldest first: they save
-   the least;
+1. the checkpoints no running lane recovers from, a spare first, then the
+   oldest: they save the least;
 2. the dead leaves, KV no state restores through, which saves no prefill;
 3. history whose leaving writes nothing (`Cache::freeHistory`), oldest
    first: superseded states ([sliding windows](#sliding-windows) says what
@@ -4198,17 +4199,18 @@ open another message too, as Muse's and Inkling 2's, `Engine::followCall` holds
 the state before the newest such message until the next one opens or the reply
 ends, unless these tokens follow. The state becomes the spare when the next one
 is published, instead of retiring (`Engine::publishStateBoundary`), which takes
-no capture: one state more a reply that calls, 19.8 MiB on Qwen4-35B-A3B and
-46.9 MiB on Qwen3.8-27B, and on a windowed layout the units of its tail. A
-refused claim that a spare's buffers can meet, one for a state or for bytes past
-the engine's limit, takes the spares one by one before anything else is freed
-(`Engine::allocate`), and any other reclaim takes them, unwritten, before any
-other state. In a full cache a lone reply's later pages go to the memory prefill
-lends (below) before one of them takes the spare's buffers. A spare goes once a
-later prompt went on past it (`Cache::retireSpares`). The server gives the
-prompt the model's own tokens up to the call (`GeneratedTurns`, which cuts a
-reply after each of these tags, or keeps it whole where another reply to the
-prompt has the same text there in other tokens).
+no capture: one state more a reply that calls, or that opens a message with such
+a tag, 19.8 MiB on Qwen4-35B-A3B and 46.9 MiB on Qwen3.8-27B, and on a windowed
+layout the units of its tail. A refused claim that a spare's buffers can meet,
+one for a state or for bytes past the engine's limit, takes the spares one by
+one before anything else is freed (`Engine::allocate`), and any other reclaim
+takes them, unwritten, before any other state. In a full cache a lone reply's
+later pages go to the memory prefill lends (below) before one of them takes the
+spare's buffers. A spare goes once a later prompt went on past it
+(`Cache::retireSpares`). The server gives the prompt the model's own tokens up
+to the call (`GeneratedTurns`, which cuts a reply after each of these tags, or
+keeps it whole where another reply to the prompt has the same text there in
+other tokens).
 
 When the host refuses a capture short of critical pressure, or one would take
 the buffers of the reply's own spare, a lone Resident lane with no pass command
@@ -4217,14 +4219,14 @@ the last complete page's state while the other takes the next. A probe cannot
 see either. Prefill or suspension discards them. Before that, before a claim for
 bytes takes a spare, and when the request ends, the last page past a spare takes
 the buffers of the reply's cached page before it, whose tail's units leave with
-it, and so does the last page before a call's tag once it came
-(`Engine::settleStaged`); a reply that never had a page cached keeps none before
-its call. If the request ends uncancelled and still alone,
-`Engine::saveStagedReply` can try once to publish a state at least a page past
-the prompt. It returns the lane first and copies into idle buffers, exchanging
-at most one running cell for a cached cell no larger. Without a persistent cache
-or a writable KV tier this copy stays opportunistic even for a client that
-renders replies back, leaving the prompt ordinary.
+it, unless that one is on the SSD alone, and so does the last page before a
+call's tag once it came (`Engine::settleStaged`); a reply that never had a page
+cached keeps none before its call. If the request ends uncancelled and still
+alone, `Engine::saveStagedReply` can try once to publish a state at least a page
+past the prompt. It returns the lane first and copies into idle buffers,
+exchanging at most one running cell for a cached cell no larger. Without a
+persistent cache or a writable KV tier this copy stays opportunistic even for a
+client that renders replies back, leaving the prompt ordinary.
 
 With or without an SSD cache, a Resident request ending alone without
 cancellation can leave two ways back into the conversation. While idle

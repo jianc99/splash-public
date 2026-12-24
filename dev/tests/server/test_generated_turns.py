@@ -131,43 +131,36 @@ class GeneratedTurnsTests(HarnessTestCase):
 
     def test_a_changed_call_keeps_the_tokens_before_it(self):
         for self.family in served():
-            chat_format = self.family.chat_format
+            decode, chat_format = self.family.decode, self.family.chat_format
             opens = self.family.added[chat_format.call_syntax.call_tag]
             allowed = chat_format.calls_in_reasoning
             for message in [CALL_IN_REASONING] * allowed + [CALL]:
                 with self.subTest(self.family.name, content=message["content"]):
                     conversation = Conversation(self, self.family)
                     asked, held = conversation.turn(message)
+                    tag, *mark = conversation.runtime.requests[-1].frame.call_opening
+                    mark = decode([at for at in mark if at < 1 << 31])
+                    before = held[: len(held) - held[::-1].index(opens)]
+                    self.assertEqual(tag, opens)
+                    self.assertNotIn(mark, decode(before[len(asked) : -1]))
+                    self.assertIn(mark, decode(held[len(before) - 1 :]))
                     [call] = conversation.messages[-2]["tool_calls"]
                     call["function"]["arguments"] = '{"path": "a changed name"}'
-                    text = self.family.decode(conversation.text_tokens())
-                    before = held[: len(held) - held[::-1].index(opens)]
-                    tag, *mark = conversation.runtime.requests[-1].frame.call_opening
-                    mark = self.family.decode([at for at in mark if at < 1 << 31])
-                    said, called = before[len(asked) : -1], held[len(before) - 1 :]
-                    self.assertEqual(tag, opens)
-                    self.assertNotIn(mark, self.family.decode(said))
-                    self.assertIn(mark, self.family.decode(called))
-                    prompt, _ = conversation.turn()
-                    self.assertEqual(prompt[: len(before)], before)
-                    self.assertEqual(self.family.decode(prompt).split(), text.split())
-                    self.assertIn("a changed name", text)
+                    now = self.assert_extends(conversation, before)
+                    self.assertIn("a changed name", decode(now))
 
-    def test_a_second_reply_with_another_call_keeps_the_first_ones_tokens(self):
+    def test_two_replies_to_a_prompt_keep_their_own_tokens(self):
         for self.family in served():
             with self.subTest(self.family.name):
                 first, second = (Conversation(self, self.family) for _ in range(2))
                 second.harness, second.runtime = first.harness, first.runtime
                 _, held = first.turn(CALL)
-                [call] = CALL["tool_calls"]
-                other = call["function"] | {"arguments": {"path": "another.py"}}
-                other = CALL | {"tool_calls": [call | {"function": other}]}
+                other = json.loads(json.dumps(CALL).replace("the parser", "another"))
                 tokens = second.generated(other)
                 tag = self.family.added[self.family.chat_format.call_syntax.call_tag]
+                space = self.family.tokenizer.encode("\n", add_special_tokens=False)
                 at = len(tokens) - 1 - tokens[::-1].index(tag)
-                tokens[at:at] = self.family.tokenizer.encode(
-                    "\n", add_special_tokens=False
-                )
+                tokens[at:at] = space
                 with mock.patch.object(second, "generated", return_value=tokens):
                     _, also = second.turn(other)
                 self.assertEqual(first.turn()[0][: len(held)], held)

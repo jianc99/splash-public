@@ -103,7 +103,6 @@ class GeneratedTurns:
             return
         path = self.place()
         with self.lock:
-            # Another reply to the prompt has a part in other tokens: this one stays whole.
             if any((self.kept.get(key) or part) != part for key, part in parts):
                 parts = [(_key(turn.before.copy(), self._written(tokens)), tokens)]
             for part in parts:

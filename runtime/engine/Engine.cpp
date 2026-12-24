@@ -1383,7 +1383,6 @@ bool Engine::publishStateBoundary(Request &active, Request::StateBoundary object
       bool spared = false;
       const auto attempt = [&] {
         state = model_.snapshot(active.request.id);
-        // A spare goes first, once this is refused.
         if (!state && keeps && resident && active.latestCheckpoint && !checkpointShared(active) &&
             !cache_.holdsSpare()) {
           const Need refusal = governor().need(active.claim.id);
@@ -1421,7 +1420,6 @@ bool Engine::publishStateBoundary(Request &active, Request::StateBoundary object
       return false;
     }
   }
-  // The last state before the reply's first call stays: a next prompt may write the call otherwise.
   const StateCheckpoint passed = active.latestCheckpoint;
   if (passed && active.callAt && active.callAt < objective.tokens && !checkpointShared(active) &&
       cache_.checkpointState(passed.kvBlock) == passed && cache_.stateDepth(passed.kvBlock) <= active.callAt) {
@@ -1475,7 +1473,6 @@ Engine::Prepared Engine::prepare(const BatchPlan &plan, std::vector<ModelBatchIt
       setPageTable(item, cache_.cutPageTable(item.requestId));
     return Prepared::Runnable;
   }
-  // A prefill takes back the memory it lent.
   if (prefill)
     settleStaged();
   std::vector<BatchItem> admitted;
@@ -1682,7 +1679,6 @@ void Engine::followCall(Request &active) {
   const std::vector<uint32_t> &tokens = active.exactTokens;
   const auto &[tag, mark] = active.request.callOpening;
   if (tokens.back() == tag) {
-    // The message before opened no call.
     cache_.retireSpares(active.request.id);
     active.beforeCall = {};
     active.callAt = static_cast<uint32_t>(tokens.size() - 1);
@@ -2117,9 +2113,9 @@ bool Engine::settleStaged() {
 bool Engine::settleStaged(Request &active) {
   const uint32_t at = model_.stagedReply(active.request.id, active.beforeCall ? model_.kNewest : active.callAt);
   const StateCheckpoint last = active.latestCheckpoint;
-  if (!at || at > active.publishedTokens || !last ||
+  if (!at || at > active.publishedTokens || !last || !cache_.stateResident(last.kvBlock) ||
       cache_.checkpointState(last.kvBlock) != last || cache_.stateDepth(last.kvBlock) <= active.promptTokens ||
-      checkpointPinned(active) || !retireCheckpoint(active))
+      !retireCheckpoint(active))
     return false;
   if (std::shared_ptr<const CompositeState> state = model_.finishReply(active.request.id, at, {}))
     static_cast<void>(publishReply(active, at, std::move(state), true, active.lastTokenMilliseconds.value_or(0)));

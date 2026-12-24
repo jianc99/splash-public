@@ -764,11 +764,9 @@ void Engine::reserveReplyCapture(Request &active, std::vector<StateCapture> &sta
   const uint32_t output = active.outputLimit - (held - active.promptTokens);
   if (page - held > std::min(model::ExecutionLimits::targetVerifyRows, output))
     return;
-  // The memory prefill lends holds two pages, so the last before a call leaves it before the second after it.
   if (!active.beforeCall)
     settleStaged(active);
-  // Claim once a page, and spare the running lanes' recovery points. A reply one page past a resident prompt state does
-  // not trade the prompt's earlier recovery point for its own.
+  // Claim once a page. A reply one page past a resident prompt state does not take the prompt's earlier recovery point.
   const uint32_t prompt = promptReplayBoundary(active);
   const bool preserve = page == uint64_t{prompt} + KvCache::pageTokens &&
                         cache_.stateResident(active.replayPoint.block()) &&
@@ -790,7 +788,6 @@ void Engine::reserveReplyCapture(Request &active, std::vector<StateCapture> &sta
     spare = cache_.pinState(active.beforeCall.kvBlock);
   Reservation taken = reserve(claims && !spare);
   if (spare && !taken.buffers) {
-    // Memory that prefill lends comes before the spare's.
     taken.buffers = model_.borrowReply(active.request.id);
     spare.reset();
     if (!taken.buffers)

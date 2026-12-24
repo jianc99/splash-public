@@ -407,8 +407,7 @@ struct Runtime::Impl {
     uint32_t sureRows = 1;
   };
 
-  // Two disjoint views in idle prefill workspace alternate: a rejected
-  // speculative path must never touch the last committed page.
+  // Two views in idle prefill workspace alternate: a rejected path must never touch the last committed page.
   struct ReplyDraft final : StateReservation {
     uint64_t requestId = 0;
     uint32_t slot = 0;
@@ -416,17 +415,7 @@ struct Runtime::Impl {
     MetalBuffer window;
     QwenLogicalLengths lengths;
   };
-  // By slot: the last two pages.
   std::array<std::shared_ptr<ReplyDraft>, 2> replyDrafts;
-  // The newest that holds at most `tokens`.
-  [[nodiscard]] std::shared_ptr<ReplyDraft> *stagedDraft(uint32_t tokens = Model::kNewest) {
-    std::shared_ptr<ReplyDraft> *newest = nullptr;
-    for (auto &draft : replyDrafts)
-      if (draft && draft->lengths.targetTokens <= tokens &&
-          (!newest || draft->lengths.targetTokens > (*newest)->lengths.targetTokens))
-        newest = &draft;
-    return newest;
-  }
 
   struct DecodeLaneResult final {
     Request *request = nullptr;
@@ -971,7 +960,7 @@ struct Runtime::Impl {
   }
 
   void releaseLane(Request &entry) {
-    if (const auto *draft = stagedDraft(); draft && (*draft)->requestId == entry.id)
+    if (replyDrafts[0] && replyDrafts[0]->requestId == entry.id)
       replyDrafts = {};
     if (entry.resultInvalid)
       states.clearDraftRings(entry.stateLane);
@@ -3147,11 +3136,11 @@ struct Runtime::Impl {
       if (laneResult.captureLengths.targetTokens <= nextLength) {
         if (laneResult.capture) {
           result.capturedStates.push_back(states.seal(*laneResult.capture, laneResult.captureLengths));
-          if (const auto *draft = stagedDraft(); draft && (*draft)->requestId == entry.id)
+          if (replyDrafts[0] && replyDrafts[0]->requestId == entry.id)
             replyDrafts = {};
         } else if (laneResult.draft) {
           laneResult.draft->lengths = laneResult.captureLengths;
-          replyDrafts[laneResult.draft->slot] = laneResult.draft;
+          replyDrafts = {laneResult.draft, replyDrafts[0]};
         }
       }
     }
@@ -3969,9 +3958,8 @@ std::shared_ptr<StateReservation> Runtime::borrowReply(uint64_t requestId) {
   const uint64_t cell = layout.target.cachedCellBytes();
   if (!cell || cell > layout.target.runningCellBytes())
     return {};
-  const auto *newest = impl_->stagedDraft();
-  const uint32_t slot = newest ? (*newest)->slot ^ 1 : 0;
-  impl_->replyDrafts[slot].reset();
+  impl_->replyDrafts[1].reset();
+  const uint32_t slot = impl_->replyDrafts[0] ? impl_->replyDrafts[0]->slot ^ 1 : 0;
   auto &backend = impl_->backend;
   const auto space = impl_->prefillArena->borrowTarget(backend, alignUp(layout.cachedBytes()), slot);
   if (!space)
@@ -3985,17 +3973,19 @@ std::shared_ptr<StateReservation> Runtime::borrowReply(uint64_t requestId) {
 }
 
 uint32_t Runtime::stagedReply(uint64_t requestId, uint32_t upTo) const noexcept {
-  const auto *draft = impl_->stagedDraft(upTo);
-  return draft && (*draft)->requestId == requestId ? static_cast<uint32_t>((*draft)->lengths.targetTokens) : 0;
+  for (const auto &draft : impl_->replyDrafts)
+    if (draft && draft->requestId == requestId && draft->lengths.targetTokens <= upTo)
+      return static_cast<uint32_t>(draft->lengths.targetTokens);
+  return 0;
 }
 
 std::shared_ptr<const CompositeState>
 Runtime::finishReply(uint64_t requestId, uint32_t tokens, const std::function<void(uint64_t)> &fund) {
   if (!tokens || stagedReply(requestId, tokens) != tokens)
     return {};
-  const auto draft = *impl_->stagedDraft(tokens);
-  while (auto *passed = impl_->stagedDraft(tokens))
-    passed->reset();
+  auto &[last, before] = impl_->replyDrafts;
+  const auto draft = std::exchange(last->lengths.targetTokens == tokens ? last : before, {});
+  before.reset();
   if (fund) {
     // The decode ticket has drained, but a speculative next draft may still read the departing lane's rings.
     impl_->dropDraftAhead();

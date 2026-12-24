@@ -337,7 +337,6 @@ private:
     // Where its reply opens its first tool call: the newest tag that may open one, until callOpened.
     uint32_t callAt = 0;
     bool callOpened = false;
-    // The state kept before it, once a later one is published.
     StateCheckpoint beforeCall;
     // Sent once prefill selected it; the first decode cycle commits it and must not send it again.
     std::optional<uint32_t> sentFirstToken;
@@ -607,7 +606,7 @@ private:
     // The ledger took memory for it before an attempt.
     bool freed = false;
   };
-  // Settled: the caller goes on without the memory. SettledOnce: the same after one attempt that frees only spares.
+  // Settled: the caller goes on without the memory. SettledOnce: the same, without a walk of the take order.
   enum class Refusal : uint8_t { Waits, Settled, SettledOnce };
   // False where the SSD cache cannot take it, or for a lane of the command between its passes.
   [[nodiscard]] bool convertToSpill(Request &request);
@@ -727,7 +726,6 @@ private:
                                           std::string_view detail = {}) const;
   // True when the lane published a private capture as it returned its buffers.
   [[nodiscard]] bool saveStagedReply(Request &request);
-  // Moves that page, the last before the call or one past it, to the buffers of the reply's page before it.
   bool settleStaged(Request &request);
   bool settleStaged();
   void finish(Request &request, EngineFinishReason reason,

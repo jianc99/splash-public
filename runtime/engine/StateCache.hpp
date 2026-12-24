@@ -355,7 +355,6 @@ private:
     const auto found = entries_.find(kvBlock);
     return found != entries_.end() && holds(found->second);
   }
-  // A RAM copy that leaves through a write while the tier takes one. An Opportunistic or Spare reply never does.
   [[nodiscard]] static bool writer(const Entry &entry) noexcept {
     return entry.ram && !entry.disk && entry.ram->writable() &&
            (entry.reply == Reply::None || entry.reply == Reply::Kept);

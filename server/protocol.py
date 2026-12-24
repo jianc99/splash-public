@@ -342,7 +342,6 @@ class RequestFrame:
     # Where the system prompt and tools end; 0 without them. It must leave at
     # least one prompt token.
     head_tokens: int = 0
-    # The engine keeps the reply's state before its first call.
     call_opening: tuple[int, ...] = call_opening()
 
 
