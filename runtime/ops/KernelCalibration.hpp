@@ -154,7 +154,7 @@ struct DenseTileCalibration final {
   uint32_t wideInputs, wideFromHalves;
 };
 
-// By these the GPU picks the splits of a dense decode step whose lanes run in tiles. Fitted to forced splits.
+// By these the splits of a decode step's and a sparse chunk's tiles are picked. Fitted to forced splits.
 struct DecodeTileCosts final {
   // Threadgroups that four cores keep resident, which need not be a whole number a core; more wait for a later wave.
   uint32_t residentPerFourCores = 0;

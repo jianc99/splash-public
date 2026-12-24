@@ -69,13 +69,12 @@ void attention() {
   }
 }
 
-// stepSlots holds every step of 1 to a batch's lanes in one dispatch, on a GPU of any cores, without changing a dense
-// one's plan. In a workspace smaller than their tiles a sparse step's lanes attend in turn.
+// stepSlots holds every step of 1 to a batch's lanes in one dispatch, on a GPU of any cores, without changing its plan.
 void decodeStepWorkspace(uint32_t queryHeads, splash::kv::Layout layout) {
   using namespace splash;
   const bool sparse = layout.reads == kv::Reads::SelectedBlocks;
   constexpr uint32_t kLanes = SPLASH_MAXIMUM_BATCH_WIDTH, kRows = SPLASH_TARGET_VERIFY_ROWS,
-                     kLongest = SPLASH_MAXIMUM_CONTEXT_TOKENS - kRows, kTileRows = kv::kAttentionTileRows;
+                     kLongest = SPLASH_MAXIMUM_CONTEXT_TOKENS - kRows;
   const auto lane = [](uint32_t history, uint32_t rows) {
     return ops::PagedAttention::chunkParams(history, rows, (history + rows + 31) / 32);
   };
@@ -121,7 +120,7 @@ void decodeStepWorkspace(uint32_t queryHeads, splash::kv::Layout layout) {
             try {
               const auto held = planIn(step, slots, cores, selected);
               if (held.dispatches().size() != 1 || held.dispatches()[0].slots > slots ||
-                  (!sparse && !same(held, planIn(step, lanes * kv::kAttentionMaximumSplits, cores, selected))))
+                  !same(held, planIn(step, lanes * kv::kAttentionMaximumSplits, cores, selected)))
                 throw fails("does not hold its step as it plans");
               taken[lanes] = std::max(taken[lanes], held.dispatches()[0].slots);
             } catch (const std::invalid_argument &refused) {
@@ -136,13 +135,6 @@ void decodeStepWorkspace(uint32_t queryHeads, splash::kv::Layout layout) {
                 "a decode step's workspace of more lanes does not hold a step of fewer");
       }
     }
-  if (!sparse) return;
-  const std::vector<kv::ChunkedPrefillParams> four(4, lane(kLongest, 2 * kTileRows));
-  const auto turns = planIn(four, 7, 32);
-  require(turns.dispatches().size() == 2 && turns.dispatches()[0].slots == 6 && turns.dispatches()[1].slots == 2,
-          "a sparse decode step's lanes do not attend in turn in a workspace smaller than their tiles");
-  rejects([&] { (void)planIn(four, 1, 32); }, "the attention workspace holds no sequence's splits",
-          "a workspace smaller than a lane's tiles was accepted");
 }
 
 void decodeStepWorkspaces() {

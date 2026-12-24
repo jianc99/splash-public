@@ -34,7 +34,6 @@ struct SplashAttentionTile {
   bool active;
 };
 
-// `splits` and `first_slot` are a dense dispatch's; the overload below takes the sequence's own.
 template <uint KVHeads, uint QueryHeadsPerKVHead, uint HeadDim>
 inline SplashAttentionTile splash_attention_tile(constant SplashAttentionParams &params,
                                                  constant SplashAttentionSequence &sequence, SplashAttentionRows rows,
@@ -48,14 +47,6 @@ inline SplashAttentionTile splash_attention_tile(constant SplashAttentionParams 
           ulong(first_slot) + (ulong(tile) * KVHeads + kv_head) * splits,
           sequence.committed_tokens + start, min(SplashAttentionTileRows, rows.rows - start),
           splits, true};
-}
-
-template <uint KVHeads, uint QueryHeadsPerKVHead, uint HeadDim>
-inline SplashAttentionTile splash_attention_tile(constant SplashAttentionParams &params,
-                                                 constant SplashAttentionSequence &sequence, SplashAttentionRows rows,
-                                                 uint kv_head, uint tile) {
-  return splash_attention_tile<KVHeads, QueryHeadsPerKVHead, HeadDim>(params, sequence, rows, kv_head, tile,
-                                                                      sequence.first_slot, sequence.split_count);
 }
 
 // Part `part` of a tile run as Parts threadgroups over the same pages; the parts' partial slots lie slot_stride apart.

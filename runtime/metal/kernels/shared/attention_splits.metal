@@ -20,41 +20,46 @@ kernel void attention_step_splits(
     device SplashAttentionSplits &splits [[buffer(1)]],
     constant SplashAttentionStepParams &step [[buffer(2)]],
     uint thread_index [[thread_index_in_threadgroup]]) {
-  // A lane's parts that hold rows, its splits of each, and the first place of every part's split i.
+  // A lane's parts that hold rows, 1 if the last is a row apart, the pages of each, its splits, and split i's places.
   threadgroup uint parts[SPLASH_MAXIMUM_BATCH_WIDTH];
+  threadgroup uint apart[SPLASH_MAXIMUM_BATCH_WIDTH];
+  threadgroup uint pages[SPLASH_MAXIMUM_BATCH_WIDTH];
   threadgroup uint counts[SPLASH_MAXIMUM_BATCH_WIDTH];
-  threadgroup uint places[MostSplits];
+  threadgroup uint places[2 * MostSplits];
   threadgroup ulong times[MostSplits];
   const uint lanes = min(step.lanes, uint(SPLASH_MAXIMUM_BATCH_WIDTH));
   const uint tile_parts = clamp(step.parts, 1u, SPLASH_ATTENTION_LANE_PARTS(16u));
   const uint slots =
       min3(step.slots, SPLASH_ATTENTION_DISPATCH_SPLITS, SPLASH_ATTENTION_LISTED_SPLITS / tile_parts);
   const auto tiles = [&](uint lane) { return (parts[lane] + tile_parts - 1) / tile_parts; };
-  const auto pages = [&](uint lane) { return max(step.pages[lane], 1u); };
-  const auto taken = [&](uint lane, uint per) { return min(attention_step_pages(pages(lane), per), MostSplits); };
+  const auto taken = [&](uint lane, uint per) { return min(attention_step_pages(pages[lane], per), MostSplits); };
   if (thread_index < lanes) {
     const SplashLaneRows held = layout[thread_index];
     const bool holds = held.rows <= min(step.lane_cap, uint(SPLASH_TARGET_VERIFY_ROWS)) &&
                        ulong(held.first) + held.rows <= step.rows;
     const uint part_rows = SPLASH_ATTENTION_TILE_ROWS / tile_parts;
     parts[thread_index] = holds ? (held.rows + part_rows - 1) / part_rows : 0;
+    apart[thread_index] = step.row_blocks && parts[thread_index] > 1 && held.rows % part_rows == 1;
+    const uint listed = step.row_blocks ? held.rows * step.row_blocks : ~0u;
+    pages[thread_index] = max(min(step.pages[thread_index], listed), 1u);
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   // Each thread times one count of the longest lane's splits.
   uint longest = 1;
   for (uint lane = 0; lane < lanes; ++lane)
     if (parts[lane])
-      longest = max(longest, pages(lane));
+      longest = max(longest, pages[lane]);
+  const uint most = step.row_blocks ? splash_sparse_list_splits(longest) : longest;
   const uint candidate = thread_index + 1, per = attention_step_pages(longest, candidate);
   ulong time = ULONG_MAX;
-  if (candidate == 1 || (candidate <= longest && per != attention_step_pages(longest, thread_index))) {
+  if (candidate == 1 || (candidate <= most && per != attention_step_pages(longest, thread_index))) {
     uint held = 0, listed = 0;
     for (uint lane = 0; lane < lanes; ++lane) {
       held += tiles(lane) * taken(lane, per);
       listed += parts[lane] * taken(lane, per);
     }
     if (candidate == 1 || held <= slots)
-      time = splash_attention_step_time(step.tile, step.kv_heads * listed, per, per);
+      time = splash_attention_step_time(step.tile, step.kv_heads * listed, per);
   }
   times[thread_index] = time;
   threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -72,15 +77,16 @@ kernel void attention_step_splits(
     }
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  // Each thread lists one split of every part that takes it.
-  uint places_here = 0;
+  // Each thread lists one split of every part that takes it, after them all a row apart's, whose list is shorter.
+  uint2 places_here = 0;
   for (uint lane = 0; lane < lanes; ++lane)
-    places_here += counts[lane] > thread_index ? parts[lane] : 0;
-  places[thread_index] = places_here;
+    places_here += counts[lane] > thread_index ? uint2(parts[lane] - apart[lane], apart[lane]) : 0;
+  places[thread_index] = places_here.x;
+  places[MostSplits + thread_index] = places_here.y;
   threadgroup_barrier(mem_flags::mem_threadgroup);
   if (thread_index == 0) {
     uint listed = 0;
-    for (uint split = 0; split < MostSplits; ++split) {
+    for (uint split = 0; split < 2 * MostSplits; ++split) {
       const uint own = places[split];
       places[split] = listed;
       listed += own;
@@ -91,14 +97,16 @@ kernel void attention_step_splits(
       splits.sequence[0] = splits.index[0] = 0;
       splits.split_count[0] = 0;
     }
-    splits.threadgroups[0] = step.kv_heads;
-    splits.threadgroups[1] = max(listed, 1u);
+    listed = max(listed, 1u);
+    splits.threadgroups[0] = step.row_blocks ? step.kv_heads * listed : step.kv_heads;
+    splits.threadgroups[1] = step.row_blocks ? 1 : listed;
     splits.threadgroups[2] = 1;
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  uint place = places[thread_index];
+  uint2 next(places[thread_index], places[MostSplits + thread_index]);
   for (uint lane = 0; lane < lanes; ++lane)
-    for (uint part = 0; counts[lane] > thread_index && part < parts[lane]; ++part, ++place) {
+    for (uint part = 0; counts[lane] > thread_index && part < parts[lane]; ++part) {
+      const uint place = part < parts[lane] - apart[lane] ? next.x++ : next.y++;
       splits.part[place] = ushort(part);
       splits.sequence[place] = uchar(lane);
       splits.index[place] = uchar(thread_index);

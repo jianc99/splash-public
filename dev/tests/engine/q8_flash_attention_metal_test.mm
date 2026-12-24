@@ -619,7 +619,7 @@ Dispatch runLanes(id<MTLDevice> device, id<MTLCommandQueue> queue,
   if (shape.sparse())
     [encoder setBuffer:blocks.counts offset:0 atIndex:paramsIndex++];
   [encoder setBytes:&params length:sizeof(params) atIndex:paramsIndex];
-  if (!shape.sparse()) [encoder setBytes:&listed length:sizeof(listed) atIndex:paramsIndex + 1];
+  [encoder setBytes:&listed length:sizeof(listed) atIndex:paramsIndex + 1];
   [encoder dispatchThreadgroups:MTLSizeMake(shape.kvHeads, shape.fusedRows(), width * laneTiles)
           threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
   [encoder endEncoding];
@@ -657,7 +657,7 @@ void invalidParams(id<MTLDevice> device, id<MTLCommandQueue> queue, const Pipeli
     check("a lane of " + std::to_string(splits) + " splits",
           [&](SplashAttentionParams &params, SplashAttentionSplits &listed) {
             for (uint32_t lane = 0; lane < params.sequences; ++lane)
-              (shape.sparse() ? params.sequence[lane].split_count : listed.split_count[lane]) = splits;
+              listed.split_count[lane] = splits;
           });
   check("a layer of no pages",
         [](SplashAttentionParams &params, SplashAttentionSplits &) { params.kv.extent_pages = 0; });
@@ -1018,7 +1018,7 @@ void checkReduce(id<MTLDevice> device, id<MTLCommandQueue> queue,
       [encoder setBuffer:partials offset:0 atIndex:paramsIndex++];
     [encoder setBytes:&params length:sizeof(params) atIndex:paramsIndex];
     const SplashAttentionSplits listed = splash::ops::listSplits(params, shape.kvHeads, shape.listedParts());
-    if (!shape.sparse()) [encoder setBytes:&listed length:sizeof(listed) atIndex:paramsIndex + 1];
+    [encoder setBytes:&listed length:sizeof(listed) atIndex:paramsIndex + 1];
     [encoder dispatchThreadgroups:MTLSizeMake(shape.kvHeads, m, 1)
            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     [encoder endEncoding];

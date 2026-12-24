@@ -1173,30 +1173,22 @@ The rules:
    Glimmer's 64 after 512 tokens, one of them after 32,768, take 0.76 ms a layer so
    on 32 cores, 1.55 in parts. Below the 512 pages a tile's fewer threadgroups read
    the K/V, which a cycle's weights put out of the caches, fewer times. Every other
-   sequence runs in tiles of 8 rows, a dense decode step's lanes, in either, in the
-   splits the device picks them (below). A dense one of a
+   sequence runs in tiles of 8 rows, a decode step's lanes, in either, in the
+   splits the device picks them (below), an Apple9 chunk's sparse sequences in those
+   the host picks them by the same rule. A dense one of a
    single tile takes one history split per 16 pages its rows
    read, between 32 and 128; each tile of a longer one, one per 32 pages its
    rows read, at least 32 shared out over the
    sequence's tiles and at most 32, nor 256 over its tiles
    (`AttentionPlanning.hpp` `attentionSplits`): as many as a tile alone takes
-   made sequences of two to four tiles slower. Sparse
-   sequences, a decode step's or a chunk's, share the splits of the least modeled
-   time that fit the workspace, each by the blocks its lists may hold, so that the
-   last threadgroups leave few cores idle: by a dense tile's costs
-   (`ops::DecodeTileCosts`) at a list's fewer rows, a page's own once for each of its
-   steps, and at least a share of the core for each page
-   (`AttentionCalibration::sparseLeastNs`): three threadgroups of Flash-Next's INT8
-   lists fill an Apple10 core, and a fourth gains nothing. A core keeps that fourth
-   if its memory holds it (`sparseTileBytes`, 16 KiB a threadgroup on Apple11). So
-   their partition follows the command's sequences. A long history is the exception to a dense chunk's
+   made sequences of two to four tiles slower. A long history is the exception to a dense chunk's
    one split (`chunkRuns`): from two passes of
    `AttentionCalibration::chunkPassBytes` of a KV head's keys and values on (4
    MiB each), a sequence whose own parts fill the resident threadgroups one and
    a half times (two a core, four of heads of 128 dimensions, Flint's) takes at
    least a split a pass, and one whose parts fill them four times reads it pass
    by pass, in one split ([GGUF tiles](#gguf-tiles)). A prompt chunk's dense sequences
-   in tiles attend as each does alone, whatever its batch. The dense lanes of a
+   in tiles attend as each does alone, whatever its batch. The lanes of a
    decode step, one or several, share the device's cores, and the draft's
    selector gives each its rows on the device,
    of which the host knows the cap alone: a lane of 5 rows at a cap of 16 leaves
@@ -1210,8 +1202,16 @@ The rules:
    which fill the threadgroups the GPU keeps resident, three of a tile's a core on
    Apple10 and Apple11, once or a few whole times and leave no last wave of a
    few. A lane so sums its rows in a partition that follows its step's lanes.
+   Sparse lanes read blocks in place of pages. How many a list holds is known only layer
+   by layer, and a pick a layer takes the GPU longer than it saves, so a list is
+   taken to hold two rows' own, as rows side by side select much the same ones.
+   Their costs are a dense tile's at a list's fewer rows, with at least a share of
+   the core for each block (`AttentionCalibration::sparseLeastNs`): three
+   threadgroups of Flash-Next's INT8 lists fill an Apple10 core, and a fourth slows
+   them. A core keeps a fourth on Apple10, on Apple11 if its memory holds the tiles
+   (`sparseTileBytes`, 16 KiB each), and on Apple9 never.
    A split runs a list of splits and no others (`SplashAttentionSplits`), a
-   dense step's the device's, whose grid it writes too, or a host's where it knows the rows
+   decode step's the device's, whose grid it writes too, or a host's where it knows the rows
    (`ops::listSplits`), so that a short history, or a tile of no rows, leaves
    no threadgroup idle beside the others. Against each lane's own splits a
    layer's attention takes 34% less time on a 32-core M5 Max, 32% on a 12-core
@@ -1810,11 +1810,11 @@ prompt chunk's sequences (`ops::PagedAttention`, `SplashAttentionSequence`): one
 over all their rows, each sequence's queries staged after the one before it, and a split and a
 reduce for each run of sequences whose splits fit the workspace and, in tiles, the 256 a
 dispatch lists (`ops::AttentionPlan`), each sequence's split count as kernel selection, rule 5,
-gives it, or, of a decode step's dense lanes, the one the device lists for it. A decode
+gives it, or, of a decode step's lanes, the one the device lists for it. A decode
 step's workspace holds the most splits its lanes take together (`ops::PagedAttention::stepSlots`): a
 dense step's as many as one lane's, or as fill eight threadgroups a core where that is more, and one
 for every other lane, 26 MB at four lanes of Qwen3.8-27B; a sparse step's as many as fill four
-threadgroups a core, which its lanes share, and one for every other lane, or one for each tile of its
+threadgroups a core, which its lanes share, and seven for every eight lanes, or one for each tile of its
 lanes' two where those are more, 4.6 MB at four lanes of Qwen4-35B-A3B on 32 cores and 16.9 MB at 64.
 Every kernel
 reads a sequence's rows from the command's layout (`ops::AttentionRows`, a `SplashLaneRows` a

@@ -49,15 +49,16 @@ inline ListedSplits listedSplits(const SplashAttentionStepParams &step, std::spa
   const uint32_t partRows = SPLASH_ATTENTION_TILE_ROWS / tileParts;
   const uint32_t most =
       std::min({step.slots, SPLASH_ATTENTION_DISPATCH_SPLITS, SPLASH_ATTENTION_LISTED_SPLITS / tileParts});
-  std::vector<uint32_t> parts(lanes), tiles(lanes), pages(lanes);
+  std::vector<uint32_t> parts(lanes), apart(lanes), tiles(lanes), pages(lanes);
   uint32_t longest = 1;
   for (uint32_t lane = 0; lane < lanes; ++lane) {
     const auto [first, rows] = layout[lane];
     const bool holds = rows <= std::min<uint32_t>(step.lane_cap, SPLASH_TARGET_VERIFY_ROWS) &&
                        uint64_t{first} + rows <= step.rows;
     parts[lane] = holds ? (rows + partRows - 1) / partRows : 0;
+    apart[lane] = step.row_blocks && parts[lane] > 1 && rows % partRows == 1;
     tiles[lane] = (parts[lane] + tileParts - 1) / tileParts;
-    pages[lane] = std::max(step.pages[lane], 1U);
+    pages[lane] = std::max(std::min(step.pages[lane], step.row_blocks ? rows * step.row_blocks : ~0U), 1U);
     if (parts[lane]) longest = std::max(longest, pages[lane]);
   }
   const auto splitsAt = [&](uint32_t lane, uint32_t per) {
@@ -65,7 +66,8 @@ inline ListedSplits listedSplits(const SplashAttentionStepParams &step, std::spa
   };
   ListedSplits best;
   best.nanoseconds = std::numeric_limits<uint64_t>::max();
-  for (uint32_t count = 1; count <= std::min(longest, SPLASH_ATTENTION_MAXIMUM_SPLITS); ++count) {
+  const uint32_t counts = step.row_blocks ? splash_sparse_list_splits(longest) : longest;
+  for (uint32_t count = 1; count <= std::min(counts, SPLASH_ATTENTION_MAXIMUM_SPLITS); ++count) {
     const uint32_t per = (longest + count - 1) / count;
     ListedSplits step_;
     uint64_t listed = 0, slots = 0;
@@ -83,10 +85,12 @@ inline ListedSplits listedSplits(const SplashAttentionStepParams &step, std::spa
     }
     best = step_;
   }
-  for (uint32_t split = 0; split < SPLASH_ATTENTION_MAXIMUM_SPLITS; ++split)
-    for (uint32_t lane = 0; lane < lanes; ++lane)
-      for (uint32_t part = 0; split < best.splits[lane] && part < parts[lane]; ++part)
-        best.places.push_back({lane, part, split});
+  // A lane's last row, where it is a part alone beside others, comes after all of them.
+  for (const uint32_t last : {0U, 1U})
+    for (uint32_t split = 0; split < SPLASH_ATTENTION_MAXIMUM_SPLITS; ++split)
+      for (uint32_t lane = 0; lane < lanes; ++lane)
+        for (uint32_t part = 0; split < best.splits[lane] && part < parts[lane]; ++part)
+          if (last == (part >= parts[lane] - apart[lane])) best.places.push_back({lane, part, split});
   // A step of no rows runs one place, of lane 0's no splits.
   best.threadgroups = step.kv_heads * std::max<uint32_t>(static_cast<uint32_t>(best.places.size()), 1);
   return best;

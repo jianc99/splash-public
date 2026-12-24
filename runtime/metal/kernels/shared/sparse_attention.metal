@@ -123,8 +123,9 @@ inline SplashSparseList splash_sparse_list(device const uint *lists, device cons
     const uint first_row = splits.part[place] % Parts * Rows;                  \
     const uint tile_index = splits.part[place] / Parts;                        \
     const SplashAttentionTile tile =                                           \
-        splash_attention_tile<Heads, Group, HeadDim>(params, sequence, rows,   \
-                                                     kv_head, tile_index);     \
+        splash_attention_tile<Heads, Group, HeadDim>(                          \
+            params, sequence, rows, kv_head, tile_index,                       \
+            splits.first_slot[s], splits.split_count[s]);                      \
     if (!tile.active || split >= tile.splits || first_row >= tile.active_rows) \
       return;                                                                  \
     const uint first_position = tile.first_position + first_row;               \
@@ -214,6 +215,7 @@ SPARSE_SPLITS(nvfp4, _kv2_g8_vt, 2, 8, 256, SplashKvNvfp4)
       device const SplashLaneRows *layout [[buffer(6)]],                       \
       device const uint *counts [[buffer(7)]],                                 \
       constant SplashAttentionParams &params [[buffer(8)]],                    \
+      constant SplashAttentionSplits &splits [[buffer(9)]],                    \
       uint3 group [[threadgroup_position_in_grid]],                            \
       uint thread_index [[thread_index_in_threadgroup]]) {                     \
     constexpr uint Rows = SPLASH_ATTENTION_TILE_ROWS;                          \
@@ -225,7 +227,8 @@ SPARSE_SPLITS(nvfp4, _kv2_g8_vt, 2, 8, 256, SplashKvNvfp4)
     const uint fused_row = group.y, tile_index = group.z - sequence.first_tile; \
     const SplashAttentionRows rows = splash_attention_rows(layout, params, s); \
     const SplashAttentionTile tile = splash_attention_tile<Heads, Group,       \
-        HeadDim>(params, sequence, rows, group.x, tile_index);                 \
+        HeadDim>(params, sequence, rows, group.x, tile_index,                  \
+                 splits.first_slot[s], splits.split_count[s]);                 \
     if (!tile.active || fused_row >= Rows * Group || thread_index >= HeadDim)  \
       return;                                                                  \
     const uint part = min(fused_row / Group, tile.active_rows - 1) /           \

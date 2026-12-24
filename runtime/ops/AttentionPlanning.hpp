@@ -67,23 +67,29 @@ inline uint64_t residentParts(const ChunkPartCosts &part, uint32_t cores, uint32
   return std::max<uint64_t>(uint64_t{part.residentPerFourCores} * 256 / headDimension * cores / 4, 1);
 }
 
+inline SplashAttentionTileCosts partCosts(const ChunkPartCosts &part, uint32_t cores, uint32_t headDimension) {
+  return {.cores = cores,
+          .resident = static_cast<uint32_t>(residentParts(part, cores, headDimension)),
+          .split_ns = part.splitNs,
+          .page_ns = part.pageNs,
+          .core_page_ns = part.corePageNs * headDimension / 256,
+          .core_least_ns = 0,
+          .queue_pages = 0};
+}
+
 // The splits of least modeled time for a dense chunk's parts, which read `pages` pages each. `work` is what all the
 // chunk's parts read, so that a lone sequence fills the GPU and one of many takes its share.
 inline uint32_t chunkSplits(const ChunkPartCosts &part, uint32_t cores, uint32_t headDimension, uint64_t combined,
                             uint64_t pages, uint64_t work, uint32_t fewest, uint32_t most) {
-  const uint64_t resident = residentParts(part, cores, headDimension), parts = (work + pages - 1) / pages;
-  const auto wave = [&](uint64_t live, uint64_t per) {
-    const uint64_t others = (live + cores - 1) / cores - 1;
-    return part.splitNs + per * (part.pageNs + others * part.corePageNs * headDimension / 256);
-  };
+  const SplashAttentionTileCosts costs = partCosts(part, cores, headDimension);
+  const uint64_t parts = (work + pages - 1) / pages;
   uint32_t best = std::min(fewest, most);
   uint64_t least = std::numeric_limits<uint64_t>::max();
   for (uint32_t splits = best; splits <= std::min<uint64_t>(most, pages); ++splits) {
     const uint64_t per = (pages + splits - 1) / splits, threadgroups = parts * splits;
     // Skip a count of which not every split reads: a smaller one takes as long.
     if ((pages + per - 1) / per != splits) continue;
-    const uint64_t rest = threadgroups % resident;
-    const uint64_t ns = threadgroups / resident * wave(resident, per) + (rest ? wave(rest, per) : 0) +
+    const uint64_t ns = splash_attention_step_time(costs, threadgroups, per) +
                         (splits > 1 ? (part.reduceNs + splits * part.combineNs) * parts / combined : 0);
     if (ns < least) {
       best = splits;
@@ -172,7 +178,7 @@ inline void placeParts(SplashAttentionChunkParams &params, uint32_t d, uint32_t 
 
 // Parts past the rows run nothing; the workspace still reserves whole tiles, so that split and reduce agree on every
 // slot.
-inline uint32_t denseParts(uint32_t rows, uint32_t partsPerTile) noexcept {
+inline uint32_t rowParts(uint32_t rows, uint32_t partsPerTile) noexcept {
   const uint32_t rowsPerPart = kv::kAttentionTileRows / partsPerTile;
   return (rows + rowsPerPart - 1) / rowsPerPart;
 }
@@ -191,7 +197,7 @@ inline SplashAttentionSplits listSplits(const kv::AttentionParams &params, uint3
   for (uint32_t split = 0; split < most; ++split) {
     for (uint32_t s = 0; s < params.sequences; ++s) {
       if (split >= splits.split_count[s]) continue;
-      const uint32_t count = denseParts(params.sequence[s].row_bound, parts);
+      const uint32_t count = rowParts(params.sequence[s].row_bound, parts);
       if (count > SPLASH_ATTENTION_LISTED_SPLITS - listed)
         throw std::invalid_argument("an attention dispatch takes more splits than it lists");
       for (uint32_t part = 0; part < count; ++part) {

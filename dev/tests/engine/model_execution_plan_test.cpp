@@ -1223,7 +1223,7 @@ int main() {
                               {320'536'576, 312'983'552, 312'983'552});
     // PLE and the mixer share their row buffers with the block scores.
     checkArenasHoldTheirLanes("Qwen3.8-Flash-Next", loadedModel<model::Qwen4ExpWeights>(),
-                              {136'118'272, 127'533'056}, {464'683'008, 398'671'872, 398'671'872});
+                              {136'134'656, 127'549'440}, {464'683'008, 398'671'872, 398'671'872});
     checkArenasHoldTheirLanes("Inkling-2-Mini", loadedModel<model::Inkling2LoopWeights>(),
                               {147'423'232, 143'048'704}, {460'718'080, 380'895'232, 380'895'232});
     checkArenasHoldTheirLanes("Muse-Glimmer-1.5-30B", loadedModel<model::MuseGlimmerWeights>(),

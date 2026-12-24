@@ -149,7 +149,7 @@ struct AttentionOutputRows final {
   LinearInput input = LinearInput::Plain;
 };
 
-// Planned once a step. A sequence's splits never depend on which others share its dispatch.
+// Planned once a step.
 class AttentionPlan final {
 public:
   struct Sequence final {
@@ -194,7 +194,7 @@ public:
 
   [[nodiscard]] std::span<const Sequence> sequences() const noexcept { return {sequences_.data(), sequenceCount_}; }
   [[nodiscard]] std::span<const Dispatch> dispatches() const noexcept { return {dispatches_.data(), dispatchCount_}; }
-  // Only for a dense decode step, whose splits the device picks once its rows are known.
+  // Only for a decode step, whose splits the device picks once its rows are known.
   [[nodiscard]] const std::optional<SplashAttentionStepParams> &stepSplits() const noexcept { return stepSplits_; }
   // The split kernels of such steps over other histories, for a start to create.
   [[nodiscard]] std::span<const std::string> otherStepSplits() const noexcept { return otherStepSplits_; }

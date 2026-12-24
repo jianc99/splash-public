@@ -109,7 +109,7 @@ struct SplashAttentionSequence {
   uint32_t page_table_entries;
   uint32_t split_count;
   uint32_t first_tile;    // in the dispatch
-  uint32_t first_slot;    // of its partials, a tile split each; a dense dispatch's are in SplashAttentionSplits
+  uint32_t first_slot;    // of its partials, a tile split each; a tile dispatch's are in SplashAttentionSplits
   uint32_t block_stride;  // entries per block list; 0 attends to every block
   uint32_t block_list;    // its first list; those of its later rows follow
 };
@@ -125,9 +125,9 @@ static_assert(sizeof(SplashAttentionSequence) == 44,
 #define SPLASH_ATTENTION_LISTED_SPLITS 512u
 
 // Place p is split index[p] of part part[p] of sequence sequence[p]. None may read nothing, because such a threadgroup
-// still takes a place on the GPU. The GPU itself lists a dense decode step's.
+// still takes a place on the GPU. The GPU itself lists a decode step's.
 struct SplashAttentionSplits {
-  uint32_t threadgroups[3];  // the split's grid: every place's KV heads
+  uint32_t threadgroups[3];  // the split's grid: every place's KV heads, of lists in one dimension
   uint32_t first_slot[SPLASH_MAXIMUM_BATCH_WIDTH];
   uint32_t split_count[SPLASH_MAXIMUM_BATCH_WIDTH];  // words, because the kernels run slower on bytes
   uint16_t part[SPLASH_ATTENTION_LISTED_SPLITS];
@@ -142,7 +142,7 @@ static_assert(sizeof(SplashAttentionSplits) ==
                   12 + 8 * SPLASH_MAXIMUM_BATCH_WIDTH + 4 * SPLASH_ATTENTION_LISTED_SPLITS,
               "Attention splits are the same size on both sides");
 
-// What the GPU picks a decode step's splits by: the costs of its tile or part, the step's shape and each lane's pages.
+// What the GPU picks a decode step's splits by: its tile's or part's costs, its shape and each lane's pages or blocks.
 struct SplashAttentionTileCosts {
   uint32_t cores;
   uint32_t resident;  // threadgroups of the tile the cores keep at once
@@ -153,23 +153,20 @@ struct SplashAttentionTileCosts {
   uint32_t queue_pages;
 };
 
-// `threadgroups` threadgroups of up to `per` pages, `mean` on average, run in waves of the resident ones. Past those,
-// threadgroups of many pages run more like a queue, which queue_pages weighs.
-inline uint64_t splash_attention_step_time(SplashAttentionTileCosts tile, uint32_t threadgroups, uint32_t per,
-                                           uint32_t mean) {
+// `threadgroups` threadgroups of `per` pages each run in waves of the resident ones. Past those, threadgroups of many
+// pages run more like a queue, which queue_pages weighs.
+inline uint64_t splash_attention_step_time(SplashAttentionTileCosts tile, uint64_t threadgroups, uint64_t per) {
   const uint32_t cores = tile.cores ? tile.cores : 1u, resident = tile.resident ? tile.resident : 1u;
-  const auto pages = [&](uint32_t live) {
-    const uint32_t shared = (live + cores - 1) / cores;
-    const uint64_t page = uint64_t(per) * tile.page_ns + uint64_t(mean) * (shared - 1) * tile.core_page_ns;
-    const uint64_t least = uint64_t(mean) * shared * tile.core_least_ns;
-    return page > least ? page : least;
+  const auto pages = [&](uint64_t live) {
+    const uint64_t shared = (live + cores - 1) / cores;
+    const uint64_t page = tile.page_ns + (shared - 1) * tile.core_page_ns, least = shared * tile.core_least_ns;
+    return per * (page > least ? page : least);
   };
-  const uint32_t rest = threadgroups % resident;
-  const uint64_t full = pages(resident);
+  const uint64_t full = pages(resident), rest = threadgroups % resident;
   const uint64_t waves = threadgroups / resident * (tile.split_ns + full) + (rest ? tile.split_ns + pages(rest) : 0u);
   if (threadgroups <= resident || !tile.queue_pages) return waves;
   const uint64_t queue = tile.split_ns + threadgroups * full / resident + full * 3 / 4;
-  return (waves * tile.queue_pages + queue * per) / (uint64_t(per) + tile.queue_pages);
+  return (waves * tile.queue_pages + queue * per) / (per + tile.queue_pages);
 }
 
 struct SplashAttentionStepParams {
@@ -180,10 +177,11 @@ struct SplashAttentionStepParams {
   uint32_t slots;     // tile splits the workspace holds
   uint32_t kv_heads;
   uint32_t parts;     // of a tile
+  uint32_t row_blocks;  // the most blocks a row adds to its list; 0 where the lanes read pages
   uint32_t pages[SPLASH_MAXIMUM_BATCH_WIDTH];
 };
 
-static_assert(sizeof(SplashAttentionStepParams) == 52 + 4 * SPLASH_MAXIMUM_BATCH_WIDTH,
+static_assert(sizeof(SplashAttentionStepParams) == 56 + 4 * SPLASH_MAXIMUM_BATCH_WIDTH,
               "Attention step parameters are the same size on both sides");
 
 // In tile order: sequence s is entry first_sequence + s of the command's layout and of its page tables. One `kv` serves
