@@ -15,33 +15,20 @@ namespace splash::model {
 namespace {
 
 constexpr uint32_t kChunkRows = ExecutionLimits::prefillTokenBudget;
-// The most queries a block mix takes: a full layer's q, k and v inputs.
 constexpr uint32_t kMixerQueries = 3;
 static_assert(kMixerQueries <= ops::MessageGate::kMaximumGates, "a layer's mixer gates run as one call");
-
-template <class T> constexpr uint64_t bytesFor(uint64_t elements) noexcept { return elements * sizeof(T); }
 
 uint32_t stepRows(const QwenTargetGeometry &g, bool decode) {
   return decode ? g.stepStorageRows() : kChunkRows;
 }
 
-// Places a prefill chunk's or a decode step's scratch tensors. Persistent
-// tensors keep disjoint bytes: carried tensors (stack, previous, residual)
-// take one aligned slice per prefill chunk, read-only or reset-to-zero buffers
-// (zeros, gateCounters, attentionCounters, and beside decode's the bias
-// tables, which both read) and decode's tape stay untouched,
-// gateRows live across attention into the FFN gate, and keyInput/valueInput
-// bridge mixer inputs into attention projections. Two mutually exclusive
-// transient phases — Gate (block mixes and message gates) and Attention
-// (keys/values or decode's paired keyValues, dynamic taps and convolved K/V) —
-// share one page-aligned region after them.
+// Places a chunk's or a decode step's scratch tensors. Persistent tensors keep disjoint bytes; the Gate and Attention
+// phases never overlap in time and share one page-aligned region after them.
 std::vector<Inkling2LoopSteps::Placed> place(const QwenTargetGeometry &g, const Inkling2LoopShape &shape, bool decode,
                                              uint32_t chunks, uint64_t &bytes) {
   const Inkling2LoopSchedule schedule(shape);
   const uint64_t hidden = g.hiddenSize, kv = shape.kvWidth;
-  // A full layer's dynamic taps, as their projection writes them: whole
-  // tiles of GGUF_TILE_COLUMNS columns, those past its KV heads' taps
-  // padding.
+  // Whole tiles of GGUF_TILE_COLUMNS columns, those past the KV heads' taps padding.
   const uint64_t taps =
       (uint64_t{g.attentionKvHeads} * shape.convolutionTaps + GGUF_TILE_COLUMNS - 1) / GGUF_TILE_COLUMNS *
       GGUF_TILE_COLUMNS;
@@ -69,7 +56,6 @@ std::vector<Inkling2LoopSteps::Placed> place(const QwenTargetGeometry &g, const 
   append(cursor, &Inkling2LoopScratch::keyInput, bytesFor<uint16_t>(hidden), 0, false);
   append(cursor, &Inkling2LoopScratch::valueInput, bytesFor<uint16_t>(hidden), 0, false);
   append(cursor, &Inkling2LoopScratch::gateCounters, 0, gates.counters, false);
-  append(cursor, &Inkling2LoopScratch::zeros, bytesFor<uint16_t>(hidden), 0, false);
   append(cursor, &Inkling2LoopScratch::attentionCounters, 0, ops::RelativeAttention::kCountersBytes, false);
   if (decode) {
     append(cursor, &Inkling2LoopScratch::tape, bytesFor<uint16_t>(schedule.stateColumns()), 0, false);
@@ -89,8 +75,7 @@ std::vector<Inkling2LoopSteps::Placed> place(const QwenTargetGeometry &g, const 
   const uint64_t valuesBytes =
       add(&Inkling2LoopScratch::values, bytesFor<uint16_t>(kv), 0, false, checkedAdd(attention, keysBytes, "Inkling-2-Mini scratch"));
   uint64_t kvBytes = checkedAdd(keysBytes, valuesBytes, "Inkling-2-Mini scratch");
-  // In decode, a layer projects either paired keyValues or separate keys and
-  // values, never both (Inkling2LoopTarget::addAttention).
+  // A layer projects either paired keyValues or separate keys and values, never both.
   if (decode) kvBytes = std::max(kvBytes, add(&Inkling2LoopScratch::keyValues, bytesFor<uint16_t>(2 * kv), 0, false, attention));
   attention = checkedAdd(attention, kvBytes, "Inkling-2-Mini scratch");
   append(attention, &Inkling2LoopScratch::keyTaps, bytesFor<uint16_t>(taps), 0, false);
@@ -106,7 +91,6 @@ std::vector<Inkling2LoopSteps::Placed> place(const QwenTargetGeometry &g, const 
 Inkling2LoopSteps::Inkling2LoopSteps(const QwenTargetGeometry &geometry, const Inkling2LoopShape &shape,
                                      metal::MetalBackend &backend, uint32_t prefillChunks)
     : geometry_(geometry), shape_(shape), backend_(backend), prefillChunks_(prefillChunks) {
-  // The layers a step runs are the loop's applications.
   const Inkling2LoopSchedule schedule(shape_);
   if (!prefillChunks_ || !schedule.valid() || schedule.applications() != geometry_.layers)
     throw std::invalid_argument("invalid Inkling-2-Mini step geometry");
@@ -137,12 +121,9 @@ void Inkling2LoopSteps::writeConstants(const Inkling2LoopWeights &weights) {
 }
 
 void Inkling2LoopSteps::writeZeros() const {
-  // The rows the MoE adds its weighted sum to, which nothing writes, and the
-  // message gates' and the attention's counters, which each call of gates and
-  // each layer's attention leaves zero.
   for (const Inkling2LoopScratch &scratch : {prefillScratch(0), verifyScratch()})
-    for (const metal::MetalBuffer &zeros : {scratch.zeros, scratch.gateCounters, scratch.attentionCounters})
-      std::memset(zeros.contents(), 0, zeros.sizeBytes());
+    for (const metal::MetalBuffer &counters : {scratch.gateCounters, scratch.attentionCounters})
+      std::memset(counters.contents(), 0, counters.sizeBytes());
 }
 
 QwenTargetScratchBytes Inkling2LoopSteps::scratchBytes(const QwenTargetGeometry &geometry,

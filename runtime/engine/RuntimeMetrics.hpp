@@ -16,13 +16,12 @@
 
 namespace splash::engine {
 
-// What held requests before their first tokens, by TtftPart.
+// In TtftPart order.
 inline constexpr std::string_view kTtftPartNames[] = {"own_prefill", "claim_wait", "decode", "other_prefill",
                                                       "unit_wait", "rest"};
 static_assert(std::size(kTtftPartNames) == kTtftParts);
 
-// Most recently completed real batch of one work kind. Status queries during
-// GPU work retain this sample until the next same-kind batch completes.
+// The last completed batch of one work kind.
 struct RuntimeBatchMetricsSnapshot {
   bool valid = false;
   uint32_t width = 0;
@@ -41,29 +40,19 @@ struct RuntimeMetricsSnapshot {
   double itlP50Milliseconds = 0.0;
   double itlP95Milliseconds = 0.0;
   uint32_t itlSamples = 0;
-  // Every gap a request saw between two of its token events after its first:
-  // the wall time from one TokensEvent to the next, undivided by the tokens
-  // the event carries (the ITL divides), whatever ran meanwhile (commands of
-  // other lanes, suspensions and replays, a constrained lane's mask round
-  // trip). Lifetime; quantiles within a factor of two, maximum exact.
+  // Wall time between a request's token events, undivided by the tokens an event carries. Lifetime; quantiles
+  // within a factor of two, maximum exact.
   model::LatencyStats decodeGap;
-  // Each request's time to its first token by what held it (TtftPart
-  // order, as kTtftPartNames names them), which sum to its TTFT. Lifetime;
-  // quantiles within a factor of two, maximum exact.
+  // In TtftPart order; a request's parts sum to its TTFT. Lifetime, as decodeGap.
   std::array<model::LatencyStats, engine::kTtftParts> ttftParts{};
   double prefillTokensPerSecond = 0.0;
   double decodeTokensPerSecond = 0.0;
-  // Lifetime native batch counters. Consumers take two status snapshots and
-  // subtract them to measure one isolated workload without conflating TTFT
-  // with transport latency.
+  // Lifetime counters: the difference of two snapshots measures one workload.
   uint64_t prefillInputTokens = 0;
   double prefillWallMilliseconds = 0.0;
   uint64_t decodeOutputTokens = 0;
   double decodeWallMilliseconds = 0.0;
-  // The engine's time for its decode commands, each from the previous
-  // command's retirement, or the end of the pause after it (Engine::
-  // setGpuShare), or its plan after idleness, to its own: the GPU command
-  // plus the host work around it.
+  // Each command from the previous one's retirement, or its own plan after idleness, to its retirement.
   double decodeCycleMilliseconds = 0.0;
   uint64_t draftedTokens = 0;
   uint64_t acceptedDraftTokens = 0;
@@ -74,12 +63,10 @@ struct RuntimeMetricsSnapshot {
   RuntimeBatchMetricsSnapshot currentDecodeBatch;
 };
 
-// Single-owner metrics accumulator for the native event loop. It stores a
-// bounded latency window and lifetime throughput/correctness counters and
-// emits the snapshot consumed by runtimeStatusJson().
+// The native event loop's metrics, owned by it alone: a bounded latency window and lifetime counters.
 class RuntimeMetrics final {
 public:
-  // TTFT and ITL samples the percentiles cover, by default.
+  // TTFT and ITL samples the percentiles cover.
   static constexpr uint32_t kLatencyWindow = 4096;
 
   explicit RuntimeMetrics(uint32_t latencyWindow = kLatencyWindow);
@@ -87,7 +74,6 @@ public:
   void tokens(double submittedMilliseconds,
               std::optional<double> previousTokenMilliseconds,
               uint32_t count, double nowMilliseconds);
-  // A first token's TTFT by what held the request, its parts summing to it.
   void ttftParts(const engine::TtftParts &parts);
   void batchCompleted(WorkKind kind, uint32_t width, uint32_t inputTokens,
                       uint32_t outputTokens, uint32_t draftedTokens,

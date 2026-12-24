@@ -1,84 +1,22 @@
-// Times Splash's production attention kernels on one layer of Page32 KV
-// across cache lengths, for prefill chunks (2048 rows, or each of --rows), and
-// a decode step's lanes (8 rows a lane, or each of --verify-rows up to a lane's
-// 16; one and four lanes). Each case builds the same
-// store + attention graph the executor encodes, reports the fused GPU time of
-// the whole graph and, with each dispatch submitted as its own command, the GPU
-// time of each pipeline over the deterministic synthetic history of
-// dev/tests/engine/AttentionFixture.hpp. These are kernel timings, not a
-// correctness oracle (the attention kernel tests are). The KV sits in extents
-// of the size the memory plan picks for the model, or of --extent-pages pages,
-// which must hold whole alignment units of every swept shape; the swept layer
-// is the second of two so that its region starts past the first one's, and each
-// case prints a digest of its output: two builds that fill the same pages must
-// print the same digests, whatever their storage.
+// Times the production attention kernels on one layer of KV: the fused GPU time of the store and attention that the
+// executor encodes, and each pipeline's of its own, for prefill chunks and a decode step's lanes. Each case prints a
+// digest of its output, which two builds that fill the same pages share.
 //
 // usage: attention-sweep METALLIB [--histories 0,2048,...] [--rows 2048,...]
 //                        [--shapes 27b,35b,122b,fn,q4,flint-window,flint-full,inkling-window,inkling-full,muse-full]
 //                        [--lanes 1,4] [--verify-rows 8,16] [--lane-rows 16,6,5,5] [--repeat N]
-//                        [--phases both|verify|prefill] [--compare-metallib PATH] [--kv-format int8|bf16|nvfp4|q4_gs32_zpf16]
-//                        [--extent-pages N] [--qsa shared|independent|overlapping|pages|indexer]
-//                        [--located]
+//                        [--phases both|verify|prefill] [--compare-metallib PATH]
+//                        [--kv-format int8|bf16|nvfp4|q4_gs32_zpf16] [--extent-pages N]
+//                        [--qsa shared|independent|overlapping|pages|indexer] [--located]
 //
-// --verify-rows is a step's cap, which the host plans every lane by;
-// --lane-rows the rows the lanes hold of it, over again past the list's end,
-// as a step's selector hands its rows out on the device: one lane of
-// predictable text beside ordinary ones takes 16,3,3,2,2,2,2,2 of a cap of
-// 16, which leaves seven of eight second tiles empty. Without it every lane
-// fills the cap. Not with --qsa or an inkling shape, whose rows are their
-// own.
-//
-// flint-window and flint-full are Flint's two kinds of layers: 32 query heads
-// over 4 KV heads of 128 dimensions with a learned sink per query head, 35
-// that attend a window of the 512 keys before each row and 14 that attend
-// the whole history (ops::AttentionVariant).
-//
-// muse-full is one of Muse Glimmer's 13 full-attention layers, with
-// unrotated keys, BF16 activations and a choice of INT8, BF16 or
-// q4_gs32_zpf16 KV. The windowed layers keep BF16 KV in the last case.
-//
-// inkling-window and inkling-full are Inkling-2-Mini's relative attention
-// (ops::RelativeAttention): 24 query heads over 8 KV heads of 128
-// dimensions, a sliding application's window of 1023 keys and a full
-// application's whole, position-scaled history. Each case runs the kernels
-// the model runs, planned as it plans them: a prefill chunk's store of its K/V
-// and its attention, a decode step's attention; its rows' projections, the
-// layer's weights and the rows' K/V are synthetic, its history the fixture's.
-//
-// fn is Qwen3.8-Flash-Next's GQA-12 attention, whose rows attend past 512
-// complete blocks of four tokens only to the 512 blocks their QSA bitmap
-// names and their own (kernels/shared/block_indexer.metal); its tiles' parts
-// attend the union of their rows' blocks, which the graph lists from the
-// bitmaps first (ops::PagedAttention::addBlockLists). --qsa makes such
-// bitmaps: blocks scattered alike for every row (shared), independently per
-// row (independent), independently per row of a set three times a row's alike
-// for every row (overlapping, the unions real selections make), or whole
-// pages alike for every row (pages). --qsa indexer
-// runs the QSA indexer itself before the attention, as a Flash-Next attention
-// layer does (model/Qwen4ExpTarget.cpp): its rows' query heads and keys, the
-// pooled keys of the blocks they complete, every row's scores of every complete
-// block and its bitmap, over random pooled keys of the history, a lane's rows'
-// indexer queries sharing most of their direction as consecutive tokens' do;
-// a prefill chunk as a prompt sequence (ops::BlockIndexer::addPool,
-// addSelect), the verify lanes as a verify step whose lanes are chains on the
-// device (addTreeProjectPool, addTreeSelect: each row's own blocks pooled into its
-// block key and scored from there).
-// q4 is Qwen4-35B-A3B's GQA-8 attention over the same sparse pages, which
-// --qsa and --located take as fn's; its kernels alone are compiled for
-// NVFP4 pages (--kv-format nvfp4), which every other shape refuses.
-// Every case with lists reports their mean entries (the union of a part's
-// rows' blocks, which its attention reads). Without --qsa the fn tiles attend
-// every block. --located moves each fn verify case's listed blocks of its
-// lanes' complete pages to a block cache of their own, at shuffled places,
-// and reads them there through their locations (the located split,
-// ops::AttentionBlocks::locations), as a request whose K/V spilled reads
-// them; the case checks its output bits against the lists alone before the
-// move, so its digest is the one a run without --located prints, and a split
-// that read a moved block from its page would print another.
-//
-// The comparison library loads into a MetalBackend of its own, which needs
-// residency_kick (kernels/shared/residency.metal) in every library it loads:
-// build baselines from a tree that has that kernel.
+// --verify-rows is a step's cap and --lane-rows the rows its lanes hold of it, over again past the list's end; without
+// it every lane fills the cap.
+// The shapes are the models' attention layers: flint-window reads 512 keys before a row and inkling-window 1023; fn
+// (Qwen3.8-Flash-Next) and q4 (Qwen4-35B-A3B) attend the blocks a bitmap names, and only q4 has NVFP4 kernels.
+// --qsa makes those bitmaps: scattered alike for all rows, apart, from a set three times a row's, whole pages, or by
+// the block indexer run before the attention. Without it every block is attended.
+// --located reads each lane's listed blocks from a cache of their own, as a spilled request does; the digest stays.
+// --compare-metallib takes a library that has residency_kick, which every backend loads.
 #include "../tests/engine/ChainRows.hpp"
 #include "../tests/engine/AttentionFixture.hpp"
 #include "DispatchReplay.hpp"
@@ -158,8 +96,8 @@ AttentionShape shapeOf(const std::string &shape, kv::Format format) {
   if (shape == "flint-window") return AttentionShape{32, 4, 128, format, false, {.rotated = true, .windowTokens = 512}};
   if (shape == "flint-full") return AttentionShape{32, 4, 128, format, false, {.rotated = false, .windowTokens = 0}};
   if (shape == "muse-full") return AttentionShape{32, 2, 128, format, false, {.rotated = false}};
-  if (shape == "fn") return AttentionShape{24, 2, 256, format, true};
-  if (shape == "q4") return AttentionShape{16, 2, 256, format, true};
+  if (shape == "fn") return AttentionShape{24, 2, 256, format, true, {.selectedBlocks = kQsaTopBlocks}};
+  if (shape == "q4") return AttentionShape{16, 2, 256, format, true, {.selectedBlocks = kQsaTopBlocks}};
   if (shape == "122b") return AttentionShape{32, 2, 256, format};
   return shape == "27b" ? AttentionShape{24, 4, 256, format}
                         : AttentionShape{16, 2, 256, format};
@@ -363,7 +301,8 @@ QsaIndexer qsaIndexer(metal::MetalBackend &backend, const AttentionFixturePlan &
   result.queries = sharedBuffer<uint16_t>(backend, uint64_t{laneRows} * H * D, "attention-sweep-indexer-queries");
   result.keys = sharedBuffer<uint16_t>(backend, uint64_t{laneRows} * D, "attention-sweep-indexer-keys");
   result.scoreRows = prefill ? 256 : laneRows;
-  result.scores = backend.allocateBuffer(uint64_t{result.scoreRows} * stride * sizeof(float),
+  const uint64_t codes = prefill ? BlockIndexer::codeBytes(laneRows, stride) : 0;
+  result.scores = backend.allocateBuffer(uint64_t{result.scoreRows} * stride * sizeof(float) + codes,
                                          metal::BufferStorage::Private, "attention-sweep-scores");
   result.laneRows = sharedBuffer<ops::LaneRows>(backend, lanes, "attention-sweep-lane-rows");
   for (uint32_t lane = 0; lane < lanes; ++lane)
@@ -393,18 +332,20 @@ struct QsaBlocks final {
 
 // Located lists are read back to place their blocks (locate).
 QsaBlocks qsaBlocks(metal::MetalBackend &backend, const AttentionFixturePlan &plan, bool prefill,
-                    const std::vector<uint32_t> &bitmaps, uint32_t words, bool indexer, bool located) {
+                    const std::vector<uint32_t> &bitmaps, uint32_t words, bool indexer, bool located,
+                    uint32_t listRows) {
   QsaBlocks result;
   if (!words) return result;
-  result.lists = plan.lanes * kv::attentionLists(plan.rows);
-  const uint32_t stride = kv::attentionListStride(kQsaTopBlocks);
+  result.lists = plan.lanes * kv::attentionLists(plan.rows, listRows);
+  const uint32_t stride = kv::attentionListStride(kQsaTopBlocks, listRows);
   result.bitmaps = sharedBuffer<uint32_t>(backend, uint64_t{plan.lanes} * plan.rows * words, "attention-sweep-qsa");
   std::ranges::copy(bitmaps, static_cast<uint32_t *>(result.bitmaps.contents()));
   result.words = words;
   result.blocks = {backend.allocateBuffer(uint64_t{result.lists} * stride * sizeof(uint32_t),
                                           located ? metal::BufferStorage::Shared : metal::BufferStorage::Private,
                                           "attention-sweep-lists"),
-                   sharedBuffer<uint32_t>(backend, result.lists, "attention-sweep-counts"), stride, 0};
+                   sharedBuffer<uint32_t>(backend, result.lists, "attention-sweep-counts"), stride, 0, {}, {}, {},
+                   listRows};
   if (indexer) result.indexer = qsaIndexer(backend, plan, prefill, words * 32);
   return result;
 }
@@ -422,7 +363,7 @@ void locate(metal::MetalBackend &backend, AttentionFixture &fixture, QsaBlocks &
   constexpr uint32_t pageBlocks = kv::kPageTokens / kQsaBlockTokens;
   const AttentionFixturePlan &plan = fixture.plan();
   const uint32_t stride = qsa.blocks.stride, extentPages = plan.geometry.extentPages;
-  const uint32_t laneLists = kv::attentionLists(plan.rows);
+  const uint32_t laneLists = kv::attentionLists(plan.rows, qsa.blocks.listRows);
   const auto *lists = static_cast<const uint32_t *>(qsa.blocks.lists.contents());
   const auto *counts = static_cast<const uint32_t *>(qsa.blocks.counts.contents());
   const uint32_t pages = (std::accumulate(counts, counts + qsa.lists, 0U) + pageBlocks - 1) / pageBlocks;
@@ -498,13 +439,16 @@ metal::CommandGraph caseGraph(const AttentionFixture &fixture, const QsaBlocks &
                                           kQsaTopBlocks, qsa.words, qsa.words * 32};
       BlockIndexer::addPool(graph, {indexer->records, indexer->counts[0], indexer->keys, indexer->pending[0]},
                             {indexer->norm, true}, indexer->inverseFrequencies, 1.0F, sequence);
-      BlockIndexer::addSelect(graph, indexer->queries, indexer->scores, indexer->scoreRows, qsa.bitmaps, sequence);
+      BlockIndexer::addSelect(
+          graph, indexer->queries, indexer->scores, indexer->scoreRows, qsa.bitmaps, sequence,
+          plans.indexerCodes(plan.rows, BlockIndexer::completeBlocks(sequence.firstPosition, plan.rows)));
     }
   }
   if (qsa.words) {
     std::vector<BlockListRows> sequences;
     for (uint32_t lane = 0; lane < plan.lanes; ++lane)
-      sequences.push_back({lane, plan.rows, plan.histories[lane], lane * kv::attentionLists(plan.rows)});
+      sequences.push_back(
+          {lane, plan.rows, plan.histories[lane], lane * kv::attentionLists(plan.rows, qsa.blocks.listRows)});
     PagedAttention::addBlockLists(graph, qsa.bitmaps, qsa.words, sequences, fixture.rows(), qsa.blocks);
   }
   const ops::AttentionPlan attention = fixture.attentionPlan(plans, step);
@@ -604,8 +548,8 @@ RelativeCase relativeCase(metal::MetalBackend &backend, const AttentionFixture &
   const AttentionWorkspace capacity = prefill ? RelativeAttention::sequenceWorkspace(layout)
                                               : RelativeAttention::stepWorkspace(layout, plan.lanes);
   const RelativeAttentionPlan attention =
-      RelativeAttention::plan(sequences, layout, plans.calibration().attention, Int8Activations::On, capacity, variant,
-                              prefill ? StepKind::Prefill : StepKind::Decode);
+      RelativeAttention::plan(sequences, layout, plans.calibration().attention, plans.linear().int8Activations(),
+                              capacity, variant, prefill ? StepKind::Prefill : StepKind::Decode);
   const AttentionWorkspace workspace = attention.workspace();
   result.workspace = {backend.allocateBuffer(workspace.partialsBytes, metal::BufferStorage::Private, "inkling-partials"),
                       backend.allocateBuffer(workspace.statisticsBytes, metal::BufferStorage::Private,
@@ -662,7 +606,9 @@ std::vector<Case> measure(std::span<metal::MetalBackend *> backends,
     fixtures.push_back(
         std::make_unique<AttentionFixture>(*backends[i], plan, "attention-sweep-fixture"));
     fixtures.back()->fill();
-    blocks.push_back(qsaBlocks(*backends[i], plan, prefill, bitmaps, words, qsa == "indexer", located));
+    blocks.push_back(qsaBlocks(*backends[i], plan, prefill, bitmaps, words, qsa == "indexer", located,
+                               relative ? kv::kAttentionListRows
+                                        : fixtures[i]->attentionPlan(plans, step).sequences()[0].listRows));
     if (relative) {
       relatives.push_back(relativeCase(*backends[i], *fixtures.back(), prefill, *relative, plans));
       graphs.push_back(std::move(relatives.back().graph));
@@ -883,7 +829,9 @@ int main(int argc, const char *argv[]) {
     for (const std::string &shape : shapes) {
       const AttentionShape geometry = shapeOf(shape, format);
       const std::string name = modelName(shape);
-      const ExecutionPlans plans(backend.capabilities(), shape == "muse-full" ? Int8Activations::Off : Int8Activations::On);
+      // As the shape's model starts (QwenHybridLayout::activations); the sparse shapes score no INT8 queries.
+      const ExecutionPlans plans(backend.capabilities(),
+                                 shape == "muse-full" || isInkling(shape) ? Int8Activations::Off : Int8Activations::On);
       const uint32_t shapeExtentPages =
           extentPages ? extentPages : test::attentionLayout(geometry, modelLayers(shape)).maximumExtentPages();
       // Only the sparse shapes' kernels attend through lists.

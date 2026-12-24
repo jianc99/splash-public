@@ -252,9 +252,8 @@ class CompileConfigurationTests(unittest.TestCase):
                     self.assertEqual(self.query(build_arg, target), 0)
 
     def test_partial_builds_and_links_with_one_output_timestamp(self):
-        # Exercise the actual Make graph without compiling the whole engine.
-        # This tool records invocations and pins every output to the same time,
-        # making configuration tests independent of the host's timestamp tick.
+        # The actual Make graph, with a tool that records invocations and pins every
+        # output to one time.
         with tempfile.TemporaryDirectory() as directory:
             directory = Path(directory)
             build = directory / "build"
@@ -367,22 +366,20 @@ class CompileConfigurationTests(unittest.TestCase):
             root = Path(directory)
             self.build_files(root)
             kernel_root = Path("runtime/metal/kernels")
-            # The Q8 tests' kernels: the attention, a prompt chunk's, the list
-            # of a step's splits, the path commit and the sparse ones, beside
-            # the tests' own K/V store.
+            # The Q8 tests' kernels, beside the tests' own K/V store.
             q8_sources = [
                 kernel_root / name
                 for name in (
                     "shared/paged_attention.metal",
                     "prefill/chunk_attention.metal",
+                    "decode/lane_attention.metal",
                     "shared/attention_splits.metal",
                     "shared/kv_path_commit.metal",
                     "shared/sparse_attention.metal",
                 )
             ]
-            # Every test library a MetalBackend loads links the kernel that
-            # ends residency; q8-attention.metallib is loaded by raw MTLDevice
-            # tests.
+            # Every library a MetalBackend loads links it; raw MTLDevice tests load
+            # q8-attention.metallib.
             residency_source = kernel_root / "shared/residency.metal"
             removed_source = kernel_root / "shared/removed.metal"
             removed_header = kernel_root / "common/removed.h"
@@ -475,9 +472,7 @@ class CompileConfigurationTests(unittest.TestCase):
             self.assertEqual(rebuild(*targets), set())
 
     def test_a_removed_kernel_header_recompiles_every_test_air_over_the_headers(self):
-        # Every test AIR whose own rule lists the kernel headers, as the make
-        # database names it; the Q8 and residency AIRs, which the kernels'
-        # pattern rule builds, are the test above's.
+        # As the make database names them.
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             self.build_files(root)
@@ -581,9 +576,7 @@ class CompileConfigurationTests(unittest.TestCase):
     )
 
     def test_every_groups_outputs_are_judged_against_their_own_configuration(self):
-        # One tool call judges every group's outputs: every output recorded
-        # with its own group's configuration is current, and every output
-        # recorded with the previous group's is stale.
+        # In one tool call.
         def database(build):
             result = self.make("-pn", f"BUILD={build}", "platform-check")
             self.assertEqual(result.returncode, 0, result.stderr)

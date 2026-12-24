@@ -41,8 +41,7 @@ void SlotRecycler::KeyIndex::erase(uint64_t key) noexcept {
   size_t hole = home(key);
   while (values_[hole] != kAbsent && keys_[hole] != key) hole = next(hole);
   if (values_[hole] == kAbsent) return;
-  // Each key after the hole in its run moves into it unless its home lies
-  // after the hole, up to the key: probing from its home would not reach it.
+  // A key moves into the hole unless its home lies after the hole: probing from its home would not reach it.
   for (size_t bucket = next(hole); values_[bucket] != kAbsent; bucket = next(bucket)) {
     const size_t from = home(keys_[bucket]);
     const bool homeAfterHole = hole <= bucket ? hole < from && from <= bucket : hole < from || from <= bucket;
@@ -109,8 +108,7 @@ uint32_t SlotRecycler::oldest(List list, uint64_t load) const {
 }
 
 void SlotRecycler::addGhost(uint64_t key, List list) {
-  // ARC keeps |B1| + |B2| at most the slots: a ghost's claim drops it before
-  // a slot is recycled, and a recycling past the target drops one first.
+  // ARC keeps |B1| + |B2| at most the slots.
   if (freeGhosts_.empty()) throw std::logic_error("a slot recycler holds more ghosts than slots");
   const uint32_t ghost = freeGhosts_.back();
   freeGhosts_.pop_back();
@@ -130,7 +128,6 @@ void SlotRecycler::keepGhosts(uint32_t slots) {
   while (recentGhosts_.count && recent_.count + recentGhosts_.count > slots) dropGhost(recentGhosts_.head);
   while (recentGhosts_.count + frequentGhosts_.count > slots)
     dropGhost(frequentGhosts_.count ? frequentGhosts_.head : recentGhosts_.head);
-  // As many places below `slots` are free as ghosts lie past it.
   std::erase_if(freeGhosts_, [slots](uint32_t ghost) { return ghost >= slots; });
   for (Order *order : {&recentGhosts_, &frequentGhosts_}) {
     for (uint32_t ghost = order->head; ghost != kNone;) {
@@ -202,8 +199,7 @@ uint32_t SlotRecycler::claim(uint64_t key, uint64_t load, bool chunk) {
   uint32_t slot = kNone;
   bool frequent = false;
   if (!chunk && gaveUp != Free) {
-    // The list that gave the key up lately grows its share; then the key
-    // stops being a ghost before a slot is recycled, which may add one.
+    // The list that gave the key up lately grows its share.
     const Order &mine = ghosts(gaveUp), &other = ghosts(gaveUp == Recent ? Frequent : Recent);
     const uint64_t step = std::max<uint64_t>(1, other.count / mine.count);
     target_ = gaveUp == Recent ? std::min<uint64_t>(slots, target_ + step) : target_ > step ? target_ - step : 0;
@@ -284,7 +280,6 @@ void SlotRecycler::resize(uint32_t slots) {
   lastLoad_.resize(slots, 0);
   for (uint32_t slot = slots; slot-- > held;) free_.push_back(slot);
   slotOf_.reserve(slots);
-  // As many ghosts as slots: more add free ones.
   ghostKey_.resize(slots);
   ghostList_.resize(slots);
   ghostLinks_.previous.resize(slots);
@@ -301,9 +296,7 @@ void SlotRecycler::compact(uint32_t slots, const std::function<void(uint32_t)> &
   uint32_t past = 0;
   for (uint32_t slot = slots; slot < held; ++slot) past += list_[slot] != Free;
   std::erase_if(free_, [slots](uint32_t slot) { return slot >= slots; });
-  // REPLACE's choice: T1's least recently used slot while T1 holds more than
-  // its target, else T2's; a victim below the slots frees one there, and one
-  // past them takes a key less to move.
+  // REPLACE's choice: T1's least recently used slot while T1 holds more than its target, else T2's.
   while (past > free_.size()) {
     const bool fromRecent = recent_.count > target_;
     uint32_t slot = fromRecent ? recent_.head : frequent_.head;
@@ -314,7 +307,7 @@ void SlotRecycler::compact(uint32_t slots, const std::function<void(uint32_t)> &
     else --past;
     evicted(slot);
   }
-  // The lowest free slot first, here and for the claims after.
+  // Descending, so that claims take the lowest free slot first.
   std::ranges::sort(free_, std::ranges::greater{});
   for (uint32_t from = slots; from < held; ++from) {
     if (list_[from] == Free) continue;

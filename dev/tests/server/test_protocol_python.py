@@ -42,6 +42,7 @@ REQUEST_FIELDS = (
     "thinking_also_ends",
     "head_tokens",
     "thinking_start_count",
+    *(f"call_opening_{at}" for at in range(5)),
 )
 assert len(REQUEST_FIELDS) == len(p._REQUEST.format) - 1
 OFFSET = dict(
@@ -74,6 +75,7 @@ def example_request():
         constraint=p.ConstraintMode.TOKEN_MASK,
         generation_prompt_tokens=2,
         head_tokens=2,
+        call_opening=(200022, 0xFFFFFFFF, 200023, 40, 33255),
         cache_salt=0x00112233445566778899AABBCCDDEEFF,
         thinking_budget=p.ThinkingBudget(4096, (198, 248069), 248058, (200001, 200008)),
     )
@@ -140,9 +142,8 @@ def example_progress_request():
 
 
 def example_video_request():
-    """An image, then a video's two groups of two frames, 4x8 patches pooled
-    into two tokens each, as protocol_test.cpp's: the frame counts follow the
-    thinking tokens. (Its patches' side is not on the wire.)"""
+    """An image, then a video's two groups of two frames, 4x8 patches pooled into two
+    tokens each, as protocol_test.cpp's."""
     image = p.ImageSpan(1, 1, 2, 2, 0x1111222233334444, 0x5555666677778888)
     group = p.ImageSpan(
         3, 2, 4, 8, 0x0102030405060708, 0x1112131415161718, frames=2, pool=2
@@ -180,7 +181,13 @@ def engine_events():
     return {
         "ready": p.ReadyEvent(4, 524_288, False, 248_320, 9, (248_044, 248_046)),
         "ready_vision": p.ReadyEvent(
-            4, 524_288, True, 150_144, 9, (150_001, 150_003, 150_005, 150_018)
+            4,
+            524_288,
+            True,
+            150_144,
+            9,
+            (150_001, 150_003, 150_005, 150_018),
+            Path("/caches/0123/splash-replies"),
         ),
         "start_failed_memory": p.StartFailedEvent(
             p.StartFailureKind.MEMORY_BUDGET,
@@ -260,6 +267,16 @@ def engine_events():
             b"this request's KV needs more of the SSD cache",
             0,
             p.CapacityLimit.DISK_QUOTA,
+            8191,
+        ),
+        "error_disk_space": p.ErrorEvent(
+            p.FailureClass.REQUEST_ERROR,
+            91,
+            False,
+            b"kv_disk_quota",
+            b"its volume has too little free space",
+            0,
+            p.CapacityLimit.DISK_SPACE,
             8191,
         ),
         "error_engine": p.ErrorEvent(
@@ -378,9 +395,7 @@ class ProtocolPythonTests(unittest.TestCase):
         )
 
     def test_a_video_group_is_a_span_of_two_frames(self):
-        """A video's group, two frames pooled 2x2, carries its frame count
-        after the thinking tokens; a request of images alone carries none,
-        and its bytes are as before."""
+        """After the thinking tokens; images alone carry none."""
         video = example_video_request()
         data = p.serialize_message(video)
         ((message, _raw),) = native_peer.ClientFrameReader().feed(data)
@@ -416,9 +431,7 @@ class ProtocolPythonTests(unittest.TestCase):
                         replace(video, image_spans=spans)
                     ),
                 )
-        # The last change's even side of six patches is no whole token of a
-        # group's, 2 x 2 merged patches pooled 2 x 2, refused in the
-        # engine's words for its grid rule (imageSpansValidationError).
+        # Six patches are no whole token of 2 x 2 merged patches pooled 2 x 2.
         self.assertEqual(
             issue.message,
             "image grid must span whole merged tokens a side and stay within "
@@ -446,9 +459,7 @@ class ProtocolPythonTests(unittest.TestCase):
         )
 
     def test_a_request_carries_the_images_the_engine_takes(self):
-        """MAX_IMAGE_SPANS is the engine's maxImageSpans, as the golden's
-        image_spans line holds it: 1,024 images, a token each here, and no
-        more."""
+        """The golden's image_spans line holds the engine's maxImageSpans."""
         self.assertEqual(
             struct.unpack("<I", read_golden()["image_spans"]), (p.MAX_IMAGE_SPANS,)
         )
@@ -732,6 +743,7 @@ class ProtocolPythonTests(unittest.TestCase):
                 request.thinking_budget.also_ends,
                 request.head_tokens,
                 len(request.thinking_budget.start),
+                *request.call_opening,
             )
             + struct.pack(f"<{len(request.prompt_tokens)}I", *request.prompt_tokens)
             # The span's wire fields, in their order; its patch side is not one.
@@ -876,8 +888,7 @@ class ProtocolPythonTests(unittest.TestCase):
             decode_micros=0,
             wall_micros=200,
         )
-        # Each scored-done invariant fails closed on the wire: too few or
-        # non-finite logits, a finish other than stop, completion tokens or
+        # Too few or non-finite logits, a finish other than stop, completion tokens or
         # decode time.
         for logits in ((1.0,), (1.0, float("nan")), (1.0, float("inf"))):
             with self.subTest(logits=logits):
@@ -1033,8 +1044,7 @@ class ProtocolPythonTests(unittest.TestCase):
         offset = p.FRAME_HEADER_BYTES + OFFSET["thinking_tokens"]
         request = example_request()
         wire = p.serialize_message(request)
-        # Its tokens, end token count, also_ends, head end and start token
-        # count follow the cache salt, and its end and start tokens end the
+        # The budget's words follow the cache salt; its end and start tokens end the
         # frame.
         self.assertEqual(
             struct.unpack_from("<5I", wire, offset), (4096, 2, 248058, 2, 2)
@@ -1044,9 +1054,8 @@ class ProtocolPythonTests(unittest.TestCase):
             (198, 248069, 200001, 200008),
         )
         self.assertEqual(decode_client(wire), request)
-        # Without a budget the tokens word holds the sentinel, the others are
-        # zero and no end or start token follows; a budget of 0 ends thinking
-        # at once.
+        # Without a budget the tokens word holds the sentinel; one of 0 ends thinking at
+        # once.
         for budget in (
             None,
             p.ThinkingBudget(0, (248069,), 248069),
@@ -1145,12 +1154,8 @@ class ProtocolPythonTests(unittest.TestCase):
             flags=p.RequestFlag.THINKING_RETURNS | p.RequestFlag.THINKING_HEADER,
         )
         self.assertEqual(decode_client(p.serialize_message(header)), header)
-        # An undefined bit (bit 5 among them, which the frame sets itself
-        # where a span holds frames), ignoring end-of-sequence where a
-        # grammar or scoring decides the output, thinking strictly there or
-        # without a thinking budget, opening thinking again without a
-        # budget's start, or at a header without opening it again or with a
-        # start of one token, fails the request.
+        # An undefined bit, 5 among them, which the frame sets itself, and each flag
+        # without what it needs.
         cases = (
             [
                 (replace(request, flags=flags), p.IssueCode.INVALID_ENUM_VALUE)
@@ -1414,7 +1419,7 @@ class ProtocolPythonTests(unittest.TestCase):
         # only with what it lacked.
         self.assert_fatal_event(
             p.IssueCode.INVALID_ENUM_VALUE,
-            p.ErrorEvent(p.FailureClass.REQUEST_ERROR, 7, False, b"bad", b"", 0, 5),
+            p.ErrorEvent(p.FailureClass.REQUEST_ERROR, 7, False, b"bad", b"", 0, 6),
         )
         self.assert_fatal_event(
             p.IssueCode.INVALID_ERROR_CLASSIFICATION,
@@ -1514,9 +1519,7 @@ class ProtocolPythonTests(unittest.TestCase):
         )
 
     def test_unnamed_request_failures_are_fatal(self):
-        """A client frame's failure is its request's error only when the
-        frame names the request; one that names none fails the stream, as
-        the engine classifies it (protocol_test.cpp)."""
+        """As the engine classifies it (protocol_test.cpp)."""
         for message, code, failure_class in (
             (
                 replace(example_request(), request_id=0),

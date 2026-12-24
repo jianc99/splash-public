@@ -50,11 +50,8 @@ class OutputValidationTests(unittest.TestCase):
         self.assertEqual(caught.exception.code, "invalid_model_output")
 
     def test_reference_lookup_crashes_are_evaluation_failures(self):
-        # referencing's draft 3 crawls an extends object's keys as schemas once a
-        # lookup scans the document, here for the nested id; the AttributeError
-        # escaped validation as an internal server error. A response format
-        # holding extends is refused before generation (the grammar does not
-        # enforce it), so the validator is built directly.
+        # referencing's draft 3 crawls an extends object's keys as schemas. A format
+        # holding extends is refused, so the validator is built directly.
         schema = {
             "$schema": "http://json-schema.org/draft-03/schema#",
             "type": "object",
@@ -83,14 +80,8 @@ class OutputValidationTests(unittest.TestCase):
         self.assertEqual(caught.exception.code, "output_validation_failed")
 
     def test_each_reference_is_followed_once_for_each_value(self):
-        # Each answer is valid. Validation that does not remember reaches the
-        # last link of each chain at least 2^12 times, and the innermost value
-        # of the nested answer 2^12 times, each link and level doubling it:
-        # the first branch of node fails only after evaluating property a.
-        # Strict mode does not look for keywords the grammar does not enforce
-        # under x, a keyword no schema has, and jsonschema's unevaluated
-        # keywords and $dynamicRef would follow references there without the
-        # verdicts.
+        # Each link and level doubles the work of a validation that does not remember. x
+        # is a keyword no schema has, where strict mode does not look.
         depth = 12
 
         def chain(link, last, where="$defs"):
@@ -214,16 +205,8 @@ class OutputValidationTests(unittest.TestCase):
                 self.assertLessEqual(lookup.call_count, references * values)
 
     def test_what_the_grammar_drops_is_let_be_out_of_place(self):
-        # A reference reaches x, a keyword no schema has, where strict mode
-        # does not look for keywords the grammar does not enforce. Each of the
-        # first answers breaks a keyword there, as the grammar lets the model
-        # do: checking uniqueItems compares each item with each other, and the
-        # unevaluated keywords and $dynamicRef follow references without the
-        # verdicts. not, if, contains, disallow and oneOf's at most one branch
-        # fail a value for a subschema's accepting it: under them, letting
-        # uniqueItems or unevaluatedProperties be would fail the last answers,
-        # which jsonschema validates, an OpenAPI union of closed kinds among
-        # them.
+        # x is a keyword no schema has. Under not, if, contains, disallow and oneOf,
+        # letting a keyword be would fail an answer jsonschema validates.
         def at_x(subschema):
             return {"$ref": "#/x", "x": subschema, "$defs": {"never": False}}
 
@@ -270,12 +253,8 @@ class OutputValidationTests(unittest.TestCase):
                 model_output.validate_response_content(answer, validator)
 
     def test_a_reference_to_a_dynamic_anchor_is_let_be(self):
-        # referencing resolves #node in the dynamic scope, which verdicts are
-        # not kept by: t is reached on 1 first in b's scope, where #node is b,
-        # which refuses 1, and then in a's, where it is a, which accepts it,
-        # so a verdict kept for t would fail the answer. b reaches a's t
-        # through an $id that names a. jsonschema validates the answer, and
-        # llguidance lets the model write it.
+        # referencing resolves #node in the dynamic scope, which verdicts are not kept
+        # by: one kept for t would fail this valid answer.
         a = {
             "$id": "http://x/a",
             "$dynamicAnchor": "node",

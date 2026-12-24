@@ -1,6 +1,5 @@
-"""POST /v1/gpu-share over HTTP: a request sets the share of the time the
-engine keeps the GPU at work, a whole percent from 50 to 100, and the answer
-is the engine's report of it."""
+"""POST /v1/gpu-share over HTTP: a whole percent from 50 to 100, answered with the
+engine's report."""
 
 import http.client
 import json
