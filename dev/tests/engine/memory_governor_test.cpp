@@ -10,10 +10,13 @@
 #include <functional>
 #include <iostream>
 #include <limits>
+#include <memory>
 #include <optional>
+#include <set>
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <utility>
 
 using namespace splash;
 using namespace splash::engine;
@@ -23,9 +26,7 @@ namespace {
 using splash::test::rejects;
 using splash::test::require;
 
-// Admits bytes through the governor's one admission path for a claim of
-// `cls`, open while it runs (a start's Floor claim unless the test names
-// another), running allocate while they are reserved.
+// Runs `allocate` under an admission for a claim of `cls`, open while it runs.
 metal::AllocationResult admit(MemoryGovernor &governor, uint64_t bytes,
                               const std::function<void()> &allocate = [] {},
                               ClaimClass cls = ClaimClass::Floor) {
@@ -95,10 +96,7 @@ void testHostAvailabilityCountsReclaimablePages() {
               estimateHostMemory({.free = maximum}, 1, false).available == maximum &&
               none(estimateHostMemory(pages, 0, false)),
           "invalid host counters or arithmetic overflow did not fail closed");
-  // With compression (below critical system pressure), compressing the
-  // anonymous pages frees what the compressor would not keep: at its
-  // present ratio, at most 2:1, and 2:1 while it holds nothing. The spare
-  // memory counts half of that credit.
+  // What compression frees at its present ratio, at most 2:1; the spare memory counts half.
   const auto compressedPages = [](uint64_t compressor, uint64_t compressed) {
     return estimateHostMemory({.free = 10, .fileBacked = 20, .anonymous = 40,
                                .compressor = compressor, .compressed = compressed},
@@ -113,6 +111,8 @@ void testHostAvailabilityCountsReclaimablePages() {
               both(compressedPages(10, 5), 30, 30),
           "compression credit is not the anonymous pages' savings at the compressor's ratio, at most 2:1, "
           "and half of it in the spare memory");
+  require(compressedPages(10, 15).available + compressedPages(10, 15).swappable == 80,
+          "swapping does not free all that is not wired");
   require(none(estimateHostMemory({.free = maximum, .anonymous = 2}, 1, true)),
           "compression credit overflowed");
   require(EngineMemoryPolicy::hostAvailableReserveBytes(16 * kGiB) ==
@@ -300,6 +300,9 @@ void testHostRefusalComesBeforeTheEngineLimit() {
   require(!critical && critical.failure == metal::AllocationFailure::HostPressure,
           "critical pressure was reported as the engine's limit");
   governor.ledger().close(inService);
+  const auto shortfall = hostShortfall(hostMemory(hostReserve), hostReserve, MemoryPressure::Normal, 16);
+  require(shortfall && shortfall->find(", 1 MiB needed next, ") != std::string::npos,
+          "an allocation of 16 bytes was refused as: " + shortfall.value_or("nothing"));
 }
 
 // An allocation outside any claim's scope is a defect the governor refuses loudly.
@@ -339,9 +342,7 @@ void testPooledStartUsesTheCurrentHostSample() {
   require(governor.exchangeFitsElseWritesAhead(spec, fits), "a missed host sample kept the lane blocked");
 }
 
-// Paying for a copy out of the ending lane is bounded by both the cell's
-// release and the backend's actual charge reduction. A pending driver
-// release or stale telemetry is not payment.
+// By the cell's release and by the fall of the backend's charge, whichever is less.
 void testReplyTakesOnlyTheChargeItsLaneReturned() {
   enum class Case { Paid, Stale, Short, Critical, Missing, Held, Over };
   for (const Case c : {Case::Paid, Case::Stale, Case::Short, Case::Critical, Case::Missing, Case::Held, Case::Over}) {
@@ -383,9 +384,7 @@ void testReplyTakesOnlyTheChargeItsLaneReturned() {
   }
 }
 
-// What a scope's work released (fund) pays for that scope's allocations past the host's rule, under critical
-// pressure too, as far as its bytes left go; a nested or later scope, of the same claim too, starts with none, and a
-// release outside any scope is a defect.
+// Nested and later scopes, of the same claim too, start with none; a release outside any scope is a defect.
 void testReleasedBytesPayOnlyForTheirScope() {
   test::metalStatistics() = {};
   metal::MetalBackend backend("unused");
@@ -419,9 +418,7 @@ void testReleasedBytesPayOnlyForTheirScope() {
   governor.ledger().close(claim);
 }
 
-// What a scope's work released pays for its allocations of no more than that past the engine's limit and the room a
-// claim ranked above it holds, as past the host's rule: the scope's net change never raises the charge. Only memory
-// allocated takes it back; a driver's denial leaves it.
+// Only memory allocated takes it back; a driver's denial leaves it.
 void testReleasedBytesPayPastTheLimitAndTheHeldRoom() {
   test::metalStatistics() = {};
   metal::MetalBackend backend("unused");
@@ -470,6 +467,31 @@ void testReleasedBytesPayPastTheLimitAndTheHeldRoom() {
   ledger.close(claim);
 }
 
+// Planned memory the charge counts already passes every rule, and a driver's denial of it leaves no credit.
+void testUnheldMemoryPaysForItselfAlone() {
+  test::metalStatistics() = {};
+  metal::MetalBackend backend("unused");
+  constexpr uint64_t limit = 4 * kGiB, tower = 900 * kMiB;
+  MemoryGovernor governor(backend, limit, kGiB, kGiB, [] { return hostMemory(8 * kGiB); }, 0);
+  uint64_t unheld = tower;
+  governor.setUnheld([&] { return unheld; });
+  allocate(limit - tower);
+  governor.setPressure(MemoryPressure::Critical);
+  static_cast<void>(governor.evaluate());
+  const ClaimId claim = governor.ledger().open({.cls = ClaimClass::Start, .requestId = 1});
+  {
+    const MemoryGovernor::Scope scope(governor, claim);
+    const metal::AllocationAdmission admission = governor.unheldAdmission();
+    require(admission(tower, [] { throw metal::MetalAllocationError("injected driver allocation denial"); }).failure ==
+                    metal::AllocationFailure::DriverRejected &&
+                admission(tower, [&] { allocate(std::exchange(unheld, 0)); }) &&
+                governor.snapshot().chargedBytes == limit,
+            "memory charged for all along was refused, or its denial changed the charge");
+    require(!governor.allocationAdmission()(4096, [] {}), "a denied load paid for another allocation");
+  }
+  governor.ledger().close(claim);
+}
+
 // The host telemetry reads the task's footprint and compressed bytes, not its resident size, and the host's
 // file-backed, inactive plus speculative and file cache pages, not its active ones; the snapshot carries it.
 void testHostTelemetryReadsTheTaskAndTheHost() {
@@ -499,6 +521,19 @@ void testHostTelemetryReadsTheTaskAndTheHost() {
   require(reported && reported->physFootprintBytes, "the governor's snapshot did not carry the host telemetry");
 }
 
+// A load writes gigabytes a second: a reading sees what was written since the last one.
+void testHostMemoryIsReadLive() {
+  constexpr size_t kWrites = 48, kPages = 256, kPageBytes = 16384;
+  const auto memory = std::make_unique_for_overwrite<char[]>(kWrites * kPages * kPageBytes);
+  volatile char *pages = memory.get();
+  std::set<uint64_t> readings;
+  for (size_t write = 0; write < kWrites; ++write) {
+    for (size_t page = 0; page < kPages; ++page) pages[(write * kPages + page) * kPageBytes] = 1;
+    readings.insert(queryHostMemory()->available);
+  }
+  require(readings.size() > kWrites / 2, "the host's memory was read from an old copy while memory was written");
+}
+
 } // namespace
 
 int main() {
@@ -513,7 +548,9 @@ int main() {
     testPooledStartUsesTheCurrentHostSample();
     testReplyTakesOnlyTheChargeItsLaneReturned();
     testReleasedBytesPayPastTheLimitAndTheHeldRoom();
+    testUnheldMemoryPaysForItselfAlone();
     testHostTelemetryReadsTheTaskAndTheHost();
+    testHostMemoryIsReadLive();
     std::cout << "memory governor tests passed\n";
     return EXIT_SUCCESS;
   } catch (const std::exception &error) {

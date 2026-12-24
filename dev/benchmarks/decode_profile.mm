@@ -1,70 +1,25 @@
-// Per-kernel GPU time attribution for the production executor.
+// Per-kernel GPU time of the production executor: each dispatch of a prefill command and of the decode cycles of one to
+// N lanes, replayed as a command of its own, beside the fused time of the same work.
 //
-//   decode-profile METALLIB MODEL_ROOT [--prompt-tokens N] [--cycles K] [--kv-format int8|bf16|nvfp4|q4_gs32_zpf16]
-//                  [--state-format fp32|bf16] [--weights original|auto] [--expert-memory auto|off|SIZE]
-//                  [--ple-memory auto|off|SIZE]
-//                  [--dispatch-list FILE] [--verify-rows auto|all] [--step-rows T] [--attribute on|off]
-//                  [--census on|off] [--census-cycles N] [--plain R] [--experts on|off] [--chat-tokens FILE]
-//                  [--warmups on|off] [--warmup-widths N] [--serving-check on|off]
-//   decode-profile METALLIB MODEL_ROOT --images HxW[,HxW...] [--cycles K]
+//   decode-profile METALLIB MODEL_ROOT [OPTION VALUE...]
+//   decode-profile METALLIB MODEL_ROOT --images HxW[,HxW...] [--cycles K]    K encodes of an image a patch grid
 //
-// Drives the real model runtime with Metal dispatch profiling enabled, so
-// every dispatch of a prefill command and B1 through B4 DFlash cycles
-// is replayed as its own command and attributed to its pipeline.
-// The fused (unprofiled) GPU time of the same work is reported alongside, so
-// the gap between the sum of parts and the fused command shows how much a
-// cycle pays in dispatch boundaries rather than kernel work. --dispatch-list
-// writes the attributed cycles' dispatches in order, one line each: index,
-// pipeline and GPU microseconds, B1's to FILE and Bn's to FILE.Bn. A lane
-// whose answer ends begins it again between cycles, untimed. --prompt FILE[,FILE...] takes each lane's prompt
-// from a file of token ids, lane i the (i mod n)th of n files, as a served
-// width's lanes read different text; --widths N profiles B1 through BN.
-// --step-rows has every decode step take T rows (at most 16 and at least one
-// a lane, within a step's rows: RuntimeInstrumentation::forceStepRows), for
-// the cost of a step by its rows; --lane-rows R has every width's steps take
-// R rows a lane; --attribute off times the fused cycles alone and the
-// prompt's fused prefill. --answer-tokens takes at least two tokens and
-// sizes each lane's pages too. --census on adds each width's fused census:
-// --census-cycles N (8) cycles are captured, with their routed experts, and
-// each pipeline's dispatches of a cycle, in order and nothing else, run as
-// one command (3 times, the median), cycle by cycle: what that pipeline's
-// dispatches take back to back inside a command, where a dispatch waits for
-// the one before it, as in the cycle, against their replay as commands of
-// their own, which adds a command's start to every dispatch; each whole
-// captured cycle runs too, against the fused cycle (printCensus). Its
-// commands write the lanes' rows and states again (the same dispatches over
-// the same buffers), so the widths after it run on disturbed states: give
-// it one width a run. --plain R makes every decode step a plain step
-// (RuntimeInstrumentation::skipDraft): no draft, each lane R rows that all
-// hold its anchor, its row a step (R = 1, another engine's plain decode
-// step) or copied down a chain (more, another engine's verify of copied
-// tokens); --step-rows and --lane-rows give way to it. --experts on runs
-// one more cycle a width that copies each MoE visit's selection and prints
-// the mean distinct routed experts a visit. --serving-check on (with
-// --warmups on) begins serving after the start's warmups, as a start that is
-// Ready does (MetalBackend::beginServing), then runs a cycle of every step's
-// rows of every width up to --widths, a row a lane to a verify block a lane,
-// up to a step's most rows (ExecutionLimits::stepRows), and prints each step
-// that created pipelines while serving (the backend logs each with its
-// creation time): the kernels a cycle runs that the start's warmups did not
-// create, any of which fails the check (exit 1). --warmup-widths N warms the widths up to N
-// a start measures alone, as a start whose memory affords N widths does (Bootstrap), and
-// creates the rest's pipelines with no step run, as that start does
-// (Runtime::prepareDecodeBatch), the rest joining while serving. --block-plans on has a streamed-expert
-// target's cycles plan a draft's block a lane at their floor
-// (RuntimeInstrumentation::planBlocks), for what the larger class's kernels
-// cost a cycle. --expert-memory and --ple-memory hold a MoE target's routed
-// experts and a PLE table as splash serve's do (tools/LoadOptions.hpp):
-// auto, the default, as serve's memory plan holds them on this Mac
-// (tools::planStreamedParts), off whole, a SIZE through a store of SIZE.
-// Its chat and counting requests are built in in the Qwen families' tokens and Flint's; --chat-tokens FILE gives
-// them in a model's own, as `python -m dev.benchmarks.chat_prompts decode-profile MODEL_ROOT FILE` renders them
-// with its tokenizer and chat template (make benchmark-decode-profile passes it where they are not the built-in
-// ones). Another family's model without it (Inkling's), or a prompt token outside the model's vocabulary, is
-// refused before Metal opens.
-// With --images it profiles the vision encoder instead, loading only the
-// model's vision role: K encodes of a synthetic image per patch grid (height
-// x width in patches), fused and then attributed.
+// --prompt-tokens N, --cycles K, --widths N    the prompts' length, the cycles a width, and the widths, 1 to N
+// --prompt FILE[,FILE...]   lane i's prompt from the (i mod n)th file of token ids
+// --chat-tokens FILE        the built-in requests in the model's tokens (dev.benchmarks.chat_prompts renders them)
+// --answer-tokens N, --thinking-budget N, --temperature T, --seed S    of every request
+// --kv-format, --state-format, --activations, --weights, --expert-memory, --ple-memory    as splash serve takes them
+// --attribute off           the fused times alone
+// --dispatch-list FILE      the attributed dispatches in order (index, pipeline, GPU microseconds), Bn's to FILE.Bn
+// --census on               each pipeline's dispatches of --census-cycles N captured cycles as one command, back to
+//                           back; it writes the lanes' states again, so give it one width a run
+// --experts on              the mean distinct routed experts of a MoE visit
+// --step-log on             a line a cycle
+// --verify-rows auto|all, --step-rows T, --lane-rows R    the rows of a step, by cost, in all, or a lane
+// --plain R                 no draft: each lane verifies R copies of its anchor
+// --block-plans on          a streamed target's cycles plan eight rows a lane at their floor
+// --warmups on              a start's warmups first; --warmup-widths N measures up to N widths, as a start short of
+//                           memory does. With --serving-check on, any step that then creates a pipeline fails
 
 #include "benchmarks/ExpertRouting.hpp"
 #include "engine/Types.hpp"
@@ -430,6 +385,7 @@ void profileImages(metal::MetalBackend &backend,
   const model::ModelDescriptor descriptor = model::inspectModelRoot(root);
   if (!descriptor.hasVision())
     throw std::invalid_argument("the model has no vision role");
+  tools::guardHostMemory(backend);
   model::WeightImages images(backend, descriptor.sourceIdentity);
   const auto loader = model::planVisionLoader(root, descriptor);
   const model::VisionTowerWeights vision =
@@ -561,7 +517,7 @@ void prefill(model::Runtime &executor, Lane &lane,
   uint32_t offset = 0;
   while (offset < prompt.size()) {
     const uint32_t count = std::min<uint32_t>(
-        model::ExecutionLimits::prefillTokenBudget,
+        executor.commandLimits().loneRows,
         static_cast<uint32_t>(prompt.size()) - offset);
     BatchPlan plan{.kind = WorkKind::Prefill,
                    .items = {{lane.id, count, offset}},
@@ -862,16 +818,17 @@ int main(int argc, char **argv) {
       metal::MetalBackend backend(argv[1]);
       // Streamed weights read on a pool of SSD readers, as the engine's do.
       loadOptions.readers = std::make_shared<model::SsdReaders>(model::kSsdReaders);
-      ops::ExecutionPlans operators(backend.capabilities(), int8Activations.value_or(descriptor.activations()));
+      ops::ExecutionPlans operators(backend.capabilities(), descriptor.activations(int8Activations));
       // The lanes a start runs that profiles its widths: the default's, or
       // more as --max-concurrent-requests asks.
       const uint32_t runtimeLanes = std::max(widths, model::ExecutionLimits::defaultLanes);
+      loadOptions.verifyRows = verifyRows;
+      loadOptions.lanes = runtimeLanes;
       // The routed experts and the PLE table as splash serve's plan holds
       // them, unless --expert-memory or --ple-memory says otherwise.
       tools::planStreamedParts(backend, root, descriptor, operators, format, stateFormat, runtimeLanes, 0, streamed,
                                loadOptions);
-      model::LoadedModel model =
-          model::loadModel(backend, root, descriptor, loadOptions);
+      model::LoadedModel model = tools::loadModel(backend, root, descriptor, loadOptions);
       const uint32_t routesPerToken =
           std::visit([](const auto &layout) { return layout.moeBlockShape().routesPerToken(); }, descriptor.target);
 
@@ -909,6 +866,7 @@ int main(int argc, char **argv) {
       model::RuntimeContext context{backend, model, pages, states, operators};
       context.verifyRows = verifyRows;
       context.lanes = runtimeLanes;
+      context.loneRows = tools::servedLoneRows(operators);
       model::Runtime executor(context);
       if (warmups) {
         // A start's prefill warmups (Bootstrap): the prefill of the most rows,
@@ -917,16 +875,16 @@ int main(int argc, char **argv) {
         static_cast<void>(executor.warmupPrefill(model::ExecutionLimits::prefillTokenBudget));
         const size_t mostPipelines = BackendInstrumentation::cachedPipelines(backend);
         const auto classesStarted = std::chrono::steady_clock::now();
-        for (const uint32_t rows : executor.prefillRowClasses()) static_cast<void>(executor.warmupPrefill(rows));
+        for (const uint32_t rows : executor.prefillRowClasses())
+          static_cast<void>(executor.warmupPrefill(rows, model::PrefillWarmup::PipelinesOnly));
         std::printf("prefill warmups: most rows %.2f s, %zu row classes %.2f s, pipelines %zu then %zu\n",
                     std::chrono::duration<double>(classesStarted - prefillStarted).count(),
                     executor.prefillRowClasses().size(),
                     std::chrono::duration<double>(std::chrono::steady_clock::now() - classesStarted).count(),
                     mostPipelines, BackendInstrumentation::cachedPipelines(backend));
-        const std::vector<uint32_t> measured = model::ExecutionLimits::measuredLanes(context.lanes);
         for (uint32_t width = 1; width <= context.lanes; ++width) {
           const auto started = std::chrono::steady_clock::now();
-          if (width <= warmupWidths.value_or(context.lanes) && std::ranges::binary_search(measured, width)) {
+          if (width <= warmupWidths.value_or(context.lanes) && executor.runsDecodeWarmup(width)) {
             // A start's decode warmup of the lane count, which measures its
             // classes' costs, and the costs it measured.
             static_cast<void>(executor.warmupDecodeBatch(width));
@@ -937,10 +895,8 @@ int main(int argc, char **argv) {
                           point.cap, point.milliseconds);
             continue;
           }
-          // A width the start's memory does not afford to warm, or one it
-          // does not measure: its cycles' pipelines, no step run (Bootstrap,
-          // Runtime::prepareDecodeBatch).
-          static_cast<void>(executor.prepareDecodeBatch(width));
+          // A width that a start does not measure: its pipelines alone.
+          executor.prepareDecodeBatches({&width, 1}, [](uint32_t) {});
           std::printf("B%u decode pipelines prepared, no warmup step: %.2f s\n", width,
                       std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count());
         }
@@ -954,8 +910,8 @@ int main(int argc, char **argv) {
       if (plainRows) model::RuntimeInstrumentation::skipDraft(executor, plainRows);
       model::RuntimeInstrumentation::planBlocks(executor, blockPlans);
 
-      std::printf("device %s, %u prompt tokens, %u cycles per width, %s state\n",
-                  backend.capabilities().deviceName.c_str(), promptTokens,
+      std::printf("device %s, %u prompt tokens in commands of %u, %u cycles per width, %s state\n",
+                  backend.capabilities().deviceName.c_str(), promptTokens, executor.commandLimits().loneRows,
                   cycles, std::string(ops::formatName(stateFormat)).c_str());
 
       std::array<Lane, model::ExecutionLimits::maximumBatchWidth> lanes;
@@ -996,26 +952,31 @@ int main(int argc, char **argv) {
 
       if (servingCheck) {
         // As a start that is Ready: every pipeline from here on is one a
-        // request waits for. Lane w joins before width w's steps.
+        // request waits for. Lane w joins before width w's steps, the first of them serving's own.
         backend.beginServing();
         uint64_t created = 0;
+        const uint32_t most = model::RuntimeInstrumentation::mostStepRows(executor);
         for (uint32_t width = 1; width <= widths; ++width) {
           prefill(executor, lanes[width - 1], promptOf(width - 1), answer);
           const std::span<Lane> active(lanes.data(), width);
-          for (uint32_t rows = width; rows <= model::ExecutionLimits::stepRows(width); ++rows) {
+          const auto check = [&](std::optional<uint32_t> rows) {
             model::RuntimeInstrumentation::forceStepRows(executor, rows);
             const uint64_t before = backend.pipelinesCreatedWhileServing();
             const CycleTiming timing = decodeCycle(backend, executor, active);
             const uint64_t made = backend.pipelinesCreatedWhileServing() - before;
             if (made)
-              std::printf("serving check B%u %u rows: %llu pipelines created while serving, the cycle %.2f ms\n",
-                          width, rows, static_cast<unsigned long long>(made), timing.wallSeconds * 1e3);
+              std::printf("serving check B%u %s rows: %llu pipelines created while serving, the cycle %.2f ms\n", width,
+                          rows ? std::to_string(*rows).c_str() : "its own", static_cast<unsigned long long>(made),
+                          timing.wallSeconds * 1e3);
             created += made;
             refill(active);
-          }
+          };
+          check(std::nullopt);
+          for (uint32_t rows = width; rows <= std::min(most, model::ExecutionLimits::stepRows(width)); ++rows)
+            check(rows);
         }
-        std::printf("serving check: %llu pipelines created while serving over B1-B%u, every step's rows%s\n",
-                    static_cast<unsigned long long>(created), widths, created ? ": FAIL" : "");
+        std::printf("serving check: %llu pipelines created while serving over B1-B%u, every step's rows up to %u%s\n",
+                    static_cast<unsigned long long>(created), widths, most, created ? ": FAIL" : "");
         for (uint32_t index = 0; index < widths; ++index) executor.end(lanes[index].id);
         return created ? 1 : 0;
       }

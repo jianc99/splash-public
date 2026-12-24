@@ -1,6 +1,4 @@
-"""OpenAI's Chat and text completions: their routes, answers and builders.
-A completion answers whole, or as chunks in server-sent events. Text
-completions have no tools."""
+"""OpenAI's Chat and text completions: their routes, answers and builders."""
 
 from functools import partial
 
@@ -25,8 +23,7 @@ def post_chat_count_tokens(exchange, body, deadline):
 
 
 def _post(exchange, body, deadline, prepare, *, chat):
-    """Prepare a Chat or text completion, and the answer that writes its
-    output: whole, or as a stream."""
+    """Prepare a completion and the answer that writes its output."""
     streamed, flags = request_fields.generation(body)
     stream_options = _stream_options(body)
     job = prepare(body, deadline=deadline, flags=flags)
@@ -47,11 +44,9 @@ def _image_paths(body):
 
 
 def _stream_options(body):
-    """A Chat or text completion request's stream_options."""
     options = body.get("stream_options", {})
     if not isinstance(options, dict):
         raise APIError(400, "invalid streaming options")
-    # A null include_usage is one left out, as a null field is.
     include_usage = options.get("include_usage")
     if include_usage is None:
         include_usage = False
@@ -101,10 +96,8 @@ def stream(exchange, job, stream_options, *, chat):
             exchange.sse(chunk({"role": "assistant", "content": ""}))
 
     def keepalive():
-        # After the start, a chunk that adds nothing: tool arguments of
-        # arrays and objects are buffered until complete, which can take
-        # minutes, and clients that time out on missing data events ignore
-        # SSE comments.
+        # A chunk that adds nothing, as clients that time out on missing data events ignore SSE
+        # comments.
         if started:
             exchange.sse(chunk(empty))
         else:
@@ -144,8 +137,7 @@ def stream(exchange, job, stream_options, *, chat):
 
 
 def finish_reason(result, called):
-    """OpenAI finish_reason: tool_calls when the output's tool calls count as
-    made (Collected.called)."""
+    """OpenAI's finish_reason; `called` is whether the output's tool calls count as made."""
     if called:
         return "tool_calls"
     return result.reason
