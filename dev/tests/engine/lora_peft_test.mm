@@ -358,7 +358,7 @@ Run run(MetalBackend &backend, const Linear &linear, Kind kind, const Projection
     out.constants.push_back(d.constants);
     for (uint32_t f = 0; f < FMT_COUNT; ++f)
       if (d.pipelineName.starts_with("gguf_prefill_int8_" + formatName(f) + "_"))
-        out.judged &= test::judgesPrefill(backend.capabilities().appleGpuFamily, f, rows, true);
+        out.judged &= test::judges(test::validationKeeps(backend.capabilities().appleGpuFamily, f, rows, true));
     // Validation loses whole tiles of this kernel at three row groups, without a LoRA too.
     if (d.pipelineName.starts_with("gguf_decode_int8_pq20_")) out.judged &= !test::shaderValidation();
   }

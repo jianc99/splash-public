@@ -74,7 +74,7 @@ constexpr uint32_t kPoisonNaN = 0x7FC00000u, kPoisonFinite = 0x7E800000u;
 std::mt19937 rng(42);
 int failures = 0;
 int sectionFailures = 0;
-// Whether this run judges the values of the tile under test (test::judgesPrefill); it holds every tile to its buffers.
+// Whether this run judges the values of the tile under test (test::judges); it holds every tile to its buffers.
 bool judged = true;
 // GGUF_PROJECTION_ONLY=unjudged: the prefill tiles alone whose values validation does not keep.
 const bool unjudgedAlone = [] {
@@ -83,7 +83,7 @@ const bool unjudgedAlone = [] {
 }();
 // Takes up tiles whose values validation keeps (test::validationKeeps) or not; false where this run leaves them out.
 bool takes(bool kept) {
-  judged = kept || !test::shaderValidation();
+  judged = test::judges(kept);
   return !kept || !unjudgedAlone;
 }
 
@@ -95,7 +95,8 @@ void fail(const std::string &what, bool buffers = false) {
   ++failures;
 }
 void section(const std::string &what) {
-  std::cout << (unjudgedAlone ? "what validation does not keep of " : "") << what << (sectionFailures ? " FAIL (" + std::to_string(sectionFailures) + " failures)" : " ok") << '\n';
+  std::cout << (unjudgedAlone ? "what validation does not keep of " : "") << what
+            << (sectionFailures ? " FAIL (" + std::to_string(sectionFailures) + " failures)" : " ok") << '\n';
   sectionFailures = 0;
 }
 
@@ -1789,9 +1790,7 @@ void prefillInt8(MetalBackend &backend, const Linear &linear) {
       return epilogue == LinearEpilogue::UpWithGate ? d * silu(a) : d;
     };
     std::vector<std::pair<Outcome, double>> split;
-    // Apple11 splits none; shader validation loses their sums there, and plain runs judge them.
-    if ((family == 10 || !test::shaderValidation()) && rows > kMatrixGroupRows &&
-        std::ranges::all_of(formats, quant_prefill_int8_team_format))
+    if (rows > kMatrixGroupRows && std::ranges::all_of(formats, quant_prefill_int8_team_format))
       for (const uint32_t splits : {1u, 2u, GGUF_PREFILL_INT8_PARTS})
         split.push_back({run(backend, teams,
                              Linear::plan(w, {.tile = LinearTile::GgufPrefillInt8, .splits = splits},

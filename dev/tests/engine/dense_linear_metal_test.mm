@@ -436,8 +436,7 @@ int main(int argc, char **argv) {
         for (uint32_t format = 0; format < GGUF_FMT_COUNT; ++format)
           for (const DenseEpilogue epilogue : kEpilogues)
             if (quant_affine_format(format))
-              (void)testProjection(backend, dense, rows, 256, 384, epilogue, kept || !splash::test::shaderValidation(),
-                                   17, format);
+              (void)testProjection(backend, dense, rows, 256, 384, epilogue, splash::test::judges(kept), 17, format);
       }
       if (unjudged) {
         std::cout << "dense_linear_metal_test unjudged: PASS\n";

@@ -1026,8 +1026,8 @@ std::vector<uint16_t> run(metal::MetalBackend &backend, Case &data, const Run &h
                                           rowOf(backend, data, how), data.selectedBlocks(how.step));
   const ops::AttentionPlan plan = how.lastTiles ? ops::PagedAttention::lastTiles(whole) : whole;
   require(!how.laneParts || plan.splitPipeline().find("_lanes") != std::string::npos, "lanes do not run in parts");
-  data.judged = !test::shaderValidation() || !data.selectedBlocks(how.step) ||
-                data.layout.format != kv::Format::Int8 || data.queryHeads != 8 * data.layout.kvHeads;
+  data.judged = test::judges(!data.selectedBlocks(how.step) || data.layout.format != kv::Format::Int8 ||
+                             data.queryHeads != 8 * data.layout.kvHeads);
   constexpr uint64_t guardBytes = 256;
   const uint64_t written = how.lastTiles ? data.lanes : data.rowBegin(data.lanes);
   // A sparse chunk of one split leaves no partials but binds their buffers.
