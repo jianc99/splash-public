@@ -199,9 +199,8 @@ class RequestFailureTests(HarnessTestCase):
         )
 
     def test_a_disconnect_while_a_stream_writes_nothing_cancels(self):
-        # The output projector holds an integer argument until its close, so
-        # the stream has nothing to write that could fail; the request still
-        # finds the client gone and cancels.
+        # The projector holds an integer argument until its close, so no write could
+        # fail.
         plan = Plan([[13]] + [[14]] * 400, delay=0.01)
         runtime = FakeRuntime(plan)
         harness = self.harness(runtime, timeout=30)
@@ -276,12 +275,8 @@ class RequestFailureTests(HarnessTestCase):
         self.assertEqual(status, 200)
 
     def test_capacity_failure_is_a_context_overflow_in_each_api(self):
-        # A request that does not fit even alone is answered as each API
-        # answers a prompt over the context, so that agents compact and
-        # retry: its tokens, the prompt tokens memory holds it now where the
-        # engine says so, and what helps; never --max-context, which sizes no
-        # memory a lone request lacks. The console keeps the engine's
-        # sentence, beside the same advice.
+        # So that agents compact and retry. Never --max-context, which sizes no memory a
+        # lone request lacks.
         native = (
             "could not allocate KV target: engine memory budget exceeded "
             "(additional_pages=12, free_pages=0); the request, a Resident lane "
@@ -359,9 +354,8 @@ class RequestFailureTests(HarnessTestCase):
         self.assertEqual([record["remedy"] for record in failed], [remedy] * 2)
 
     def test_capacity_failure_names_counts_only_where_they_say_why(self):
-        # Where the engine cannot say what memory holds the request, or its
-        # prompt fit and its output outgrew what it holds, the message names
-        # its tokens alone: each limit with what helps it.
+        # Where the engine does not know what fits, or the output outgrew it, only the
+        # request's tokens are named.
         cases = (
             (wire.CapacityLimit.MEMORY, 0, "this server's memory", "--max-memory"),
             (wire.CapacityLimit.MEMORY, 4080, "this server's memory", "--max-memory"),
@@ -402,40 +396,35 @@ class RequestFailureTests(HarnessTestCase):
                     rf".*{remedy}",
                 )
 
-    def test_disk_quota_failure_is_a_context_overflow_naming_the_ssd_cache(self):
-        native = (
-            "this request's KV needs needed_bytes=1703936 of the SSD cache, which may "
-            "hold active_limit_bytes=425984 of active KV now (--max-cache-disk and the "
-            "volume's free space)"
-        )
-        runtime = FakeRuntime(
-            Plan(
-                exception=api.engine_runtime.RequestFailed(
-                    1,
-                    b"kv_disk_quota",
-                    native.encode(),
-                    capacity_limit=wire.CapacityLimit.DISK_QUOTA,
-                    fits_tokens=1,
-                )
+    def test_disk_shortfall_is_a_context_overflow_naming_what_helps(self):
+        for limit, remedy in (
+            (
+                wire.CapacityLimit.DISK_QUOTA,
+                "shorten the conversation, or restart the server with a larger "
+                "--max-cache-disk",
             ),
-            Plan([[4]]),
-        )
-        harness = self.harness(runtime)
-        status, _, payload = harness.request(
-            "POST", "/v1/chat/completions", chat_body()
-        )
-        error = json.loads(payload)["error"]
-        # Retrying fails the same way while memory and the quota stay as they are.
-        self.assertEqual(status, 400)
-        self.assertEqual(error["code"], "context_length_exceeded")
-        self.assertEqual(
-            error["message"],
-            "prompt does not fit in the SSD cache: 2 tokens > 1 tokens it holds "
-            "for this request now; shorten the conversation, or restart the "
-            "server with a larger --max-cache-disk",
-        )
-        status, _, _ = harness.request("POST", "/v1/chat/completions", chat_body())
-        self.assertEqual(status, 200)
+            (
+                wire.CapacityLimit.DISK_SPACE,
+                "its disk has too little free space at the moment: free some and "
+                "retry, or shorten the conversation",
+            ),
+        ):
+            with self.subTest(limit=limit.name):
+                failure = api.engine_runtime.RequestFailed(
+                    1, b"kv_disk_quota", b"", capacity_limit=limit, fits_tokens=1
+                )
+                harness = self.harness(FakeRuntime(Plan(exception=failure)))
+                status, _, payload = harness.request(
+                    "POST", "/v1/chat/completions", chat_body()
+                )
+                error = json.loads(payload)["error"]
+                self.assertEqual(status, 400)
+                self.assertEqual(error["code"], "context_length_exceeded")
+                self.assertEqual(
+                    error["message"],
+                    "prompt does not fit in the SSD cache: 2 tokens > 1 tokens it "
+                    f"holds for this request now; {remedy}",
+                )
 
     def test_write_budget_refusal_says_when_to_retry(self):
         # The SSD cache's daily write budget covers what spilling requests
@@ -517,9 +506,7 @@ class RequestFailureTests(HarnessTestCase):
                 console.assert_not_called()
 
     def test_a_deadline_after_the_engine_took_the_request_ends_its_record(self):
-        """The handler's deadline of a request the engine took ends the
-        request's record, the one line that names it by the engine's id;
-        the handler prints none of its own."""
+        """The one line that names it by the engine's id; the handler prints none."""
         records = []
         blocking = Plan([[4]], block=True)
         harness = self.harness(FakeRuntime(blocking), request_logger=records.append)
@@ -572,10 +559,7 @@ class RequestFailureTests(HarnessTestCase):
         self.assertNotIn("boom", stderr.getvalue())
 
     def test_value_errors_past_the_body_are_internal_errors(self):
-        # Only a body the server cannot read is invalid JSON. A ValueError or
-        # RecursionError raised while a request is prepared or answered is
-        # the server's own: logged, answered with 500, and the job it
-        # submitted is cancelled.
+        # Only a body the server cannot read is invalid JSON.
         systemone = {
             "model": "test-model",
             "state": "evidence",

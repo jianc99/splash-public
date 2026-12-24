@@ -3,6 +3,7 @@ production is server/protocol.py."""
 
 import array
 import json
+import os
 import struct
 from dataclasses import replace
 
@@ -69,7 +70,7 @@ def _event_payload(event: wire.EngineEvent) -> tuple[wire.FrameType, bytes]:
             )
         case wire.ReadyEvent():
             return wire.FrameType.READY, struct.pack(
-                f"<IIBIII{len(event.stop_token_ids)}I",
+                f"<IIBIII{len(event.stop_token_ids)}I{len(os.fsencode(event.replies_file or ''))}s",
                 event.max_concurrent_requests,
                 event.max_context_tokens,
                 event.vision,
@@ -77,6 +78,7 @@ def _event_payload(event: wire.EngineEvent) -> tuple[wire.FrameType, bytes]:
                 event.mask_rows,
                 len(event.stop_token_ids),
                 *event.stop_token_ids,
+                os.fsencode(event.replies_file or ""),
             )
         case wire.StartFailedEvent():
             return wire.FrameType.START_FAILED, struct.pack(
