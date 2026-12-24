@@ -131,9 +131,8 @@ class SchemaFallbackTests(HarnessTestCase):
             ['{"id":"ORD-2024-8892"}', '{"id":"ord-1234"}'],
             {"id": "ORD-1234"},
         )
-        # An unanchored pattern keeps its search semantics; look-around cannot
-        # compile, so a grammar leaves it out and a response format holding
-        # it is refused.
+        # Look-around cannot compile: a grammar leaves it out, and a response format
+        # holding it is refused.
         schema = {
             "type": "object",
             "properties": {
@@ -171,9 +170,7 @@ class SchemaFallbackTests(HarnessTestCase):
         self.assertIn("pattern at #/properties/path", caught.exception.message)
 
     def test_every_keyword_the_grammar_drops_refuses_a_strict_response_format(self):
-        # Each is refused, under strict, naming the keyword and where it is; a
-        # value that asks nothing, and a keyword the schema's dialect does
-        # not assert, are accepted, as are the keywords the grammar enforces.
+        # Naming the keyword and where it is; a value that asks nothing is accepted.
         draft7 = "http://json-schema.org/draft-07/schema#"
         draft3 = "http://json-schema.org/draft-03/schema#"
         refused = (
@@ -216,9 +213,8 @@ class SchemaFallbackTests(HarnessTestCase):
                         "is not enforced by the output grammar",
                     ),
                 )
-                # Where llguidance names what it drops, it names this one; the
-                # server drops propertyNames before it, and llguidance ignores
-                # draft 3's keywords without a word.
+                # The server drops propertyNames before llguidance, which ignores draft
+                # 3's keywords without a word.
                 warnings = LLMatcher.validate_grammar_with_warnings(
                     tool_schema.json_grammar(schema, False, chat_format=QWEN)
                 )[1]
@@ -266,9 +262,7 @@ class SchemaFallbackTests(HarnessTestCase):
                 self.assertFalse(hasattr(validator, "unenforced"))
 
     def test_a_schema_not_asked_strict_is_best_effort(self):
-        # OpenAI's default, strict false: the grammar enforces what it can,
-        # and an answer that breaks only a keyword it did not enforce is
-        # returned; one that breaks an enforced keyword is still invalid.
+        # Only a keyword the grammar enforced can make the answer invalid.
         schema = {
             "type": "object",
             "properties": {
@@ -332,9 +326,8 @@ class SchemaFallbackTests(HarnessTestCase):
         self.verify(schema, '["red"]', ['["red","blue"]', "[7]", '"red"'], ["red"])
 
     def test_unsupported_generation_constraints_are_refused_for_answers(self):
-        # A grammar leaves out what it cannot compile. A response format
-        # holding it is refused before generation, which would otherwise fail
-        # after the whole answer; a strict tool's arguments go without it.
+        # Before generation; a strict tool's arguments go without what the grammar
+        # cannot compile.
         schema = {
             "type": "object",
             "properties": {
@@ -508,11 +501,8 @@ class SchemaFallbackTests(HarnessTestCase):
                         self.assertEqual(caught.exception.code, "invalid_model_output")
 
     def test_unenforced_assertions_refuse_strict_answers_only(self):
-        # A strict response format whose grammar would leave a keyword out
-        # is refused before generation, in each dialect's error shape (Chat
-        # and Responses when asked strict, Messages always); one not asked
-        # strict is best effort, its answer returned as the model wrote it,
-        # counted and logged; a tool's arguments go unchecked.
+        # In each dialect's error shape: Chat and Responses when asked strict, Messages
+        # always.
         guidance = self.guidance
 
         class CompilingFactory(FakeConstraintFactory):
@@ -684,9 +674,6 @@ class SchemaFallbackTests(HarnessTestCase):
 
     def test_remote_references_in_draft3_schema_keywords_are_request_errors(self):
         # Draft 3 nests schemas under extends and in type and disallow lists.
-        # A remote reference there was accepted, and every output then failed
-        # validation with an internal error after generation. A strict tool's
-        # grammar needs its schema too.
         remote = {"$ref": "https://example.com/schema.json"}
         for keywords in (
             {"extends": remote},
@@ -732,10 +719,8 @@ class SchemaFallbackTests(HarnessTestCase):
         self.assertIn("extends at #/properties/value", caught.exception.message)
 
     def test_schemas_validation_cannot_evaluate_are_request_errors(self):
-        # Draft 4 leaves $ref unchecked and draft 3 accepts any type name;
-        # validating an output against either failed with an internal error.
-        # A tool's calls are not validated, so only a reference that cannot
-        # be read refuses its schema, a strict tool's, whose grammar needs it.
+        # Draft 4 leaves $ref unchecked and draft 3 accepts any type name. A tool's
+        # calls are not validated.
         for draft, value in (
             ("draft-04", {"$ref": None}),
             ("draft-04", {"$ref": 5}),
@@ -781,12 +766,8 @@ class SchemaFallbackTests(HarnessTestCase):
         self.assertTrue(validator.is_valid({"value": 1}))
 
     def test_unchecked_keywords_of_older_dialects_constrain_nothing(self):
-        # An older declared dialect leaves newer keywords unchecked, so they
-        # can hold any value. One of another kind than the keyword takes
-        # constrains nothing, as the dialect, which does not define it, reads
-        # it: a value's keyword leaves the value unconstrained, and one of the
-        # arguments leaves them as their other keywords frame them. A $ref,
-        # which every dialect defines, must still be a string.
+        # One of another kind than the keyword takes is read as absent; a $ref must
+        # still be a string.
         schema = {
             "$schema": "http://json-schema.org/draft-03/schema#",
             "type": "object",

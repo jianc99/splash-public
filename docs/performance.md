@@ -141,9 +141,13 @@ the SSD:
 
 | Unsloth GGUF | Experts held | Chat first token | Decode | Advertised context limit |
 | --- | ---: | ---: | ---: | ---: |
-| `Qwen4-35B-A3B-GGUF:UD-Q2_K_XL` | 14% | 1.8 s | 17–18 tok/s | 1,048,576 tokens |
+| `Qwen4-35B-A3B-GGUF:UD-Q2_K_XL` | 26–30% | 1.4 s | 26–33 tok/s | 1,048,576 tokens |
 | `Qwen3.6-35B-A3B-GGUF:UD-Q2_K_XL` | 45% | 0.9 s | 47–48 tok/s | 73,713 tokens |
 | `Inkling-2-Mini-GGUF:UD-Q2_K_XL` | 52% | 1.5–2.0 s | 24–32 tok/s | 66,385 tokens |
+
+These figures are from before a start left the vision tower on the SSD. Until a
+first image, its memory now holds more experts, and text decodes faster than
+this.
 
 Inkling-2-Mini's expert store grows from there toward its cap, 61% of the
 experts, as memory allows: to 55% during a first start's requests, and to 60%
@@ -159,11 +163,13 @@ it suggests UD-Q4_K_M.
 
 Qwen4-35B-A3B also streams its per-layer embedding table, of which 10.7 GiB
 stays on the SSD, and serves its whole window, a request's KV past 253,937
-tokens spilling to the SSD. A prompt of about 4,000 tokens had its first token
-after 8.4 s and then decoded at 15 tokens a second, and two requests at once
-ran together at 8 to 10 tokens a second each. Planning its expert store beside
-the whole window's floors rather than 64K tokens' costs it about 30% of its
-decode on 16 GB Macs: on an earlier build that sized the store for 64K tokens
-it held 23% of its experts and decoded at 25 tokens a second. On that build
-UD-Q4_K_M held 12% and decoded at 11 to 12 tokens a second, so the desktop app
-suggests UD-Q2_K_XL on 16 GB Macs and UD-Q4_K_M from 24 GB.
+tokens spilling to the SSD. A prompt of about 3,400 tokens had its first token
+after 7.1 s and then decoded at 17 to 23 tokens a second. Its expert store is
+planned beside the floors of a request that fills the window, which leaves it
+16% of the experts, and grows into those floors while macOS has the memory to
+spare and neither requests nor cached conversations need it. Beside 3 GB of
+other programs, or once cached conversations fill that memory, it holds 16% and
+decodes at 19 to 22 tokens a second, 15 to 17 after that prompt. On an earlier
+build that sized the store for 64K tokens, UD-Q4_K_M held 12% and decoded at 11
+to 12 tokens a second, so the desktop app suggests UD-Q2_K_XL on 16 GB Macs and
+UD-Q4_K_M from 24 GB.

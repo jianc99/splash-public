@@ -4,7 +4,6 @@
 #include "model/SafetensorsCheckpoint.hpp"
 
 #include <map>
-#include <set>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -15,16 +14,12 @@ namespace {
 
 using vision::Plan;
 
-// The projector type of the tower's mmproj.
 constexpr std::string_view kProjectorType = "muse-glimmer-1.5";
 
-// The image's sections in file order, each 16 KiB aligned after the header
-// block, and the mmproj tensors each is written from: q's and k's stacked,
-// the patch embedding's two frames.
+// The sections in file order, each with the mmproj tensors it is written from.
 vision::PlannedSections sections(const ops::VisionLayout &l) {
   vision::PlannedSections result;
-  // The patch embedding's two frames, one tensor each, which the writer
-  // interleaves per channel (Section::patch): not stacked rows.
+  // Two tensors, one a frame, which the writer interleaves per channel; they are not stacked rows.
   result.sections.push_back({{.mlx = {},
                               .gguf = "v.patch_embd.weight",
                               .rows = l.hiddenSize,
@@ -58,8 +53,7 @@ vision::PlannedSections sections(const ops::VisionLayout &l) {
   return result;
 }
 
-// Checkpoint modules by their mmproj names. Only the block matrices
-// use packed weights, in two distinct group formats.
+// How Meta's INT4 checkpoint stores a module: only the block matrices are packed, in two formats.
 enum class Storage { Float, Int4, Int8 };
 
 struct Module {
@@ -92,17 +86,14 @@ std::map<std::string, Module> checkpointModules(const std::string &prefix, uint3
   return modules;
 }
 
-// The metadata of a clip muse-glimmer-1.5 mmproj of this layout, the image
-// size its position grid covers at a merged token a cell (its converter's
-// nominal size), and its GELU.
+// The image size of the metadata is the one the position grid covers at one merged token a cell.
 void requireMetadata(const GgufFile &gguf, const ops::VisionLayout &layout) {
   vision::requireClipMetadata(gguf, "clip.vision.projector_type", kProjectorType, layout,
                               SPLASH_MUSE_GLIMMER_VISION_NORM_EPSILON);
   if (gguf.metadata().unsignedValue("clip.vision.image_size") !=
       uint64_t{layout.positionGridSide} * layout.patchSize * layout.spatialMerge)
     throw WeightStoreError("vision metadata mismatch: clip.vision.image_size");
-  // Its projector type fixes its activation, GELU; a converter that states
-  // it states that (some leave clip.use_gelu out).
+  // Some converters leave clip.use_gelu out, as the projector type implies it.
   if (const auto gelu = gguf.metadata().unsignedValue("clip.use_gelu"); gelu && *gelu != 1)
     throw WeightStoreError("vision metadata mismatch: clip.use_gelu");
 }
@@ -113,9 +104,7 @@ Plan museGlimmerVisionPlan(const ops::VisionLayout &layout) {
   return sections(layout).plan(layout.depth, layout.patchSize);
 }
 
-// The checkpoint stores one flat two-frame patch per row, and split
-// rotation pairs within each Q/K head (including the bias). The image
-// uses the same ordering as the mmproj for both.
+// The checkpoint holds a patch's two frames in one row and splits each head's rotation pairs; the image does neither.
 void bindMuseGlimmerCheckpoint(const SafetensorsCheckpoint &checkpoint, const ops::VisionLayout &layout,
                                Plan &plan) {
   const std::string prefix =
@@ -126,17 +115,7 @@ void bindMuseGlimmerCheckpoint(const SafetensorsCheckpoint &checkpoint, const op
   if (planned.sections.size() != plan.sections.size() || !layout.headDimension ||
       layout.headDimension % 2 || layout.hiddenSize % layout.headDimension)
     throw std::logic_error("Muse Glimmer vision plan mismatch");
-  std::set<std::string, std::less<>> used;
-  const auto require = [&](const std::string &name, std::vector<uint64_t> shape, std::string_view type = "") {
-    const auto &tensor = checkpoint.require(name);
-    if (tensor.shape != shape) throw WeightStoreError("vision tensor shape mismatch: " + name);
-    if (type.empty() ? tensor.dtype != "BF16" && tensor.dtype != "F16" && tensor.dtype != "F32"
-                     : tensor.dtype != type)
-      throw WeightStoreError("unsupported vision tensor type: " + name + " is " + tensor.dtype);
-    used.insert(name);
-    return tensor;
-  };
-
+  vision::CheckpointTensors source(checkpoint);
   for (size_t index = 0; index < plan.sections.size(); ++index) {
     auto &s = plan.sections[index];
     const auto &names = planned.sections[index].tensors;
@@ -145,29 +124,28 @@ void bindMuseGlimmerCheckpoint(const SafetensorsCheckpoint &checkpoint, const op
     if (s.stacked) s.splitHead = layout.headDimension;
     if (s.patch) s.frameChannelPatch = true;
     for (const auto &gguf : names) {
-      if (gguf == "v.patch_embd.weight.1") continue; // both frames in a single matrix
+      if (gguf == "v.patch_embd.weight.1") continue; // both frames are in the first tensor
       const auto dot = gguf.rfind('.');
       const auto &module = modules.at(gguf.substr(0, dot));
       const std::string name = module.name + gguf.substr(dot);
       if (!packed || !s.projection || module.storage == Storage::Float) {
         std::vector<uint64_t> shape{rows};
         if (cols > 1) shape.push_back(cols);
-        s.inputs.push_back({name, require(name, shape)});
+        s.inputs.push_back(source.input(name, {shape}));
       } else {
-        // Preserve each group's F16 scale and (for INT4) minimum.
+        // Keep each group's F16 scale and, for INT4, its minimum.
         const bool four = module.storage == Storage::Int4;
         const std::string weight = four ? name + "_packed" : name;
-        vision::Input in{weight, require(weight, {rows, four ? cols / 2 : cols}, four ? "U8" : "I8"),
-                         require(name + "_scale", {rows, cols / 32}, "F16")};
-        if (four) in.minimum = require(name + "_min", {rows, cols / 32}, "F16");
+        vision::Input in{weight, source.require(weight, {rows, four ? cols / 2 : cols}, four ? "U8" : "I8"),
+                         four ? GGUF_FMT_Q41 : GGUF_FMT_Q80,
+                         source.require(name + "_scale", {rows, cols / 32}, "F16")};
+        if (four) in.minimum = source.require(name + "_min", {rows, cols / 32}, "F16");
         s.inputs.push_back(std::move(in));
       }
     }
   }
-  for (const auto p : vision::kCheckpointPrefixes)
-    for (const auto &name : checkpoint.names(p))
-      if (!used.contains(name)) throw WeightStoreError("unused vision tensor: " + name);
-  vision::placeQuantizedMatrices(plan, kMuseGlimmerVisionFormats);
+  source.requireAllRead(vision::kCheckpointPrefixes);
+  vision::placeQuantizedMatrices(plan);
 }
 
 void bindMuseGlimmerMmproj(const GgufFile &gguf, const ops::VisionLayout &layout, Plan &plan) {

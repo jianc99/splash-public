@@ -329,6 +329,31 @@ void testReservedImages(MetalBackend &backend, const std::filesystem::path &root
                 payload.contents() &&
                 std::memcmp(payload.contents(), expected.data(), sizeof(expected)) == 0,
             "the restore did not write the reserved image under the views read before");
+    // A deferred image waits for its own load, past one whose write fails, in and after a restore of the others.
+    bool unreadable = true;
+    splash::model::ImagePlan failing = image();
+    failing.write = [&unreadable, write = std::move(failing.write)](std::span<uint8_t> bytes, const MetalBuffer &to) {
+        if (unreadable) throw std::runtime_error("the file is unreadable");
+        write(bytes, to);
+    };
+    WeightFile last = images.load(std::move(failing), true);
+    (void)last.read(kDescriptorBytes, "descriptor");
+    const MetalBuffer deferred = last.section(sizeof(expected), "payload");
+    const auto waits = [&] {
+        return !images.released() && images.deferredBytes() == fileBytes && !deferred.contents();
+    };
+    require(waits(), "a deferred image took memory, or counts as released");
+    rejects([&] { (void)images.loadDeferred(splash::test::admitAll); }, "the file is unreadable",
+            "a deferred image's failed write did not come from its load");
+    require(waits(), "a deferred image whose write failed kept its memory, or waits no more");
+    unreadable = false;
+    require(images.loadDeferred(splash::test::admitAll) && !images.deferredBytes() && deferred.contents() &&
+                std::memcmp(deferred.contents(), expected.data(), sizeof(expected)) == 0,
+            "a deferred image was not written");
+    images.release();
+    require(backend.memoryStats().allocatedBytes == baseline, "a released deferred image kept its memory");
+    splash::test::restoreWeights(images);
+    require(waits() && payload.contents(), "a restore wrote the deferred image or left another out");
 }
 
 // A restore admits each image's memory. An image admission refuses, and one
@@ -896,6 +921,17 @@ void testSyntheticBlockModel(MetalBackend &backend, const std::filesystem::path 
             "a block FFN, head or token table did not keep its module's format");
     require(declaredBytes(weights.files) + declaredBytes(model.draft.files) == planned,
             "streamableWeights is not what an MLX block target loads");
+    // Its 8-bit head loads in split planes while the lanes' usual steps fit one row group, under one fingerprint.
+    using splash::model::VerifyRows;
+    using namespace splash::ops;
+    const bool matrix = KernelCalibration::of(backend.capabilities()).matmulLanes == MatmulLanes::Quads;
+    for (const auto &[lanes, rows, splits] : {std::tuple{8U, VerifyRows::Auto, true}, {9U, VerifyRows::Auto, false},
+                                              {4U, VerifyRows::All, true}, {5U, VerifyRows::All, false}}) {
+        const auto other = loadModel(backend, root, descriptor, {.verifyRows = rows, .lanes = lanes});
+        require(std::get<Qwen3_8Weights>(other.target).logitsProjection.shape().formats.split == (splits && matrix) &&
+                    other.manifestFingerprintSha256 == model.manifestFingerprintSha256,
+                "a start of " + std::to_string(lanes) + " lanes split its head wrongly or changed the fingerprint");
+    }
 
     std::vector<splash::test::SyntheticTensor> raw = splash::test::mlxTargetTensors(target, bitsAndGroup);
     for (splash::test::SyntheticTensor &tensor : raw)

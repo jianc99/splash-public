@@ -103,8 +103,7 @@ ops::BlockMoeWeights readMoeBlock(WeightFile &file, const QwenTargetDimensions &
   if (target.expertSelectionBias)
     ffn.selectionBias = file.section(
         checkedMultiply<WeightStoreError>(target.experts, kFloat32Bytes, "selection bias bytes"), "selection-bias");
-  // The store keeps the block's router, scalar gate and selection bias, which
-  // predict its routes: it binds once they are read.
+  // Bound once the tensors that predict the block's routes are read.
   if (experts.store) experts.store->bind(block, ffn);
   if (target.sharedExpertSlices) {
     const bool trellis = ffn.gate.routed.isTrellis();
