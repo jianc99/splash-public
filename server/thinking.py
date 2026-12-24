@@ -1,7 +1,5 @@
-"""Hidden reasoning a client carries between turns as an encrypted signature,
-under a key file in the data directory, which every server of this user that
-keeps its data there shares (load_thinking_key), so that a signature stays
-readable after a restart or by another of those servers."""
+"""Hidden reasoning a client carries between turns as an encrypted signature, under a
+key file that every server with the same data directory shares (load_thinking_key)."""
 
 import os
 import stat

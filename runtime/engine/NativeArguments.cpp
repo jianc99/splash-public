@@ -28,13 +28,11 @@ uint64_t parseMaxMemory(std::string_view value) {
   return result;
 }
 
-// Whether `value` is a context of 1 to `most` tokens, which `result` then
-// holds.
 bool parseContext(std::string_view value, uint32_t most, uint32_t &result) {
   return parsePositive(value, result) && result <= most;
 }
 
-// MAX_CONTEXT, zero for auto; the model bounds it (model::servedFor).
+// Zero for auto.
 uint32_t parseMaxContext(std::string_view value) {
   if (value == "auto")
     return 0;
@@ -75,9 +73,7 @@ double parseDecodeShare(std::string_view value) {
   return result;
 }
 
-// G in whole milliseconds from 1 to the loop-stall budget
-// (supervision::kLoopStall), past which the server takes a silent engine for
-// hung.
+// Whole milliseconds, up to the loop stall after which the server takes the engine for hung.
 double parseDecodeGap(std::string_view value) {
   uint32_t milliseconds = 0;
   if (!parsePositive(value, milliseconds) || milliseconds > supervision::kLoopStall.count())
@@ -86,8 +82,7 @@ double parseDecodeGap(std::string_view value) {
   return milliseconds;
 }
 
-// BYTES|auto|off, as the server writes the memory of a store of streamed
-// weights (--expert-memory, --ple-memory).
+// BYTES|auto|off.
 StreamedSetting parseStreamedSetting(std::string_view option, std::string_view value) {
   if (value == "auto")
     return {};
@@ -113,8 +108,6 @@ std::filesystem::path requireModelRoot(std::string_view argument) {
   return root;
 }
 
-// The model `root` holds (model::inspectModelRoot), with its loop adapter
-// (model::withLoopAdapter), whose refusal is the root's.
 model::ModelDescriptor inspectModel(const std::filesystem::path &root,
                                     const std::optional<std::filesystem::path> &loopAdapter) {
   try {
@@ -141,7 +134,7 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
     if (quota != "0" && !parsePositive(quota, result.maxCacheDisk.bytes))
       throw UsageError("MAX_CACHE_DISK_BYTES must be a nonnegative integer");
   }
-  // Options follow as --name value pairs; a missing value fails its check.
+  // A missing value fails its option's check.
   for (; next < argc; next += 2) {
     const std::string_view option(argv[next]);
     const std::string_view value(next + 1 < argc ? argv[next + 1] : "");
@@ -263,8 +256,7 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
   } catch (const std::invalid_argument &error) {
     throw UsageError(std::string("MAX_CONTEXT: ") + error.what());
   }
-  // A relaunch's context is one its first engine served: MAX_CONTEXT at
-  // most, which a relaunch passes as that engine's, else one the model holds.
+  // A relaunch may not exceed the context its first engine served.
   if (relaunchContext) {
     const uint32_t most =
         result.maxContext ? result.maxContext : result.model.capabilities.maximumContextTokens;
