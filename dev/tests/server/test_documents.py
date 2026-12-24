@@ -72,6 +72,23 @@ class DocumentTests(unittest.TestCase):
                 )
             self.assertGreater(images.prepare(payload).tokens, 0)
 
+    def test_pages_keep_their_order_while_several_pngs_are_written(self):
+        encode = documents._encoded
+
+        def first_is_slow(text, image):
+            if "page 1:" in text:
+                time.sleep(0.2)
+            return encode(text, image)
+
+        with mock.patch.object(documents, "_encoded", first_is_slow):
+            pages = documents.render_pages(
+                pdf_bytes(pages=9),
+                documents.DocumentBudget(deadline=math.inf),
+                full_render_limits(),
+            )
+        for number, page in enumerate(pages, 1):
+            self.assertIn(f"ALPHA 42 page {number}", page.text)
+
     def test_large_page_is_bounded_before_bitmap_allocation(self):
         import pypdfium2 as pdfium
 
@@ -137,9 +154,7 @@ class DocumentTests(unittest.TestCase):
                 )
 
     def test_pdf_data_decodes_wrapped_unpadded_and_url_safe(self):
-        # As an image's data does (images.decode_base64): wrapped at 76
-        # columns as `base64` on Linux writes it, unpadded or URL-safe, the
-        # same document, and bounded before it is decoded as one of its size.
+        # As an image's data does (images.decode_base64), bounded before it is decoded.
         payload = pdf_bytes()
         budget = documents.DocumentBudget(deadline=math.inf)
         plain = documents.pdf_content(base64.b64encode(payload).decode(), budget=budget)

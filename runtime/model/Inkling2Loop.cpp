@@ -7,7 +7,6 @@
 #include "model/SparseRowStore.hpp"
 
 #include <array>
-#include <functional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -16,14 +15,9 @@
 namespace splash::model {
 namespace {
 
-// The bytes of `count` F32 values.
 constexpr uint64_t floatBytes(uint64_t count) noexcept { return count * kFloat32Bytes; }
 
-// A full layer's taps projection: its one segment of fewer rows than a tile
-// as its image holds it (gguf::Builder::smallProjection), F32 or BF16 rows as
-// stored or a quantized tensor of whole tiles, its rows past `rows` zero; the
-// projection's columns to a whole tile, those past its rows padding; bf16, as
-// the convolution reads its taps.
+// The image pads the taps' rows to a whole tile (gguf::Builder::smallProjection); bf16, as the convolution reads them.
 ops::Projection readTaps(WeightFile &file, uint32_t rows, uint32_t inputs, std::string_view label) {
   ops::QuantizedSegment segment = readQuantizedSegment(file, label);
   if ((segment.outputSize != rows && segment.outputSize != gguf::tiledRows(rows)) || segment.inputSize != inputs)
@@ -31,10 +25,7 @@ ops::Projection readTaps(WeightFile &file, uint32_t rows, uint32_t inputs, std::
   return {static_cast<uint32_t>(gguf::tiledRows(rows)), inputs, ops::BlockWeights{{std::move(segment)}}};
 }
 
-// A tensor [rows, inputs] of float rows (a layer's sinks, which the float
-// projection runs in fp32, and a loop layer's gates, which the message gates'
-// kernels read) as its image holds it (gguf::Builder::floatTensor): F32 or
-// BF16 rows.
+// F32 or BF16 rows, as gguf::Builder::floatTensor stores them.
 ops::QuantizedSegment readFloatTensor(WeightFile &file, uint32_t rows, uint32_t inputs, std::string_view label) {
   ops::QuantizedSegment segment = readFloatSegment(file, label);
   if (segment.outputSize != rows || segment.inputSize != inputs)
@@ -42,10 +33,7 @@ ops::QuantizedSegment readFloatTensor(WeightFile &file, uint32_t rows, uint32_t 
   return segment;
 }
 
-// The packed projection of a q input: queries | gate | relative scores (one
-// segment each, of a tile's rows each) then the sinks, the columns past them
-// to a whole tile padding. The sinks' float segment runs apart from the three
-// quantized ones, which run fused (ops::Linear).
+// Queries | gate | relative scores, which run fused, then the float sinks, which run apart.
 ops::Projection readQueryProjection(WeightFile &file, const BlockTargetFormat &format,
                                     const Inkling2LoopLayout &layout) {
   const uint32_t hidden = layout.hiddenSize;
@@ -66,9 +54,7 @@ ops::Projection readQueryProjection(WeightFile &file, const BlockTargetFormat &f
   return {layout.queryProjectionWidth(), hidden, std::move(weights)};
 }
 
-// A float projection [outputs, inputs] of F32 or BF16 rows as stored, of fp32
-// outputs (a loop layer's gates, which the message gates' kernels read:
-// ops::MessageGate).
+// F32 or BF16 rows with fp32 outputs, for ops::MessageGate.
 ops::Projection readFloatProjection(WeightFile &file, uint32_t outputs, uint32_t inputs, std::string_view label) {
   ops::Projection projection(outputs, inputs, ops::BlockWeights{{readFloatTensor(file, outputs, inputs, label)}});
   projection.destination = ops::FloatOutput::Float32;
@@ -144,12 +130,7 @@ void requireInkling2Layout(const Inkling2LoopLayout &layout) {
     throw WeightStoreError("Inkling-2-Mini layout is inconsistent");
 }
 
-// The layer images in weight layer order, then the head's (the token table's
-// norm, the head's block mix query, the final norm and the head) and the
-// embedding's (the token table), of a GGUF's or a checkpoint's images alike.
-// Its routed experts open first, as loadQwenTarget opens them; its
-// allocations are all that loading it allocates, and its fingerprint is its
-// files'.
+// The layer images in weight layer order, then the head's and the embedding's.
 Inkling2LoopWeights loadInkling2LoopWeights(metal::MetalBackend &backend, Inkling2LoopLayout layout,
                                             const QwenTargetFiles &files) {
   requireInkling2Layout(layout);
@@ -172,9 +153,7 @@ Inkling2LoopWeights loadInkling2LoopWeights(metal::MetalBackend &backend, Inklin
     result.embeddingNorm = format.norm(file, hidden, "embedding-norm");
     result.outputQuery = file.section(floatBytes(hidden), "output-query");
     result.finalNorm = format.norm(file, hidden, "final-norm");
-    result.logitsProjection = format.projection(file, layout.vocabularySize, hidden, "logits");
-    // bf16 logits would round near-ties together (readQwenTargetHead).
-    result.logitsProjection.destination = ops::FloatOutput::Float32;
+    result.logitsProjection = readHead(file, layout.vocabularySize, hidden);
     file.finish();
     result.files.push_back(file.record());
   }

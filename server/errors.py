@@ -6,9 +6,7 @@ from contextlib import contextmanager
 
 from . import protocol as wire
 
-# The statuses of a refusal the client may retry shortly, which a response
-# invites with Retry-After: the server is overloaded, restarting its engine
-# or shutting down. Each API answers these with 503, /v1/systemone with 529.
+# Answers that invite a retry with Retry-After: 529 is /v1/systemone's, 503 every other API's.
 RETRY_STATUSES = (503, 529)
 
 
@@ -18,19 +16,14 @@ class APIError(Exception):
         self.status = status
         self.message = message
         self.code = code
-        # The seconds a retry status invites the client to wait (Retry-After).
         self.retry_after = retry_after
-        # Whether the console has its line: the backend logs the end of a
-        # request the engine took, a failure included, under the engine's
-        # id, and the HTTP handler does not log that failure again.
+        # Whether the backend already logged this failure, so that the HTTP handler does not.
         self.logged = False
 
 
 class RequestValidationError(APIError):
-    """Request fields that fail validation, each described as FastAPI
-    describes one (field_error). /v1/systemone answers with every one, as
-    the FastAPI service it stands in for does; the other APIs with the first
-    one's message, as with any invalid request."""
+    """Invalid request fields. /v1/systemone answers with all of them, the other APIs
+    with the first one's message."""
 
     def __init__(self, details):
         super().__init__(400, details[0]["msg"])
@@ -57,10 +50,8 @@ def oldest_image_named(paths):
 
 @contextmanager
 def held_on_disk(what, code):
-    """A failure of a temporary file that holds a request's `what`, as a
-    full disk's, as the refusal of work the server cannot take now: a 503 of
-    the work's unavailable `code`, as when its worker cannot start, which
-    the client may retry (Retry-After), naming `what` and the reason."""
+    """Turn a failure to hold a request's `what` in a temporary file, as on a full disk,
+    into a 503 that the client may retry."""
     try:
         yield
     except OSError as error:
@@ -70,12 +61,8 @@ def held_on_disk(what, code):
 
 
 def write_all(file, data):
-    """Write all of `data` to the unbuffered temporary `file`, within
-    held_on_disk: a write may take only some of it, as one to a filling disk
-    does, and the next says why it takes no more. Unbuffered, a failure
-    surfaces at the write that met it, and closing the file has nothing left
-    to write: a buffered file whose flush failed fails again as it closes,
-    past held_on_disk, which the server answers with a 500."""
+    """Write all of `data` to an unbuffered `file`. A buffered one whose flush failed
+    would fail again as it closes, outside held_on_disk."""
     view = memoryview(data)
     while view:
         view = view[file.write(view) :]
@@ -86,14 +73,12 @@ def remaining_request_time(deadline):
     remaining = deadline - time.monotonic()
     if remaining <= 0:
         raise APIError(504, "request timed out", "request_timeout")
-    # Callers wait this long, and waits reject a timeout above TIMEOUT_MAX;
-    # a request without a deadline has infinite time left.
+    # Waits reject a timeout above TIMEOUT_MAX, and no deadline means infinite time.
     return min(remaining, threading.TIMEOUT_MAX)
 
 
 def field_error(loc, msg, error_type="value_error"):
-    """What is wrong with the body field at path `loc`, the body itself when
-    `loc` is empty."""
+    """What is wrong with the body field at path `loc`, or with the body where `loc` is empty."""
     return {"loc": ["body", *loc], "msg": msg, "type": error_type}
 
 
@@ -102,8 +87,7 @@ class ConstraintError(Exception):
 
 
 class ContextLengthError(APIError):
-    """A prompt longer than the context, worded with both counts in each
-    API's shape: agents that trim history by the numbers in the message can."""
+    """A prompt longer than the context, with both counts, by which agents can trim history."""
 
     def __init__(self, input_tokens, maximum_input_tokens, *, image_tokens_only=False):
         super().__init__(
@@ -122,8 +106,7 @@ class ContextLengthError(APIError):
         self.image_tokens_only = image_tokens_only
 
     def anthropic_message(self):
-        """The message in Anthropic's own wording, which Claude Code reads to
-        compact a conversation."""
+        """Anthropic's own wording, which Claude Code reads to compact a conversation."""
         return (
             f"prompt is too long: {self.input_tokens} tokens > "
             f"{self.maximum_input_tokens} maximum input tokens"
@@ -135,10 +118,7 @@ class ContextLengthError(APIError):
         )
 
 
-# What helps a request that does not fit even alone, by what it lacked
-# (wire.CapacityLimit): its client and the console are told alike. Never
-# --max-context, which sizes no memory a lone request lacks, nor an image's
-# vision scratch.
+# What helps a request that does not fit even alone. Never --max-context: it sizes no such memory.
 CAPACITY_REMEDIES = {
     wire.CapacityLimit.MEMORY: "shorten the conversation, or restart the server "
     "with a larger --max-memory if one was set below this Mac's memory",
@@ -148,22 +128,18 @@ CAPACITY_REMEDIES = {
     "server, which reopens the SSD cache that stopped taking writes",
     wire.CapacityLimit.DISK_QUOTA: "shorten the conversation, or restart the "
     "server with a larger --max-cache-disk",
+    wire.CapacityLimit.DISK_SPACE: "its disk has too little free space at the "
+    "moment: free some and retry, or shorten the conversation",
 }
 
 
 class CapacityError(ContextLengthError):
-    """A request of `input_tokens` that does not fit even alone, in memory or
-    in the SSD cache's quota (the engine's capacity_exhausted and
-    kv_disk_quota, `failure`), answered as each API answers a prompt over the
-    context, so that coding agents compact the conversation and retry rather
-    than stop: its tokens, the prompt tokens memory or the quota holds it now
-    where the engine says so, and what helps. The console keeps the engine's
-    code and sentence (engine_code, engine_reason) beside the same advice."""
+    """A request that does not fit even alone, answered like a prompt over the context,
+    so that agents compact the conversation and retry."""
 
     def __init__(self, input_tokens, failure):
         limit = failure.capacity_limit
-        # The counts say why where its prompt is what does not fit; a request
-        # whose output outgrew what it holds had a prompt that fit.
+        # The counts explain only a prompt that does not fit, not output that outgrew its room.
         fits_tokens = (
             failure.fits_tokens if 0 < failure.fits_tokens < input_tokens else None
         )
@@ -174,7 +150,7 @@ class CapacityError(ContextLengthError):
         self.engine_reason = failure.message_bytes.decode("utf-8", "replace")
         self.where = (
             "the SSD cache"
-            if limit is wire.CapacityLimit.DISK_QUOTA
+            if limit in (wire.CapacityLimit.DISK_QUOTA, wire.CapacityLimit.DISK_SPACE)
             else "this server's memory"
         )
         where = self.where
@@ -200,12 +176,10 @@ class CapacityError(ContextLengthError):
 
 
 class ErrorDialect:
-    """How an API answers errors; this one, OpenAI's, also answers on the
-    paths of no other API (server.path_errors)."""
+    """How an API answers errors; this one is OpenAI's, also used for paths of no other API."""
 
     def answer(self, error):
-        """The status of the response that answers `error`, the code the
-        console logs for it, and its payload."""
+        """The response's status, the code the console logs, and the payload."""
         return error.status, error.code, self.payload(error)
 
     def payload(self, error):

@@ -75,10 +75,8 @@ class PackagedServerTests(unittest.TestCase):
             self.assertIn("--max-context", result.stdout)
 
     def test_staged_launcher_shares_the_origin_rule_without_dependencies(self):
-        # As the entry point runs it, but with no site-packages: the launcher
-        # refuses an origin by the server's rule before .venv exists. Its home
-        # is the test's: a packaged launcher keeps its serve records in
-        # Application Support, and the user's must not get this start's.
+        # With no site-packages, and a home of the test's: serve records must not reach
+        # the user's.
         with tempfile.TemporaryDirectory() as directory:
             result = subprocess.run(
                 [

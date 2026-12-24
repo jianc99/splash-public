@@ -21,14 +21,8 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""Finite-option scoring: Splash's /v1/judgments and TypeSafe's
-/v1/systemone, their preparation, answers and error shape.
-
-Both endpoints render the SemIf direct-options-v1 prompt shape (a fixed
-system instruction plus one JSON user payload, thinking disabled) and read
-raw final-position logits at verified single-token answer slots. Question
-and row identifiers never enter the prompt.
-"""
+"""Finite-option scoring for Splash's /v1/judgments and TypeSafe's /v1/systemone, both with SemIf's direct-options-v1
+prompt. Answers are read from the raw logits of single-token slots; question and row ids never enter the prompt."""
 
 from __future__ import annotations
 
@@ -66,10 +60,7 @@ READOUT = (
     "native full-vocabulary last-position logits restricted to declared answer slots"
 )
 PROBABILITY_STATUS = "conditional option score; uncalibrated as decision confidence"
-# A /v1/systemone batch prepares every question before the first inference
-# and runs them under one shared deadline, so the batch carries its own
-# caps: at most this many questions holding at most this many prepared
-# prompt tokens in total.
+# A batch prepares all of its questions before the first inference and shares one deadline, so it has caps of its own.
 MAX_SYSTEMONE_QUESTIONS = 64
 MAX_SYSTEMONE_TOTAL_TOKENS = 1 << 20
 
@@ -142,8 +133,7 @@ def digest(text):
 
 
 def concentration(probabilities):
-    """Normalized-entropy concentration in [0, 1]: how spread the option
-    distribution is, not a calibrated confidence."""
+    """1 minus the normalized entropy, in [0, 1]: how spread the distribution is, not a calibrated confidence."""
     if len(probabilities) < 2:
         return 1.0
     entropy = -sum(p * math.log(p) for p in probabilities if p > 0.0)
@@ -167,9 +157,7 @@ def _derive_slot_labels(tokenizer):
 
 
 def slot_labels(tokenizer):
-    """Stable single-token answer slots for the served tokenizer, sorted by
-    (length, label): A..Z, AA, AB, ... The list is derived once per tokenizer
-    and cached; every use still verifies the prompt boundary."""
+    """Single-token answer slots sorted by (length, label), cached per tokenizer; every use still checks the prompt."""
     try:
         labels = _SLOT_LABELS.get(tokenizer)
     except TypeError:
@@ -193,33 +181,10 @@ def encode_prompt(
     admit,
     checkpoint,
 ):
-    """Render messages with chat_template without thinking, as a request
-    with effort none renders, and verify single-token answer slots. A model
-    that opens its reasoning itself (chat_format.opens_own_reasoning), which
-    effort none may leave reasoning, gets an empty reasoning block at the
-    prompt's end, and one whose format frames its answer's text the frame's
-    opening (chat_format.text_frames), after which it answers; what the
-    generation prompt wrote of the first of them (chat_format.prompt_opens)
-    is not written again. The prompt is the rendered text as every prompt is
-    tokenized, each surrogate code point as U+FFFD: the one text its tokens,
-    the slot checks and its digest read.
-
-    As SemIf's semif_phase1.direct.encode_prompt: each slot label must be
-    one exact round-trip token, and appending it to the rendered prompt must
-    extend the token ids by exactly that token. A label can change only the
-    tokens after the prompt's last message boundary, which encodes on its
-    own (PromptTokenizer.split), so only that end is encoded with each
-    label, the whole prompt where the tokenizer has no such boundary.
-    `admit` receives the prompt token count before that pass and
-    `checkpoint` runs once per slot inside it; either may raise to abandon
-    preparation.
-
-    The messages hold what the request sent, so the template renders them
-    quoted and the prompt encodes by its marks (PromptTokenizer): evidence
-    that spells a turn's end stays evidence. The text returned is the one
-    the model reads, without them.
-    """
+    """The prompt's ids, its answer-slot ids and the text the model reads, as SemIf's semif_phase1.direct.encode_prompt.
+    `admit` gets the token count before the slot checks, `checkpoint` runs once per slot; either may raise to stop."""
     tokenizer = prompt_tokenizer.tokenizer
+    # Quoted, so that evidence which spells a turn's end stays evidence.
     rendered, _ = render_chat_template(
         tokenizer,
         prompt_tokenizer.quote(messages),
@@ -234,6 +199,7 @@ def encode_prompt(
             ),
         },
     )
+    # Past an empty reasoning block and the answer's opening frame, where the format has them, the model answers.
     answer = ""
     if chat_format.opens_own_reasoning:
         answer += chat_format.think_open + chat_format.think_close
@@ -256,6 +222,7 @@ def encode_prompt(
     if len(slots) != len(set(slots)):
         raise ScoringUnsupported("answer-slot tokens collide")
     admit(len(ids))
+    # A label can change only the tokens past the last message boundary, which encode on their own.
     for label, token in zip(labels, slots):
         checkpoint()
         if prompt_tokenizer.tokens(tail + label) != tail_ids + [token]:
@@ -300,6 +267,26 @@ class SystemOneQuestion:
 
 
 _QUESTION_TYPES = {"noul", "choice", "score"}
+_QUESTION_FIELDS = {"type", "instructions", "criteria"}
+# temperature has no effect, as nothing is sampled, but clients send it.
+_SYSTEMONE_FIELDS = {
+    "model",
+    "state",
+    "questions",
+    "timeout",
+    "priority",
+    "cache_salt",
+    "temperature",
+}
+
+
+def _unsupported_fields(loc, value, fields):
+    """An error for each field the endpoint does not read, which would otherwise be dropped without a word."""
+    return [
+        field_error([*loc, name], "unsupported field", "extra_forbidden")
+        for name in value
+        if name not in fields
+    ]
 
 
 def _json_description(value):
@@ -307,11 +294,11 @@ def _json_description(value):
 
 
 def _question_spec(qid, question):
-    """Validate one question; returns (spec, details). Ids never infer."""
+    """Returns (spec, error details)."""
     loc = ["questions", qid]
     if not isinstance(question, dict):
         return None, [field_error(loc, "question must be an object", "model_type")]
-    details = []
+    details = _unsupported_fields(loc, question, _QUESTION_FIELDS)
     kind = question.get("type")
     if not isinstance(kind, str) or kind not in _QUESTION_TYPES:
         details.append(
@@ -346,6 +333,8 @@ def _question_spec(qid, question):
                 )
             )
         labels = ("true", "false")
+        if isinstance(criteria, dict):
+            details.extend(_unsupported_fields([*loc, "criteria"], criteria, labels))
         descriptions = tuple(
             criteria.get(label)
             if isinstance(criteria, dict) and criteria.get(label) is not None
@@ -422,12 +411,8 @@ def _question_spec(qid, question):
 
 
 def validate_systemone(body):
-    """Validate every field and question before any inference.
-
-    Returns (state, [(question_id, spec), ...], details); callers raise
-    RequestValidationError when details is nonempty.
-    """
-    details = []
+    """Returns (state, [(question_id, spec), ...], details); the caller must raise when details is nonempty."""
+    details = _unsupported_fields([], body, _SYSTEMONE_FIELDS)
     state = body.get("state", _MISSING)
     if state is _MISSING:
         details.append(field_error(["state"], "field required", "missing"))
@@ -460,9 +445,7 @@ def validate_systemone(body):
 
 
 def systemone_messages(state, spec, slots):
-    """Render one question in the direct-options-v1 shape. Structured
-    instructions and descriptions stay JSON values; labels keep their
-    meaning alongside the answer slot."""
+    """Structured instructions and descriptions stay JSON values in the payload."""
     options = [
         {"slot": slot, "label": label, "description": description}
         for slot, label, description in zip(slots, spec.labels, spec.descriptions)
@@ -506,15 +489,12 @@ def deterministic_answer(spec):
     return systemone_answer(spec, [1.0])
 
 
-# TypeSafe's SDK reads a fresh request id in this header on the routes it
-# calls: /v1/systemone and the model list.
+# TypeSafe's SDK reads a fresh request id in this header.
 REQUEST_ID_HEADER = "x-typesafe-request-id"
 
 
 class SystemOneErrors(ErrorDialect):
-    """/v1/systemone answers as the FastAPI service it stands in for:
-    invalid fields with 422 and what is wrong with each, an overload with
-    TypeSafe's 529, and other errors as OpenAI's APIs do."""
+    """Answers as the FastAPI service it stands in for: 422 with details, 529 for an overload, else as OpenAI does."""
 
     def answer(self, error):
         if isinstance(error, RequestValidationError):
@@ -527,8 +507,7 @@ ERRORS = SystemOneErrors()
 
 
 def typed_models(models):
-    """The model list's "models" entries, which TypeSafe's SDK reads
-    (models.list())."""
+    """The "models" entries that TypeSafe's SDK reads in the model list."""
     return [
         {
             "name": item["id"],
@@ -564,8 +543,7 @@ def post_systemone(exchange, body, deadline):
         if job is None:
             answers[qid] = deterministic_answer(spec)
             continue
-        # One admitted job per HTTP request preserves the existing
-        # queue bound and lets later questions reuse the state prefix.
+        # One job at a time keeps the queue bound, and later questions reuse the prefix of the state.
         exchange.submit(job)
         result = await_done(exchange, job)
         input_tokens += result.prompt_tokens
@@ -581,15 +559,14 @@ def post_systemone(exchange, body, deadline):
 
 
 def await_done(exchange, job):
-    """The result of a score job, which emits only start and done."""
+    """A score job emits only start and done."""
     while (event := exchange.next_event(job))[0] != "done":
         pass
     return event[1]
 
 
 def _preparation_checkpoint(deadline, disconnected):
-    """A check that a request's preparation may go on: its deadline has not
-    passed, and its client has not left."""
+    """Returns a check that raises once the deadline passed or the client left."""
 
     def checkpoint():
         remaining_request_time(deadline)
@@ -600,8 +577,7 @@ def _preparation_checkpoint(deadline, disconnected):
 
 
 def _encode_score_prompt(app, messages, labels, admit, checkpoint, what):
-    """The tokens, answer-slot token ids and text of a scoring prompt. The
-    request's input drives the render, so a failure is its error."""
+    """Encodes a prompt; a render failure is the request's error, as its input drives the template."""
     try:
         return encode_prompt(
             app.prompt_tokenizer,
@@ -615,14 +591,14 @@ def _encode_score_prompt(app, messages, labels, admit, checkpoint, what):
     except ScoringUnsupported as error:
         raise APIError(500, str(error), "scoring_unsupported") from error
     except (APIError, ConnectionResetError):
-        # The request's own limits, deadline and client end preparation.
+        # The request's own limits, deadline or client ended the preparation.
         raise
     except Exception as error:
         raise APIError(400, f"{what} prompt could not be rendered") from error
 
 
 def prepare_judgment(app, body, *, deadline, disconnected):
-    """A judgment's score job, and the digest of its rendered prompt."""
+    """Returns the score job and the digest of its prompt."""
     unknown = sorted(
         set(body)
         - {
@@ -667,8 +643,7 @@ def prepare_judgment(app, body, *, deadline, disconnected):
 
 
 def prepare_systemone(app, body, *, deadline, disconnected):
-    """Each question's id, spec and score job; no job for a question its
-    spec answers without the model."""
+    """Returns (question id, spec, job) for each question; the job is None where the spec alone answers."""
     details = []
     model = body.get("model")
     if not isinstance(model, str) or not model:

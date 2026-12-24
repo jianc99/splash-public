@@ -86,10 +86,7 @@ KvPageAcquisition KvPool::takeFreePages(uint32_t count, kv::PageForm form, uint3
     }
     const metal::AllocationResult allocated = growExtent(form);
     if (!allocated) {
-      // The extents this acquisition allocated stay, reclaimable: the
-      // budget admitted them, and the retry that follows a reclaim takes
-      // their pages first instead of allocating them again. A reclaim pass
-      // returns them if they stay unused.
+      // The extents allocated stay: the retry after a reclaim takes their pages first.
       returnSelected();
       return {{}, allocated.failure};
     }
@@ -253,8 +250,7 @@ metal::AllocationResult KvPool::allocateExtent(uint32_t extent, kv::PageForm for
     ++extentAllocations_;
     extents_[extent].form = form;
     setExtentAllocated(extent, true);
-    // Sampled after the pool's own bookkeeping, so the maximum prices the
-    // whole operation the serving loop waits on, not the storage call alone.
+    // After the bookkeeping: the maximum covers all that the serving loop waits on.
     extentAllocateMaxMilliseconds_ =
         std::max(extentAllocateMaxMilliseconds_, millisecondsSince(start));
   }
@@ -266,7 +262,6 @@ void KvPool::releaseExtent(uint32_t extent) {
   storage_.releaseExtent(extent);
   ++extentReleases_;
   setExtentAllocated(extent, false);
-  // After the bookkeeping, as in allocateExtent.
   extentReleaseMaxMilliseconds_ =
       std::max(extentReleaseMaxMilliseconds_, millisecondsSince(start));
 }
@@ -282,8 +277,7 @@ std::vector<KvPool::ExtentCounts> KvPool::extentCounts() const {
 
 std::optional<uint32_t> KvPool::compactable(std::span<const ExtentCounts> extents, kv::PageForm form,
                                             std::span<const uint32_t> fixed) const noexcept {
-  // Pages move only into extents of their form that hold pages already: an
-  // empty extent is released as it is, never filled to release another.
+  // Pages move only into extents that already hold some: an empty one is released, never filled.
   uint32_t freeInUse = 0;
   for (const ExtentCounts &extent : extents) {
     if (extent.allocated && extent.form == form && extent.usedPages)
@@ -467,12 +461,8 @@ uint32_t KvPool::popFree(kv::PageForm form) noexcept {
   return page;
 }
 
-// The allocated extent of the form that still has a free page: one that
-// holds a page a request holds before one that does not, then the one with
-// the most live pages; ties go to the lowest index, and empty extents lose
-// to any used one. The answer only changes when another extent of the form
-// gains or loses a page, or an extent's first request page comes or its last
-// goes, so it is reused until then.
+// Prefers extents with a page a request holds, then the fullest, then the lowest index;
+// the answer is cached until that order can change.
 uint32_t KvPool::fillingExtent(kv::PageForm form) noexcept {
   FormRecord &record = formRecord(form);
   if (const uint32_t filling = record.fillingExtent;
@@ -544,9 +534,7 @@ void KvPool::markInactive(uint32_t page) noexcept {
     activity_(page);
 }
 
-// An extent changes state only while none of its pages is held: its pages
-// join the free lists when it is allocated, lowest page first, and leave
-// them when it is released.
+// Only while none of its pages is held; they join the free list lowest first.
 void KvPool::setExtentAllocated(uint32_t extentIndex, bool allocated) noexcept {
   ExtentRecord &extent = extents_[extentIndex];
   if (extent.allocated == allocated || extent.usedPages)
