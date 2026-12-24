@@ -1618,7 +1618,7 @@ void testALoneCommandStandsAside() {
   // The second chunk counts as run once begun, as a command of its own would.
   sim.step();
   sim.lane(5, 0, 3 * kChunk + 100);
-  require(sim.passes && sim.plan().items == first.items, "a prompt longer than what a begun chunk leaves ran before it");
+  require(sim.passes && sim.plan().items == first.items, "a prompt longer than a begun chunk leaves ran before it");
   while (sim.passes)
     sim.step();
   const SchedulerSnapshot counts = sim.scheduler.snapshot();
