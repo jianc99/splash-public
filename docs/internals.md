@@ -3232,8 +3232,8 @@ its floor if no higher-priority lane is running. If these sources fall
 short, the exchange takes nothing. With no host deficit, the engine
 starts writes for the remaining shortfall, oldest eligible leaves first
 (`MemoryGovernor::exchangePrepayment`, `Cache::writeAhead`).
-The start is short meanwhile, as any refused start:
-counted in the host's deficit, holding nothing, and retried as the writes
+The start is short meanwhile, as any refused start: counted in the host's
+deficit, holding room against optional work alone, and retried as the writes
 land, when their pages and the copied pages above them free at once. A leaf
 the tier cannot write goes as for any claim. Until 1.9.0 the exchange
 dropped such leaves instead, with the states that restore through them:
