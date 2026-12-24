@@ -230,8 +230,9 @@ void QwenTarget::planAttention(PrefillStep &step) const {
     step.windowedAttention.emplace(operators_.attention(step.attentionSequences(), geometry_.attentionQueryHeads,
                                                         geometry_.kvLayout, workspace, kind,
                                                         {.windowTokens = window}));
+  // Lanes that select blocks take their splits from their first layer's lists.
   for (const auto *plan : {&step.attention, &step.windowedAttention})
-    if (*plan && (*plan)->stepSplits())
+    if (*plan && (*plan)->stepSplits() && !(*plan)->sparse)
       ops::PagedAttention::addStepSplits(step.graph, **plan, step.attentionRows(plan == &step.windowedAttention));
 }
 

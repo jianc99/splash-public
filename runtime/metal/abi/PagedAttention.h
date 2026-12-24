@@ -127,7 +127,7 @@ static_assert(sizeof(SplashAttentionSequence) == 44,
 // Place p is split index[p] of part part[p] of sequence sequence[p]. None may read nothing, because such a threadgroup
 // still takes a place on the GPU. The GPU itself lists a decode step's.
 struct SplashAttentionSplits {
-  uint32_t threadgroups[3];  // the split's grid: every place's KV heads, of lists in one dimension
+  uint32_t threadgroups[3];  // a decode step's grid: every place's KV heads, in one dimension over block lists
   uint32_t first_slot[SPLASH_MAXIMUM_BATCH_WIDTH];
   uint32_t split_count[SPLASH_MAXIMUM_BATCH_WIDTH];  // words, because the kernels run slower on bytes
   uint16_t part[SPLASH_ATTENTION_LISTED_SPLITS];
@@ -142,7 +142,7 @@ static_assert(sizeof(SplashAttentionSplits) ==
                   12 + 8 * SPLASH_MAXIMUM_BATCH_WIDTH + 4 * SPLASH_ATTENTION_LISTED_SPLITS,
               "Attention splits are the same size on both sides");
 
-// What the GPU picks a decode step's splits by: its tile's or part's costs, its shape and each lane's pages or blocks.
+// What the GPU picks a decode step's splits by: its tile's or part's costs, its shape and each lane's pages.
 struct SplashAttentionTileCosts {
   uint32_t cores;
   uint32_t resident;  // threadgroups of the tile the cores keep at once
@@ -177,7 +177,7 @@ struct SplashAttentionStepParams {
   uint32_t slots;     // tile splits the workspace holds
   uint32_t kv_heads;
   uint32_t parts;     // of a tile
-  uint32_t row_blocks;  // the most blocks a row adds to its list; 0 where the lanes read pages
+  uint32_t sparse;    // nonzero: SPLASH_SPARSE_PARTITION_BLOCKS of a list are a page
   uint32_t pages[SPLASH_MAXIMUM_BATCH_WIDTH];
 };
 

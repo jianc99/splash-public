@@ -93,7 +93,7 @@ void decodeStepWorkspace(uint32_t queryHeads, splash::kv::Layout layout) {
                               &ops::AttentionPlan::Sequence::splits) &&
            std::ranges::equal(a.dispatches(), b.dispatches(), [](const auto &one, const auto &other) {
              return one.first == other.first && one.sequences == other.sequences && one.tiles == other.tiles &&
-                    one.splits == other.splits && one.slots == other.slots;
+                    one.slots == other.slots;
            });
   };
   // Every core count of a Mac's GPU, and some past them.

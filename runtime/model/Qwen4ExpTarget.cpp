@@ -661,6 +661,7 @@ std::vector<ops::AttentionBlocks> Qwen4ExpTarget::addDecodeQsa(PrefillStep &step
   const ops::IndexerBlocks pooled{step.laneBlocks.records, std::span(step.laneBlocks.counts).first(lanes),
                                    step.laneBlocks.laneRecords, keys, step.auxiliary, steps_.qsaPendingOffset(layer)};
   if (!sparse) {
+    if (!layer) ops::PagedAttention::addStepSplits(step.graph, *step.attention, step.attentionRows(false));
     if (!addIndexerKeyProjection(step.graph, linear, b.normalized, indexer, h.indexerKey, keys, step.rows,
                                  b.linearScratch))
       ops::BlockIndexer::addProjectKeys(step.graph, rowsOf<float>(h.indexerKey, 0, step.rows, keyWidth), keys,
@@ -692,6 +693,8 @@ std::vector<ops::AttentionBlocks> Qwen4ExpTarget::addDecodeQsa(PrefillStep &step
   }
   ops::PagedAttention::addBlockLists(step.graph, h.qsaMask, h.maskWords, std::span(laneLists).first(lanes),
                                      {b.laneRows, step.rows}, lists);
+  if (!layer)
+    ops::PagedAttention::addStepSplits(step.graph, *step.attention, step.attentionRows(false), lists.counts);
   return blocks;
 }
 

@@ -155,6 +155,7 @@ public:
       if (!name.empty()) names_.try_emplace(name, where);
     if (!plan.chunk) names_.try_emplace(plan.reducePipeline() + tableSuffix(LinearInput::Table16), where);
     if (plan.stepSplits()) names_.try_emplace("attention_step_splits", where);
+    if (plan.stepSplits() && plan.sparse) names_.try_emplace("attention_step_list_splits", where);
   }
   // The kernel, and of a layer's pages a prompt chunk's store and a decode step's path commit.
   void attention(const std::string &where, const RelativeAttentionPlan &plan) {

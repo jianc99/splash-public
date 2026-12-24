@@ -580,7 +580,8 @@ Dispatch runLanes(id<MTLDevice> device, id<MTLCommandQueue> queue,
     sequence.block_stride = blocks.stride;
     sequence.block_list = blocks.stride ? kQsaJunkLists + lane * SPLASH_SPARSE_PARTS : 0;
   }
-  SplashAttentionSplits listed = splash::ops::listSplits(params, shape.kvHeads, shape.listedParts());
+  SplashAttentionSplits listed = splash::ops::listSplits(params, shape.listedParts());
+  const uint32_t groups = shape.kvHeads * width * splits * splash::ops::rowParts(bound, shape.listedParts());
   if (invalidate) invalidate(params, listed);
   id<MTLCommandBuffer> command = [queue commandBuffer];
   id<MTLComputeCommandEncoder> encoder = [command computeCommandEncoder];
@@ -604,8 +605,8 @@ Dispatch runLanes(id<MTLDevice> device, id<MTLCommandQueue> queue,
   [encoder useResource:data.pageTableBuffer usage:MTLResourceUsageRead];
   for (id<MTLBuffer> extent : data.extents)
     [encoder useResource:extent usage:MTLResourceUsageRead];
-  [encoder dispatchThreadgroups:shape.sparse() ? MTLSizeMake(shape.kvHeads * listed.threadgroups[1], 1, 1)
-                                               : MTLSizeMake(shape.kvHeads, listed.threadgroups[1], 1)
+  [encoder dispatchThreadgroups:shape.sparse() ? MTLSizeMake(groups, 1, 1)
+                                               : MTLSizeMake(shape.kvHeads, groups / shape.kvHeads, 1)
           threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
   // A plain reduce writes no table: the output takes the bindings of the table and its sums.
   [encoder setComputePipelineState:reduce];
@@ -1017,7 +1018,7 @@ void checkReduce(id<MTLDevice> device, id<MTLCommandQueue> queue,
     if (shape.sparse())
       [encoder setBuffer:partials offset:0 atIndex:paramsIndex++];
     [encoder setBytes:&params length:sizeof(params) atIndex:paramsIndex];
-    const SplashAttentionSplits listed = splash::ops::listSplits(params, shape.kvHeads, shape.listedParts());
+    const SplashAttentionSplits listed = splash::ops::listSplits(params, shape.listedParts());
     [encoder setBytes:&listed length:sizeof(listed) atIndex:paramsIndex + 1];
     [encoder dispatchThreadgroups:MTLSizeMake(shape.kvHeads, m, 1)
            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];

@@ -1175,7 +1175,7 @@ The rules:
    the K/V, which a cycle's weights put out of the caches, fewer times. Every other
    sequence runs in tiles of 8 rows, a decode step's lanes, in either, in the
    splits the device picks them (below), an Apple9 chunk's sparse sequences in those
-   the host picks them by the same rule. A dense one of a
+   the host picks them by the same times, for lists of two rows' own blocks. A dense one of a
    single tile takes one history split per 16 pages its rows
    read, between 32 and 128; each tile of a longer one, one per 32 pages its
    rows read, at least 32 shared out over the
@@ -1202,11 +1202,13 @@ The rules:
    which fill the threadgroups the GPU keeps resident, three of a tile's a core on
    Apple10 and Apple11, once or a few whole times and leave no last wave of a
    few. A lane so sums its rows in a partition that follows its step's lanes.
-   Sparse lanes read blocks in place of pages. How many a list holds is known only layer
-   by layer, and a pick a layer takes the GPU longer than it saves, so a list is
-   taken to hold two rows' own, as rows side by side select much the same ones.
+   Sparse lanes read their lists, 8 blocks for a page. How many a list holds the
+   device knows once a layer has selected them, and a pick a layer takes the GPU longer
+   than it saves; but a step's layers select about as many, so its splits follow the
+   lists of its first (`attention_step_list_splits`). Of those lists the ones whose
+   splits are shorter than the step's run last, or they would run amid whole ones.
    Their costs are a dense tile's at a list's fewer rows, with at least a share of
-   the core for each block (`AttentionCalibration::sparseLeastNs`): three
+   the core for each page (`AttentionCalibration::sparseLeastNs`): three
    threadgroups of Flash-Next's INT8 lists fill an Apple10 core, and a fourth slows
    them. A core keeps a fourth on Apple10, on Apple11 if its memory holds the tiles
    (`sparseTileBytes`, 16 KiB each), and on Apple9 never.

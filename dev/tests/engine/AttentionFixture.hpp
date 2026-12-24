@@ -312,8 +312,9 @@ public:
   }
 
   // Before the first attention of a plan that leaves its splits to the device.
-  void addStepSplits(metal::CommandGraph &graph, const ops::AttentionPlan &attention) const {
-    if (attention.stepSplits()) ops::PagedAttention::addStepSplits(graph, attention, rows());
+  void addStepSplits(metal::CommandGraph &graph, const ops::AttentionPlan &attention,
+                     const metal::MetalBuffer &listBlocks = {}) const {
+    if (attention.stepSplits()) ops::PagedAttention::addStepSplits(graph, attention, rows(), listBlocks);
   }
   // What `attention` plans, or what the device listed last.
   [[nodiscard]] std::vector<uint32_t> laneSplits(const ops::AttentionPlan &attention) const {

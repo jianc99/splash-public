@@ -856,10 +856,10 @@ void checkSplitCounts(metal::MetalBackend &backend, kv::Format format, bool int8
                                  .block_list = 0};
         ops::placeTiles(params, lane, lane, 1);
       }
-      const SplashAttentionSplits listed = ops::listSplits(params, kKvHeads, plan.stepSplits()->parts);
+      const SplashAttentionSplits listed = ops::listSplits(params, plan.stepSplits()->parts);
       metal::CommandGraph graph;
       graph.add(plan.splitPipeline(), {staging.queries, partials, statistics, partials, staging.layout}, params,
-                {kKvHeads, listed.threadgroups[1], 1},
+                {kKvHeads, uint64_t{data.lanes} * splits * plan.stepSplits()->parts, 1},
                 {laneParts ? kHeadDimension : metal::CommandGraph::kDefaultThreads, 1, 1});
       graph.alsoBind(listed);
       graph.addresses(data.tables);

@@ -452,7 +452,7 @@ metal::CommandGraph caseGraph(const AttentionFixture &fixture, const QsaBlocks &
     PagedAttention::addBlockLists(graph, qsa.bitmaps, qsa.words, sequences, fixture.rows(), qsa.blocks);
   }
   const ops::AttentionPlan attention = fixture.attentionPlan(plans, step);
-  fixture.addStepSplits(graph, attention);
+  fixture.addStepSplits(graph, attention, qsa.blocks.counts);
   fixture.addGraph(graph, attention, qsa.blocks);
   return graph;
 }

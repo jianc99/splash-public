@@ -171,14 +171,12 @@ public:
     uint32_t first = 0;
     uint32_t sequences = 0;
     uint32_t tiles = 0;
-    // `splits`: the most of any sequence's tiles. `slots`: this dispatch's share of the workspace.
-    uint32_t splits = 0;
+    // This dispatch's share of the workspace.
     uint32_t slots = 0;
 
     void add(const Dispatch &share) noexcept {
       sequences += share.sequences;
       tiles += share.tiles;
-      splits = std::max(splits, share.splits);
       slots += share.slots;
     }
   };
@@ -288,8 +286,10 @@ public:
                             metal::MetalBuffer queries, SplashKvLayer layer, const LaneTable &pageTables,
                             std::span<const kv::ChunkedPrefillParams> sequences, const AttentionRows &rows,
                             uint32_t queryHeads, kv::Layout layout, AttentionVariant variant = {});
-  // After the rows' layout is written, once for all layers of the plan.
-  static void addStepSplits(metal::CommandGraph &graph, const AttentionPlan &plan, const AttentionRows &rows);
+  // After the rows' layout is written, once for all layers of the plan. `listBlocks` holds the blocks of each of the
+  // lanes' lists of one layer, empty where the lanes read their whole histories.
+  static void addStepSplits(metal::CommandGraph &graph, const AttentionPlan &plan, const AttentionRows &rows,
+                            const metal::MetalBuffer &listBlocks = {});
   // output.hidden must not alias the queries. `sinks`: one F32 a query head, if the plan's `sinks` is set.
   // AttentionOutput::Last needs a lastTiles plan.
   static PreparedInput addAttention(metal::CommandGraph &graph, const AttentionPlan &plan,

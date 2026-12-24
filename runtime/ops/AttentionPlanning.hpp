@@ -185,7 +185,7 @@ inline uint32_t rowParts(uint32_t rows, uint32_t partsPerTile) noexcept {
 
 // Every part's first split comes first, then the second ones: a sequence at a time, short last splits would run amid
 // the others' whole ones and take longer.
-inline SplashAttentionSplits listSplits(const kv::AttentionParams &params, uint32_t kvHeads, uint32_t parts) {
+inline SplashAttentionSplits listSplits(const kv::AttentionParams &params, uint32_t parts) {
   SplashAttentionSplits splits{};
   uint32_t most = 0;
   for (uint32_t s = 0; s < params.sequences; ++s) {
@@ -207,9 +207,6 @@ inline SplashAttentionSplits listSplits(const kv::AttentionParams &params, uint3
       }
     }
   }
-  splits.threadgroups[0] = kvHeads;
-  splits.threadgroups[1] = listed;
-  splits.threadgroups[2] = 1;
   return splits;
 }
 
@@ -232,7 +229,7 @@ inline bool sameLayer(SplashKvLayer a, SplashKvLayer b) {
   return a.extent_pages == b.extent_pages && a.offset == b.offset;
 }
 
-// Never splits a sequence between dispatches, so that no sequence's partition depends on another's.
+// Never splits a sequence between dispatches.
 inline uint32_t groupDispatches(std::span<const AttentionPlan::Sequence> sequences, uint32_t workspaceSlots,
                                 std::array<AttentionPlan::Dispatch, SPLASH_MAXIMUM_BATCH_WIDTH> &dispatches) {
   uint32_t count = 0;
@@ -248,7 +245,6 @@ inline uint32_t groupDispatches(std::span<const AttentionPlan::Sequence> sequenc
     AttentionPlan::Dispatch &dispatch = dispatches[count - 1];
     ++dispatch.sequences;
     dispatch.tiles += tiles;
-    dispatch.splits = std::max(dispatch.splits, sequence.splits);
     dispatch.slots += slots;
   }
   return count;

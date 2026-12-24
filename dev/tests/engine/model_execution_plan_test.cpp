@@ -1060,7 +1060,7 @@ void checkNarrowDraftArenas(const char *name, const decltype(Weights::layout) &l
 }
 
 // Transient phases (GDN, attention, dense FFN, MoE FFN) overlay each other past the carried tensors, and nothing within
-// a phase overlaps.
+// a phase overlaps. Carried tensors of less than a page share pages.
 void checkTargetArenaTransientAliasing(const char *name, const model::LoadedModel &loaded) {
   const ops::ExecutionPlans plans = plansOf();
   const auto checkShape = [&](const model::RuntimeGeometry &geometry, const model::TargetRows &shape,
@@ -1073,8 +1073,10 @@ void checkTargetArenaTransientAliasing(const char *name, const model::LoadedMode
     for (uint32_t i = 0; i < model::targetTensorCount; ++i) {
       const uint64_t size = layout.sizes[i];
       if (!size) continue;
-      const uint64_t start = layout.offsets[i], end = start + alignUp(size);
-      require(start % kHostPageBytes == 0 && end <= layout.bytes,
+      const uint64_t start = layout.offsets[i], end = start + size;
+      const bool shares = size < kHostPageBytes &&
+                          model::targetTensorPhase(static_cast<model::TargetTensor>(i)) == model::TargetPhase::Carried;
+      require(start % (shares ? 256 : kHostPageBytes) == 0 && end <= layout.bytes,
               std::string(name) + " " + kind + ": target tensor is misaligned or past the arena");
       unaliased += alignUp(size);
       const model::TargetPhase phase = model::targetTensorPhase(static_cast<model::TargetTensor>(i));
@@ -1085,7 +1087,7 @@ void checkTargetArenaTransientAliasing(const char *name, const model::LoadedMode
         const bool mustDisjoint = phase == model::TargetPhase::Carried || other == model::TargetPhase::Carried ||
                                   phase == other;
         if (!mustDisjoint) continue;
-        const uint64_t otherStart = layout.offsets[j], otherEnd = otherStart + alignUp(layout.sizes[j]);
+        const uint64_t otherStart = layout.offsets[j], otherEnd = otherStart + layout.sizes[j];
         const auto mixRows = [](uint32_t index) {
           const auto tensor = static_cast<model::TargetTensor>(index);
           return tensor == model::TargetTensor::Hidden0 || tensor == model::TargetTensor::Hidden1 ||
@@ -1215,19 +1217,19 @@ int main() {
     checkLaneScratch(loadedModel<model::Qwen3_6MoeWeights>());
     checkLaneScratch(loadedModel<model::Qwen3_6MoeWeights>(model::kQwen3_5_122BLayout, test::qwen3_5_122BDraft()));
     checkLaneScratch(loadedModel<model::MuseGlimmerWeights>());
-    checkArenasHoldTheirLanes("Qwen3.8-27B", loadedModel<model::Qwen3_8Weights>(), {136'560'640, 119'668'736},
+    checkArenasHoldTheirLanes("Qwen3.8-27B", loadedModel<model::Qwen3_8Weights>(), {136'544'256, 119'652'352},
                               {464'830'464, 490'422'272, 490'422'272});
-    checkArenasHoldTheirLanes("Qwen3.6-35B-A3B", loadedModel<model::Qwen3_6MoeWeights>(), {108'429'312, 101'285'888},
-                              {299'270'144, 240'599'040, 240'599'040});
-    checkArenasHoldTheirLanes("Qwen3.6-35B-A3B of oQh experts", trellisExperts(), {108'396'544, 101'253'120},
-                              {320'536'576, 312'983'552, 312'983'552});
+    checkArenasHoldTheirLanes("Qwen3.6-35B-A3B", loadedModel<model::Qwen3_6MoeWeights>(), {108'331'008, 101'187'584},
+                              {299'237'376, 240'582'656, 240'582'656});
+    checkArenasHoldTheirLanes("Qwen3.6-35B-A3B of oQh experts", trellisExperts(), {108'281'856, 101'138'432},
+                              {320'503'808, 312'950'784, 312'950'784});
     // PLE and the mixer share their row buffers with the block scores.
     checkArenasHoldTheirLanes("Qwen3.8-Flash-Next", loadedModel<model::Qwen4ExpWeights>(),
-                              {136'134'656, 127'549'440}, {464'683'008, 398'671'872, 398'671'872});
+                              {136'019'968, 127'434'752}, {464'650'240, 398'655'488, 398'655'488});
     checkArenasHoldTheirLanes("Inkling-2-Mini", loadedModel<model::Inkling2LoopWeights>(),
-                              {147'423'232, 143'048'704}, {460'718'080, 380'895'232, 380'895'232});
+                              {147'341'312, 142'966'784}, {460'701'696, 380'895'232, 380'895'232});
     checkArenasHoldTheirLanes("Muse-Glimmer-1.5-30B", loadedModel<model::MuseGlimmerWeights>(),
-                              {123'371'520, 103'759'872}, {481'427'456, 510'410'752, 510'410'752});
+                              {123'355'136, 103'743'488}, {481'427'456, 510'410'752, 510'410'752});
     checkShardedSelectionScratch();
     checkTargetArenaTransientAliasing("Qwen3.8-27B", loadedModel<model::Qwen3_8Weights>());
     checkTargetArenaTransientAliasing("Qwen3.6-35B-A3B", loadedModel<model::Qwen3_6MoeWeights>());

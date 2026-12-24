@@ -353,7 +353,8 @@ struct TargetArenaLayout final {
   uint64_t bytes = 0;
 };
 
-// Carried tensors lie one after another; every transient phase starts at the same offset past them.
+// Carried tensors lie one after another, those of less than a page without a page of their own; every transient phase
+// starts at the same offset past them.
 [[nodiscard]] inline TargetArenaLayout targetArenaLayout(const QwenTargetGeometry &target, const TargetRows &shape) {
   TargetArenaLayout layout;
   layout.sizes = targetTensorBytes(target, shape);
@@ -367,9 +368,10 @@ struct TargetArenaLayout final {
       layout.offsets[index] = layout.offsets[static_cast<uint32_t>(TargetTensor::Hidden0)];
       continue;
     }
-    layout.offsets[index] = carried;
-    carried = checkedAdd(carried, alignUp(layout.sizes[index]), "target arena");
+    layout.offsets[index] = layout.sizes[index] < alignUp(1) ? (carried + 255) / 256 * 256 : alignUp(carried);
+    carried = checkedAdd(layout.offsets[index], layout.sizes[index], "target arena");
   }
+  carried = alignUp(carried);
   std::array<uint64_t, static_cast<uint32_t>(TargetPhase::Count)> cursors{};
   layout.carriedBytes = carried;
   cursors.fill(carried);
