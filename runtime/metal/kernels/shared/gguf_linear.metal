@@ -11,6 +11,8 @@
 #include "metal/kernels/common/row_walk.h"
 #include "metal/kernels/common/split_reduce.h"
 
+constant uint kStagedSplit [[function_constant(GGUF_CONSTANT_STAGED_SPLIT)]];
+constant uint kStagedRows [[function_constant(GGUF_CONSTANT_STAGED_ROWS)]];
 // The last partition to arrive adds the partials [split][rows][column] in split order. `first`: the simdgroup's row and
 // column. Each threadgroup needs its own `counter`. `stage` is free and takes the arrival: a word of its own slows the loop.
 template <uint Columns, uint Rows, uint Threads, class Acc, class Store>
@@ -19,7 +21,7 @@ inline void gguf_store_sums(thread Acc &acc, uint rows, uint splits, uint split,
                             threadgroup void *stage, Store store) {
   // Without this barrier the driver of macOS 26.5 gives wrong rows. Every simdgroup must reach it.
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (splits == 1) {
+  if (!kStagedSplit) {
     gguf_elements(acc, [&](uint row, uint column, float v) { store(first.x + row, first.y + column, v); });
     return;
   }
@@ -30,8 +32,7 @@ inline void gguf_store_sums(thread Acc &acc, uint rows, uint splits, uint split,
       splits, rows, thread_index, [&](uint s, uint row, uint column, uint) { return partials + at(s, row, column); }, store);
   split_release(counter, thread_index);
 }
-// Stores bf16(up) * silu(bf16(gate)). Partials are [split][Rows][2 * stride], the gate's columns first; each simdgroup
-// needs a `counter` of its own.
+// Stores bf16(up) * silu(bf16(gate)). Partials are [split][Rows][2 * stride], the gate's first, a `counter` a simdgroup.
 template <ushort Rows, class Acc>
 inline void gguf_store_gate_up(thread Acc &gate, thread Acc &up, uint splits, uint split,
                                device coherent(device) float *partials, device atomic_uint *counter, uint stride,
@@ -52,7 +53,7 @@ inline void gguf_store_gate_up(thread Acc &gate, thread Acc &up, uint splits, ui
       take(uint(index[1]), uint(index[0]), float(gate[i]), float(up[i]));
     }
   };
-  if (splits == 1) {
+  if (!kStagedSplit) {
     each(store);
     return;
   }
@@ -111,8 +112,7 @@ template <class F> struct one_quant_format {
   template <class Body> void operator()(uint, Body body) const { body(F()); }
 };
 constant uint kDecodeEpilogue [[function_constant(GGUF_CONSTANT_DECODE_EPILOGUE)]];
-constant uint kStagedRows [[function_constant(GGUF_CONSTANT_STAGED_ROWS)]];
-// The two forms of a decode tile. `Team` simdgroups share the rows of 32 columns and stage `Stages` steps at a time.
+// The two forms of a decode tile. `Team` simdgroups share the rows of 32 columns; the stage holds `Stages` steps.
 template <ushort Rows> struct MatmulTile {
   static constexpr constant ushort Columns = GGUF_TILE_COLUMNS, Most = Rows, Team = 1, Stages = 2;
   static uint rows() { return Rows; }
@@ -153,8 +153,10 @@ inline void gguf_decode_tile(uint format, Formats formats, device bfloat *input,
   constexpr ushort Team = Tile::Team, Columns = Tile::Columns, Threads = Team * Columns;
   const uint rows = Tile::rows(), group_row = group.z * rows, part = simd_group % Team,
              part_rows = (rows / 8 + Team - 1) / Team * 8, side = simd_group / Team,
-             thread_index = simd_group * 32 + simd_lane, per = input_size / GGUF_STAGED_STEP / splits,
-             begin = group.y * per, end = begin + per;
+             thread_index = simd_group * 32 + simd_lane;
+  // The walk of an unsplit tile's steps is constant, which leaves the loop registers.
+  const uint per = input_size / GGUF_STAGED_STEP / (kStagedSplit ? splits : 1),
+             begin = kStagedSplit ? group.y * per : 0, end = begin + per;
   // The offsets are taken past the first group alone: computed in every dispatch, shader validation rejects valid loads
   // and they read as zero.
   if (group.z != 0) {

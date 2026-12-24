@@ -81,9 +81,9 @@ std::vector<uint32_t> ExecutionPlans::prefillRowClasses(std::optional<std::pair<
   for (uint32_t rows = 1; rows <= SPLASH_PREFILL_TOKEN_BUDGET; ++rows) {
     const LinearPlan plan = linear_.plan({{GGUF_TILE_COLUMNS, GGUF_TILE_COLUMNS}, rows});
     const LinearTile tile = plan.configuration().tile;
-    const bool named =
+    const bool byHeight =
         tile == LinearTile::GgufStaged || tile == LinearTile::GgufRegister || tile == LinearTile::GgufMatrix;
-    const bool height = heights.emplace(tile, named ? plan.storageRows() / plan.rowGroups() : 0).second;
+    const bool height = heights.emplace(tile, byHeight ? plan.storageRows() / plan.rowGroups() : 0).second;
     const std::pair norm{hyperNorms ? hyperNormGroupRows(rows) : 0u,
                          hyperNorms && HyperConnection::takesCodes(linear_, rows)};
     const auto passes = expertPasses(rows);
@@ -120,12 +120,12 @@ std::vector<uint32_t> ExecutionPlans::decodeRowClasses(uint32_t mostRows,
   for (uint32_t rows = 1; rows <= mostRows; ++rows) {
     const LinearPlan plan = decodeLinear_.plan({{GGUF_TILE_COLUMNS, GGUF_TILE_COLUMNS}, rows});
     const LinearTile tile = plan.configuration().tile;
-    const bool named =
+    const bool byHeight =
         tile == LinearTile::GgufStaged || tile == LinearTile::GgufRegister || tile == LinearTile::GgufMatrix;
     // Past the decode tiles an oQh projection computes whole halves of the prefill tile, not staged row groups.
     const bool halves = kernels.trellis && tile == LinearTile::GgufStaged && rows > kMaximumDecodeTileRows;
     const uint32_t tileRows = halves                            ? trellisStorageRows(rows, true)
-                              : named                           ? plan.storageRows()
+                              : byHeight                        ? plan.storageRows()
                               : tile == LinearTile::GgufPrefill ? (rows + kMaximumStagedRows - 1) / kMaximumStagedRows
                                                                 : 0;
     const LinearWorkload rotated{{GGUF_TILE_COLUMNS, GGUF_ROTATION_BLOCK}, rows};

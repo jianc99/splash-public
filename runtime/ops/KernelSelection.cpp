@@ -228,7 +228,8 @@ LinearConfig bf16Projection(const KernelCalibration &calibration, StepKind step,
             .splits = matrixSplits(p.matrixSplits, w, unit.segments.weightBits16, cores,
                                    calibration.memoryBytesPerSecond)};
   const LinearConfig config = stagedProjection(calibration, w, unit, pairTensors);
-  return config.splits == 1 && w.rows > kMostUnsplitStagedRows && prefillWholeGroups(calibration, w.rows, n)
+  return config.fragments && config.splits == 1 && unsplitLeavesRowGroups(w.rows) &&
+                 prefillWholeGroups(calibration, w.rows, n)
              ? LinearConfig{.tile = LinearTile::GgufPrefill}
              : config;
 }

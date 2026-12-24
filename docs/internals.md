@@ -640,7 +640,7 @@ sliding layer's, but where messages gate its inputs apart) as one projection
 of the two tensors side by side (`keyValueProjection`,
 `ops::Projection::sideBySide`), on one tensor's own plan, so each tensor's
 columns are the bits of its own projection, in one dispatch from one prepared
-input on every tile but the bf16 staged tile of several row groups. A layer's
+input. A layer's
 keys and values convolve in one dispatch
 (`ops::ShortConvolution::addConvolutionPair`), each the bits of its own
 dispatch, a pair from one projection's rows reading them as views
@@ -761,8 +761,8 @@ most expected accepted tokens over the cost
 of a step of T rows, from each lane's chances (its draft's rows' estimates in
 its last cycle and its host chain's) and the cost the start measured for the
 class of steps T falls in (`ops::ExecutionPlans::decodeRowClasses`), or took
-from the line between the classes about it, where those run its tile at other
-heights (Apple9's staged rows, `betweenRowClasses`; a target of oQh projections
+from the line between the classes about it (Apple9's staged rows,
+`betweenRowClasses`; a target of oQh projections
 measures each class of 32 rows past 64, whose halves of the prefill tile those
 compute), plus, for
 each of the step's passes over a thousand tokens of a lane's history, the
@@ -986,11 +986,12 @@ The rules:
    decode step's plan of a unit the int8 decode tiles take (rule 2). Apple9 runs
    a chunk of up to 192 rows as a decode step of its rows does, on the staged
    tile's row groups, split along K where their grid leaves cores short: on a
-   10-core M4 they took 0.78 to 1.02 of the prefill tile's time at 57 to 192 rows
+   10-core M4 they took 0.78 to 1.02 of the prefill tile's time at 57 to 168 rows
    on projections of 8 column tiles a core or more, 0.72 to 0.99 at 3.2 and 0.33
-   to 0.96 at fewer than one (`kApple9PrefillDecodeTileRows`). Unsplit row groups
-   past 168 rows would compute as many as the prefill tile's or more, so that tile
-   takes the plan (`ops::kMostUnsplitStagedRows`). A row's
+   to 0.96 at fewer than one (`kApple9PrefillDecodeTileRows`). Where its
+   whole groups fill the cores, the prefill tile takes unsplit plans of 145 to 160
+   rows, whose row groups of one simdgroup would store as many, and past 168, where
+   they would compute as many or more (`ops::unsplitLeavesRowGroups`). A row's
    outputs change there against the prefill tile's as a decode step's do (the
    order of accumulation), and Apple9's prefill arena holds those plans' split
    partials.
@@ -1680,7 +1681,8 @@ average, with `_f32` where it writes fp32 rows. The column tile's are `gguf_colu
 tile's `gguf_matrix_<e>_<m16|m32|w32>` and `gguf_matrix_a_m48`, and the prefill tile's
 `gguf_prefill_<format>_<e>`, on the shared stage `gguf_prefill_shared_<format>_<e>`. The staged decode ones are
 `gguf_decode_<format>_m<rows>`, on Apple9 `gguf_decode_<format>_s<simdgroups>` with the rows as a
-constant (`GGUF_CONSTANT_STAGED_ROWS`), and the register ones `gguf_decode_sg_<format>_l<lanes>`, whose
+constant (`GGUF_CONSTANT_STAGED_ROWS`), each with its split path only where a plan splits K
+(`GGUF_CONSTANT_STAGED_SPLIT`), and the register ones `gguf_decode_sg_<format>_l<lanes>`, whose
 pipelines take their epilogue, or the logits' fp32 rows, as a function constant
 (`GGUF_CONSTANT_DECODE_EPILOGUE`), so that the library holds each tile once. Gate and up run in one pass as
 `gguf_column_gate_up` and, PQ2_0's, `gguf_decode_pq20_m<rows>_gate_up`, the experts' as

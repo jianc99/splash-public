@@ -154,7 +154,7 @@ void matrixTileFamilies() {
 }
 
 // The register tile to 32 rows, the staged tile to 192, then the prefill tile, several tensors like one. Unsplit, the
-// prefill tile takes them from 169 rows where its whole groups fill the cores.
+// prefill tile takes 145 to 160 rows and those from 169 where its whole groups fill the cores.
 void apple9StagesPastTheRegisterTile() {
   struct Step final {
     uint32_t rows, height, groups;   // of every count of rows from the step before's to `rows`
@@ -180,7 +180,7 @@ void apple9StagesPastTheRegisterTile() {
             const LinearConfig c = p.configuration();
             return p.storageRows() == last.height * last.groups &&
                    (c.tile == LinearTile::GgufStaged ? p.rowGroups() == last.groups
-                                                     : c.tile == LinearTile::GgufPrefill && rows > kMostUnsplitStagedRows);
+                                                     : c.tile == LinearTile::GgufPrefill && unsplitLeavesRowGroups(rows));
           };
           if (!holds(plan) || !holds(several))
             broke("Apple9 staged rows", 9, cores, plan.workload());
@@ -202,7 +202,8 @@ void decodeStepsRunRowGroups() {
                                   448U, 449U}) {
         const LinearWorkload w{{p->outputSize, p->inputSize}, rows, LinearEpilogue::Residual};
         const LinearPlan step = gpu(9, cores, StepKind::Decode).plan(w, *p), chunk = gpu(9, cores).plan(w, *p);
-        const bool groups = rows <= (step.configuration().splits > 1 ? kMaximumFragmentStagedRows : kMostUnsplitStagedRows);
+        const bool groups = rows <= kMaximumFragmentStagedRows &&
+                            (step.configuration().splits > 1 || !unsplitLeavesRowGroups(rows));
         if (step.configuration().tile != (groups ? LinearTile::GgufStaged : LinearTile::GgufPrefill) ||
             (groups && step.storageRows() != stagedTileRows(rows, true)) ||
             chunk.configuration() != step.configuration() || chunk.storageRows() != step.storageRows())
@@ -1661,7 +1662,7 @@ void ggufProjectionMatrix(metal::MetalBackend &backend) {
     (void)linear.add(graph, bound(each), mixed, each);
     const metal::ComputeDispatch &fused = graph.dispatches()[graph.dispatches().size() - 1];
     require(fused.pipelineName == kernel &&
-                fused.constants == std::vector<uint32_t>{GGUF_FMT_Q4K, GGUF_FMT_Q80, GGUF_FMT_Q80},
+                std::ranges::equal(std::span(fused.constants).first(3), std::array{GGUF_FMT_Q4K, GGUF_FMT_Q80, GGUF_FMT_Q80}),
             kernel + " does not hold its dispatch's formats alone");
   }
   // One plan on the matrix or prefill tile, on Apple9 passes of 64 rows, and its storage reaches the rows they store.

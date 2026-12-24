@@ -262,7 +262,7 @@ inline void staged_accumulate(Input input, device uchar *w0, device uchar *w1, d
   simdgroup_barrier(mem_flags::mem_threadgroup);   // the stage may be reused by a following accumulate
 }
 
-// One tensor's weights in a one-simdgroup decode tile: lane l stages column l, one 32-input group per step.
+// One tensor's weights in a decode tile whose simdgroups stage a step each: lane l column l, one 32-input group per step.
 static_assert(GGUF_GATE_UP_THREADS == 32 && GGUF_STAGED_COLUMNS == 32 && GGUF_STAGED_STEP == 32,
               "lane l of one simdgroup stages column l, one 32-input group per step");
 template <class F> struct StagedColumn {

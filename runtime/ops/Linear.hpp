@@ -153,8 +153,6 @@ struct StagedRowGroups final {
       fewest = {height, groups, counted};
   }
 }
-// Past them unsplit row groups compute as many rows as the prefill tile's whole ones, or more.
-inline constexpr uint32_t kMostUnsplitStagedRows = 168;
 // The most rows of a hyper-connection's up projection on Apple9's row groups; past them the prefill tile fuses the mix.
 inline constexpr uint32_t kMostStagedMixRows = 160;
 [[nodiscard]] constexpr uint32_t stagedTileRows(uint32_t rows, bool fragments = false) noexcept {
@@ -190,6 +188,17 @@ static_assert([] {
                 return true;
               }(),
               "a bound on a staged plan's rows in whole 16, or past them on the prefill tiles, holds its whole 8");
+// Where the prefill tile takes unsplit plans from Apple9's row groups, which store or compute no fewer rows there.
+[[nodiscard]] constexpr bool unsplitLeavesRowGroups(uint32_t rows) noexcept {
+  constexpr uint32_t most = [] {
+    uint32_t count = kMaximumFragmentStagedRows;
+    while (stagedTileRows(count, true) >= matrixStorageRows(count)) --count;
+    return count;
+  }();
+  const StagedRowGroups groups = stagedRowGroups(rows, true);
+  return rows > most || (groups.groups > 1 && gguf_fragment_simdgroups(groups.rows) == 1 &&
+                         groups.rows * groups.groups == prefillStorageRows(rows));
+}
 // The rows of each pass of a vocabulary head whose single plan would run on `whole`. On the staged tile passes of one
 // tile are no slower than its row groups, though each reads the weights again.
 [[nodiscard]] constexpr uint32_t headPassRows(uint32_t rows, LinearTile whole) noexcept {

@@ -52,7 +52,7 @@ public:
   [[nodiscard]] std::vector<uint32_t> decodeRowClasses(uint32_t mostRows,
                                                        std::optional<std::pair<MoeShape, uint32_t>> moe,
                                                        DecodeRowKernels kernels = {}) const;
-  // The classes that run their neighbours' tile at another height, whose cost a start infers (model::StepCosts).
+  // The classes a start prices from the line between their neighbours (model::StepCosts).
   [[nodiscard]] std::vector<uint32_t> betweenRowClasses(bool trellis = false) const;
 
   // `capacity` is the workspace bound to the command.

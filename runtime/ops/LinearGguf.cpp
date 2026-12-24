@@ -452,12 +452,10 @@ void Linear::addGgufStaged(metal::CommandGraph &graph, const LinearBuffers &b,
                  simdgroups = config.fragments ? gguf_fragment_simdgroups(height) : 1;
   const std::string tile = config.fragments ? "s" + std::to_string(simdgroups) : "m" + std::to_string(height);
   const uint32_t tileColumns = plan.stagedColumns();
-  const metal::DispatchSize threads{simdgroups * tileColumns, 1, 1};
-  const auto specializeRows = [&] {
-    if (config.fragments) graph.specialize({{GGUF_CONSTANT_STAGED_ROWS, height}});
-  };
-  const auto tileGrid = [&](uint32_t columns) {
-    return metal::DispatchSize{columns / tileColumns, splits, groups};
+  const auto dispatch = [&](std::string kernel, metal::BufferList bindings, const auto &params, uint32_t columns) {
+    graph.add(std::move(kernel), std::move(bindings), params, {columns / tileColumns, splits, groups},
+              {simdgroups * tileColumns, 1, 1});
+    graph.specialize({{GGUF_CONSTANT_STAGED_SPLIT, splits > 1}, {GGUF_CONSTANT_STAGED_ROWS, height}});
   };
   if (config.decodeInt8)
     for (const Projection *q : {&p, gate})
@@ -467,12 +465,10 @@ void Linear::addGgufStaged(metal::CommandGraph &graph, const LinearBuffers &b,
             throw std::invalid_argument("the int8 tiles take segments of one format, whole blocks of it per split");
   const auto tensor = [&](const QuantizedSegment &s, char epilogue, const metal::MetalBuffer &output,
                           const metal::MetalBuffer &aux) {
-    graph.add(decodeKernel(config.decodeInt8, s.name(), tile),
-              {b.input, s.plane0, s.plane1Slot(), s.meta, output, partials, counters, aux},
-              GgufDecodeParams{k, splits, n, s.columnOffset, config.spread},
-              tileGrid(s.outputSize), threads);
+    dispatch(decodeKernel(config.decodeInt8, s.name(), tile),
+             {b.input, s.plane0, s.plane1Slot(), s.meta, output, partials, counters, aux},
+             GgufDecodeParams{k, splits, n, s.columnOffset, config.spread}, s.outputSize);
     specializeEpilogue(graph, epilogue, plan.destination());
-    specializeRows();
   };
   const auto fused = [&] {
     const SegmentOrder order = heaviestFirst(segments);
@@ -480,25 +476,21 @@ void Linear::addGgufStaged(metal::CommandGraph &graph, const LinearBuffers &b,
     const GgufDecodeFusedParams params = decodeFusedSegments(plan, order, bindings);
     bindings.insert(bindings.end(), {b.output, partials, counters});
     if (config.decodeInt8) {
-      // Each format has an int8 kernel of its own, specialized to the dispatch's row groups.
-      graph.add(decodeKernel(true, std::string(segments.front().name()) + "_fused", tile), std::move(bindings), params,
-                tileGrid(segmentColumns(p)), threads);
+      dispatch(decodeKernel(true, std::string(segments.front().name()) + "_fused", tile), std::move(bindings), params,
+               segmentColumns(p));
       graph.specialize({{GGUF_CONSTANT_INT8_ROW_GROUPS, groups}});
       return;
     }
-    graph.add(decodeKernel(false, "fused", tile), std::move(bindings), params, tileGrid(segmentColumns(p)), threads);
+    dispatch(decodeKernel(false, "fused", tile), std::move(bindings), params, segmentColumns(p));
     specializeFormats(graph, order);
-    specializeRows();
   };
   if (config.oneGateUpPass) {
     const auto [g, u] = onePassTensors(p, *gate);
     if (!quant_decode_int8_format(u.formatId))
       throw std::invalid_argument("the staged block tile runs gate and up in one pass in PQ2_0 alone");
-    graph.add(decodeKernel(config.decodeInt8, u.name(), tile + "_gate_up"),
-              {b.input, g.plane0, g.plane1Slot(), g.meta, u.plane0, u.plane1Slot(), u.meta, b.output, partials,
-               counters},
-              GgufDecodeParams{k, splits, n, u.columnOffset, config.spread},
-              tileGrid(u.outputSize), threads);
+    dispatch(decodeKernel(config.decodeInt8, u.name(), tile + "_gate_up"),
+             {b.input, g.plane0, g.plane1Slot(), g.meta, u.plane0, u.plane1Slot(), u.meta, b.output, partials, counters},
+             GgufDecodeParams{k, splits, n, u.columnOffset, config.spread}, u.outputSize);
     return;
   }
   if (segments.size() > 1 && w.epilogue == LinearEpilogue::None && plan.destination() == FloatOutput::BFloat16) {

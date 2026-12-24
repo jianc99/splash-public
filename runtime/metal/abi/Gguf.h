@@ -42,7 +42,9 @@ inline constexpr uint32_t gguf_fragment_simdgroups(uint32_t rows) {
 #define GGUF_CONSTANT_PREFILL_INT8_PARTS 6
 #define GGUF_CONSTANT_PREFILL_INT8_PAIR 7
 #define GGUF_CONSTANT_PREFILL_INT8_HALVES 8
-#define GGUF_CONSTANT_STAGED_ROWS 9
+// Whether a staged tile splits K, as the code that adds partials slows a tile that does not, and a fragment tile's rows.
+#define GGUF_CONSTANT_STAGED_SPLIT 9
+#define GGUF_CONSTANT_STAGED_ROWS 10
 // One simdgroup staging the same GGUF_STAGED_COLUMNS columns of both tensors of a gate/up pair.
 #define GGUF_GATE_UP_THREADS 32u
 // Rows of a bf16 prefill row group: the first `whole_groups` groups have GGUF_PREFILL_GROUP_ROWS, the rest are short.

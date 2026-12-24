@@ -422,7 +422,7 @@ std::string describe(const LinearScratchSize &s) {
   return line.str();
 }
 
-constexpr uint32_t kPrefillRows[] = {1, 8, 9, 16, 17, 24, 32, 33, 48, 64, 65, 128, 176, 192, 512, 2048};
+constexpr uint32_t kPrefillRows[] = {1, 8, 9, 16, 17, 24, 32, 33, 48, 64, 65, 128, 160, 176, 192, 512, 2048};
 constexpr uint32_t kWideDecodeRows[] = {40, 48, 56, 64};
 static_assert(kWideDecodeRows[std::size(kWideDecodeRows) - 1] == kMaximumDecodeTileRows);
 constexpr uint32_t kHyperLowRows[] = {1, 2, 3, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128};
@@ -1531,17 +1531,12 @@ void decodeClassesHold(const std::string &name, const ExecutionPlans &plans, std
   if (dense != wide)
     misses.push_back(name + ": a decode step's classes past the decode tiles' rows start elsewhere than at each 128 "
                             "rows, float tile and staged row groups");
-  // A class priced by the line between its neighbours runs one tile of a dense projection that splits K with both.
+  // A class priced by a line has a neighbour on both sides.
   const std::vector<uint32_t> between = plans.betweenRowClasses();
   for (const uint32_t first : between) {
     const auto at = std::ranges::find(dense, first);
-    const auto side = [&](uint32_t rows) {
-      const LinearPlan plan = plans.decodeLinear().plan({{320, 10240}, rows, LinearEpilogue::Residual});
-      return std::pair{plan.configuration().tile, plan.rowGroups() > 1};
-    };
-    if (at == dense.end() || at == dense.begin() || at + 1 == dense.end() || side(*(at - 1)) != side(first) ||
-        side(*(at + 1)) != side(first))
-      misses.push_back(name + ": the class of " + std::to_string(first) + " rows lies between none of its own tile's");
+    if (at == dense.end() || at == dense.begin() || at + 1 == dense.end())
+      misses.push_back(name + ": the class of " + std::to_string(first) + " rows lies between no two");
   }
   if (between.empty() == fragments) misses.push_back(name + ": a start measures another family's classes");
   // Up to the staged tile's most rows each class holds one oQh kernel and one count of stored rows; past the decode
