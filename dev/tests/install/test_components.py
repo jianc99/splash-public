@@ -206,9 +206,7 @@ class ComponentTest(unittest.TestCase):
         self.assertEqual(self.hub.requests, [])
 
     def test_an_earlier_releases_manifest_is_read_without_its_change_times(self):
-        # 1.8.2 also recorded each file's change time, which a manifest is
-        # read without (assembly.current_file_record): its files are not read
-        # again for their digests, and it is written as this release writes it.
+        # 1.8.2 recorded each file's change time too.
         adapter(self.repo)
         selected = self.command("lora")[-1]
         manifest = components._manifest(self.snapshot, "lora", "")

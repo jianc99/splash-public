@@ -1205,9 +1205,9 @@ struct AppStateTests {
         #expect(!state.server.unwatched)
     }
 
-    /// A model whose files are gone, as when its Hugging Face cache folder was deleted, is not on
-    /// this Mac: it leaves the list, and the pick of it falls to the first model listed, as for a
-    /// model taken off the list. Its files back, as installed again, it is listed and picked again.
+    /// A model whose files are gone, as when its Hugging Face cache folder was deleted, is offered
+    /// for download again with that folder, and the pick of it falls to the first model listed, as for
+    /// a model taken off the list. Its files back, as installed again, it is listed and picked again.
     @Test func listsOnlyInstallationsWhoseFilesAreOnThisMac() async throws {
         let manager = FileManager.default
         let folder = manager.temporaryDirectory.appending(path: "splash-installed-\(UUID().uuidString)")
@@ -1246,9 +1246,10 @@ struct AppStateTests {
         #expect(state.selection == "owner/repo:Q2_0")
 
         try manager.removeItem(at: q2.deletingLastPathComponent())
-        #expect(runtime.installedModels() == [InstalledModel(id: "owner/repo:IQ3_S", bytes: 3000)])
         await state.refresh().value
         #expect(state.installed.map(\.id) == ["owner/repo:IQ3_S"])
+        #expect(state.incomplete == [InstalledModel(id: "owner/repo:Q2_0", bytes: 2000,
+                                                    missingFrom: folder.appending(path: "hub/models--owner--repo").path)])
         #expect(state.selection == "owner/repo:IQ3_S")
         // Nothing of the installation is deleted.
         #expect(manager.fileExists(atPath: runtime.models.appending(path: "owner/repo:Q2_0/model.json").path))
@@ -1256,7 +1257,7 @@ struct AppStateTests {
         try manager.createDirectory(at: q2.deletingLastPathComponent(), withIntermediateDirectories: true)
         try Data(count: 1000).write(to: q2)
         await state.refresh().value
-        #expect(state.installed.map(\.id) == ["owner/repo:IQ3_S", "owner/repo:Q2_0"])
+        #expect(state.installed.map(\.id) == ["owner/repo:IQ3_S", "owner/repo:Q2_0"] && state.incomplete.isEmpty)
         #expect(state.selection == "owner/repo:Q2_0")
     }
 
@@ -2030,10 +2031,10 @@ struct ModelFamilyTests {
         let root = FileManager.default.temporaryDirectory.appending(path: "splash-text-only-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: root) }
         let runtime = Runtime(root: root)
-        func record(_ link: String, model: String) throws {
+        func record(_ link: String, model: String, files: String = "{}") throws {
             let folder = runtime.models.appending(path: link)
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-            try #"{"model": "\#(model)", "family": "Gemma", "files": {}}"#
+            try #"{"model": "\#(model)", "family": "Gemma", "files": \#(files)}"#
                 .write(to: folder.appending(path: "model.json"), atomically: true, encoding: .utf8)
         }
         #expect(Runtime.textOnlySelection("owner/repo:Q4")
@@ -2045,17 +2046,21 @@ struct ModelFamilyTests {
         try record("a/b:Q4", model: "a/b:Q4")
         #expect(listed() == [["a/b:Q4", "named"]])
         #expect(Array(runtime.removeCommand("a/b:Q4").suffix(3)) == ["--model", "a/b:Q4", "remove"])
+        try record("a/b:Q4", model: "a/b:Q4", files: #"{"target": {"path": "/gone/b.gguf", "bytes": 1}}"#)
+        #expect(listed() == [["a/b:Q4", "text only"]])
     }
 
     /// An installation made text only before Splash served its family's images awaits its vision
     /// tower, which an update takes in: its record names no tower and no reason, its family serves
-    /// images, and Text only is off. One whose repository has no tower Splash serves
-    /// (`vision_unavailable`), one that has its tower and one of a family without vision do not.
+    /// images, and Text only is off. So does one whose tower a release refused that read fewer
+    /// sources than the family's does now (`tower_sources`). One whose repository has no tower
+    /// Splash serves (`vision_unavailable`), one that has its tower and one of a family without
+    /// vision do not.
     @Test func anInstallationMadeBeforeItsFamilyServedImagesAwaitsItsTower() async throws {
         let fake = try FakeRuntime("splash-families", launcher: "stepped_server")
         defer { try? FileManager.default.removeItem(at: fake.root) }
         let runtime = Runtime(root: fake.root)
-        try #"print('{"Inkling-2-Mini": {"unusable": []}, "Flint": {"unusable": ["--language-only"]}}')"#
+        try #"print('{"Inkling-2-Mini": {"unusable": [], "tower_sources": 2}, "Flint": {"unusable": ["--language-only"], "tower_sources": 2}}')"#
             .write(to: runtime.root.appending(path: "install/families.py"), atomically: true, encoding: .utf8)
         func record(_ model: String, family: String, _ vision: String) throws {
             let folder = runtime.models.appending(path: model)
@@ -2065,15 +2070,17 @@ struct ModelFamilyTests {
         }
         try record("a/Inkling-GGUF:Q4", family: "Inkling-2-Mini", #""vision_format": "none""#)
         try record("b/Inkling-GGUF:Q4", family: "Inkling-2-Mini",
-                   #""vision_format": "none", "vision_unavailable": "its repository holds no projector""#)
+                   #""vision_format": "none", "vision_unavailable": "its repository holds no projector", "tower_sources": 2"#)
         try record("c/Inkling-GGUF:Q4", family: "Inkling-2-Mini", #""vision_format": "gguf""#)
         try record("d/Flint-GGUF:Q4", family: "Flint", #""vision_format": "none""#)
+        try record("e/Inkling-MLX", family: "Inkling-2-Mini",
+                   #""vision_format": "none", "vision_unavailable": "its vision tower: the vision tower is quantized""#)
         #expect(runtime.installedModels().filter(\.towerless).map(\.id) == ["a/Inkling-GGUF:Q4", "d/Flint-GGUF:Q4"])
         let state = fake.state()
         defer { state.quit() }
         await state.launch()
-        #expect(state.installed.count == 4)
-        #expect(state.awaitingVision.map(\.id) == ["a/Inkling-GGUF:Q4"])
+        #expect(state.installed.count == 5)
+        #expect(state.awaitingVision.map(\.id) == ["a/Inkling-GGUF:Q4", "e/Inkling-MLX"])
         await Snapshot.save("server-awaiting-vision", MainView().environment(state))
         state.options["--language-only"] = "true"
         #expect(state.awaitingVision.isEmpty)

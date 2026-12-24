@@ -147,11 +147,8 @@ class ServerMainTests(unittest.TestCase):
         self.assertEqual(order, ["bind", "runtime"])
 
     def test_a_first_stop_signal_drains_and_a_second_stops_at_once(self):
-        # The first SIGTERM drains: serving goes on, so that new requests get
-        # 503 server_shutdown, while the backend lets running requests finish
-        # for --shutdown-timeout; then the server stops as before, its
-        # engine's flush included. A second signal during the drain stops at
-        # once.
+        # New requests get 503 server_shutdown while running ones finish within
+        # --shutdown-timeout.
         for second in (False, True):
             with self.subTest(second_signal=second):
                 args = main_args(shutdown_timeout=4.5)
@@ -208,9 +205,8 @@ class ServerMainTests(unittest.TestCase):
                     mock.patch("sys.stdout", new_callable=io.StringIO) as output,
                 ):
                     api.main()
-                    # The drain's last line is printed before it ends serving
-                    # (server.shutdown, which the second serve waits on), and
-                    # the console thread writes it after: wait for that write.
+                    # The console thread writes the drain's last line after it ends
+                    # serving.
                     console_written()
                 self.assertEqual(serving, [0, 1])
                 if not second:
@@ -286,9 +282,8 @@ class ServerMainTests(unittest.TestCase):
     def main_starting(
         self, args, runtime, tokenizer=None, family="Qwen3.8-27B", server=None
     ):
-        """main() over a runtime stand-in, serving a model of `family` through
-        `server`, a FrontendServer stand-in, its prints captured: its
-        patches."""
+        """The patches of main() over a runtime stand-in, serving a model of `family`
+        through `server`."""
         return (
             mock.patch.object(api, "parse_args", return_value=args),
             unprepared_hold(family),
@@ -316,9 +311,8 @@ class ServerMainTests(unittest.TestCase):
         )
 
     def main_started(self, args, server=None):
-        """main() on args up to serving, through `server` where given: its
-        status lines, and the calls that made its FrontendServer and its
-        runtime."""
+        """main() on args up to serving: its status lines, and the calls that made its
+        FrontendServer and its runtime."""
         runtime = mock.Mock()
         runtime.capabilities = engine_ready(131072)
         with contextlib.ExitStack() as stack:
@@ -334,13 +328,14 @@ class ServerMainTests(unittest.TestCase):
             )
 
     def test_main_serves_the_context_the_engine_announces(self):
-        """The engine is authoritative for its context: it refuses a
-        --max-context it cannot serve, and the server serves what it
-        announces, past the native window too."""
+        """The engine is authoritative for its context."""
         for max_context, window in ((1010000, 1010000), (None, 262144)):
             with self.subTest(max_context=max_context):
                 runtime = mock.Mock()
-                runtime.capabilities = engine_ready(window)
+                replies = Path("0123456789abcdef", "splash-replies")
+                runtime.capabilities = dataclasses.replace(
+                    engine_ready(window), replies_file=replies
+                )
                 with contextlib.ExitStack() as stack:
                     for patch in self.main_starting(
                         main_args(max_context=max_context), runtime
@@ -349,11 +344,14 @@ class ServerMainTests(unittest.TestCase):
                     stack.enter_context(mock.patch.object(api, "check_capabilities"))
                     status = stack.enter_context(mock.patch.object(api, "print_status"))
                     api.main()
+                    frontend = api.Frontend
                 context = "1,010,000" if window == 1010000 else "256K"
                 status.assert_any_call(
                     f"Ready · test-model · context {context} · text only"
                     " · http://127.0.0.1:8000"
                 )
+                turns = frontend.return_value.prompt_tokenizer.turns
+                self.assertEqual(turns.persist.call_args.args[0](), replies)
 
     def test_main_checks_the_tokenizer_against_the_engines_ready(self):
         """Once the engine is Ready, a tokenizer whose stop texts are not its
@@ -387,10 +385,7 @@ class ServerMainTests(unittest.TestCase):
         )
 
     def test_every_failed_start_records_its_kind(self):
-        """A tokenizer the loader cannot read fails the start as the model's;
-        an error the server does not expect, as internal, its traceback kept.
-        Either way the record names the failure, so the app reports it
-        instead of a crash."""
+        """So that the app reports it instead of a crash."""
         record = Path(self.enterContext(tempfile.TemporaryDirectory())) / "s.json"
         for fault, ends, written in (
             (
@@ -431,12 +426,8 @@ class ServerMainTests(unittest.TestCase):
                 )
 
     def test_a_start_writes_its_serve_record(self):
-        """The record says the server is loading while the engine starts,
-        warming once the engine says it warms up, with the steps of its
-        warm-up done of all (serve_record_warming_golden.json), then, for a
-        start the engine refuses, the engine's class and numbers, as the app
-        reads them (serve_record_golden.json); for one the server refuses, its
-        own class."""
+        """Loading, warming with the steps done, then the failure's class and
+        numbers."""
         record = Path(self.enterContext(tempfile.TemporaryDirectory())) / "s.json"
         warming = json.loads((GOLDEN / "serve_record_warming_golden.json").read_text())
         golden = json.loads((GOLDEN / "serve_record_golden.json").read_text())
@@ -500,11 +491,7 @@ class ServerMainTests(unittest.TestCase):
                 self.assertEqual(list(record.parent.iterdir()), [record])
 
     def test_the_engines_refusals_before_it_plans_reach_the_serve_record(self):
-        """The engine (build/splash, which make test-python builds) refuses a
-        MAX_CONTEXT past the model's, a root without the model's directories,
-        a model it cannot serve and a loop adapter over a target other than
-        Qwen4's before it plans a start: the serve record keeps each refusal's
-        class and the words the engine reported."""
+        """From build/splash itself, with the words it reported."""
         directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
         record = directory / "s.json"
 
@@ -577,9 +564,7 @@ class ServerMainTests(unittest.TestCase):
                 )
 
     def test_a_start_names_the_loop_adapter_it_serves_and_its_passes(self):
-        """The console and the log say a loop runs: the adapter, by the name
-        it was given, and the passes its manifest names. A Hub one serves from
-        the folder the Hub cache holds it in (hub.loop_adapter_folder)."""
+        """By the name it was given; a Hub one serves from its folder in the cache."""
         adapter = api.ROOT / "dev/tests/fixtures/loop-adapter"
         named = api.serve_options.HubLoopAdapter("owner/looped", "mlx/default_t3")
         for loop_adapter in (adapter, named):
@@ -613,9 +598,7 @@ class ServerMainTests(unittest.TestCase):
                 self.assertEqual(api._loop_passes(folder), named)
 
     def test_an_effort_for_every_request_needs_a_model_that_takes_one(self):
-        """--reasoning-effort stops the start of a model that decides itself
-        whether to reason, before its tokenizer loads, as a refusal of the
-        command line; the frontend of a model that takes an effort gets it."""
+        """Before the tokenizer loads."""
         record = Path(self.enterContext(tempfile.TemporaryDirectory())) / "s.json"
         args = main_args(serve_record=record, reasoning_effort="none")
         with contextlib.ExitStack() as stack:
@@ -645,9 +628,7 @@ class ServerMainTests(unittest.TestCase):
             self.assertEqual(api.Frontend.call_args.kwargs["reasoning_effort"], "none")
 
     def test_a_video_s_frames_are_served_within_the_pixel_cap(self):
-        """The engine holds a video's groups to the patches --max-image-pixels
-        allows, as it holds an image: under a lower cap the frontend resizes
-        a frame into fewer tokens, and the engine stages a video of them."""
+        """Under a lower cap a frame takes fewer tokens."""
         for args, tokens, staged in (
             (main_args(), 256, "1445068800"),
             (main_args(max_image_pixels=65536), 16, "90316800"),
@@ -710,12 +691,7 @@ class ServerMainTests(unittest.TestCase):
         self.assertEqual(phases, [(True, {"pid": 4242, "phase": "ready"})])
 
     def test_a_server_that_stops_restarting_its_engine_exits_saying_why(self):
-        """A server whose engine fails past restarting stops as SIGTERM stops
-        it, its engine closed, and exits with status 69 (EX_UNAVAILABLE), its
-        record naming why as the app reads it (serve_record_stopped_golden.json),
-        so that what supervises it, launchd's KeepAlive or the app, sees it end
-        (it went on answering /health, every request refused, until someone
-        restarted it)."""
+        """With EX_UNAVAILABLE, so that launchd's KeepAlive or the app sees it end."""
         keep_stop_signals(self)
         record = Path(self.enterContext(tempfile.TemporaryDirectory())) / "s.json"
         runtime = FakeRuntime()
@@ -781,10 +757,8 @@ class ServerMainTests(unittest.TestCase):
         self.assertEqual(json.loads(record.read_text()), golden | {"pid": os.getpid()})
 
     def main_relaunching(self, record, serve, relaunch=lambda: None):
-        """main() over a real backend and a runtime stand-in whose engine is
-        relaunched: its patches. `serve(fail)` runs once the server is ready,
-        where fail() fails the engine that serves; `relaunch()` runs as the
-        engine started in its place loads."""
+        """The patches of main() over a real backend: `serve(fail)` runs once ready,
+        where fail() fails the engine; `relaunch()` as the next one loads."""
         runtime = FakeRuntime()
         starts = []
 
@@ -828,12 +802,8 @@ class ServerMainTests(unittest.TestCase):
         )
 
     def test_the_record_follows_a_relaunch(self):
-        """The record follows the engine's life, not its first start alone:
-        once the engine of a ready server fails it says recovering, as the
-        app reads it (serve_record_recovering_golden.json), while the engine
-        started in its place loads, and ready again once that one serves,
-        under the same pid (it said ready throughout, so that what supervised
-        the server by the file took the relaunch's load for a runaway)."""
+        """Recovering while the engine in its place loads, then ready again, under the
+        same pid."""
         keep_stop_signals(self)
         record = Path(self.enterContext(tempfile.TemporaryDirectory())) / "s.json"
         golden = json.loads(
@@ -863,10 +833,7 @@ class ServerMainTests(unittest.TestCase):
         self.assertEqual(list(record.parent.iterdir()), [record])
 
     def test_a_ready_server_serves_on_when_its_record_cannot_be_written(self):
-        """A record a ready server cannot write, its directory gone, is a
-        warning line and nothing more: through its engine's failure and the
-        relaunch the server serves on and stops as any other does, where the
-        start's ready record that cannot be written ends the start."""
+        """A warning line, and nothing more."""
         keep_stop_signals(self)
         directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
         (directory / "run").mkdir()
@@ -903,9 +870,7 @@ class ServerMainTests(unittest.TestCase):
         )
 
     def test_a_failed_start_whose_record_cannot_be_written_ends_as_it_would(self):
-        """With the record's directory gone, a start the server refuses still
-        exits with status 1 and an error it does not expect still raises
-        itself: the record cannot replace the failure."""
+        """The record cannot replace the failure."""
         record = Path(self.enterContext(tempfile.TemporaryDirectory())) / "gone/s.json"
         for fault, ends in (
             (
@@ -944,11 +909,7 @@ class ServerMainTests(unittest.TestCase):
                 )
 
     def test_a_server_whose_ready_record_cannot_be_written_ends_before_serving(self):
-        """The app takes a server for ready from its record alone: one that
-        cannot say ready in it, its directory gone once it listens, has not
-        started and exits with status 1 before it serves, its one error
-        naming the record and the system's error, so that the app sees it
-        stop instead of waiting on it."""
+        """The app would wait on it."""
         directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
         (directory / "run").mkdir()
         record = directory / "run/s.json"
@@ -1022,10 +983,7 @@ class ServerMainTests(unittest.TestCase):
                 self.assertIs(warning in status, warned)
 
     def test_main_raises_a_queue_size_below_the_lanes_with_a_warning(self):
-        # A --queue-size below --max-concurrent-requests admits the lanes, in
-        # the runtime's pending limit and the server's capacity alike, and
-        # the start says so; auto and a size at or above the lanes start as
-        # they are, without the warning.
+        # In the runtime's pending limit and the server's capacity alike.
         for queue, lanes, admitted in (
             (3, 4, 4),
             (32, 64, 64),
@@ -1095,10 +1053,8 @@ class ServerMainTests(unittest.TestCase):
         self.assertIn("Error · late", stderr.getvalue())
 
     def test_main_stops_the_engine_it_started_for_an_unservable_chat_template(self):
-        """The engine starts before the tokenizer loads, so that it reads its
-        weights meanwhile; a tokenizer whose template the server cannot serve
-        stops it and reports the template's error, in the record once the
-        engine has stopped, whose warm-up would otherwise record over it."""
+        """The record is written once the engine has stopped, whose warm-up would write
+        over it."""
         server = mock.Mock()
         order = []
         runtime = mock.Mock()
@@ -1144,9 +1100,6 @@ class ServerMainTests(unittest.TestCase):
         )
 
     def test_an_engine_that_fails_while_the_tokenizer_loads_reports_its_error(self):
-        """The engine started first fails while the server loads its
-        tokenizer: the start reports the engine's error once, from the one
-        engine it started, and serves nothing."""
         message = "--max-context 1000000 exceeds what this Mac's memory allows"
         failed = native_wire.StartFailedEvent(
             native_wire.StartFailureKind.CONTEXT_BUDGET,
@@ -1311,9 +1264,7 @@ class ServerMainTests(unittest.TestCase):
                 self.assertIn(f"Error · {directory} {refusal}", self.refusal(directory))
 
     def test_main_refuses_a_model_directory_it_cannot_hold(self):
-        # Holding takes the installation lock of the models directory, which
-        # the server must be able to write. A lock it cannot open is no
-        # failure to start the HTTP server, whose socket is already bound.
+        # Holding takes that directory's installation lock, which needs write access.
         models = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         served = models / ".resolved/assembly"
         served.mkdir(parents=True)
