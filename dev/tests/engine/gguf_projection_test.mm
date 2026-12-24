@@ -1001,7 +1001,7 @@ void fourSegments(MetalBackend &backend) {
 // Each plan is its tensors' own, and each tensor's columns its own plan's bits.
 void sideBySidePlans(MetalBackend &backend) {
   constexpr uint32_t N = 1024, K = 2304;
-  const std::vector<float> x = activations(Inputs::Dense, kMaximumFineStagedRows, K);
+  const std::vector<float> x = activations(Inputs::Dense, kMaximumFragmentStagedRows, K);
   std::set<std::string> tiles;
   for (const Fmt f : {Q80, Q4K}) {
     const Tensor a = tensor(backend, f, N, K), b = tensor(backend, f, N, K);
@@ -1220,13 +1220,13 @@ void prefill(MetalBackend &backend, const Linear &linear, uint32_t K, const std:
                       within(dots, true), covered, name);
       }
     }
-    const bool fine = linear.calibration().projection.stagedFragments;
+    const bool fragments = linear.calibration().projection.stagedFragments;
     for (const uint32_t rows : {8u, 16u, 24u, 32u, 33u, 40u, 48u, 56u, 57u, 64u, 65u, 72u, 80u, 96u, 97u, 112u, 120u,
                                 128u, 129u, 144u, 160u, 168u, 192u})
       for (const uint32_t splits : {1u, splitChunk, 8u}) {
         if (splits == 8 && (rows <= 32 || !stagedTakesSplits(K, 8)))
           continue;
-        if (rows > (fine ? kMaximumFineStagedRows : kMaximumStagedRows)) continue;
+        if (rows > (fragments ? kMaximumFragmentStagedRows : kMaximumStagedRows)) continue;
         const LinearWorkload chunk{{columns, K}, rows, epilogue};
         const LinearPlan plan =
             Linear::plan(chunk, config(linear, LinearTile::GgufStaged, splits), FloatOutput::BFloat16);
@@ -1292,10 +1292,10 @@ void prefill(MetalBackend &backend, const Linear &linear, uint32_t K, const std:
   section("prefill: " + coveredCount(formats) + " formats, K " + std::to_string(K) +
           ", plain/residual/gate-up/up-with-gate and fused segments, the prefill tile over 200-, 168- and 136-row chunks and "
           "chunks of 8-" +
-          std::to_string(linear.calibration().projection.stagedFragments ? kMaximumFineStagedRows : kMaximumStagedRows) +
+          std::to_string(linear.calibration().projection.stagedFragments ? kMaximumFragmentStagedRows : kMaximumStagedRows) +
           " rows (S 1 and " + std::to_string(splitChunk) + (stagedTakesSplits(K, 8) ? ", and 8 past 32 rows" : "") +
           ") within fp64, equal to the prefill tile unsplit, whose rows no row group changes; a fused chunk in one "
-          "dispatch up to one row group, bitwise its segments' own; a chunk's last rows alone bitwise the chunk's");
+          "dispatch, bitwise its segments' own; a chunk's last rows alone bitwise the chunk's");
 }
 
 // ---------------------------------------------------------------- int8 decode

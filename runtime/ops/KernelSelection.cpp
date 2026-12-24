@@ -34,7 +34,7 @@ constexpr bool registerBoundsHold(const RegisterBoundary &boundary) noexcept {
   return true;
 }
 static_assert(kApple9Projection.prefillDecodeTileRows >= kMaximumDecodeTileRows &&
-                  kApple9Projection.prefillDecodeTileRows <= kMaximumFineStagedRows &&
+                  kApple9Projection.prefillDecodeTileRows <= kMaximumFragmentStagedRows &&
                   kApple10Projection.prefillDecodeTileRows >= kMaximumDecodeTileRows &&
                   kApple10Projection.prefillDecodeTileRows <= kMaximumStagedRows &&
                   kApple10LargeProjection.prefillDecodeTileRows >= kMaximumDecodeTileRows &&
@@ -156,15 +156,13 @@ bool registers(const RegisterBoundary &boundary, FormatClass formatClass, uint32
          4 * columnTiles * tiles < uint64_t{boundary.belowQuarters[size_t(formatClass)][tiles - 1]} * cores;
 }
 
-// Each row group stores its own partials, so several split as one over as many times the columns, and one of Apple9's
-// 64 rows as two of 32.
+// Several row groups split as one group over as many times the columns, since each group stores its own partials.
 LinearConfig staged(const ProjectionCalibration &p, uint32_t n, uint32_t k, uint32_t rows, uint32_t bits16,
                     uint32_t cores, Passes passes) {
   const bool fragments = p.stagedFragments;
   const StagedRowGroups groups =
-      stagedRowGroups(std::min(rows, fragments ? kMaximumFineStagedRows : kMaximumStagedRows), fragments);
-  const uint32_t counted = groups.groups * (fragments && groups.rows == kMaximumDecodeTileRows ? 2 : 1);
-  const SplitChoice choice = splitsFor(p.stagedSplits, counted * n, k, groups.groups > 1 ? groups.rows : rows,
+      stagedRowGroups(std::min(rows, fragments ? kMaximumFragmentStagedRows : kMaximumStagedRows), fragments);
+  const SplitChoice choice = splitsFor(p.stagedSplits, groups.counted * n, k, groups.groups > 1 ? groups.rows : rows,
                                        bits16, cores, passes);
   return {.tile = LinearTile::GgufStaged, .splits = choice.splits, .oneGateUpPass = choice.onePass, .fragments = fragments};
 }

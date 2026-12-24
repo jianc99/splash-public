@@ -69,7 +69,7 @@ __attribute__((always_inline)) inline void split_add(uint splits, uint rows, uin
     split_sums(sums, splits, (max(count, first) - first) * Tensors, [&](uint s, uint i) {
       const uint r = first + i / Tensors;
       return *reinterpret_cast<device coherent(device) const Wide *>(
-          at(s, r ? min(row(r), rows - 1) : row(0), column, i % Tensors));
+          at(s, r ? min(row(r), rows - 1) : row(0), column, i % Tensors)); // clamped, row(0) takes uniform registers
     });
 #pragma unroll
     for (ushort i = 0; i < Pass; ++i)

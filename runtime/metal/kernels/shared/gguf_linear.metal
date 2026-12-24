@@ -111,7 +111,7 @@ template <class F> struct one_quant_format {
   template <class Body> void operator()(uint, Body body) const { body(F()); }
 };
 constant uint kDecodeEpilogue [[function_constant(GGUF_CONSTANT_DECODE_EPILOGUE)]];
-constant uint kFragmentRows [[function_constant(GGUF_CONSTANT_FRAGMENT_ROWS)]];
+constant uint kStagedRows [[function_constant(GGUF_CONSTANT_STAGED_ROWS)]];
 // The two forms of a decode tile: its columns, its most rows, the simdgroups that share those of 32 columns and the steps
 // whose weights they stage. A matmul2d of `Rows` a simdgroup.
 template <ushort Rows> struct MatmulTile {
@@ -128,12 +128,11 @@ template <ushort Rows> struct MatmulTile {
                                                                       lane, begin, end, first, acc);
   }
 };
-// Apple9's fragments of kFragmentRows, shared by `Simdgroups`, each of up to `Rows`. More columns would only make their
-// simdgroups wait for each other.
+// Apple9's fragments of kStagedRows, shared by `Simdgroups`, each of up to `Rows`.
 template <ushort Rows, ushort Simdgroups> struct FragmentTile {
   static constexpr constant ushort Columns = GGUF_STAGED_COLUMNS, Most = Rows * Simdgroups, Team = Simdgroups,
-                                   Stages = Simdgroups;
-  static uint rows() { return kFragmentRows; }
+                                   Stages = 2 * Simdgroups;
+  static uint rows() { return kStagedRows; }
   static StagedFragments<Rows> sums(device bfloat *, uint, threadgroup half *, uint lane, uint live) {
     return {{}, sgmatrix::lane_map(lane), live / 8};
   }

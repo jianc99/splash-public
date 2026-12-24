@@ -9,7 +9,7 @@
 using namespace metal;
 using namespace mpp::tensor_ops;
 
-// Staged tiles: dequantize the weights into a half stage and run matmul2d on it.
+// Staged tiles: dequantize the weights into a half stage and multiply it.
 // Includers set `#pragma clang fp reassociate(off)` first.
 
 constant constexpr uint kStagedSimdgroupStage = 2 * GGUF_STAGED_COLUMNS * GGUF_STAGED_STEP;
@@ -290,51 +290,50 @@ template <class F> struct StagedColumn {
   }
 };
 
-// gguf_staged_steps with fragments: the simdgroups stage a step each and all multiply every step.
+// gguf_staged_steps with fragments: the simdgroups stage a step each, in turn into two sets of stages, and all multiply
+// every step, by two input fragments of the weights at a time, as those of a whole step spill beside the sums.
 template <class F, ushort Simdgroups, ushort Rows>
 inline void gguf_fragment_steps(device const bfloat *input, device uchar *w0, device uchar *w1, device uchar *meta,
-                                uint input_size, uint origin, threadgroup half *stage, threadgroup half2 *tl, uint lane,
+                                uint input_size, uint origin, threadgroup half *stages, threadgroup half2 *tl, uint lane,
                                 uint simdgroup, uint step_begin, uint step_end, thread StagedFragments<Rows> &acc) {
-  constexpr ushort Stage = GGUF_STAGED_COLUMNS * GGUF_STAGED_STEP;
-  constexpr ushort Columns = GGUF_STAGED_COLUMNS / 8, Inputs = GGUF_STAGED_STEP / 8;
-  const auto barrier = [] {
-    if constexpr (Simdgroups == 1) simdgroup_barrier(mem_flags::mem_threadgroup);
-    else threadgroup_barrier(mem_flags::mem_threadgroup);
-  };
+  constexpr ushort Stage = GGUF_STAGED_COLUMNS * GGUF_STAGED_STEP, Columns = GGUF_STAGED_COLUMNS / 8, Inputs = 2;
   const sgmatrix::Lane l = acc.lane;
-  const auto multiply = [&](uint step, threadgroup const half *weights) __attribute__((always_inline)) {
-    half2 b[Inputs][Columns];
+  const auto multiply = [&](uint step, threadgroup const half *stage) __attribute__((always_inline)) {
+    staged_opened<GGUF_STAGED_STEP / (8 * Inputs)>([&](ushort part) __attribute__((always_inline)) {
+      const uint first = part * 8 * Inputs;
+      half2 b[Inputs][Columns];
 #pragma unroll
-    for (ushort k = 0; k < Inputs; ++k)
+      for (ushort k = 0; k < Inputs; ++k)
 #pragma unroll
-      for (ushort c = 0; c < Columns; ++c) {
-        threadgroup const half *at = weights + (c * 8 + l.fn) * GGUF_STAGED_STEP + k * 8 + l.fm;
-        b[k][c] = half2(at[0], at[GGUF_STAGED_STEP]);
-      }
-    staged_opened<Rows / 8>([&](ushort r) __attribute__((always_inline)) {
-      if (r >= acc.live) return;
-      device const bfloat2 *a = reinterpret_cast<device const bfloat2 *>(input + (r * 8 + l.fm) * input_size +
-                                                                         step * GGUF_STAGED_STEP + l.fn);
+        for (ushort c = 0; c < Columns; ++c) {
+          threadgroup const half *at = stage + (c * 8 + l.fn) * GGUF_STAGED_STEP + first + k * 8 + l.fm;
+          b[k][c] = half2(at[0], at[GGUF_STAGED_STEP]);
+        }
+      staged_opened<Rows / 8>([&](ushort r) __attribute__((always_inline)) {
+        if (r >= acc.live) return;
+        device const bfloat2 *a = reinterpret_cast<device const bfloat2 *>(input + (r * 8 + l.fm) * input_size +
+                                                                           step * GGUF_STAGED_STEP + first + l.fn);
 #pragma unroll
-      for (ushort c = 0; c < Columns; ++c)
+        for (ushort c = 0; c < Columns; ++c)
 #pragma unroll
-        for (ushort k = 0; k < Inputs; ++k) sgmatrix::mma_acc(acc.at[r][c], a[k * 4], b[k][c]);
+          for (ushort k = 0; k < Inputs; ++k) sgmatrix::mma_acc(acc.at[r][c], a[k * 4], b[k][c]);
+      });
     });
   };
   StagedColumn<F> weights;
   weights.begin(w0, w1, meta, input_size, origin, lane, min(step_begin + simdgroup, step_end - 1), true);
   for (uint round = step_begin; round < step_end; round += Simdgroups) {
     const uint own = round + simdgroup;
+    threadgroup half *stage = stages + (round - step_begin) / Simdgroups % 2 * Simdgroups * Stage;
     if (own < step_end)
       dequant32<F, true>(weights.packed, weights.hdr, own % F::MetaGroups, tl,
                          stage + simdgroup * Stage + lane * GGUF_STAGED_STEP);
-    barrier();
+    if constexpr (Simdgroups == 1) simdgroup_barrier(mem_flags::mem_threadgroup);
+    else threadgroup_barrier(mem_flags::mem_threadgroup);
     if (own + Simdgroups < step_end) weights.load(own, own + Simdgroups);
-    // The condition holds the second step's loads back: beside the first's operands they spill.
     staged_opened<Simdgroups>([&](ushort s) __attribute__((always_inline)) {
       if (round + s < step_end) multiply(round + s, stage + s * Stage);
     });
-    barrier();
   }
 }
 

@@ -160,8 +160,8 @@ void apple9StagesPastTheRegisterTile() {
   };
   static constexpr Step kSteps[] = {{40, 40, 1},  {48, 48, 1},  {56, 56, 1},  {64, 64, 1},  {72, 24, 3},
                                     {80, 40, 2},  {96, 48, 2},  {112, 56, 2}, {120, 40, 3}, {128, 64, 2},
-                                    {144, 48, 3}, {160, 40, 4}, {168, 56, 3}, {192, 64, 3}};
-  static_assert(std::end(kSteps)[-1].rows == kMaximumFineStagedRows, "the steps end at the staged tile's most rows");
+                                    {144, 48, 3}, {160, 40, 4}, {168, 56, 3}, {192, 48, 4}};
+  static_assert(std::end(kSteps)[-1].rows == kMaximumFragmentStagedRows, "the steps end at the staged tile's most rows");
   const Projection down = blockProjection(5120, 17408, 1),
                    fused = blockProjection(12288, 2048, std::array<uint32_t, 3>{GGUF_FMT_Q4K, GGUF_FMT_Q4K, GGUF_FMT_Q80});
   for (const uint32_t cores : {1U, 10U, 11U, 14U, 40U, 60U, 80U})
@@ -197,7 +197,7 @@ void decodeStepsRunRowGroups() {
                                   448U, 449U}) {
         const LinearWorkload w{{p->outputSize, p->inputSize}, rows, LinearEpilogue::Residual};
         const LinearPlan step = gpu(9, cores, StepKind::Decode).plan(w, *p), chunk = gpu(9, cores).plan(w, *p);
-        const bool groups = rows <= kMaximumFineStagedRows;
+        const bool groups = rows <= kMaximumFragmentStagedRows;
         if (step.configuration().tile != (groups ? LinearTile::GgufStaged : LinearTile::GgufPrefill) ||
             (groups && step.storageRows() != stagedTileRows(rows, true)) ||
             chunk.configuration() != step.configuration() || chunk.storageRows() != step.storageRows())
@@ -644,22 +644,23 @@ void ggufPlans() {
             "GGUF tile rows and splits");
   }
   // The staged tile runs plans of at most 128 rows, in whole 8 of at most 192.
-  for (const auto [rows, fine] : {std::pair{129U, false}, {193U, true}})
+  for (const auto [rows, fragments] : {std::pair{129U, false}, {193U, true}})
     rejects([&] { (void)Linear::plan({{5120, 17408}, rows, LinearEpilogue::None},
-                                     {.tile = LinearTile::GgufStaged, .fragments = fine}, FloatOutput::BFloat16); },
+                                     {.tile = LinearTile::GgufStaged, .fragments = fragments}, FloatOutput::BFloat16); },
             "the staged block tile runs plans of up to 128 rows, in whole 8 of up to 192",
             "the staged tile took " + std::to_string(rows) + " rows");
   require(Linear::plan({{5120, 17408}, 192, LinearEpilogue::None},
                        {.tile = LinearTile::GgufStaged, .splits = 4, .fragments = true}, FloatOutput::BFloat16)
                   .scratchSize()
-                  .counters == 3 * 5120 / GGUF_STAGED_COLUMNS * sizeof(uint32_t),
-          "three row groups count their partitions apart");
+                  .counters == 4 * 5120 / GGUF_STAGED_COLUMNS * sizeof(uint32_t),
+          "four row groups count their partitions apart");
   for (const LinearConfig config : {LinearConfig{.tile = LinearTile::GgufPrefill, .fragments = true},
                                     {.tile = LinearTile::GgufRegister, .fragments = true},
                                     {.tile = LinearTile::GgufStaged, .oneGateUpPass = true, .fragments = true},
+                                    {.tile = LinearTile::GgufStaged, .spread = true, .fragments = true},
                                     {.tile = LinearTile::GgufStaged, .fragments = true, .decodeInt8 = true}})
     rejects([&] { (void)Linear::plan({{5120, 16384}, 16, LinearEpilogue::GateUp}, config, FloatOutput::BFloat16); },
-            "only a staged block plan in bf16 activations, a gate/up pair's in two passes, holds whole 8 rows",
+            "only a staged block plan in bf16 activations, unspread and a pair's in two passes, holds whole 8 rows",
             "another tile held whole 8 rows");
   rejects([&] { (void)Linear::plan(down, {.tile = LinearTile::GgufStaged, .splits = 3}, FloatOutput::BFloat16); },
           "staged block splits take whole pairs of 32-input steps", "the staged tile split K three ways");

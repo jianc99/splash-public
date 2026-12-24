@@ -17,6 +17,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 
 namespace splash::ops {
 
@@ -131,20 +132,25 @@ inline constexpr uint32_t kMaximumInt8Rows = 32;
   return rows <= 8 ? 8 : fragments ? (rows + 7) / 8 * 8 : (rows + 15) / 16 * 16;
 }
 // The row groups of one staged dispatch, all of one height: groups of mixed heights would compute fewer rows but need
-// more pipelines at start. `fragments` picks the groups that compute the fewest rows, and of those the fewest groups.
-inline constexpr uint32_t kFewestFineGroupRows = 24;
-inline constexpr uint32_t kMaximumFineStagedRows = GGUF_FINE_STAGED_ROWS;
+// more pipelines at start. `fragments` picks the groups that compute the fewest rows, then count least, then are fewest.
+inline constexpr uint32_t kFewestFragmentGroupRows = 24;
+inline constexpr uint32_t kMaximumFragmentStagedRows = GGUF_FRAGMENT_STAGED_ROWS;
 struct StagedRowGroups final {
   uint32_t rows = 0, groups = 0;
+  // As the split laws count them: a group of 64 rows of fragments as two of 32, or its partials would outgrow theirs.
+  uint32_t counted = groups;
 };
 [[nodiscard]] constexpr StagedRowGroups stagedRowGroups(uint32_t rows, bool fragments = false) noexcept {
-  if (rows <= kMaximumDecodeTileRows) return {stagedGroupRows(rows, fragments), 1};
-  if (!fragments) return {stagedGroupRows((rows + 1) / 2), 2};
+  if (!fragments)
+    return rows <= kMaximumDecodeTileRows ? StagedRowGroups{stagedGroupRows(rows), 1}
+                                          : StagedRowGroups{stagedGroupRows((rows + 1) / 2), 2};
   StagedRowGroups fewest;
   for (uint32_t groups = (rows + kMaximumDecodeTileRows - 1) / kMaximumDecodeTileRows;; ++groups) {
-    const uint32_t height = stagedGroupRows((rows + groups - 1) / groups, true);
-    if (height < kFewestFineGroupRows) return fewest;
-    if (!fewest.groups || height * groups < fewest.rows * fewest.groups) fewest = {height, groups};
+    const uint32_t height = stagedGroupRows((rows + groups - 1) / groups, true),
+                   counted = height == kMaximumDecodeTileRows ? 2 * groups : groups;
+    if (fewest.groups && height < kFewestFragmentGroupRows) return fewest;
+    if (!fewest.groups || std::pair(height * groups, counted) < std::pair(fewest.rows * fewest.groups, fewest.counted))
+      fewest = {height, groups, counted};
   }
 }
 // The most rows of a hyper-connection's up projection on Apple9's row groups; past them the prefill tile fuses the mix.
@@ -175,7 +181,7 @@ static_assert(GGUF_PREFILL_SHORT_ROWS == GGUF_PREFILL_INT8_ROWS && 2 * GGUF_PREF
   return (rows + GGUF_PREFILL_SHORT_ROWS - 1) / GGUF_PREFILL_SHORT_ROWS * GGUF_PREFILL_SHORT_ROWS;
 }
 static_assert([] {
-                for (uint32_t rows = 1; rows <= kMaximumFineStagedRows; ++rows)
+                for (uint32_t rows = 1; rows <= kMaximumFragmentStagedRows; ++rows)
                   if (stagedTileRows(rows, true) >
                       (rows <= kMaximumStagedRows ? stagedTileRows(rows) : prefillStorageRows(rows)))
                     return false;

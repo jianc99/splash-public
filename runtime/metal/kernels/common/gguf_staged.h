@@ -78,8 +78,7 @@ inline void dequant32_chunks(typename F::Payload w, typename F::Meta meta, ushor
     sink(c, lo, hi);
   }
 }
-// A tile of 32 rows or more (Wide) reads Q4_K and 8-bit codes directly. Others read so leave the fp64 bound under
-// shader validation on Apple9.
+// Wide reads Q4_K and 8-bit codes directly: a matmul2d tile below 32 rows then leaves the fp64 bound under validation.
 template <class F, bool Wide = false>
 inline void dequant32(typename F::Payload w, typename F::Meta meta, ushort j, threadgroup half2 *tl,
                       threadgroup half *dst) {

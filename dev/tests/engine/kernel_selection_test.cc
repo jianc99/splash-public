@@ -422,7 +422,7 @@ std::string describe(const LinearScratchSize &s) {
   return line.str();
 }
 
-constexpr uint32_t kPrefillRows[] = {1, 8, 9, 16, 17, 24, 32, 33, 48, 64, 65, 128, 512, 2048};
+constexpr uint32_t kPrefillRows[] = {1, 8, 9, 16, 17, 24, 32, 33, 48, 64, 65, 128, 192, 512, 2048};
 constexpr uint32_t kWideDecodeRows[] = {40, 48, 56, 64};
 static_assert(kWideDecodeRows[std::size(kWideDecodeRows) - 1] == kMaximumDecodeTileRows);
 constexpr uint32_t kHyperLowRows[] = {1, 2, 3, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128};
@@ -1523,10 +1523,10 @@ void decodeClassesHold(const std::string &name, const ExecutionPlans &plans, std
   // count of rows the staged row groups store.
   std::vector<uint32_t> wide = staged;
   const bool accelerator = plans.calibration().matmulLanes == MatmulLanes::Quads,
-             fine = plans.calibration().projection.stagedFragments;
+             fragments = plans.calibration().projection.stagedFragments;
   for (uint32_t rows = kMaximumStagedRows + 1; rows <= most; ++rows)
-    if (rows % 128 == 1 || (accelerator && rows % 64 == 1) || (fine && rows == kMaximumFineStagedRows + 1) ||
-        (fine && rows <= kMaximumFineStagedRows && stagedTileRows(rows, true) != stagedTileRows(rows - 1, true)))
+    if (rows % 128 == 1 || (accelerator && rows % 64 == 1) || (fragments && rows == kMaximumFragmentStagedRows + 1) ||
+        (fragments && rows <= kMaximumFragmentStagedRows && stagedTileRows(rows, true) != stagedTileRows(rows - 1, true)))
       wide.push_back(rows);
   if (dense != wide)
     misses.push_back(name + ": a decode step's classes past the decode tiles' rows start elsewhere than at each 128 "
@@ -1543,7 +1543,7 @@ void decodeClassesHold(const std::string &name, const ExecutionPlans &plans, std
         side(*(at + 1)) != side(first))
       misses.push_back(name + ": the class of " + std::to_string(first) + " rows lies between none of its own tile's");
   }
-  if (between.empty() == fine) misses.push_back(name + ": a start measures another family's classes");
+  if (between.empty() == fragments) misses.push_back(name + ": a start measures another family's classes");
   // Up to the staged tile's most rows each class holds one oQh kernel and one count of stored rows; past the decode
   // tiles none is priced by a line.
   const bool stages = trellisStaged(plans.calibration());
@@ -1552,11 +1552,11 @@ void decodeClassesHold(const std::string &name, const ExecutionPlans &plans, std
     misses.push_back(name + ": an oQh target prices a step whose kernels the start does not create");
   check("trellis rows", priced, [&](uint32_t rows) {
     return rows <= kMaximumDecodeTileRows           ? trellisKernelRows(rows, stages)
-           : fine && rows <= kMaximumFineStagedRows ? trellisStorageRows(rows, true)
+           : fragments && rows <= kMaximumFragmentStagedRows ? trellisStorageRows(rows, true)
                                                     : 0u;
   });
   const std::vector<uint32_t> trellisBetween = plans.betweenRowClasses(true);
-  if (trellisBetween.empty() == fine ||
+  if (trellisBetween.empty() == fragments ||
       std::ranges::any_of(trellisBetween, [](uint32_t first) { return first > kMaximumDecodeTileRows; }))
     misses.push_back(name + ": an oQh target's steps past the decode tiles' rows are priced on a line");
   const Linear &linear = plans.decodeLinear();
@@ -1671,7 +1671,7 @@ void decodeClassesHold(const std::string &name, const ExecutionPlans &plans, std
         }
       };
       runwaysHold("", widths, between);
-      if (f == "Qwen4-35B-A3B" && fine) runwaysHold(" oQh", classesOf(true), trellisBetween);
+      if (f == "Qwen4-35B-A3B" && fragments) runwaysHold(" oQh", classesOf(true), trellisBetween);
     }
   });
 }

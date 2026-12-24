@@ -8,15 +8,15 @@
 #define GGUF_TILE_COLUMNS 64u
 // The rows an Apple10 or Apple11 matmul computes at once.
 #define GGUF_FRAGMENT_ROWS 16u
-// Staged decode tile: two simdgroups, each staging GGUF_STAGED_STEP inputs at a time. A plan of more than
+// A matmul2d decode tile: two simdgroups, each staging GGUF_STAGED_STEP inputs at a time. A plan of more than
 // GGUF_ROW_GROUP_ROWS rows runs row groups of one height (grid.z).
 #define GGUF_ROW_GROUP_ROWS 64u
 #define GGUF_STAGED_ROWS (2u * GGUF_ROW_GROUP_ROWS)
-#define GGUF_FINE_STAGED_ROWS 192u
+#define GGUF_FRAGMENT_STAGED_ROWS 192u
 #define GGUF_STAGED_COLUMNS 32u
 #define GGUF_STAGED_STEP 32u
 #define GGUF_STAGED_THREADS (GGUF_TILE_COLUMNS / GGUF_STAGED_COLUMNS * 32u)
-// Past 32 rows a simdgroup's sums and inputs begin to spill, which at 40 still costs less than parting them 24 + 16.
+// The most rows by GGUF_STAGED_COLUMNS columns whose sums and operands a simdgroup's registers hold.
 #define GGUF_FRAGMENT_SIMDGROUP_ROWS 40u
 inline constexpr uint32_t gguf_fragment_simdgroups(uint32_t rows) {
   return (rows + GGUF_FRAGMENT_SIMDGROUP_ROWS - 1u) / GGUF_FRAGMENT_SIMDGROUP_ROWS;
@@ -43,7 +43,7 @@ inline constexpr uint32_t gguf_fragment_simdgroups(uint32_t rows) {
 #define GGUF_CONSTANT_PREFILL_INT8_PAIR 7
 #define GGUF_CONSTANT_PREFILL_INT8_HALVES 8
 // The rows of a staged decode tile of fragments, whole 8 up to GGUF_ROW_GROUP_ROWS.
-#define GGUF_CONSTANT_FRAGMENT_ROWS 9
+#define GGUF_CONSTANT_STAGED_ROWS 9
 // One simdgroup staging the same GGUF_STAGED_COLUMNS columns of both tensors of a gate/up pair.
 #define GGUF_GATE_UP_THREADS 32u
 // Rows of a bf16 prefill row group: the first `whole_groups` groups have GGUF_PREFILL_GROUP_ROWS, the rest are short.

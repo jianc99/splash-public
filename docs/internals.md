@@ -1031,12 +1031,12 @@ The rules:
    Apple9 computes 8 rows as fast a row as 16, so there the tile holds whole 8
    rows, and a plan of more than 64 the row groups of 24 to 64 rows that compute
    the fewest: three of 24 at 65-72, two of 40 to 56 up to 112, three of 40 up to
-   120, two of 64 up to 128, and three of 48 to 64 or four of 40 up to 192
-   (`ProjectionCalibration::stagedFragments`). Past 32 rows by 32 columns a
-   simdgroup's sums and inputs begin to spill, which at 40 rows costs less than
-   parting them 24 + 16; two simdgroups share those of a higher tile
-   (`gguf_fragment_simdgroups`), each staging every other step for both.
-   Its threadgroups hold 32 columns, as those of more only wait for each other.
+   120, two of 64 up to 128, and three or four of 40 to 56 up to 192
+   (`ProjectionCalibration::stagedFragments`). A simdgroup's registers hold the
+   sums and operands of 40 rows by 32 columns; two simdgroups share those of a
+   higher tile (`gguf_fragment_simdgroups`), each staging every other step for
+   both. Its threadgroups hold 32 columns, as those of more only wait for each
+   other.
    A projection of several segments runs them in one dispatch, and on Apple9 a
    decode step's vocabulary head, and the draft's over its blocks, runs passes of
    64 rows at 65-128 rows (`ops::headPassRows`). On Apple10 and Apple11 the matrix
@@ -1081,7 +1081,7 @@ The rules:
    belowQuarters x cores, a one-pass-eligible gate/up pair's column tiles
    counting both tensors'. It splits by `registerSplits`. Otherwise the staged
    tile runs at the fewest of 8, 16, 32, 48 or 64 rows (on Apple9 whole 8 up to
-   56) that hold the plan's, split by `stagedSplits` (the Apple10 wave law also picks one or two passes for a
+   64) that hold the plan's, split by `stagedSplits` (the Apple10 wave law also picks one or two passes for a
    rotated PQ2_0 pair from `onePassFromCores`), its walks spread from
    `spreadFromCores`, and a plan of one table tile unsplit on the 16-row tile
    below `sixteenRowBelowBits16` sixteenths of a bit per weight; a pair's only
@@ -1474,9 +1474,8 @@ simdgroup staging both tensors' columns; its output is bitwise the two passes' a
 A prompt chunk runs the plans of its rows like any other command, or past 64 rows on Apple10 and
 Apple11 the [int8-activation tile](#int8-activation-prefill) where it takes the weights. The
 segments of a fused projection that take no epilogue and write bf16 run in one dispatch, as a
-dispatch costs about 0.045 ms however narrow, but on the bf16 staged tile's row groups, which run
-one a segment, and on the prefill tile of Apple9 or where one of them shares its stage, which run
-one a format. A projection of tensors side by side (`Projection::sideBySide`: two or three
+dispatch costs about 0.045 ms however narrow, but on the prefill tile of Apple9 or where one of them
+shares its stage, which run one a format. A projection of tensors side by side (`Projection::sideBySide`: two or three
 projections of one input, each one tensor of one shape and format) takes the plan one of them takes
 alone, over all their columns (`ProjectionShape::planOutputs`, which the arena bound and the storage
 rows also follow): every tile runs a fused projection's segments at one configuration each as its
@@ -1512,9 +1511,8 @@ in registers without a residency step in their time, split by tiers (`TierLaw`: 
 core, inputs per partition and partitions, measured on a 40-core M3 Max, Apple9's staged tile taking
 the register tile's of eight partitions, each of whole pairs of its 32-input steps,
 `ops::stagedTakesSplits`); past 56 rows Apple9's staged tile splits as a grid of as many times its
-columns as it has row groups, one of 64 rows counting as two of 32. Apple10 and
-Apple11 split the register tile below one wave only to two
-threadgroups per core, not four. Partitions stop at eight, but the register tile splits a grid that
+columns as it has row groups, one of 64 rows counting as two of 32. Apple10 and Apple11 split the
+register tile below one wave only to two threadgroups per core, not four. Partitions stop at eight, but the register tile splits a grid that
 eight leave below three threadgroups per core into sixteen while partitions keep 512 inputs
 (Qwen3.8-Flash-Next's hyper-connection down projection, 320 columns over 10240 inputs; by width on
 the 10-core M4, eight instead took up to 21% more). The tile and the split follow the step's rows on
@@ -1680,7 +1678,7 @@ average, with `_f32` where it writes fp32 rows. The column tile's are `gguf_colu
 tile's `gguf_matrix_<e>_<m16|m32|w32>` and `gguf_matrix_a_m48`, and the prefill tile's
 `gguf_prefill_<format>_<e>`, on the shared stage `gguf_prefill_shared_<format>_<e>`. The staged decode ones are
 `gguf_decode_<format>_m<rows>`, on Apple9 `gguf_decode_<format>_s<simdgroups>` with the rows as a
-constant (`GGUF_CONSTANT_FRAGMENT_ROWS`), and the register ones `gguf_decode_sg_<format>_l<lanes>`, whose
+constant (`GGUF_CONSTANT_STAGED_ROWS`), and the register ones `gguf_decode_sg_<format>_l<lanes>`, whose
 pipelines take their epilogue, or the logits' fp32 rows, as a function constant
 (`GGUF_CONSTANT_DECODE_EPILOGUE`), so that the library holds each tile once. Gate and up run in one pass as
 `gguf_column_gate_up` and, PQ2_0's, `gguf_decode_pq20_m<rows>_gate_up`, the experts' as

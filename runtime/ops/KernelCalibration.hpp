@@ -315,7 +315,7 @@ inline constexpr uint32_t kApple10DecodeInt8FromRows = 16;
 // Apple9 GPUs of up to this many cores count as small.
 inline constexpr uint32_t kApple9SmallGpuCores = 10;
 
-inline constexpr uint32_t kApple9PrefillDecodeTileRows = GGUF_FINE_STAGED_ROWS;
+inline constexpr uint32_t kApple9PrefillDecodeTileRows = GGUF_FRAGMENT_STAGED_ROWS;
 inline constexpr uint32_t kApple10PrefillDecodeTileRows = GGUF_ROW_GROUP_ROWS;
 
 // Threadgroups a core. A bf16 prefill dispatch of fewer runs short groups alone.

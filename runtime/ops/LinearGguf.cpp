@@ -214,7 +214,7 @@ void LinearPlan::requireConfiguration() const {
     throw std::invalid_argument("only the staged block tile spreads its walks");
   if (c.fragments && (c.tile != LinearTile::GgufStaged || c.decodeInt8 || c.oneGateUpPass || c.spread))
     throw std::invalid_argument(
-        "only a staged block plan in bf16 activations, a gate/up pair's in two passes, holds whole 8 rows");
+        "only a staged block plan in bf16 activations, unspread and a pair's in two passes, holds whole 8 rows");
   if (workload_.epilogue == LinearEpilogue::HyperLow && c.tile != LinearTile::GgufColumn &&
       c.tile != LinearTile::GgufMatrix)
     throw std::invalid_argument("only the column and matrix block tiles run the hyper-connection low step");
@@ -274,7 +274,7 @@ void LinearPlan::requireConfiguration() const {
   }
   if (!c.validSplits() || !stagedTakesSplits(k, c.splits))
     throw std::invalid_argument("staged block splits take whole pairs of 32-input steps");
-  if (!c.decodeInt8 && workload_.rows > (c.fragments ? kMaximumFineStagedRows : kMaximumStagedRows))
+  if (!c.decodeInt8 && workload_.rows > (c.fragments ? kMaximumFragmentStagedRows : kMaximumStagedRows))
     throw std::invalid_argument(
         "the staged block tile runs plans of up to 128 rows, in whole 8 of up to 192, the int8 tiles of any");
 }
@@ -455,7 +455,7 @@ void Linear::addGgufStaged(metal::CommandGraph &graph, const LinearBuffers &b,
   const uint32_t tileColumns = plan.stagedColumns();
   const metal::DispatchSize threads{simdgroups * tileColumns, 1, 1};
   const auto specializeRows = [&] {
-    if (config.fragments) graph.specialize({{GGUF_CONSTANT_FRAGMENT_ROWS, height}});
+    if (config.fragments) graph.specialize({{GGUF_CONSTANT_STAGED_ROWS, height}});
   };
   const auto tileGrid = [&](uint32_t columns) {
     return metal::DispatchSize{columns / tileColumns, splits, groups};
@@ -499,7 +499,7 @@ void Linear::addGgufStaged(metal::CommandGraph &graph, const LinearBuffers &b,
               {b.input, g.plane0, g.plane1Slot(), g.meta, u.plane0, u.plane1Slot(), u.meta, b.output, partials,
                counters},
               GgufDecodeParams{k, splits, n, u.columnOffset, config.spread},
-              {u.outputSize / GGUF_STAGED_COLUMNS, splits, 1}, {GGUF_GATE_UP_THREADS, 1, 1});
+              tileGrid(u.outputSize), threads);
     return;
   }
   // The fused kernels write bf16 only.
