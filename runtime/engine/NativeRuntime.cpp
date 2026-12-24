@@ -51,8 +51,7 @@ bool NativeRuntime::receive(std::span<const uint8_t> bytes) {
         return handleIssue(std::move(*step.issue));
       if (!step.frame)
         continue;
-      // The parser is already past a frame it yielded, so a request-scoped
-      // decode failure leaves the frames behind it to be processed.
+      // The parser is already past the frame, so the ones behind it still run.
       const protocol::FrameType type = step.frame->type;
       auto decoded = protocol::decodeFrame(std::move(*step.frame), limits_);
       if (decoded) {
@@ -138,8 +137,7 @@ void NativeRuntime::executionFailed(std::exception_ptr failure) {
     std::rethrow_exception(failure);
   } catch (const metal::MetalBackendError &error) {
     metrics_.metalFailed();
-    // A command short of GPU memory says nothing about the requests it ran
-    // (server/supervision.py Quarantine counts the other failures).
+    // Out of memory says nothing about the requests the command ran.
     engineError(error.outOfMemory() ? "metal_out_of_memory" : "metal_execution_failed",
                 error.what());
   } catch (const std::exception &error) {
@@ -159,8 +157,7 @@ void NativeRuntime::announceReady(const protocol::ReadyEvent &ready) {
     throw std::logic_error("unhealthy engine cannot become ready");
   if (ready_)
     throw std::logic_error("ready was already announced");
-  // A healthy engine's send fails only when a write failed and closed the
-  // connection; one that cannot encode the event is no longer healthy.
+  // A healthy engine's send fails only when the connection closed.
   if (!send(ready)) {
     throw std::runtime_error(engineHealthy_ ? "the connection closed before Ready"
                                             : "failed to serialize ready event");
@@ -209,8 +206,7 @@ bool NativeRuntime::handleRequest(protocol::RequestFrame &request) {
                         protocol::IssueCode::InvalidRequestId,
                         request.requestId, "request id is already active"});
   }
-  // The awake clock first: the deadline then never follows the server's,
-  // which reads its wall clock first (a cancel at it is a timeout).
+  // The awake clock first, so that the deadline never follows the server's.
   const double nowMonotonic = config_.monotonicMilliseconds();
   const uint64_t nowUnix = config_.unixMicros();
   const uint64_t remaining =
@@ -226,9 +222,6 @@ bool NativeRuntime::handleRequest(protocol::RequestFrame &request) {
     return true;
   }
 
-  // The frame dies with this handler, so its large payloads (prompt
-  // tokens, image pixels) move into the engine request. Error paths below
-  // only read the request id.
   try {
     EngineRequest engineRequest;
     engineRequest.id = request.requestId;
@@ -261,14 +254,13 @@ bool NativeRuntime::handleRequest(protocol::RequestFrame &request) {
 }
 
 bool NativeRuntime::handleCancel(const protocol::CancelFrame &cancel) {
-  // Cancel can arrive after the terminal event; it is then a no-op.
+  // A cancel can arrive after the terminal event.
   if (telemetry_.contains(cancel.requestId))
     core_.cancel(cancel.requestId, config_.monotonicMilliseconds());
   return true;
 }
 
 bool NativeRuntime::handleStop(const protocol::StopFrame &stop) {
-  // Stop can arrive after the terminal event; it is then a no-op.
   if (telemetry_.contains(stop.requestId))
     core_.stop(stop.requestId);
   return true;
@@ -287,8 +279,7 @@ bool NativeRuntime::handleMask(const protocol::MaskResponseFrame &mask) {
                       "mask response does not match the pending request");
     return true;
   }
-  // Erased before the engine reads the mask: unusable contents fail the
-  // request there, and its failure event erases the same entry.
+  // Erased first: unusable contents fail the request, which erases it too.
   pendingMasks_.erase(found);
   core_.provideMask(mask.requestId, mask.maskWords, mask.forcedTokens);
   return true;
@@ -308,19 +299,14 @@ bool NativeRuntime::handleStatus(const protocol::StatusRequestFrame &status) {
   return send(protocol::StatusJsonEvent{status.correlationId, std::move(json)});
 }
 
-// The weights go back now, as at the end of the idle release, when the engine
-// holds no request and no restore is under way, with the idle release on or
-// off; otherwise nothing changes. The answer is the status document either way,
-// whose weights section tells the caller which: `released` and not `restoring`
-// when they are given back, as a restore leaves them `released` until its last
-// image is written back.
+// Changes nothing while the engine holds a request or restores.
 bool NativeRuntime::handleRelease(const protocol::ReleaseRequestFrame &release) {
   static_cast<void>(core_.releaseWeights(config_.monotonicMilliseconds()));
   return handleStatus(protocol::StatusRequestFrame{release.correlationId});
 }
 
 bool NativeRuntime::handleGpuShare(const protocol::GpuShareFrame &share) {
-  // Before Ready the share waits for it, as --gpu-share's does.
+  // Before Ready the share waits for it.
   config_.gpuSharePercent = share.percent;
   if (ready_)
     core_.setGpuShare(share.percent, config_.monotonicMilliseconds());
@@ -329,8 +315,6 @@ bool NativeRuntime::handleGpuShare(const protocol::GpuShareFrame &share) {
 
 bool NativeRuntime::handleResponseIssue(protocol::ProtocolIssue issue, LaneOutcome outcome) {
   if (!telemetry_.contains(issue.requestId)) {
-    // Once framing establishes the request id, ignore late responses for
-    // requests that have already ended, including invalid contents.
     return true;
   }
   core_.failRequest(issue.requestId, outcome,
@@ -382,9 +366,7 @@ bool NativeRuntime::send(const protocol::EngineEvent &event) {
     return false;
   auto serialized = protocol::serializeEvent(event, limits_);
   if (!serialized) {
-    // An event the engine cannot put on the wire is an engine defect. Report
-    // it once and stop the stream, so the client sees the cause instead of a
-    // later frame that contradicts the missing one.
+    // Stop the stream, so that no later frame contradicts the missing one.
     if (config_.engineFailed)
       config_.engineFailed();
     engineHealthy_ = false;
@@ -408,8 +390,7 @@ bool NativeRuntime::send(const protocol::EngineEvent &event) {
     output_(*serialized.value);
     return true;
   } catch (...) {
-    // A write that fails ends the connection, not the engine: the transport
-    // knows whether the peer closed, is stopping the engine or failed.
+    // Ends the connection, not the engine.
     closeConnection_ = true;
     return false;
   }
@@ -462,8 +443,6 @@ void NativeRuntime::tokens(uint64_t requestId,
   double now = config_.monotonicMilliseconds();
   if (!telemetry.firstTokenMilliseconds) {
     telemetry.firstTokenMilliseconds = now;
-    // What held it: the engine's parts, and the rest of its TTFT (the
-    // host, admission, idle).
     TtftParts &parts = telemetry.ttftParts;
     const double ttft = now - telemetry.arrivedMilliseconds;
     double counted = 0.0;

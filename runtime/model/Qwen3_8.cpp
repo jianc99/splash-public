@@ -7,12 +7,8 @@
 namespace splash::model {
 namespace {
 
-// Attaches a Prism ML GGUF's input rotation, which gguf::planImages checked
-// names every quantized tensor of the target and its token table: every block
-// projection multiplies H (D x) (ops::InputRotation), the token table gathers
-// D (H r), and the GDN writes its value heads grouped, the order of the
-// rotated output projection's inputs. One signs buffer per input width; the
-// manifest fingerprint covers the signs.
+// Attaches a Prism ML GGUF's input rotation, which gguf::planImages checked: block projections multiply H (D x), the
+// token table gathers D (H r), and the GDN writes its value heads grouped.
 void rotateInputs(metal::MetalBackend &backend, Qwen3_8Weights &weights, const GgufRotation &rotation) {
   const uint64_t allocationBaseline = backend.memoryStats().allocatedBytes;
   std::map<uint32_t, metal::MetalBuffer> signs;

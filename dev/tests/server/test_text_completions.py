@@ -407,9 +407,7 @@ class TextCompletionLifecycleTests(unittest.TestCase):
                     self.assertIn(b"plain answer", payload)
 
     def test_idle_stream_keeps_alive_with_a_comment_then_empty_chunks(self):
-        # As the chat stream does: an SSE comment until the request starts,
-        # then empty text chunks, data events that clients which time out on
-        # missing data events accept.
+        # Some clients time out on missing data events, which a comment is not.
         for before_start in (True, False):
             with self.subTest(before_start=before_start):
                 plan = Plan([[4]], block=True, before_start=before_start)

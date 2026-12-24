@@ -1,8 +1,4 @@
-"""Standalone components the app passes to the installer as local folders.
-
-Check the component itself here. The engine checks it against the selected
-target when the two are used together.
-"""
+"""Standalone components the app passes to the installer as local folders."""
 
 import hashlib
 import json
@@ -17,17 +13,13 @@ INDEX = "model.safetensors.index.json"
 
 
 def _manifest(snapshot, kind, prefix):
-    # Outside snapshots and refs, so neither the engine nor Hub pruning
-    # treats our record as a model file or a branch.
+    # Outside snapshots and refs, which the engine and Hub pruning read.
     key = hashlib.sha256(f"{kind}/{prefix}".encode()).hexdigest()
     return snapshot.parent.parent / ".splash-components" / f"{snapshot.name}-{key}"
 
 
 def _read_manifest(manifest):
-    """The records a component's manifest holds of its files, each as this
-    release writes it (assembly.current_file_record), one an earlier release
-    wrote too; an entry of another shape stays as it is, for _cached to
-    check the file against."""
+    """The file records in this release's form; an entry of another shape stays."""
     return {
         name: assembly.current_file_record(entry) if isinstance(entry, dict) else entry
         for name, entry in models.read_json(manifest).items()
@@ -43,8 +35,7 @@ def pinned_adapter(snapshot, folder):
 
 
 def _record(path, old=None):
-    # Use the same timestamp fast path as installed models, without
-    # recording an absolute path in a possibly shared Hub cache.
+    # No absolute path: the Hub cache may be shared.
     keys = assembly.FILE_RECORD_KEYS - {"path"}
     previous = None
     if isinstance(old, dict) and old.keys() == keys:
@@ -55,8 +46,7 @@ def _record(path, old=None):
 
 
 def _repair(repo, name):
-    """Replace only a corrupt file of this exact commit. Never unlink the
-    old blob or follow a stray link when writing to the shared cache."""
+    """Replaces a corrupt file; never unlinks the old blob or follows a stray link."""
     from filelock import FileLock
     from huggingface_hub import hf_hub_download
 
@@ -77,8 +67,7 @@ def _repair(repo, name):
         )
 
     with FileLock(lock, mode=0o664):
-        # SIGTERM ends the installer without running thread finalizers.
-        # Only this digest's lock holder can own one of these staging dirs.
+        # Left by a killed installer; only this digest's lock holder can own one.
         prefix = f".splash-repair-{digest}-"
         for stale in root.glob(prefix + "*"):
             if stale.is_dir() and not stale.is_symlink():
@@ -112,8 +101,7 @@ def _repair(repo, name):
 
 
 def _files(repo, kind, prefix):
-    # Check the small config before fetching any weights. In particular,
-    # a target can have the same checkpoint filenames as a draft.
+    # The config first: a target can have the same checkpoint filenames as a draft.
     if kind == "lora":
         config, weights = (prefix + name for name in assembly.LORA_FILES)
         if missing := {config, weights} - repo.files:
@@ -136,8 +124,7 @@ def _files(repo, kind, prefix):
 
 
 def _draft_types(config):
-    # The engine checks each projection's shape and matching planes against
-    # the selected target. A regular draft still requires BF16 throughout.
+    # The engine checks shapes against the target. A regular draft is BF16 throughout.
     quant = models.read_json(config).get("quantization_config")
     if quant is None:
         return {}
@@ -153,8 +140,7 @@ def _draft_types(config):
 
 
 def _check_weights(path, kind, config):
-    # safe_open checks the header and payload bounds. Inspect only tensor
-    # metadata, without materializing the matrices or requiring PyTorch.
+    # safe_open checks the header and payload bounds; only metadata is read.
     from safetensors import SafetensorError, safe_open
 
     try:
@@ -198,14 +184,12 @@ def _names(repo, kind, config, weights):
 
 
 def _cached(repo, kind, prefix, record):
-    # A local listing cannot distinguish a missing optional mask from
-    # a release that never supplied one. Require the entire previous set.
+    # A listing cannot tell a missing optional mask from one never supplied.
     for filename, old in record.items():
         record[filename] = _verified_record(repo.file(filename), old)
     config, weights = _files(repo, kind, prefix)
     for filename in _names(repo, kind, config, weights) - record.keys():
-        # A snapshot from another tool or an older Splash. file_record
-        # hashes ordinary files but takes a Hub blob's digest from its name.
+        # file_record hashes ordinary files but takes a Hub blob's digest from its name.
         path = repo.file(filename)
         entry = _record(path)
         digest = entry["digest"]
@@ -247,8 +231,7 @@ def _resolve(name, kind, prefix):
         ) from problem
 
     def repair(names):
-        # The Hub reuses a cached blob even when its snapshot link is gone.
-        # Check both before letting it restore the link.
+        # The Hub reuses a cached blob even when its snapshot link is gone: check both.
         if not repo.listed:
             return
         for filename in names & repo.files:
@@ -297,8 +280,7 @@ def fetch(kind, source, models_root):
     with hub.as_model_errors(f"cannot fetch {source}"):
         repo, config, weights, record = _resolve(name, kind, prefix)
         files = repo.download(_names(repo, kind, config, weights))
-        # A concurrent writer can change a blob while the Hub restores a
-        # missing link. Never bless new timestamps on the blob name alone.
+        # A concurrent writer can change a blob meanwhile: never trust its name alone.
         verified = {}
         for filename, path in files.items():
             if not path.is_file():
@@ -306,8 +288,7 @@ def fetch(kind, source, models_root):
             _, digest = repo.sizes.get(filename, (None, None))
             verified[filename] = _verified_record(path, record.get(filename), digest)
 
-    # Serialize only publication with a model removal. A removal during the
-    # download may have taken files of this same snapshot, so check them now.
+    # A removal during the download may have taken files of this snapshot: check again.
     models_root.mkdir(parents=True, exist_ok=True)
     with models.installation_lock(models_root):
         for filename, path in files.items():
@@ -320,9 +301,7 @@ def fetch(kind, source, models_root):
                 )
         for filename in weights:
             _check_weights(files[filename], kind, files[config])
-        # The app keeps this exact directory, not a moving branch. Let the
-        # directory itself own the pin: a later version may still be used
-        # alongside this one, and removing the Hub snapshot retires its owner.
+        # The directory owns the pin: a later version may be used alongside.
         folder = files[config].parent.resolve()
         snapshot = hub.snapshot(name, repo.revision)
         hub.repair_pins(folder, [(snapshot, name)])

@@ -111,18 +111,22 @@ def qwen_tower(family, prefix, quantized=None):
     (VisionLoader.cpp qwenPlan) in BF16; with quantized, the suffix of the
     scales a quantized module keeps beside its packed weight (.scales,
     .weight_scale or .weight_scale_inv), every linear module's weight packed
-    beside them."""
+    beside them, as MLX's affine modules with .scales."""
     vision = mlx_config(family)["vision_config"]
     hidden, side = vision["hidden_size"], vision["patch_size"]
     merged = hidden * vision["spatial_merge_size"] ** 2
     tensors = {}
 
     def linear(name, rows, columns):
+        affine = quantized == ".scales"
+        packed = quantized and not (affine and columns % 64)
         tensors[prefix + name + ".weight"] = (
-            ("U32", [rows, columns // 8]) if quantized else ("BF16", [rows, columns])
+            ("U32", [rows, columns // 8]) if packed else ("BF16", [rows, columns])
         )
-        if quantized:
+        if packed:
             tensors[prefix + name + quantized] = ("BF16", [rows, columns // 64])
+        if packed and affine:
+            tensors[prefix + name + ".biases"] = ("BF16", [rows, columns // 64])
         tensors[prefix + name + ".bias"] = ("BF16", [rows])
 
     def norm(name):
@@ -425,6 +429,14 @@ def selection(root, model=MODEL, **options):
         draft_model=options.get("draft_model"),
         draft_revision=options.get("draft_revision"),
     )
+
+
+# How a folder of models is named otherwise than when they were installed.
+OTHER_NAMES = {
+    "letter case": lambda folder: folder.with_name(folder.name.swapcase()),
+    "mount point": lambda folder: Path("/System/Volumes/Data", *folder.parts[1:]),
+    "renamed": lambda folder: folder.rename(folder.with_name("renamed")),
+}
 
 
 def http_error(status, kind=HfHubHTTPError, missing="Revision"):
