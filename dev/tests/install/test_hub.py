@@ -10,6 +10,7 @@ import logging
 import os
 import shutil
 import signal
+import socket
 import tempfile
 import threading
 import time
@@ -54,9 +55,8 @@ class Stdout(io.StringIO):
 
 
 class DownloadTest(unittest.TestCase):
-    """Repository.download into the Hub cache as huggingface_hub fills it:
-    each blob written to a partial file of its own, then renamed. The
-    partial files a killed download left, and the progress it reports."""
+    """Into the Hub cache as huggingface_hub fills it: each blob written to a partial
+    file of its own, then renamed."""
 
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
@@ -72,11 +72,11 @@ class DownloadTest(unittest.TestCase):
         self.downloads = []
         # The max_workers of each snapshot_download.
         self.workers = []
-        # Called with the bytes downloaded so far after each chunk.
+        # Called with the bytes downloaded so far, over HTTPS anew, after each chunk.
+        self.done = 0
         self.after_chunk = lambda done: None
-        # Whether files come as Xet brings them: chunks counted on the network
-        # bar as they arrive, the file written whole once all have; and the
-        # bytes each chunk costs the network beyond its own.
+        # As Xet brings files: chunks counted on the network bar, the file written once
+        # all have come.
         self.xet = False
         self.overhead = 0
         # As report_json_progress has them, the bars draw nothing.
@@ -88,6 +88,7 @@ class DownloadTest(unittest.TestCase):
             ("huggingface_hub.constants.HF_HUB_CACHE", str(self.cache)),
             # Downloads use Xet, and one that fails turns it off.
             ("huggingface_hub.constants.HF_HUB_DISABLE_XET", False),
+            ("install.hub.left_xet", None),
             ("huggingface_hub.snapshot_download", self.snapshot_download),
             ("install.hub.PROGRESS_INTERVAL", 0.001),
         ):
@@ -96,28 +97,34 @@ class DownloadTest(unittest.TestCase):
             self.addCleanup(patch.stop)
 
     def snapshot_download(
-        self, repo_id, *, revision, allow_patterns, max_workers, tqdm_class=None
+        self,
+        repo_id,
+        *,
+        revision,
+        cache_dir,
+        allow_patterns,
+        max_workers,
+        tqdm_class=None,
     ):
-        """Each file's blob, appended to <blob>.<random>.incomplete a chunk at
-        a time, then renamed, and linked from the snapshot; or, with xet, its
-        chunks counted on the network bar, then the file written whole."""
         from huggingface_hub.utils import tqdm
         from huggingface_hub.utils.tqdm import _create_progress_bar
 
         self.downloads.append(sorted(allow_patterns))
         self.workers.append(max_workers)
         # As huggingface_hub makes it, with the caller's class.
-        network = _create_progress_bar(
+        network = self.network = _create_progress_bar(
             cls=tqdm_class or tqdm,
             log_level=logging.WARNING,
             name=hub.NETWORK_BAR,
             total=0,
             unit="B",
         )
-        done = 0
+        if max_workers == 4:
+            self.done = 0
         for name in allow_patterns:
             target = self.blobs / blob(name)
             if not target.exists():
+                network.total += len(FILES[name])
                 partial = self.blobs / f"{blob(name)}.0123abcd.incomplete"
                 with partial.open("wb") as file:
                     for start in range(0, len(FILES[name]), CHUNK):
@@ -126,8 +133,8 @@ class DownloadTest(unittest.TestCase):
                         else:
                             file.write(FILES[name][start : start + CHUNK])
                             file.flush()
-                        done += CHUNK
-                        self.after_chunk(done)
+                        self.done += CHUNK
+                        self.after_chunk(self.done)
                     if self.xet:
                         file.write(FILES[name])
                 partial.rename(target)
@@ -165,10 +172,11 @@ class DownloadTest(unittest.TestCase):
             if line.startswith("{")
         ]
 
-    def wait_for_report(self, done):
+    def wait_for_report(self, *dones):
+        """Until one of dones is reported."""
         deadline = time.monotonic() + 10
-        while done not in [event["done"] for event in self.events()]:
-            self.assertLess(time.monotonic(), deadline, f"{done} was not reported")
+        while not {event["done"] for event in self.events()}.intersection(dones):
+            self.assertLess(time.monotonic(), deadline, f"{dones} was not reported")
             time.sleep(0.001)
 
     def test_a_download_reports_the_bytes_of_the_blobs_it_fetches(self):
@@ -198,9 +206,7 @@ class DownloadTest(unittest.TestCase):
         )
 
     def test_a_download_started_again_goes_on_from_the_files_finished(self):
-        """A download cancelled or cut off kept the files it finished, whose
-        bytes count as done from the first report on; a file it was writing
-        was left partial, which is removed and fetched from its start."""
+        """The file it was writing is fetched from its start."""
         self.blobs.joinpath(blob("model-1.safetensors")).write_bytes(
             FILES["model-1.safetensors"]
         )
@@ -221,7 +227,12 @@ class DownloadTest(unittest.TestCase):
     def test_a_xet_download_reports_the_bytes_the_network_brought(self):
         # The folder holds nothing of a file until all its chunks have come.
         self.xet = True
-        self.after_chunk = self.wait_for_report
+
+        def check(done):
+            self.wait_for_report(done)
+            self.assertEqual(self.network.left, 500 - done)
+
+        self.after_chunk = check
         self.download()
         dones = [event["done"] for event in self.events()]
         self.assertEqual(dones, sorted(dones))
@@ -235,6 +246,13 @@ class DownloadTest(unittest.TestCase):
         self.assertEqual(dones, sorted(dones))
         self.assertEqual(max(dones), 500)
         self.assertEqual(dones[-2:], [500, 500])
+
+    def test_a_file_xet_compressed_counts_whole_once_it_came(self):
+        self.xet, self.overhead = True, -60
+        # The last as the measurement saw the first file whole before or after the chunk.
+        counts = {100: [40], 200: [80], 300: [120], 400: [300], 500: [340, 380]}
+        self.after_chunk = lambda done: self.wait_for_report(*counts[done])
+        self.download()
 
     def test_the_pinned_huggingface_hub_names_its_network_bar_so(self):
         from huggingface_hub import _snapshot_download
@@ -255,11 +273,8 @@ class DownloadTest(unittest.TestCase):
         self.assertIn("Fetching 2 file(s)", self.stdout.getvalue())
 
     def test_the_console_counts_a_download_in_bytes(self):
-        """Not huggingface_hub's bar, which counts files (0/2 for a minute
-        of an 8 GB download): a log gets a line at each tenth of the bytes,
-        a terminal one line rewritten. The 8 GB are the listing's alone, so
-        the room check is given a volume with room for them, whatever the
-        disk the test runs on has free."""
+        """The 8 GB are the listing's alone, so the room check is given a volume with
+        room for them."""
         listed = {name: 4 * 10**9 for name in WEIGHTS}
         for terminal in (False, True):
             self.stdout = Stdout()
@@ -329,9 +344,8 @@ class DownloadTest(unittest.TestCase):
         self.assertEqual(self.downloads, [["config.json"]])
 
     def test_a_download_the_cache_volume_has_no_room_for_is_refused(self):
-        """Measured on the Hub cache's own volume, before anything is
-        fetched, so the disk is never filled; a model's first download, whose
-        folder is not there yet, measures the folder it goes in."""
+        """A first download, whose folder is not there yet, measures the folder it goes
+        in."""
         shutil.rmtree(self.blobs.parent)
         with (
             mock.patch.object(
@@ -355,7 +369,7 @@ class DownloadTest(unittest.TestCase):
         self.assertEqual(self.downloads, [])
         with mock.patch.object(hub, "_available_bytes", lambda path: 500):
             self.download()
-        self.assertEqual(self.downloads, [sorted(WEIGHTS)])
+        self.assertEqual(self.downloads[-1], sorted(WEIGHTS))
 
     def test_a_failed_download_reports_no_completion(self):
         def fail(done):
@@ -368,7 +382,8 @@ class DownloadTest(unittest.TestCase):
             self.download()
         self.assertEqual([event["done"] for event in self.events()], [0, 100])
         # The measuring thread is stopped.
-        self.assertEqual(set(threading.enumerate()), threads)
+        left = {thread for thread in threading.enumerate() if not thread.daemon}
+        self.assertLessEqual(left, threads)
 
     def test_the_download_thread_returns_or_raises_to_the_caller(self):
         downloading = []
@@ -396,7 +411,9 @@ class DownloadTest(unittest.TestCase):
         (self.blobs / blob("model-1.safetensors")).unlink()
         with mock.patch.object(constants, "HF_HUB_DISABLE_XET", True):
             self.download()
-        self.assertEqual(self.workers, [1, 4])
+        self.assertEqual(self.workers, [1, 1, 1, 4])
+        both = sorted(WEIGHTS)
+        self.assertEqual(self.downloads, [both[:1], both[1:], both, both])
 
     def test_a_failed_xet_download_starts_again_over_https(self):
         from huggingface_hub import constants
@@ -406,7 +423,7 @@ class DownloadTest(unittest.TestCase):
         again = []
 
         def refuse(done):
-            if len(self.downloads) == 2:
+            if self.workers[-1] == 4:
                 again.append(left.exists())
             elif done > len(FILES["model-1.safetensors"]):
                 left.write_bytes(b"2" * CHUNK)
@@ -421,7 +438,7 @@ class DownloadTest(unittest.TestCase):
         )
         # Over HTTPS, four files at a time, without the partial file: only
         # model-2's two chunks, model-1 being finished under Xet.
-        self.assertEqual(self.workers, [1, 4])
+        self.assertEqual(self.workers, [1, 1, 4])
         self.assertEqual(again, [False, False])
         self.assertTrue(constants.HF_HUB_DISABLE_XET)
         self.assertIn(
@@ -432,19 +449,161 @@ class DownloadTest(unittest.TestCase):
         )
         self.assertEqual(self.events()[-1]["done"], self.events()[-1]["total"])
 
+    def crawl(self):
+        """Have a Xet transfer crawl in its second file until it is ended, as hf_xet ends
+        one, a RuntimeError in the thread that waits for it, as HTTPS is fast."""
+        early, ended = threading.Event(), threading.Event()
+
+        def abort():
+            # The first comes between two files, where there is nothing to end.
+            (ended if early.is_set() else early).set()
+
+        for name, replacement in (
+            ("install.hub.XET_LOOK", 0.02),
+            ("install.hub.INTERRUPT_INTERVAL", 0.002),
+            ("install.hub._https_pace", lambda *file: 10**9),
+            ("huggingface_hub.utils._xet.abort_xet_session", abort),
+        ):
+            patch = mock.patch(name, replacement)
+            patch.start()
+            self.addCleanup(patch.stop)
+        self.xet = True
+
+        def crawl(done):
+            if self.workers[-1] == 1 and done > len(FILES["model-1.safetensors"]):
+                deadline = time.monotonic() + 10
+                while not ended.wait(0.001):
+                    self.assertLess(time.monotonic(), deadline, "the transfer goes on")
+                    self.network.update(0.01)
+                self.xet = False
+                raise RuntimeError("Operation cancelled: Task cancelled")
+
+        return crawl
+
+    def test_a_xet_download_that_https_outruns_goes_on_over_https(self):
+        from huggingface_hub import constants
+
+        self.after_chunk = self.crawl()
+        self.assertEqual(
+            self.download(), {name: self.snapshot / name for name in WEIGHTS}
+        )
+        self.assertEqual(self.workers, [1, 1, 4])
+        self.assertTrue(constants.HF_HUB_DISABLE_XET)
+        for name in WEIGHTS:
+            self.assertEqual((self.snapshot / name).read_bytes(), FILES[name])
+        self.assertEqual(list(self.blobs.glob("*.incomplete")), [])
+        self.assertEqual(
+            [line for line in self.stdout.getvalue().splitlines() if "Xet" in line],
+            [f"Xet download from {REPO} is slower than HTTPS; downloading over HTTPS."],
+        )
+        dones = [event["done"] for event in self.events()]
+        self.assertEqual(dones, sorted(dones))
+        self.assertEqual(dones[-1], 500)
+        # The next repository of the process goes over HTTPS at once.
+        (self.blobs / blob("model-1.safetensors")).unlink()
+        self.download()
+        self.assertEqual(self.workers, [1, 1, 4, 4])
+
+    def test_a_drop_that_ends_https_taken_for_speed_goes_on_over_xet(self):
+        """HTTPS must be faster still to be taken again."""
+        import httpx
+
+        crawl = self.crawl()
+
+        def drop(done):
+            if self.workers[-1] == 4:
+                raise httpx.ReadError("Connection reset by peer")
+            crawl(done)
+
+        self.after_chunk = drop
+        with mock.patch.object(hub, "_watch_xet", wraps=hub._watch_xet) as watch:
+            self.download()
+        self.assertEqual(self.workers, [1, 1, 4, 1, 1])
+        self.assertEqual([call.args[-1] for call in watch.call_args_list], [2, 4])
+        self.assertTrue(all(call.args[-2].is_set() for call in watch.call_args_list))
+        self.assertIsNone(hub.left_xet)
+        self.assertIn(
+            f"HTTPS download from {REPO} failed (Connection reset by peer); "
+            "downloading over Xet.\n",
+            self.stdout.getvalue(),
+        )
+
+    def test_a_file_over_50_gb_is_never_asked_of_https(self):
+        """huggingface_hub would raise a ValueError, a traceback to the user."""
+        from huggingface_hub import constants
+
+        def refuse(done):
+            raise RuntimeError("429 Too Many Requests")
+
+        listed = {"model-2.safetensors": constants.MAX_HTTP_DOWNLOAD_SIZE + 1}
+        room = mock.patch.object(hub, "_available_bytes", lambda path: 10**12)
+        with room:
+            self.after_chunk = refuse
+            with self.assertRaisesRegex(
+                hub.models.ModelError, "failed .429 Too Many Requests.*over 50 GB"
+            ):
+                self.download(listed=listed)
+            self.assertFalse(constants.HF_HUB_DISABLE_XET)
+            with (
+                mock.patch.object(constants, "HF_HUB_DISABLE_XET", True),
+                self.assertRaisesRegex(hub.models.ModelError, "HF_HUB_DISABLE_XET"),
+            ):
+                self.download(listed=listed)
+            self.assertEqual(self.workers, [1])
+            # Another repository's failure leaves it Xet.
+            self.after_chunk = lambda done: None
+            hub._leave_xet("failed")
+            self.download(listed=listed)
+        # HTTPS brings the rest of it.
+        self.assertEqual(self.workers, [1, 1, 4])
+        self.assertEqual(self.downloads[1], ["model-2.safetensors"])
+
+    def test_https_brings_the_rest_once_a_file_over_50_gb_came(self):
+        from huggingface_hub import constants
+
+        def refuse(done):
+            if done > len(FILES["model-1.safetensors"]) and self.workers == [1, 1]:
+                raise RuntimeError("429 Too Many Requests")
+
+        self.after_chunk = refuse
+        listed = {"model-1.safetensors": constants.MAX_HTTP_DOWNLOAD_SIZE + 1}
+        with mock.patch.object(hub, "_available_bytes", lambda path: 10**12):
+            self.download(listed=listed)
+        self.assertEqual(self.workers, [1, 1, 4])
+
     def test_a_failed_https_download_is_not_started_again(self):
         from huggingface_hub import constants
 
         def refuse(done):
-            raise RuntimeError("refused")
+            raise ConnectionError("refused")
 
         self.after_chunk = refuse
         with (
             mock.patch.object(constants, "HF_HUB_DISABLE_XET", True),
-            self.assertRaisesRegex(RuntimeError, "refused"),
+            self.assertRaisesRegex(ConnectionError, "refused"),
         ):
             self.download()
         self.assertEqual(self.workers, [4])
+
+    def test_ctrl_c_stops_a_xet_download_and_the_one_over_https_after_it(self):
+        self.addCleanup(signal.signal, signal.SIGINT, signal.getsignal(signal.SIGINT))
+        signal.signal(signal.SIGINT, signal.default_int_handler)
+        crawl, release = self.crawl(), threading.Event()
+        self.addCleanup(release.set)
+        for workers in (1, 4):
+            with self.subTest(workers=workers):
+                self.done = 0
+
+                def interrupt(done, workers=workers):
+                    if self.workers[-1] == workers:
+                        _thread.interrupt_main()
+                        release.wait(60)
+                        raise RuntimeError("released")
+                    crawl(done)
+
+                self.after_chunk = interrupt
+                with self.assertRaises(KeyboardInterrupt):
+                    self.download()
 
     def test_ctrl_c_stops_the_wait_for_a_download_at_once(self):
         # Interrupted, huggingface_hub would first wait for each thread of its
@@ -480,7 +639,8 @@ class DownloadTest(unittest.TestCase):
         interrupter.join()
         # Only the download goes on: the measuring thread is stopped, and the
         # download reports no completion.
-        self.assertEqual(set(threading.enumerate()) - threads, set(downloading))
+        left = {thread for thread in threading.enumerate() if not thread.daemon}
+        self.assertEqual(left - threads, set(downloading))
         self.assertEqual([event["done"] for event in self.events()], [0])
         release.set()
         downloading[0].join()
@@ -520,6 +680,188 @@ class DownloadTest(unittest.TestCase):
         self.assertEqual([path.exists() for path in live], [False, False])
 
 
+class XetWatchTest(unittest.TestCase):
+    def watch(self, gigabytes, xet, https):
+        """The second the watch leaves Xet at, None where it does not, and those it asks
+        HTTPS at. xet, https: the MB a second each brings at a second."""
+        sizes = [gb * 10**9 for gb in gigabytes]
+        counted = mock.Mock(left=sum(sizes))
+        second, left, asked = 0, [], []
+
+        def look(seconds):
+            nonlocal second
+            if left:
+                return True
+            for _ in range(int(seconds)):
+                counted.left -= min(counted.left, xet(second) * 10**6)
+                second += 1
+            after = [sum(sizes[n:]) for n in range(1, len(sizes) + 1)]
+            counted.file = next(
+                (REPO, size, rest)
+                for size, rest in zip(sizes, after)
+                if counted.left >= rest
+            )
+            return not counted.left
+
+        def pace(*file):
+            asked.append(second)
+            return https(second) * 10**6
+
+        repo, done = mock.Mock(), mock.Mock(wait=look, is_set=lambda: False)
+        with (
+            mock.patch.object(hub, "_https_pace", pace),
+            mock.patch.object(hub, "_leave_xet"),
+            mock.patch.object(hub.time, "monotonic", lambda: second),
+            mock.patch(
+                "huggingface_hub.utils._xet.abort_xet_session",
+                lambda: left.append(second),
+            ),
+        ):
+            hub._watch_xet(repo, counted.left, counted, done, 2)
+        return (left or [None])[0], asked
+
+    @staticmethod
+    def pace(usual, *phases):
+        """usual, but for phases, each (its second, its seconds, its pace)."""
+        return lambda now: next(
+            (to for at, lasts, to in phases if at <= now < at + lasts), usual
+        )
+
+    def test_xet_is_left_where_https_brings_the_whole_file_sooner(self):
+        pace, ever = self.pace, 10**9
+        for name, gigabytes, xet, https, left in (
+            ("a crawl from the start", [24, 12], pace(0.02), 5, 60),
+            ("one of 11 MB", [0.011], pace(0.02), 5, 60),
+            ("a fifth of HTTPS", [24], pace(1), 5, 60),
+            ("a crawl at 3 GB", [24], pace(10, (300, ever, 0.02)), 5, 660),
+            ("a crawl at 20 of 23 GB", [23], pace(50, (400, ever, 0.02)), 5, 780),
+            # hf_xet counts no byte it brings again.
+            ("nothing counted", [23], pace(50, (400, ever, 0)), 5, 780),
+            # Not at the end of a file, but as the next begins.
+            ("a fifth at 4.5 GB", [5, 5, 5], pace(10, (450, ever, 1)), 5, 960),
+            ("once the file over 50 GB came", [51, 40], pace(10), 50, 5130),
+        ):
+            with self.subTest(name):
+                self.assertEqual(self.watch(gigabytes, xet, pace(https))[0], left)
+
+    def test_any_other_transfer_stays_on_xet_and_asks_little(self):
+        pace, ever, doubled = self.pace, 10**9, [60 * 2**n for n in range(11)]
+        for name, gigabytes, xet, https, asked in (
+            ("a short one", 4, pace(40), pace(1000), []),
+            ("a healthy one", 23, pace(40), pace(50), doubled[:4]),
+            ("a slow line", 23, pace(0.3), pace(0.3), doubled),
+            ("not by the margin", 23, pace(1), pace(1.9), doubled[:9]),
+            (
+                "the end of a file",
+                23,
+                pace(40, (572, ever, 0.02)),
+                pace(5),
+                doubled[:7],
+            ),
+            (
+                "a count that falls back",
+                23,
+                pace(40, (0, 30, -1)),
+                pace(0),
+                doubled[:4],
+            ),
+            # hf_xet replaces a silent connection after 300 s.
+            ("a silent line", 23, pace(40, (31, 300, 0)), pace(50), doubled[:4]),
+            (
+                "a line slow for both",
+                23,
+                pace(40, (31, 400, 0.02)),
+                pace(50, (31, 400, 0.02)),
+                [60, 120, 240, 390, 780],
+            ),
+            (
+                "a jumping pace",
+                40,
+                lambda now: 10 - now // 60 % 2 * 9,
+                pace(5),
+                doubled[:7],
+            ),
+        ):
+            with self.subTest(name):
+                self.assertEqual(self.watch([gigabytes], xet, https), (None, asked))
+
+    def test_https_is_timed_after_its_first_bytes(self):
+        def pace(*chunks, error=None):
+            def serve(*file, **options):
+                nonlocal second
+                for second, size in chunks:
+                    yield bytes(size)
+                if error:
+                    raise error
+
+            second = 0
+            with (
+                mock.patch.object(hub, "_range", serve),
+                mock.patch.object(hub.time, "monotonic", lambda: second),
+            ):
+                return hub._https_pace(REPO, COMMIT, "model.safetensors")
+
+        self.assertEqual(pace((9, 700), (10, 4000), (11, 6000)), 5000)
+        self.assertEqual(pace((9, 700), (10, 0)), 0)
+        # Ten seconds are long enough.
+        steady = [(9 + n, 100) for n in range(1, 12)]
+        self.assertEqual(pace((9, 0), *steady, (21, 10**6)), 100)
+        self.assertEqual(pace((9, 100), error=OSError()), 0)
+
+    def test_the_pinned_huggingface_hub_ends_a_transfer_so(self):
+        """hf_xet waits for a server that never answers until it is ended."""
+        from huggingface_hub import file_download
+        from huggingface_hub.utils._xet import XetFileData, abort_xet_session
+
+        server = socket.create_server(("127.0.0.1", 0))
+        self.addCleanup(server.close)
+        address = f"http://127.0.0.1:{server.getsockname()[1]}"
+
+        def end():
+            with server.accept()[0]:
+                abort_xet_session()
+
+        with (
+            tempfile.TemporaryDirectory() as folder,
+            # Its log goes to the folder, its request to the server.
+            mock.patch.dict(os.environ, HF_XET_CACHE=folder, no_proxy="127.0.0.1"),
+        ):
+            threading.Thread(target=end, daemon=True).start()
+            with self.assertRaisesRegex(RuntimeError, "cancelled"):
+                file_download.xet_get(
+                    incomplete_path=Path(folder) / "partial",
+                    xet_file_data=XetFileData("ab" * 32, address),
+                    headers={},
+                    expected_size=10**9,
+                )
+
+
+class RangeTest(unittest.TestCase):
+    def test_a_range_is_read_again_where_the_connection_drops(self):
+        import httpx
+
+        def read(drops):
+            def body():
+                nonlocal drops
+                yield b"spl"
+                if drops:
+                    drops -= 1
+                    raise httpx.ReadError("reset")
+                yield b"ash"
+
+            served = httpx.MockTransport(lambda _: httpx.Response(206, content=body()))
+            with (
+                httpx.Client(transport=served) as client,
+                mock.patch("huggingface_hub.utils._http.get_session", lambda: client),
+            ):
+                return hub.read_range(REPO, COMMIT, "model.gguf", 0, 6)
+
+        self.assertEqual(read(drops=2), b"splash")
+        # The error delta.update takes for the network's, and downloads the file whole.
+        with self.assertRaisesRegex(httpx.ReadError, "reset"):
+            read(drops=3)
+
+
 class PinTest(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
@@ -553,10 +895,7 @@ class PinTest(unittest.TestCase):
         self.assertEqual([os.path.lexists(dangling), new.exists()], [False, True])
 
     def test_another_spelling_pins_as_its_link_does_while_its_folder_changes(self):
-        """A folder of the link's path can list a file another process
-        removes before it is looked at, as the temporary folder a test's
-        models root is made in does: the owner by another spelling of the
-        link is still the link's own."""
+        """A file of a shared folder can go between the listing and the look at it."""
         self.installation.parent.mkdir(parents=True)
         self.installation.symlink_to(self.cache)
         other = self.installation.with_name(self.installation.name.upper())
@@ -570,12 +909,8 @@ class PinTest(unittest.TestCase):
 
 class FailureKindTest(unittest.TestCase):
     def test_hub_failures_carry_their_kind(self):
-        """A Hub, network or disk failure says which, as the app words it:
-        a connection that dropped during the download, and a disk that
-        filled after the room check, by the error, not its text. A gated
-        repository exists, though huggingface_hub refuses it as a
-        RepositoryNotFoundError, and a revision or file the Hub lacks is not
-        a missing repository: the message names it."""
+        """By the error, not its text. A gated repository exists, though huggingface_hub
+        raises RepositoryNotFoundError."""
         import httpx
         from huggingface_hub.errors import (
             GatedRepoError,
@@ -638,10 +973,7 @@ class LoopAdapterTest(unittest.TestCase):
         self.assertIsNone(hub.loop_adapter_folder(None))
 
     def test_a_hub_loop_adapter_whose_download_fails_is_refused_by_its_kind(self):
-        """`splash serve --loop-adapter` fetches the adapter itself, as
-        `install/models.py prepare` does: a connection that drops mid-download
-        is the same refusal on both, worded and classed by its kind, not an
-        internal error with a traceback."""
+        """As `install/models.py prepare` refuses it."""
         import httpx
 
         request = httpx.Request("GET", "https://huggingface.co/owner/looped")
@@ -676,10 +1008,7 @@ class SystemProxyTest(unittest.TestCase):
     def test_a_socks_proxy_that_cannot_reach_the_hub_leaves_the_installed_commit(
         self,
     ):
-        """ssh -D whose far end cannot reach the Hub closes the channel it was
-        asked for without a SOCKS reply, which httpx raises as it is, as
-        socksio's malformed reply: the Hub is unreachable, as through a proxy
-        that refuses the connection, and the installed commit stands in."""
+        """httpx raises socksio's error for a channel closed without a SOCKS reply."""
         from socksio.exceptions import ProtocolError
 
         error = ProtocolError("Malformed reply")
@@ -738,9 +1067,7 @@ class SystemProxyTest(unittest.TestCase):
             self.assertEqual(environment, {"PATH": "/bin"})
 
     def test_httpx_builds_under_the_no_proxy_taken_from_the_system_and_the_user(self):
-        """httpx refuses an IPv6 network and a bracketed IPv6 address in
-        no_proxy: the one is left out, the other written bare, whoever named
-        it, and every other host stays in its order."""
+        """An IPv6 network is left out, and a bracketed IPv6 address written bare."""
         import httpx
 
         system = {"http": "http://127.0.0.1:7890", "https": "http://127.0.0.1:7890"}

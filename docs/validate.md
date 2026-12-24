@@ -18,15 +18,20 @@ it runs the Neural Engine split's checks (`ane-ffn` `split`, `faults` and
 `program`, and `ane-program-faults`), the starts whose memory audit holds
 Metal's own count to the backend's (`runtime-resources`, `pressure-serving`:
 validation adds memory of its own there), `relative-attention` a second time,
-and again what validation compiles to other values: the tests' bitwise sections
-and, for M3 and M4, the prefill of one 8-bit format (`gguf-projection`,
-af8g32). They include loading small synthetic MLX, GGUF and vision sources and
-the GGUF kernels on synthetic tensors.
+and again what validation compiles to other values: the tests' bitwise sections,
+the tiles whose values a validated run does not judge (`test::judgesPrefill`),
+alone (`gguf-projection`) and under a LoRA adapter (`lora-peft` `muse` and
+`formats`), and a prompt chunk's pairs of rows (`paged-attention-plan`
+`16x2-sparse-int8`). The kernel tests include loading small synthetic MLX, GGUF
+and vision sources and the GGUF kernels on synthetic tensors.
 
-Run shader validation tests one at a time with full validation enabled.
-Concurrent Metal work can corrupt the int8 prefill sums during validation.
-Setting `MTL_SHADER_VALIDATION_GLOBAL_MEMORY=0` can hide writes between
-partitions of a split projection.
+Run shader validation tests one at a time with full validation enabled. On macOS
+27.3 Metal's validation cannot compile some kernels ("expression could not be
+resolved to a constant at device compile time"): run the kernel tests there with
+`METAL_TEST_ENV=`.
+Concurrent Metal work can corrupt int8 prefill and decode sums during
+validation. Setting `MTL_SHADER_VALIDATION_GLOBAL_MEMORY=0` can hide writes
+between partitions of a split projection.
 
 Tests for [LoRA updates](internals.md#lora-updates) cover the standalone correction
 (`lora-projection`), loading a PEFT adapter and checking the result against
@@ -84,8 +89,8 @@ its `--revision`, `--draft-model`, `--draft-revision` and `--language-only`:
 | Target | Runs |
 | --- | --- |
 | `verify-models` | the installer's restarts without the Hub, `verify --full`, and the record of the weight images (`dev/tools/installer_restarts.py`, `weight-digests` with `WEIGHT_DIGESTS_ARGS` added, such as `WEIGHT_DIGESTS_ARGS="--expert-memory 7G --ple-memory 2G"` to stream the routed experts and the PLE table, [Release check](#release-check)) |
-| `test-vision-real` | Checks image and video embeddings against the family's FP32 references, with and without Metal shader validation. Muse selects its INT4 or BF16 reference from the vision weights, independently of text quantization. A text-only installation skips this check. |
-| `test-real` | Runs `test-vision-real` and the native model runtime oracle, its three runs, a fourth on a runtime of `ORACLE_LANES` lanes (`--lanes`, eight by default; up to 64, such as `ORACLE_LANES=32`) and its sibling check on as many lanes, its widths up to 32, where a step holds a verify block a lane (`--siblings-only`: a branched lane's path against the same step with its tree's other rows replaced, and on a target whose expert tiles follow their routes the states captured inside commands, every expert tile on the staged tile), each with `ORACLE_ARGS` added (`ORACLE_ARGS="--kv-format bf16"`, `"--expert-memory 16G"` or `"--max-context 1010000"`); for a block-sparse target the spill checks of all but the sibling check take the default prompts, two staging buffers, and 32K tokens with the default window, sizes that a `--spill-tokens` in `ORACLE_ARGS` replaces in each (on a 24 GB Mac, `ORACLE_ARGS="--expert-memory 6656M --ple-memory 237M"`; below) |
+| `test-vision-real` | Checks image and video embeddings against the family's FP32 references, with and without Metal shader validation. Muse selects its INT4 or BF16 reference from the vision weights, independently of text quantization. A text-only installation skips this check, and so does one whose tower is in MLX's affine formats, which no reference is pinned for. |
+| `test-real` | Runs `test-vision-real` and the native model runtime oracle, its three runs, a fourth on a runtime of `ORACLE_LANES` lanes (`--lanes`, eight by default; up to 64, such as `ORACLE_LANES=32`) and its sibling check on as many lanes, its widths up to 32, where a step holds a verify block a lane (`--siblings-only`, every expert tile on the staged tile: a branched lane's path against the same step with its tree's other rows replaced, a score lane's prompt beside other prompts, and where the target has them a command of several chunks against its chunks' commands, one whose first rows lead beside the PLE table's reads against its rounding, and the states captured inside commands), each with `ORACLE_ARGS` added (`ORACLE_ARGS="--kv-format bf16"`, `"--expert-memory 16G"` or `"--max-context 1010000"`); for a block-sparse target the spill checks of all but the sibling check take the default prompts, two staging buffers, and 32K tokens with the default window, sizes that a `--spill-tokens` in `ORACLE_ARGS` replaces in each (on a 24 GB Mac, `ORACLE_ARGS="--expert-memory 6656M --ple-memory 237M"`; below) |
 | `test-http-real` | the HTTP frontend on an isolated server (`dev/tests/smoke_real.py`), whose greedy comparisons (a penalized greedy request repeats once its prompt is cached, `min_p` 1 answers as greedy) run where `/status` reports `verify_rows` `all`, which takes `HTTP_SMOKE_ARGS="--verify-rows all"`; where `/status` reports `reasoning_switch` `false` (Flint, Inkling 2), it gives each request whose answer it checks room for the model's reasoning and leaves out the thinking budget's check; with `HTTP_SMOKE_ARGS="--persistent-cache --max-cache-disk 8G"`, instead of that smoke, the [persistent cache](server.md#persistent-cache) across a restart in a fresh cache directory: a clean stop, a restart that takes the restore point back, and a next turn that restores the prompt from disk; `release-check` runs both |
 | `test-agent-real` | the five official clients through `splash serve` (`dev/tests/agent_real.py`), in `AGENT_SCENARIO` `complete` (the default) or `smoke` |
 | `test-release-real` | the HTTP smoke and all five clients on one `splash serve` |
@@ -141,6 +146,8 @@ above its reserve. When they do not, it measures again every second for up to
 30 s before it stops, as a start waits for memory macOS refuses it: macOS can
 return the memory of a process that has just exited a moment later (on a 36 GB
 M5 Max, a server engine's memory came back within a second of its exit).
+`decode-profile`, `teacher-logits` and `weight-digests` keep a start's guard for
+their whole run (`tools::loadModel`): they stop where macOS is short of memory.
 Once it has loaded, its checks can neither wait for memory nor yield it, so the
 governor a start builds admits all the runtime then allocates, its arenas and
 the lanes, KV and cached states of the requests the oracle runs together, as
@@ -238,7 +245,9 @@ the other. Per model, `release-check`:
   `HTTP_SMOKE_ARGS="--verify-rows all"`, and says so;
 - stops and restarts a server with a [persistent cache](server.md#persistent-cache),
   and requires the conversation's next turn to restore its prompt from disk
-  (`test-http-real` with `HTTP_SMOKE_ARGS="--persistent-cache --max-cache-disk 8G"`);
+  (`test-http-real` with `HTTP_SMOKE_ARGS="--persistent-cache --max-cache-disk 8G"`),
+  and once more with `--cached-states exact` for `EXACT_STATES_MODEL`,
+  Qwen3.8-27B in MLX 4-bit by default;
 - compares this build with `BASELINE`, which must have another build
   identity, in ABBA order (`test-performance-real`), every round at one
   [Neural Engine split](internals.md#neural-engine-prefill): a start of this
@@ -248,9 +257,10 @@ the other. Per model, `release-check`:
   report the same share and rows, and the result names the split each round's
   start logged; output tokens and acceptance must be
   identical (`EXPECT_OUTPUT_CHANGE=1` allows changed outputs with acceptance
-  within 0.02; the benchmark verifies every row of a draft's block a lane
+  within 0.02; the benchmark verifies up to eight rows a request
   (`--verify-rows all`), so outputs repeat and its times measure the
-  backend, not the verify budget of [Drafts](models.md#drafts)), and so must the bytes of the weight images
+  backend, not the verify budget of [Drafts](models.md#drafts) nor a prompt that
+  leads beside a streamed table's reads), and so must the bytes of the weight images
   both load (`dev/benchmarks/weights.py`); decode and prefill GPU time, with the cold
   prefills of short prompts (480 to 2016 tokens, one chunk each), and their wall
   times (decode milliseconds per output token, the cold 14K prefill's wall
@@ -380,7 +390,7 @@ component name, a positive byte count and a valid SHA-256 digest.
 
 `decode-profile --dispatch-list FILE` writes the profiled B1 cycles'
 dispatches in order with their GPU time. Its `--verify-rows all` verifies
-every row of a draft's block a lane, as `backend-benchmark` does, so two
+up to eight rows a request, as `backend-benchmark` does, so two
 builds' runs take the same steps and route the same experts, and its
 `--step-rows T` has every step take T rows, for a step's cost by its rows; each width also reports its tokens per
 cycle and wall ms per token, and prints its fused cycles in the order they
@@ -415,14 +425,14 @@ after the application before each id
 the layers to compare, such as a test draft whose `fc` reads them, makes them
 its captures. With `--draft yes` it writes the draft's lattice of each
 window's first decode cycle to `OUTPUT-END.draft.json`: the cycle's anchor
-(the first forced id) and its position, each of the seven proposal
-positions' sixteen candidates and their unary scores (the draft's logits of
+(the first forced id) and its position, each proposal position's sixteen
+candidates (seven positions, or fifteen where a lone lane drafts sixteen rows,
+[Drafts](models.md#drafts)) and their unary scores (the draft's logits of
 them, finished as the target's head but for its softcap), the edges to them
-from each candidate of the position before (from the anchor for the first),
-and the first position's probabilities after the anchor, softcapped where
-the draft takes the head's softcap (`RuntimeInstrumentation::
-lastDraftLattice`), which a reference forward of the draft fed the same
-captured rows and ids compares with. `--captured-rows FILE` has the draft
+from each candidate of the position before (from the anchor for the first)
+(`RuntimeInstrumentation::lastDraftLattice`), which a reference forward of the
+draft fed the same captured rows and ids compares with. `--captured-rows FILE`
+has the draft
 read FILE's rows in place of those the target captured at those positions
 (`RuntimeInstrumentation::replaceCapturedRows`), so that the draft and a
 reference's read the same rows: whole rows laid out as `--captures yes`
@@ -454,7 +464,8 @@ the candidates, unary scores, edges and greedy chain, in the layout
 the reference target's own rows, so the two references chain with no engine
 between them, or, with `--draft-context FILE`, the rows `--captures yes`
 wrote, so that the engine's draft and the reference's read the same rows;
-`--draft-rows` sets the block's rows (8, the rows a cycle drafts).
+`--draft-rows` sets the block's rows (8; on M5 and later Macs a Muse Glimmer
+cycle of one lane drafts 16).
 
 `python -m dev.tools.draft_golden METALLIB MODEL_ROOT GOLDEN_DIR WORK_DIR`
 grades the installed model's draft against a reference's golden vectors,
@@ -826,7 +837,7 @@ these do not excuse, notes them.
 | G4 | the stall guard on the client gaps between token events (chunks less than half the shortest decode command apart are one event's; a request its client gave up on counts those before, an unanswered one its open gap, up to when the client stopped waiting): the largest at most 10 s, and a `churn` run's p99 at most 5 s; every gap past 2.5 s is listed. A `load` run's gaps are a latency its server trades against throughput and first tokens, which `scorecard` weighs beside a baseline's, not a gate: at each concurrency the check notes their p99 against a target, 1.15 G, G the decode gap the server sizes contended prefill work by (`scheduler.decode_gap_target_ms`, 500 ms where the server reports none), and the decode cycle at the width its lanes decoded at, the p99 of the mean cycle (`metrics.decode_cycle_ms` over `scheduler.decode_batches`) between each two `/status` samples a decode command ran between, as a lane waits at most for a contended prefill unit and the decode command after it; and the contended units' p99 (`scheduler.contended_prefill_ms`) against 1.15 G: a unit takes the rows the server's cost line puts within G, a rest within a tenth past G runs whole, and the line erred by 5 % at p99 on the 48 GB M5 Pro; a contended unit holds at least 512 rows, or where the Neural Engine split is on (`ane_ffn.minimum_rows`) its least rows where more, a rest within a tenth past what those take runs whole, and with the split a rest below its least rows runs with the unit, so the p99 of the units the server sized by that floor and of its rests (`scheduler.prefill_unit_causes` `floor` and `rest`) takes the place of 1.15 G in both targets where it is longer (on the 48 GB M5 Pro, whose split takes 517 rows where G holds about 300, such units took 0.77 to 1.9 s on 1.8.2) |
 | G8 | no engine restart, failed request (an HTTP error but `context_length_exceeded` or a `load` request's refusal past the server's capacity, an error event in a stream the server had begun, a request of a failed TTFT round, or one `/status` counts in `requests.failed`), unanswered request, Metal failure or loop tick of 5 s or more, no exit, late start or failed request that ended the run, and every server stopped by SIGINT alone with exit 0, the engine it started gone within SIGINT's grace too |
 | G9 | the memory accounts sum to `charged_bytes` in every sample, no request waits 30 s for memory while nothing ahead of it makes progress (`admission.stalled_wait_ms`: how far into the engine's resource wait limit, which restarts while a lane ahead of the request works, the request furthest into it is), nothing is owed in each server's last sample (a `load` level's idle after its bursts, or after its release with `--release`), and at each `load` level the Metal memory held by nothing (`retained`: Metal memory less what the KV pool's allocation and the state buffers took on, as the engine allocates the rest at its start) did not rise from the idle before its load to the idle after it, as on 1.8.2 at every level on the three Macs; the longest wait for memory, whatever refused it and behind progress or not (`memory_governor.claims.oldest_ms`), is reported, and fails only a server that does not report `stalled_wait_ms`: a request that has waited is served in arrival order behind the work sent before it ([memory claims](internals.md#memory-claims)), as long as that work runs |
-| Conversation | Every answer must report the prompt length and the cached token count, or the run is invalid. Each growing turn after the first (`agent`, `drift` or the build phase of `edit`) must reuse at least 90% of the whole KV pages (`kv.block_tokens`) of the prompt it shares with the previous turn: the leading tokens both prompts render to, which the client reads from `/apply-template` and `/tokenize` before the turn, since a chat template may drop an earlier reply's reasoning once a new user message follows. A reply whose text spells one of the tokenizer's tags, as that of a model that opens a second think block does, is text once the client sends it back: the server counts every prompt that holds it as more tokens than `/tokenize` reads. Where the counts of a prompt or of the previous one so differ, the prompt is judged if it holds every token the client read of the previous one: it then shares all of that one, as the server counted it. A run is invalid where the counts differ otherwise: the client's above the server's, in a conversation's first prompt, which holds no reply, or in one of two consecutive prompts of which the later does not hold all of the earlier. Its first tokens must arrive within 10 s or three times the prefill time for the tokens past the shared ones at the run's median pace, whichever is longer. |
+| Conversation | Every answer must report the prompt length and the cached token count, or the run is invalid. Each growing turn after the first (`agent`, `drift` or the build phase of `edit`) must reuse at least 90% of the whole KV pages (`kv.block_tokens`) of the prompt it shares with the previous turn: the leading tokens both prompts render to, which the client reads from `/apply-template` and `/tokenize` before the turn, since a chat template may drop an earlier reply's reasoning once a new user message follows. A reply whose text spells one of the tokenizer's tags, as that of a model that opens a second think block does, is text once the client sends it back: the server counts every prompt that holds it as more tokens than `/tokenize` reads. A reply the model generated as other tokens than its text encodes to, more or fewer, the server reads as those ([output limits and streaming](api.md#output-limits-and-streaming)). Where the counts of a prompt or of the previous one so differ, the prompt is judged if it holds every token the client read of the previous one: it then shares all of that one, as the server counted it. A run is invalid where the counts differ otherwise: in a conversation's first prompt, which holds no reply, or in one of two consecutive prompts of which the later does not hold all of the earlier. Its first tokens must arrive within 10 s or three times the prefill time for the tokens past the shared ones at the run's median pace, whichever is longer. |
 | Store | a regrown expert unit taken back within 60 s of its regrow is counted; a second such take back within 60 s of the one before is an oscillation and fails |
 | Churn | the run lasted its load window (`--minutes`) and every client completed a request |
 | Soak | a `load --soak` level's load window in thirds, its requests and samples summarized again: of its last, the first tokens at p50 and p99, the decode gaps at p99 and the footprint outside Metal memory on average, which a leak grows, at most 10 % more than of its second, and its output tokens a second at most 10 % fewer, each by the second's size; a measure that either third has no sample of, as the footprint where its `/status` polls failed, which the check notes, makes the level invalid; each of its twelve windows is read out with its first tokens at p50 and p99, decode gaps at p99, output tokens a second and requests by outcome; on average its Metal memory, that outside the KV pool's allocation and the state buffers, which a leak of Metal memory grows, and that outside the governor's accounts, its footprint outside Metal memory and its cached states, their share of the cache's bytes and the KV tokens each; and its memory pressure at its highest |

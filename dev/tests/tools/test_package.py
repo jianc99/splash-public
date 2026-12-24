@@ -40,6 +40,7 @@ def write_source(root):
 
 class PackageTests(unittest.TestCase):
     def test_build_needs_no_hub_access_and_never_ships_credentials(self):
+        self.addCleanup(os.umask, os.umask(0o077))
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             for folder, names in (
@@ -83,17 +84,16 @@ class PackageTests(unittest.TestCase):
                 ) as archive:
                     for member in archive.getmembers():
                         self.assertNotIn("download-token", member.name)
+                        # Whatever the builder's umask.
+                        self.assertEqual(member.mode & 0o044, 0o044, member.name)
                         if member.isfile():
                             content = archive.extractfile(member).read()
                             self.assertNotIn(b"hf_legacycredential", content)
                             self.assertNotIn(b"hf_testcredential", content)
 
     def test_the_archive_records_the_checkout_it_is_built_from(self):
-        # Its commit and whether it was clean, which make release-app checks
-        # of the archive it carries: one built with an edit, since stashed,
-        # or with an untracked source the build takes (the Makefile's
-        # wildcards), whatever git's configuration hides of them, is not
-        # taken for its commit's.
+        # make release-app takes only an archive of a clean checkout, untracked sources
+        # included, whatever git's configuration hides.
         isolated = {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
         with (
             tempfile.TemporaryDirectory() as temporary,
@@ -261,10 +261,7 @@ class PackageTests(unittest.TestCase):
             )
 
     def test_release_without_the_host_step_library_ships_the_engine(self):
-        # A Metal compiler that refuses host_step.metal leaves no
-        # host-step.metallib (Makefile); the release ships without it, and the
-        # engine runs awake host steps without the spin, with a warning
-        # (metal_backend_test.mm, hostStepSpinFallsBack).
+        # A Metal compiler that refuses host_step.metal leaves no host-step.metallib.
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary) / "source"
             stage = Path(temporary) / "stage"
@@ -331,9 +328,8 @@ class PackageTests(unittest.TestCase):
                 {"python3", "python3.13"},
             )
             self.assertTrue((stage / library / "os.py").is_file())
-            # The bytecode the stage holds is its sources' alone, compiled
-            # anew, each checked by no time stamp or hash (flags 0b01), which
-            # an installer's copy would otherwise make stale.
+            # Checked by no time stamp or hash (flags 0b01), as an installer's copy
+            # changes the times.
             self.assertEqual(
                 {
                     pyc: int.from_bytes(pyc.read_bytes()[4:8], "little")
@@ -344,9 +340,7 @@ class PackageTests(unittest.TestCase):
                     for source in stage.rglob("*.py")
                 },
             )
-            # pip installs every pin into the stage, whatever the build Mac's
-            # user site-packages hold, and the smoke tests run the stage as
-            # Splash does, without them and writing no bytecode.
+            # Neither pip nor the smoke tests see the build Mac's user site-packages.
             pip, *smoke, _ = (call.args[0] for call in runs.call_args_list)
             self.assertEqual(pip[1:5], ["-s", "-m", "pip", "install"])
             self.assertEqual(len(smoke), 3)
@@ -355,9 +349,7 @@ class PackageTests(unittest.TestCase):
                 self.assertTrue({"-I", "-s"} & set(command), command)
 
     def test_every_installer_and_server_module_and_the_suggested_models_ship(self):
-        # The packaged launcher, installer and server import these by module
-        # name, some only on the path that needs them, and the app and shell
-        # completion read the suggested models.
+        # Some are imported only on the path that needs them.
         self.assertTrue((package.ROOT / "install/suggested-models.tsv").exists())
         shipped = dict(package.SOURCE_FOLDERS)
         for top in ("install", "server"):
@@ -396,6 +388,15 @@ class PackageTests(unittest.TestCase):
                     results.append((namespace["MODELS"], namespace["RUNTIME"]))
                 self.assertEqual(results[0], results[1])
                 self.assertTrue(results[0][0].is_relative_to(root / "home"))
+
+    def test_every_account_can_read_the_bottle_a_private_umask_built(self):
+        self.addCleanup(os.umask, os.umask(0o077))
+        with tempfile.TemporaryDirectory() as folder:
+            brew = Path(folder) / "brew"
+            brew.write_text("#!/bin/sh\numask\n")
+            brew.chmod(0o755)
+            with mock.patch.dict(os.environ, PATH=f"{folder}:{os.environ['PATH']}"):
+                self.assertEqual(package_brew.run_brew(folder, capture=True), "0022\n")
 
     def test_bottle_trust_is_local_to_the_temporary_formula(self):
         for supports_trust in (True, False):
@@ -837,9 +838,8 @@ class InstallerTests(unittest.TestCase):
         self.assertFalse(old.exists())
 
     def test_the_lock_program_imports_nothing_from_the_working_directory(self):
-        # Testers run the installer wherever their shell is. A pathlib.py
-        # there, taken for the standard library's, would run with the token
-        # and could end the program before it installs anything.
+        # Testers run the installer wherever their shell is: a pathlib.py there would
+        # run with the token.
         self.publish("1.0")
         folder = self.root / "downloads"
         folder.mkdir()
@@ -851,10 +851,8 @@ class InstallerTests(unittest.TestCase):
     def test_an_upgrade_cut_short_leaves_no_version_a_rerun_takes_for_downloaded(
         self,
     ):
-        # The home folder on a volume of its own, as on an external drive: mv
-        # into it from elsewhere copies, and here the volume fills as it
-        # copies engine/, after release.json and what --help runs. However
-        # the upgrade ends, a rerun installs 2.0 whole.
+        # mv into another volume copies, and here it fills on the way: a rerun must
+        # install 2.0 whole.
         self.publish("1.0")
         self.assertEqual(self.install().returncode, 0)
         self.publish("2.0")

@@ -452,7 +452,7 @@ void testCleanRuntimeStatus(const char *goldenPath) {
   StatusInputs tokenMajor = status;
   tokenMajor.identity.kvLayout.valuesTokenMajor = true;
   const std::string tokenMajorStatus = tokenMajor.json();
-  require(tokenMajorStatus.find("\"dtype\":\"q8s8_f32_scale_per_token_head_k_token_major_v_token_major\"") !=
+  require(tokenMajorStatus.find("\"dtype\":\"q8s8_f32_scale_per_token_head_blocks_of_4_tokens_by_32_dimensions\"") !=
                   std::string::npos &&
               tokenMajorStatus.find("\"value_layout\":\"token_major\"") != std::string::npos,
           "token-major values were reported dimension-major");

@@ -108,7 +108,7 @@ memory with its download size and a few words about the model, and starts
 coding agents with `splash AGENT --port PORT`, typed into a new terminal of the
 window's drawer in the folder the agents work in, the last one chosen, whose
 environment holds the running server's API key. The app keeps the launch options in
-\`LaunchOption.all\`. It sets the model and offline mode itself. The command
+`LaunchOption.all`. It sets the model and offline mode itself. The command
 line also offers `--revision`, `--draft-revision` and `--reasoning-effort`.
 
 On supported models, **Launch Options → Advanced → Memory** offers separate
@@ -149,11 +149,13 @@ Options → Advanced → Inference** includes Loop for supported models.
 A Qwen4-35B-A3B start fetches the selected [loop adapter](models.md#loop-adapters)
 before starting offline.
 
-**Energy Mode** sets \`--gpu-share\` for Splash. High Performance (the default)
+**Energy Mode** sets `--gpu-share` for Splash. High Performance (the default)
 allows 100% of GPU time, Balanced 75% and Power Saver 50%. The change reaches
 the running server at once through `POST /v1/gpu-share`, and asks no
 restart, unless the server refuses it, as an earlier version's does, when it
-applies at the next start ([GPU share](internals.md#gpu-share)). It offers a model only those its family can use, and passes
+applies at the next start ([GPU share](internals.md#gpu-share)).
+
+The app offers a model only the launch options its family can use, and passes
 no other: at launch it runs `install/families.py`, which reports for each
 family it serves, from the engine's `families` command and the options' own
 needs (`ServeOption.needs`), the options none of its models can use and the
@@ -182,7 +184,8 @@ installed model's menu checks it for updates, which `prepare` installs, and
 deletes it with `install/models.py remove`. The Server offers that check as
 Update for an installation that serves text only though its family serves
 images and its record gives no reason (`vision_unavailable`), as an
-Inkling-2-Mini installation from 1.7.2 does: only a start that reaches the Hub
+Inkling-2-Mini installation from 1.7.2 does, or gives one of towers that read
+fewer sources than its family's do now (`tower_sources`): only a start that reaches the Hub
 takes its tower in ([Vision](models.md#vision)). It offers it, too, where the
 installation a start serves, by Text only as set, has a draft its family named
 before its own (the family report's `former_drafts`), as a Qwen4-35B-A3B
