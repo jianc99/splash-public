@@ -1164,7 +1164,7 @@ void testARestRunsInTwoEvenHalves() {
   faster.splitRowMilliseconds = 0.8;
   faster.megapairMilliseconds = 0.0;
   rests("where G holds more than the split's least rows", faster,
-        {{1100, {552, 548}}, {1500, {608, 608, 284}}, {1700, {608, 552, 540}}, {1000, {608, 392}}});
+        {{1100, {552, 548}}, {1500, {608, 892}}, {1700, {608, 552, 540}}, {1000, {1000}}});
   faster = withoutSplit(faster);
   faster.rowMilliseconds = 0.8;
   rests("where G holds more than the floor's rows without the split", faster,

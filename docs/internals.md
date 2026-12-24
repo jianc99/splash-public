@@ -4479,12 +4479,10 @@ G holds about 300 rows, agent turns of 518-1033 rows ran whole in 1.4-1.9 s,
 and on an M6's Qwen3.6-35B-A3B a 16K prompt's units held 512 rows, 230-405 ms.
 A runtime whose Neural Engine split is on has its floor at the split's least
 rows where those are more (`CommandLimits::minimumUnitRows`): no half holds
-fewer, and where G holds no more than 512 rows a rest a unit would leave below
-them runs with it, so that, as with its chunks, no command a prompt leads holds
-fewer of its rows than the split takes but its last and one that ends at the
-state a waiting request starts from or at a state boundary whose capture was
-refused. A G that holds more is kept, and such a rest runs after its unit, on
-the GPU alone. Units at that floor so pass G: on that
+fewer, and a rest a unit would leave below them runs with it, so that, as with
+its chunks, no command a prompt leads holds fewer of its rows than the split
+takes but its last and one that ends at the state a waiting request starts from
+or at a state boundary whose capture was refused. Its units so pass G: on that
 48 GB Mac, whose split took chunks from 514-543 rows over its starts, they held
 510 rows and took 0.83 s under the load scenario's 16 clients, with a p99 of
 the gaps between a stream's events of 1.2-1.4 s. Units grown instead to eight

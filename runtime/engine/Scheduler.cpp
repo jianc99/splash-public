@@ -589,8 +589,7 @@ std::pair<uint32_t, UnitCause> Scheduler::cutRows(const Lane &leader, uint32_t m
     return {remaining, UnitCause::Rest};
   if (!whole && remaining <= 2 * fits && half >= floor && half + least <= remaining)
     return {half, UnitCause::Rest};
-  // A gap that holds more than the floor's rows is kept, though the rest then runs without the faster path.
-  if (fits <= kFloorRows && unit < remaining && remaining - unit < least && remaining <= most)
+  if (unit < remaining && remaining - unit < least && remaining <= most)
     return {remaining, UnitCause::Rest};
   return {unit, unit > fits ? UnitCause::Floor : UnitCause::Cut};
 }
