@@ -7,10 +7,11 @@ import json
 import math
 import re
 import unicodedata
+from collections import defaultdict
 from dataclasses import dataclass, field
 from fractions import Fraction
 from functools import cached_property
-from graphlib import CycleError, TopologicalSorter
+from itertools import chain
 from typing import NamedTuple
 from urllib.parse import unquote
 
@@ -264,19 +265,27 @@ def _reached(root):
 
 def _check_circles(root):
     """Refuse references that only lead in a circle: no value is one of such a schema."""
-    needed = {}
+    # The schemas not known to lead elsewhere, each with groups of which it needs one,
+    # and those that need each.
+    circling, needing = {}, defaultdict(list)
     for node in _reached(root):
-        schemas = [_referenced(node, root)] if "$ref" in node else []
-        schemas += _keyword(node, "allOf", list, [])
-        for keyword in ("anyOf", "oneOf"):
-            members = _keyword(node, keyword, list, [])
-            # Another member is a way out.
-            schemas += members if len(members) == 1 else []
-        needed[id(node)] = map(id, schemas)
-    try:
-        TopologicalSorter(needed).prepare()
-    except CycleError:
-        raise APIError(400, "schema references only lead in a circle") from None
+        groups = [[schema] for schema in _keyword(node, "allOf", list, [])]
+        groups += [_keyword(node, union, list, []) for union in ("anyOf", "oneOf")]
+        if "$ref" in node:
+            groups.append([_referenced(node, root)])
+        circling[id(node)] = [set(map(id, group)) for group in groups if group]
+        for schema in chain.from_iterable(groups):
+            needing[id(schema)].append(id(node))
+    pending = list(circling)
+    while pending:
+        key = pending.pop()
+        if key in circling and not any(
+            group <= circling.keys() for group in circling[key]
+        ):
+            del circling[key]
+            pending += needing[key]
+    if circling:
+        raise APIError(400, "schema references only lead in a circle")
 
 
 # In a row, before a required one or the object's end: the parser reads four items for
@@ -423,11 +432,11 @@ def _pointer(path):
     )
 
 
-def _pointer_path(pointer):
-    """The path that `pointer`, a fragment, spells."""
+def _pointer_path(ref):
+    """The path of a reference by pointer."""
     return tuple(
         part.replace("~1", "/").replace("~0", "~")
-        for part in unquote(pointer[2:]).split("/")
+        for part in unquote(ref).split("/")[1:]
     )
 
 
@@ -468,12 +477,13 @@ def _nodes_everywhere(root):
     nodes = [(node, path, False) for node, path in _schema_nodes(root)]
     met = {id(node) for node, _, _ in nodes}
     for node, _, _ in nodes:
-        if isinstance(node, dict) and str(node.get("$ref")).startswith("#/"):
-            path = _pointer_path(node["$ref"])
-            for target, path in _schema_nodes(_referenced(node, root), path):
-                if id(target) not in met:
-                    met.add(id(target))
-                    nodes.append((target, path, True))
+        ref = _keyword(node, "$ref", str, "") if isinstance(node, dict) else ""
+        if unquote(ref).startswith("#/"):
+            target = _referenced(node, root)
+            for found, path in _schema_nodes(target, _pointer_path(ref)):
+                if id(found) not in met:
+                    met.add(id(found))
+                    nodes.append((found, path, True))
     return nodes
 
 

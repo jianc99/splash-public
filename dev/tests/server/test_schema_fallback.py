@@ -600,7 +600,7 @@ class SchemaFallbackTests(HarnessTestCase):
         for definitions in (
             {"a": b, "b": a},
             {"a": {"allOf": [{"type": "object"}, a]}},
-            {"a": {"type": "object", "properties": {"x": b}}, "b": {"anyOf": [b]}},
+            {"a": {"type": "object", "properties": {"x": b}}, "b": {"anyOf": [b, b]}},
         ):
             schema = {"$defs": definitions, "properties": {"value": a}}
             for refuse in (self.answers, self.policy):
