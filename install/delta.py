@@ -24,7 +24,7 @@ def update(repo, name, reserve=0) -> bool:
     """Build name's blob from a cached copy and return whether it is there now;
     reserve is the bytes of later downloads."""
     size, digest = repo.sizes.get(name, (None, None))
-    blobs = hub.folder(repo.name) / "blobs"
+    blobs = repo.blobs
     if not models.is_hex_digest(digest, 64) or (blobs / digest).exists():
         return False
     copy = cached_copy(repo, name)
@@ -142,8 +142,7 @@ def _update(repo, name, size, digest, copy, commit, blobs, reserve):
             # None: the changed bytes have no partial file of their own to measure.
             fetched = [(changed, None)]
             with hub._download_progress(repo.name, blobs, fetched, fetched) as counted:
-                network = counted(name=hub.NETWORK_BAR)
-                _build(partial, copy, size, kept, cloned, read, network.update)
+                _build(partial, copy, size, kept, cloned, read, counted().update)
             if models.sha256(partial) != digest:
                 raise models.ModelError(
                     "the file built is not the one the Hub lists (SHA-256)"

@@ -1,6 +1,5 @@
 """Standalone components the app passes to the installer as local folders."""
 
-import copy
 import hashlib
 import json
 import os
@@ -77,17 +76,14 @@ def _repair(repo, name):
             return
         with tempfile.TemporaryDirectory(dir=root, prefix=prefix) as cache:
             if blob.is_symlink() or not matches(blob):
-                hub._require_room(blob.parent, size)
-                sizes, apart = [(size, digest)], copy.copy(repo)
-                apart.cache = cache
-                with hub._download_progress(
-                    repo.name, apart.blobs, sizes, sizes
-                ) as counted:
-                    fresh = Path(hub._fetch(apart, [name], counted), name).resolve()
-                    if not matches(fresh):
-                        raise models.ModelError(f"content hash mismatch for {name}")
-                    blob.parent.mkdir(exist_ok=True)
-                    os.replace(fresh, blob)
+                apart = hub.Repository(
+                    repo.name, repo.revision, {name}, sizes=repo.sizes, cache=cache
+                )
+                fresh = apart.download([name])[name].resolve()
+                if not matches(fresh):
+                    raise models.ModelError(f"content hash mismatch for {name}")
+                blob.parent.mkdir(exist_ok=True)
+                os.replace(fresh, blob)
             if entry.parent.is_dir() and entry.resolve() != blob.resolve():
                 link = Path(cache) / "link"
                 link.symlink_to(os.path.relpath(blob, entry.parent))

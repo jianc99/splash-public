@@ -15,7 +15,6 @@ import sys
 import tempfile
 import threading
 import time
-from collections import deque
 from contextlib import contextmanager, suppress
 from pathlib import Path
 
@@ -666,13 +665,14 @@ class Repository:
         unreachable_reason=None,
         unreachable_kind=None,
         default_branch=False,
+        cache=None,
     ):
         self.name, self.revision, self.files = name, revision, files
         # Whether revision is the commit the Hub named for the default
         # branch, which a download records (_record_default_branch).
         self.default_branch = default_branch
         # Where downloads go, None for the Hub cache.
-        self.cache = None
+        self.cache = cache
         # Each file's local path, for a cached snapshot or local files.
         self.paths = paths
         # Hub filename -> (bytes, blob ID), to report what a download fetches.
@@ -1105,35 +1105,72 @@ def _remove_partial_files(blobs):
 
 
 def _watch_xet(repo, counted, done, margin):
-    """Leave Xet once HTTPS, timed then, would bring a file from its start margin times
-    sooner than Xet its rest. HTTPS is timed after two looks and each time Xet has lasted
-    twice as long. Xet's pace is the mean of those of its last XET_LOOKS that brought
-    something, no less than the last one's."""
+    """Leave Xet once HTTPS would bring a file from its start margin times sooner than Xet
+    its rest. HTTPS is timed after one look and each time Xet has lasted twice as long, and
+    judged a look later, as both may just have recovered. Xet's pace is the mean of those of
+    its last XET_LOOKS that brought something, no less than those beside the timing."""
     global left_xet
     from huggingface_hub import constants
     from huggingface_hub.utils._xet import abort_xet_session
 
-    paces, look, due = deque(maxlen=XET_LOOKS), 0, 2
+    paces, due, https = [], 1, 0
     while True:
-        before = counted.left
+        before = counted.received
         if done.wait(XET_LOOK):
             return
-        left, (name, size, after) = counted.left, counted.file
-        if not getattr(counted.bar, "total", 0):
+        came, begun, (name, size) = counted.received, counted.begun, counted.file
+        # Nothing came yet: another process may hold the file.
+        if came == begun or size > constants.MAX_HTTP_DOWNLOAD_SIZE:
             continue
-        look += 1
-        paces.append(max(before - left, 0) / XET_LOOK)
-        if look < due or size > constants.MAX_HTTP_DOWNLOAD_SIZE:
-            continue
-        due = 2 * look
-        pace = max(sum(paces) / max(sum(map(bool, paces)), 1), paces[-1])
-        https = _https_pace(repo, name)
-        if https * (left - after) > margin * pace * size and not done.is_set():
-            break
+        paces.append((came - before) / XET_LOOK)
+        if https:
+            some = [pace for pace in paces[-XET_LOOKS:] if pace]
+            pace = max(sum(some) / max(len(some), 1), *paces[-2:])
+            if https * (size - came + begun) > margin * pace * size:
+                break
+            https = 0
+        elif len(paces) >= due:
+            due = 2 * len(paces) + 1
+            https = _https_pace(repo, name)
     left_xet = XET_SLOWER
     # Again until it took: between two files there is nothing to end.
     while not done.wait(INTERRUPT_INTERVAL):
         abort_xet_session()
+
+
+def _https_pace(repo, name):
+    """The bytes a second HTTPS brings onto the disk of a file asked for whole, as a
+    download asks: its first 10 MB, or what a tenth of a look brings, as they take their
+    share of the line from Xet; 0 where it fails."""
+    from huggingface_hub import constants, hf_hub_url
+    from huggingface_hub.utils import (
+        build_hf_headers,
+        hf_raise_for_status,
+        http_stream_backoff,
+    )
+
+    came, asked = 0, time.monotonic()
+    with (
+        suppress(*network_errors()),
+        tempfile.TemporaryFile(dir=repo.blobs, buffering=0) as file,
+        http_stream_backoff(
+            "GET",
+            hf_hub_url(repo.name, name, revision=repo.revision),
+            headers=build_hf_headers(),
+            timeout=constants.HF_HUB_DOWNLOAD_TIMEOUT,
+            retry_on_exceptions=(),
+            retry_on_status_codes=(),
+        ) as response,
+    ):
+        hf_raise_for_status(response)
+        until = time.monotonic() + XET_LOOK / 10
+        for chunk in response.iter_bytes():
+            came += file.write(chunk)
+            if came >= constants.DOWNLOAD_CHUNK_SIZE or time.monotonic() > until:
+                break
+        os.fsync(file.fileno())
+        return came / (time.monotonic() - asked)
+    return 0.0
 
 
 def _fetch(repo, names, counted, margin=XET_MARGIN):
@@ -1145,14 +1182,16 @@ def _fetch(repo, names, counted, margin=XET_MARGIN):
     global left_xet
     from huggingface_hub import constants, snapshot_download
 
-    def download(names, xet):
+    def download(files, xet):
         constants.HF_HUB_DISABLE_XET = not xet
+        missing = sum(size for size, _ in repo.missing(names))
+        counted.begun = counted.received = counted.fetch - missing
         return _interruptible(
             snapshot_download,
             repo.name,
             revision=repo.revision,
             cache_dir=repo.cache,
-            allow_patterns=names,
+            allow_patterns=files,
             max_workers=1 if xet else 4,
             tqdm_class=counted,
         )
@@ -1163,20 +1202,17 @@ def _fetch(repo, names, counted, margin=XET_MARGIN):
             flush=True,
         )
         _remove_partial_files(repo.blobs)
-        counted.received = 0
 
     files = {name: size for name in names for size, _ in repo.missing([name])}
     large = [n for n in files if files[n] > constants.MAX_HTTP_DOWNLOAD_SIZE]
     allowed = left_xet or not constants.HF_HUB_DISABLE_XET
     if allowed and importlib.util.find_spec("hf_xet"):
-        before, todo = left_xet, large if left_xet else files
-        left, done = sum(files.values()), threading.Event()
+        before, done = left_xet, threading.Event()
         watch = (repo, counted, done, margin)
         threading.Thread(target=_watch_xet, args=watch, daemon=True).start()
         try:
-            for name in sorted(todo, key=files.get, reverse=True):
-                left -= files[name]
-                counted.file = name, files[name], left
+            for name in sorted(large if before else files, key=files.get, reverse=True):
+                counted.file = name, files[name]
                 download([name], xet=True)
             if not left_xet:
                 return download(names, xet=True)
@@ -1204,42 +1240,6 @@ def _fetch(repo, names, counted, margin=XET_MARGIN):
         again("HTTPS", f"failed ({reason(error)})", "Xet")
     left_xet, constants.HF_HUB_DISABLE_XET = None, False
     return _fetch(repo, names, counted, 2 * margin)
-
-
-def _https_pace(repo, name):
-    """The bytes a second HTTPS brings onto the disk of the first 10 MB, or 10 s, of a
-    file, asked for whole as a download asks; 0 where it fails."""
-    from huggingface_hub import constants, hf_hub_url
-    from huggingface_hub.utils import (
-        build_hf_headers,
-        hf_raise_for_status,
-        http_stream_backoff,
-    )
-
-    came, begun = 0, time.monotonic()
-    with (
-        suppress(*network_errors()),
-        tempfile.TemporaryFile(dir=repo.blobs, buffering=0) as file,
-        http_stream_backoff(
-            "GET",
-            hf_hub_url(repo.name, name, revision=repo.revision),
-            headers=build_hf_headers(),
-            timeout=constants.HF_HUB_DOWNLOAD_TIMEOUT,
-            retry_on_exceptions=(),
-            retry_on_status_codes=(),
-        ) as response,
-    ):
-        hf_raise_for_status(response)
-        for chunk in response.iter_bytes():
-            came += file.write(chunk)
-            if (
-                came >= constants.DOWNLOAD_CHUNK_SIZE
-                or time.monotonic() - begun > constants.HF_HUB_DOWNLOAD_TIMEOUT
-            ):
-                break
-        os.fsync(file.fileno())
-        return came / (time.monotonic() - begun)
-    return 0.0
 
 
 def read_range(repo_id, revision, name, start, length):
@@ -1290,6 +1290,9 @@ def _interruptible(call, *args, **kwargs):
     def run():
         try:
             outcome["result"] = call(*args, **kwargs)
+        except KeyboardInterrupt as error:
+            # hf_xet's own, of a session ended between two steps: Ctrl+C raises below.
+            outcome["error"] = RuntimeError(str(error))
         except BaseException as error:
             outcome["error"] = error
 
@@ -1313,19 +1316,15 @@ def _download_progress(repo_id, blobs, files, fetch):
     total = sum(size for size, _ in files)
     had = total - sum(size for size, _ in fetch)
     report = _report_progress if json_progress else _ConsoleProgress()
-    counted.left = total - had
+    counted.fetch = total - had
     stop = threading.Event()
 
     def measure():
-        done, unsent = had, 0
+        done = had
         while not stop.wait(PROGRESS_INTERVAL):
             held = _blob_bytes(blobs)
             written = sum(min(size, held.get(blob, 0)) for size, blob in fetch)
-            whole = sum(size for size, blob in fetch if held.get(blob, 0) >= size)
-            # Of whole files: Xet compresses them, and _fetch counts anew.
-            unsent = max(unsent, whole - counted.received)
-            now = had + min(max(written, counted.received + unsent), total - had)
-            counted.left = total - now
+            now = had + min(max(written, counted.received), total - had)
             # A partial file renamed to its blob between the listing and its
             # size goes uncounted once, so only growth is reported.
             if now > done:
@@ -1364,8 +1363,10 @@ class _ConsoleProgress:
         )
         tenths = 10 * done // max(total, 1)
         now = time.monotonic()
+        if self.tenths == 10:
+            return  # Measured whole before the download ended.
         if self.terminal:
-            self.open = done != total
+            self.tenths, self.open = tenths, done != total
             sys.stdout.write(f"\r{line}\033[K{'' if self.open else chr(10)}")
         elif tenths > self.tenths or now - self.written >= LOG_PROGRESS_SECONDS:
             self.tenths, self.written = tenths, now
@@ -1380,36 +1381,27 @@ class _ConsoleProgress:
             sys.stdout.flush()
 
 
-# The progress bar snapshot_download counts the bytes from the network on, as
-# huggingface_hub names it.
-NETWORK_BAR = "huggingface_hub.snapshot_download.transfer"
-
-
 def _network_counter():
-    """A tqdm class for snapshot_download that counts in `received` the bytes
-    its network bar is told have arrived, and draws none of its bars. `left`: the bytes
-    still to come, as _download_progress counts them. `file`: the name and size of the
-    one Xet brings, and the bytes of those after it. `bar`: the network bar, whose total
-    stays 0 while another process holds the file."""
+    """A tqdm class for snapshot_download that draws none of its bars and counts in
+    `received` how many of the bytes to `fetch` came: those whole when the call `begun`, and
+    the most one of its bars counts, the network's or, where Xet compressed them, the bytes
+    written. `file`: the name and size of the one Xet brings."""
     from huggingface_hub.utils import tqdm
 
     lock = threading.Lock()
 
     class Counted(tqdm):
-        received = left = 0
-        file, bar = (None, 0, 0), None
+        fetch = received = begun = 0
+        file = None, 0
 
         def __init__(self, *args, **kwargs):
-            self.network = kwargs.get("name") == NETWORK_BAR
-            kwargs["disable"] = True
-            super().__init__(*args, **kwargs)
-            if self.network:
-                Counted.bar = self
+            self.came = Counted.begun
+            super().__init__(*args, **{**kwargs, "disable": True})
 
         def update(self, n=1):
-            if self.network and n:
-                with lock:
-                    Counted.received += n
+            with lock:
+                self.came += n or 0
+                Counted.received = max(Counted.received, self.came)
             return super().update(n)
 
     return Counted
