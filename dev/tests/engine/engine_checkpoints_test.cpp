@@ -374,6 +374,77 @@ void testTheHostTakesTheStateBeforeACallFirst() {
           "the host took another conversation's state");
 }
 
+// A stream opens its call between the passes of a prompt whose replay point was refused buffers: the state kept before
+// the call goes, not the prompt's checkpoint.
+void testAReplayPointTakesTheStateBeforeACallFirst() {
+  test::EngineHarness h({.pages = 1024, .shape = test::commandShape(2048, 6, true)});
+  h.model.maximumLanes = 2;
+  h.model.decodeFinishes = false;
+  h.model.decodeTokens = 8;
+  // The stream's next states take the idle conversations'.
+  for (uint32_t id = 3; id < 7; ++id)
+    replyWithCalls(h, id, std::vector<uint32_t>(97, 10 + id), 80, {}, false);
+  EngineRequest stream = h.request(1, std::vector<uint32_t>(97, 9));
+  stream.maxNewTokens = 4096;
+  stream.callOpening = {kCallTag, {kAnyToken, kAnyToken, kAnyToken, kCallTag}};
+  h.engine.submit(std::move(stream));
+  h.runUntil([&] { return h.events.outputs[1].size() >= 64; }, "the stream did not start");
+  h.engine.submit(h.request(2, std::vector<uint32_t>(6201, 8)));
+  h.runUntil([&] { return h.model.requests.contains(2) && h.model.requests.at(2).position == 6144; },
+             "the prompt did not reach its last page");
+  uint64_t &pooled = *h.model.evictedStateBytes = 0;
+  h.model.reservationRoom = [&] { return pooled >= State().bytes() && (pooled -= State().bytes(), true); };
+  h.model.poisonRequest = 1;
+  h.model.poisonToken = kCallTag;
+  h.runUntil([&, held = h.events.outputs[1].size()] { return h.events.outputs[1].size() > held; }, "no call opened");
+  h.model.poisonToken.reset();
+  h.runUntil([&] { return h.events.outputs.contains(2); }, "the prompt did not end");
+  std::vector<uint32_t> other(5000, 8);
+  other.push_back(7);
+  require(h.model.snapshots == 1 && h.cache.lookup(other, {}).resumeBoundary() == 4096,
+          "a replay point took its prompt's checkpoint beside a state kept before a call");
+}
+
+// The state before a call goes once the next turn went on past it, also where only the SSD holds it, as after a
+// suspension whose promotion was refused.
+void testTheNextTurnDropsAStateBeforeACallOnTheDisk() {
+  test::EngineHarness h({.pages = 1024, .shape = [](Executor &shape) { shape.maximumLanes = 1; }});
+  h.model.decodeFinishes = false;
+  h.model.keptTier = std::make_shared<OffloadControl>(OffloadControl{.ready = true});
+  h.model.restoreControl->ready = h.model.restoreControl->promotionDenied = true;
+  h.model.beginAllocationFailure = metal::AllocationFailure::HostPressure;
+  h.model.beginGrowthBlocked = [&] { return h.model.lastBeginId == 2 && h.model.requests.at(1).resident; };
+  EngineRequest turn = h.request(1, std::vector<uint32_t>(97, 9));
+  turn.priority = RequestPriority::Background;
+  turn.maxNewTokens = 2300;
+  turn.deadlineMilliseconds = 1e12;
+  turn.callOpening = {kCallTag, {kAnyToken, kAnyToken, kAnyToken, kCallTag}};
+  h.engine.submit(std::move(turn));
+  const std::vector<uint32_t> &reply = h.events.outputs[1];
+  h.runUntil([&] { return reply.size() >= 2160; }, "the reply did not start");
+  h.engine.submit(h.request(2, std::vector<uint32_t>(65, 2)));
+  h.runUntil([&] { return h.model.suspensions == 1; }, "the reply was not suspended");
+  static_cast<void>(test::stateStep(h.cache));
+  static_cast<void>(h.cache.pollTransfers());
+  h.model.poisonRequest = 1;
+  h.model.poisonToken = kCallTag;
+  h.runUntil([&, held = reply.size()] { return reply.size() > held; }, "the reply did not go on");
+  h.model.poisonToken.reset();
+  h.runUntilIdle();
+  const auto checkpoints = [&] { return h.cache.snapshot().stateCache.checkpointEntries; };
+  const uint32_t before = checkpoints();
+  std::vector<uint32_t> next(97, 9);
+  next.insert(next.end(), reply.begin(), reply.end());
+  next.push_back(5);
+  EngineRequest later = h.request(3, next);
+  later.maxNewTokens = 1;
+  later.deadlineMilliseconds = 1e12;
+  h.engine.submit(std::move(later));
+  h.runUntilIdle();
+  // The other became the state the turn went on from.
+  require(before == 2 && !checkpoints(), "the SSD kept a state before a call past the next turn");
+}
+
 // The host refuses growth from the start or after one token, with cold KV or without: the reply takes no KV just to
 // create a state, and the lane finishes either way.
 void testReplyCaptureUnderPressure() {
@@ -1217,6 +1288,26 @@ void testRefusedStateTakesTheCheckpointAfterItsCommand() {
   }
 }
 
+// A checkpoint that a reclaim still writes in place gives its lane's next state no buffers, so it stays.
+void testACheckpointBeingWrittenStaysWithItsLane() {
+  test::EngineHarness h({.pages = 1024, .shape = [](Executor &shape) { shape.maximumLanes = 1; }});
+  h.model.offloadTier = std::make_shared<OffloadControl>(OffloadControl{.staging = false});
+  bool memoryFull = false;
+  h.model.reservationRoom = [&] { return !memoryFull; };
+  const std::vector<uint32_t> prompt(7001, 8);
+  h.engine.submit(h.request(1, prompt));
+  h.runUntil([&] { return h.model.requests.contains(1) && h.model.requests.at(1).position == 6144 &&
+                          !h.engine.commandInFlight(); },
+             "the prompt did not reach its last command");
+  memoryFull = true;
+  h.runUntil([&] { return h.engine.commandInFlight(); }, "the last command did not start");
+  static_cast<void>(test::stateStep(h.cache));
+  h.runUntilIdle();
+  require(h.model.snapshots == 0 && h.cache.snapshot().stateCache.checkpointRetirements == 0 &&
+              h.cache.probe(prompt, {}).cachedTokens() == 4096,
+          "a lane lost a checkpoint whose write kept its buffers");
+}
+
 // Publishing a junction, an ordinary state, retires the lane's earlier progress point, so the replay state finds no
 // checkpoint of the lane's to keep.
 void testJunctionRetiresEarlierProgressPoint() {
@@ -1790,6 +1881,8 @@ std::span<const test::TestCase> checkpointsTests() {
       {"testAReplyWhoseCallChangesResumesBeforeIt", testAReplyWhoseCallChangesResumesBeforeIt},
       {"testTheStateBeforeACallCostsNoOther", testTheStateBeforeACallCostsNoOther},
       {"testTheHostTakesTheStateBeforeACallFirst", testTheHostTakesTheStateBeforeACallFirst},
+      {"testAReplayPointTakesTheStateBeforeACallFirst", testAReplayPointTakesTheStateBeforeACallFirst},
+      {"testTheNextTurnDropsAStateBeforeACallOnTheDisk", testTheNextTurnDropsAStateBeforeACallOnTheDisk},
       {"testReplyCaptureUnderPressure", testReplyCaptureUnderPressure},
       {"testConcurrentProgressRetainsAtMostOnePointPerLane", testConcurrentProgressRetainsAtMostOnePointPerLane},
       {"testSharedCheckpointSurvivesPeerRollingReplacement", testSharedCheckpointSurvivesPeerRollingReplacement},
@@ -1806,6 +1899,7 @@ std::span<const test::TestCase> checkpointsTests() {
       {"testCheckpointRetiresOnceItsSuccessorIsPublished", testCheckpointRetiresOnceItsSuccessorIsPublished},
       {"testInterruptedCommandKeepsTheLanesCheckpoint", testInterruptedCommandKeepsTheLanesCheckpoint},
       {"testRefusedStateTakesTheCheckpointAfterItsCommand", testRefusedStateTakesTheCheckpointAfterItsCommand},
+      {"testACheckpointBeingWrittenStaysWithItsLane", testACheckpointBeingWrittenStaysWithItsLane},
       {"testJunctionRetiresEarlierProgressPoint", testJunctionRetiresEarlierProgressPoint},
       {"testSecondConversationResumesFromTheLastCheckpoint", testSecondConversationResumesFromTheLastCheckpoint},
       {"testShortSharedPrefixFindsAndKeepsNoCheckpoint", testShortSharedPrefixFindsAndKeepsNoCheckpoint},

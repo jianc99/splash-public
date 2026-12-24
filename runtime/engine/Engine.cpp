@@ -1072,7 +1072,7 @@ void Engine::completeAdmission(Request &active, CacheLookup &lookup,
   // A resume passes through its own reply, so only a start shows this.
   if (!resuming) {
     active.rendersReplies = lookup.rendersReply;
-    cache_.retireSpare(active.request.id);
+    cache_.retireSpares(active.request.id);
   }
   if (lookup.state) {
     active.unprovenState = lookup.state->kvBlock();
@@ -1375,14 +1375,17 @@ bool Engine::publishStateBoundary(Request &active, Request::StateBoundary object
     }
     // The replay point and the head's state take the checkpoint's buffers only when refused their own.
     if (fromLane) {
-      const bool resident = cache_.stateResident(active.latestCheckpoint.kvBlock);
-      if (!keeps && resident)
+      // A write in flight keeps its source's buffers.
+      const uint64_t held = active.latestCheckpoint.kvBlock;
+      const bool gives = cache_.stateResident(held) && !cache_.stateWriting(held);
+      if (!keeps && gives)
         static_cast<void>(retireCheckpoint(active));
       // A replay point first lets the ledger take a cheaper idle state.
       bool spared = false;
       const auto attempt = [&] {
         state = model_.snapshot(active.request.id);
-        if (!state && keeps && resident && active.latestCheckpoint && !checkpointShared(active)) {
+        // Refused beside a spare, the claim drops that and tries again.
+        if (!state && keeps && gives && active.latestCheckpoint && !checkpointShared(active) && !cache_.holdsSpare()) {
           const Need refusal = governor().need(active.claim.id);
           spared = !spared && replay && refusal.bytes && !refusal.hostRefused && uncontended(active.request.id) &&
                    cache_.cheaperIdlePoint(active.request.id, active.latestCheckpoint.kvBlock);
@@ -1612,14 +1615,18 @@ bool Engine::gainsIndexPages(std::optional<KvMode> mode, uint64_t processed) con
 std::vector<LaneShape> Engine::laneShapes(std::span<const PrefillAdmission> candidates) const {
   std::vector<LaneShape> shapes;
   const auto spills = [&](KvMode mode) { return config_.spill.always && mode == KvMode::Spill; };
+  const uint32_t loneRows = model_.commandLimits().loneRows;
   for (const auto &[id, active] : requests_)
-    if (active.lane && scheduler_.phase(id) == Phase::Prefill)
+    if (active.lane && scheduler_.phase(id) == Phase::Prefill) {
+      const uint32_t processed = scheduler_.promptProcessed(id), head = headBoundary(active);
       shapes.push_back({.requestId = id,
                         .indexPages = cache_.indexPages(id),
-                        .gainsIndexPages = gainsIndexPages(active.kvMode, scheduler_.promptProcessed(id)),
+                        .gainsIndexPages = gainsIndexPages(active.kvMode, processed),
                         .rowCap = std::min(active.rowCap.value_or(active.fittingRows), active.fittingRows),
                         .spill = spills(active.kvMode) || cache_.holdsIndexPages(id),
-                        .ended = active.pendingEnd.has_value()});
+                        .ended = active.pendingEnd.has_value(),
+                        .endsHead = processed < head && head - processed <= loneRows});
+    }
   for (const PrefillAdmission &candidate : candidates) {
     const Request &active = requests_.at(candidate.requestId);
     const KvMode mode = placement(active);
@@ -1676,7 +1683,7 @@ void Engine::followCall(Request &active) {
   const auto &[tag, mark] = active.request.callOpening;
   if (tokens.back() == tag) {
     // The message before opened no call.
-    cache_.retireSpare(active.request.id);
+    cache_.retireSpares(active.request.id);
     active.callAt = static_cast<uint32_t>(tokens.size() - 1);
   }
   const auto fits = [](uint32_t wanted, uint32_t token) { return wanted == kAnyToken || token == wanted; };
@@ -1694,6 +1701,8 @@ void Engine::apply(const Pending &command, std::span<const ModelStepResult> resu
   }
   const model::CommandSample sample = ticket.sample();
   const bool beforeLastPass = plan.kind == WorkKind::Prefill && plan.pass + 1 < plan.passes;
+  const double wallMilliseconds = sample.wallMilliseconds;
+  const double commandMilliseconds = plan.passes > 1 ? passCommand_.ran(wallMilliseconds) : wallMilliseconds;
   // The last pass ends the command, so that what it publishes takes memory as after a command of one pass.
   if (plan.passes > 1 && !beforeLastPass)
     static_cast<void>(passCommand_.passCompleted(plan));
@@ -1861,7 +1870,6 @@ void Engine::apply(const Pending &command, std::span<const ModelStepResult> resu
     cache_.poisonCopy(block);
   if (config_.spill.capable)
     static_cast<void>(cache_.writeThrough());
-  const double wallMilliseconds = sample.wallMilliseconds;
   // A prefill unit ran in the gaps of the lanes that have sent tokens.
   if (plan.kind == WorkKind::Prefill)
     for (auto &[id, active] : requests_)
@@ -1872,7 +1880,7 @@ void Engine::apply(const Pending &command, std::span<const ModelStepResult> resu
     settleEnded(passCommand_.passCompleted(plan));
   events_.batchCompleted(plan.kind, plan.width(), inputTokens, outputTokens,
                          draftedTokens, acceptedDraftTokens, wallMilliseconds,
-                         cycleMilliseconds);
+                         cycleMilliseconds, commandMilliseconds);
 
   for (size_t index = 0; !beforeLastPass && index < results.size(); ++index) {
     const ModelStepResult &result = results[index];
@@ -2174,7 +2182,7 @@ void Engine::vacateLane(Request &active, bool keepContinuation) {
       active.exactTokens.size() >= promptReplayBoundary(active) + WriteBehind::kMinimumTokens)
     cache_.markReply(active.latestCheckpoint, StateCache::Reply::Kept);
   if (!keepContinuation && active.callAt && !active.callOpened)
-    cache_.retireSpare(id);
+    cache_.retireSpares(id);
   if (passCommand_.holds(id))
     settleEnded(passCommand_.yield());
   discardPendingStateBoundaries(active);

@@ -402,10 +402,12 @@ void NativeRuntime::batchCompleted(WorkKind kind, uint32_t width,
                                    uint32_t draftedTokens,
                                    uint32_t acceptedDraftTokens,
                                    double wallMilliseconds,
-                                   double cycleMilliseconds) {
+                                   double cycleMilliseconds,
+                                   double commandMilliseconds) {
   metrics_.batchCompleted(kind, width, inputTokens, outputTokens,
                                   draftedTokens, acceptedDraftTokens,
-                                  wallMilliseconds, cycleMilliseconds);
+                                  wallMilliseconds, cycleMilliseconds,
+                                  commandMilliseconds);
 }
 
 void NativeRuntime::started(uint64_t requestId, const engine::StartFound &found,

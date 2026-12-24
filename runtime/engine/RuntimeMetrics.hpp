@@ -21,7 +21,7 @@ inline constexpr std::string_view kTtftPartNames[] = {"own_prefill", "claim_wait
                                                       "unit_wait", "rest"};
 static_assert(std::size(kTtftPartNames) == kTtftParts);
 
-// The last completed batch of one work kind.
+// The last completed command of one work kind, over all its passes.
 struct RuntimeBatchMetricsSnapshot {
   bool valid = false;
   uint32_t width = 0;
@@ -78,7 +78,7 @@ public:
   void batchCompleted(WorkKind kind, uint32_t width, uint32_t inputTokens,
                       uint32_t outputTokens, uint32_t draftedTokens,
                       uint32_t acceptedDraftTokens, double wallMilliseconds,
-                      double cycleMilliseconds);
+                      double cycleMilliseconds, double commandMilliseconds);
   void capacityFailed();
   void metalFailed();
 
@@ -146,7 +146,7 @@ inline void RuntimeMetrics::batchCompleted(
     WorkKind kind, uint32_t width, uint32_t inputTokens,
     uint32_t outputTokens, uint32_t draftedTokens,
     uint32_t acceptedDraftTokens, double wallMilliseconds,
-    double cycleMilliseconds) {
+    double cycleMilliseconds, double commandMilliseconds) {
   if (!width || !std::isfinite(wallMilliseconds) || wallMilliseconds < 0.0 ||
       !std::isfinite(cycleMilliseconds) || cycleMilliseconds < 0.0 ||
       acceptedDraftTokens > draftedTokens) {
@@ -154,14 +154,16 @@ inline void RuntimeMetrics::batchCompleted(
   }
   RuntimeBatchMetricsSnapshot current{
       true,          width,         inputTokens, outputTokens,
-      draftedTokens, acceptedDraftTokens, wallMilliseconds, 0.0,
+      draftedTokens, acceptedDraftTokens, commandMilliseconds, 0.0,
   };
   if (kind == WorkKind::Prefill) {
     prefillTokens_ += inputTokens;
     prefillWallMilliseconds_ += wallMilliseconds;
-    if (wallMilliseconds > 0.0)
-      current.tokensPerSecond = double(inputTokens) * 1000.0 / wallMilliseconds;
-    currentPrefillBatch_ = current;
+    if (commandMilliseconds > 0.0)
+      current.tokensPerSecond = double(inputTokens) * 1000.0 / commandMilliseconds;
+    // A pass before the last consumes no tokens.
+    if (inputTokens)
+      currentPrefillBatch_ = current;
   } else {
     decodeTokens_ += outputTokens;
     decodeWallMilliseconds_ += wallMilliseconds;

@@ -951,11 +951,12 @@ void testALoadMixBoundsItsUnits() {
             name + ": " + std::to_string(level.shortCommands) +
                 " prefill commands below the split's least rows did not end their leader's prompt, past the " +
                 std::to_string(level.captureCuts) + " cut at a state");
-    // A lane's gap holds a contended unit and a decode command of any width.
-    double contended = 0.0, decode = 0.0;
-    for (const engine::UnitCause cause :
-         {engine::UnitCause::Cut, engine::UnitCause::Floor, engine::UnitCause::Rest, engine::UnitCause::GroupPass})
-      contended = std::max(contended, of(cause).maximumMilliseconds);
+    // A lane's gap holds a contended unit, a later pass of a lone command too, and a decode command of any width.
+    const model::LatencyStats &beside = level.scheduler.contendedPrefill;
+    require(mac->profile->splitRows || beside.p99Milliseconds <= engine::Scheduler::kWholeRest * gap,
+            name + ": contended units took " + std::to_string(beside.p99Milliseconds) + " ms at their p99");
+    const double contended = beside.maximumMilliseconds;
+    double decode = 0.0;
     for (uint32_t width = 1; width <= std::min(clients, held); ++width)
       decode = std::max(decode, decodeCommand(*mac->profile, width, 1.0, 0));
     require(level.longestGap <= contended + decode + 1e-6,

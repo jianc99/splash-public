@@ -133,7 +133,7 @@ private:
   void batchCompleted(WorkKind kind, uint32_t width, uint32_t inputTokens,
                       uint32_t outputTokens, uint32_t draftedTokens,
                       uint32_t acceptedDraftTokens, double wallMilliseconds,
-                      double cycleMilliseconds) override;
+                      double cycleMilliseconds, double commandMilliseconds) override;
   void promptProgress(uint64_t requestId, uint32_t processedTokens) override;
   void firstTokenParts(uint64_t requestId, const TtftParts &parts) override;
   void tokens(uint64_t requestId, std::span<const uint32_t> values) override;

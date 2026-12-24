@@ -316,6 +316,39 @@ void testRequestFlagsReachTheModel() {
           "request flags did not reach the model");
 }
 
+// Where the prompt's head ends and the tokens that open a call reach the engine, which keeps a state at each.
+void testTheHeadAndTheCallOpeningReachTheEngine() {
+  const auto states = [](uint32_t head, engine::CallOpening opening) {
+    LoopFixture fixture;
+    fixture.clockStep = 0.25;
+    fixture.executor.decodeFinishes = false;
+    fixture.loop.announceReady(protocol::peer::kTestReady);
+    auto input = request(1, 200);
+    input.remainingDeadlineMicros = 1'000'000'000;
+    input.absoluteDeadlineUnixMicros = 1'001'000'000;
+    input.promptTokens.resize(97, 3);
+    input.headTokens = head;
+    input.callOpening = opening;
+    require(fixture.loop.receive(protocol::peer::serialize(input)), "a request with a call opening failed");
+    const auto writes = [&](size_t steps) {
+      fixture.run([&] { return std::ranges::count_if(fixture.events(), [](const protocol::EngineEvent &event) {
+                                 return std::holds_alternative<protocol::TokensEvent>(event);
+                               }) >= std::ptrdiff_t(steps); },
+                  "the reply did not go on");
+    };
+    writes(40);
+    fixture.executor.poisonRequest = 1;
+    fixture.executor.poisonToken = 7;
+    writes(50);
+    fixture.executor.poisonToken.reset();
+    fixture.run([&] { return idle(fixture.loop); }, "the reply did not end");
+    return fixture.cache.snapshot().stateCache.entries;
+  };
+  const uint32_t any = engine::kAnyToken, none = states(0, {});
+  require(states(32, {}) == none + 1, "the engine kept no state at the prompt's head");
+  require(states(0, {7, {any, any, any, 7}}) == none + 1, "the engine kept no state before a call");
+}
+
 // The penalties cross the wire to the model with the rest of the sampling; greedy requests carry them too.
 void testSamplingReachesTheModel() {
   engine::NativeLoopConfig config;
@@ -1440,6 +1473,7 @@ std::span<const test::TestCase> wireTests() {
       {"testGenerationPromptBoundsTheReplayState", testGenerationPromptBoundsTheReplayState},
       {"testCacheSaltAndDeduplicationCrossTheWire", testCacheSaltAndDeduplicationCrossTheWire},
       {"testRequestFlagsReachTheModel", testRequestFlagsReachTheModel},
+      {"testTheHeadAndTheCallOpeningReachTheEngine", testTheHeadAndTheCallOpeningReachTheEngine},
       {"testSamplingReachesTheModel", testSamplingReachesTheModel},
       {"testPromptProgress", testPromptProgress},
       {"testCapacityFailureHasOneTerminalFrame", testCapacityFailureHasOneTerminalFrame},

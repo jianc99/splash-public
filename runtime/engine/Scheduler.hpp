@@ -68,6 +68,8 @@ struct LaneShape final {
   bool spill = false;
   // Its request ended between its command's passes, so it runs to the last pass for no one.
   bool ended = false;
+  // A lone command would hold the end of the prompt's head, for whose state requests that share it wait.
+  bool endsHead = false;
 };
 
 // The command between its passes, at its next one.
@@ -284,6 +286,11 @@ private:
   [[nodiscard]] static bool leadsBefore(const Lane &a, const Lane &b) noexcept;
 
   [[nodiscard]] LaneShape shapeOf(uint64_t requestId, const PlanInputs &in) const;
+  // Its prompt processed, where a group between its passes counts all its rows and a lone command those of the layers it
+  // ran, as another prompt may run before its next pass.
+  [[nodiscard]] uint32_t processedBetweenPasses(const Request &request, const PlanInputs &in) const;
+  // Whether the command between its passes is a lone request's, no group.
+  [[nodiscard]] bool lonePasses() const noexcept;
   [[nodiscard]] Lane lane(const Request &request, uint32_t processed, const PlanInputs &in) const;
   [[nodiscard]] static std::vector<model::PrefillLane> prefillLanes(std::span<const BatchItem> items);
   // Whether the lane's commands run in layer passes: its target streams experts, or it may read Index pages.

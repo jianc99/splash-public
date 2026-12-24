@@ -234,7 +234,6 @@ std::vector<uint64_t> Scheduler::prefillAdmissionOrder(std::span<const PrefillAd
   pending.reserve(candidates.size());
   for (const auto &candidate : candidates)
     pending.push_back(unstarted(candidate));
-  // Lanes of a command between its passes count as past its rows.
   std::vector<Lane> lanes;
   lanes.reserve(requests_.size());
   std::vector<uint64_t> result;
@@ -242,9 +241,7 @@ std::vector<uint64_t> Scheduler::prefillAdmissionOrder(std::span<const PrefillAd
   for (const auto &[id, request] : requests_) {
     if (request.phase != Phase::Prefill || shapeOf(id, in).ended)
       continue;
-    uint32_t processed = request.promptProcessed;
-    if (const BatchItem *const item = in.passes ? itemOf(in.passes->plan.items, id) : nullptr)
-      processed += item->tokenCount;
+    const uint32_t processed = processedBetweenPasses(request, in);
     if (processed != request.spec.prefillTokens)
       lanes.push_back(lane(request, processed, in));
     else if (shapeOf(id, in).spill && (!spillEnds || request.spec.priority < *spillEnds))
@@ -309,8 +306,7 @@ std::optional<RequestPriority> Scheduler::highestRunnablePriority() const noexce
 }
 
 RequestPriority Scheduler::turnPriority(uint64_t id, const PassProgress *passes) const {
-  const bool group = passes && itemOf(passes->plan.items, id) && unit_.cause == UnitCause::GroupPass;
-  return group ? passes->priority : get(id).spec.priority;
+  return passes && itemOf(passes->plan.items, id) && !lonePasses() ? passes->priority : get(id).spec.priority;
 }
 
 bool Scheduler::yieldsTo(uint64_t id, const PlanInputs &in) const {
@@ -384,9 +380,10 @@ std::optional<BatchPlan> Scheduler::nextPrefill(const PlanInputs &in) const {
   if (!in.passes)
     return planned ? std::optional(std::move(planned->plan)) : std::nullopt;
   if (planned) {
-    const BatchItem &paused = in.passes->plan.items.front(), &leader = planned->plan.items.front();
+    const BatchItem &leader = planned->plan.items.front();
+    const Request &paused = get(in.passes->plan.items.front().requestId);
     if (standsAside(planned->plan, in) ? leadsBefore(lane(get(leader.requestId), leader.promptOffset, in),
-                                                     lane(get(paused.requestId), paused.promptOffset, in))
+                                                     lane(paused, processedBetweenPasses(paused, in), in))
                                        : yieldsTo(leader.requestId, in))
       return std::move(planned->plan);
   }
@@ -399,6 +396,16 @@ std::optional<BatchPlan> Scheduler::nextPrefill(const PlanInputs &in) const {
 LaneShape Scheduler::shapeOf(uint64_t id, const PlanInputs &in) const {
   const auto found = std::ranges::find(in.shapes, id, &LaneShape::requestId);
   return found == in.shapes.end() ? LaneShape{.requestId = id} : *found;
+}
+
+bool Scheduler::lonePasses() const noexcept {
+  return unit_.cause != UnitCause::GroupPass && limits_.loneRows > kChunk;
+}
+
+uint32_t Scheduler::processedBetweenPasses(const Request &request, const PlanInputs &in) const {
+  const BatchItem *const item = in.passes ? itemOf(in.passes->plan.items, request.spec.id) : nullptr;
+  const uint32_t rows = item ? item->tokenCount : 0;
+  return request.promptProcessed + (item && lonePasses() ? rows * in.passes->plan.layer / limits_.layers : rows);
 }
 
 Scheduler::Lane Scheduler::lane(const Request &request, uint32_t processed, const PlanInputs &in) const {
@@ -445,12 +452,11 @@ bool Scheduler::alone(const Lane &lane) const {
 bool Scheduler::standsAside(const BatchPlan &plan, const PlanInputs &in) const {
   uint32_t rows = 0;
   for (const BatchItem &item : plan.items) rows += item.tokenCount;
-  return in.passes && unit_.cause != UnitCause::GroupPass && limits_.loneRows > kChunk && plan.passes == 1 &&
-         rows <= kChunk;
+  return in.passes && lonePasses() && plan.passes == 1 && rows <= kChunk;
 }
 
 uint32_t Scheduler::groupRows(const Lane &lane) const {
-  return groups(lane) ? limits_.commandRows : alone(lane) ? limits_.loneRows : kChunk;
+  return groups(lane) ? limits_.commandRows : alone(lane) && !lane.shape.endsHead ? limits_.loneRows : kChunk;
 }
 
 uint32_t Scheduler::ownRows(const Lane &lane) const {
@@ -511,8 +517,12 @@ BatchPlan Scheduler::nextPass(const BatchPlan &plan) const {
   if (plan.kind != WorkKind::Prefill || plan.pass + 1 >= plan.passes)
     throw std::logic_error("no pass follows the last");
   BatchPlan next = followingPass(plan, limits_.layers);
-  if (command_.timed && command_.attended)
-    next.passes = next.pass + passesOver(limits_.layers - next.layer, command_.layerMilliseconds);
+  // Until a pass measured a layer a group keeps its passes, which G sized, and a lone command's rest goes by its price.
+  const bool measured = command_.timed && command_.attended;
+  if (measured || lonePasses())
+    next.passes = next.pass + passesOver(limits_.layers - next.layer,
+                                         measured ? command_.layerMilliseconds
+                                                  : predicted(prefillLanes(plan.items)) / limits_.layers);
   return next;
 }
 

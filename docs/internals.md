@@ -3965,8 +3965,8 @@ uncontended replay point at the engine's limit first lets the ledger take an
 idle state cheaper to rebuild (`Cache::cheaperIdlePoint`), and takes the
 checkpoint's buffers once that falls short, refused again or with nothing
 freed at once. A
-checkpoint only on disk gives no buffers, and stays until the state is
-published. A checkpoint whose predecessor a reader pins ends its command too,
+checkpoint only on disk, or whose buffers a write still reads, gives none, and
+stays until the state is published. A checkpoint whose predecessor a reader pins ends its command too,
 and is published only once the pin has gone. Refused, the replay point, a claim of its request in service that
 can wait and reaches what is in use, takes what its row allows in the fixed
 order (a cache the model rebuilds or a chunk of the store among them), waits
@@ -4211,7 +4211,7 @@ no capture: one state more a reply that calls, 19.6 MiB on Qwen3.6-35B-A3B and
 refused claim drops the spares one by one before anything else is freed
 (`Engine::allocate`), and a reclaim for the host takes them before any other
 state, unwritten, so a spare costs no conversation a state. It goes once a later
-prompt went on past it (`Cache::retireSpare`). The server gives the prompt the
+prompt went on past it (`Cache::retireSpares`). The server gives the prompt the
 model's own tokens up to the call (`GeneratedTurns`, which cuts a reply after
 each of these tags).
 
@@ -4407,12 +4407,15 @@ split again the same way at the time a layer of its heaviest pass from there on
 took (`Scheduler::nextPass`), so a group whose first passes were sized for more
 work than it has runs in about its time over G passes. The time of a pass
 before that one holds none of its attention, and that of the first pass, where
-rows are left to read, a wait no other has: the planned passes stay. A mixture
+rows are left to read, a wait no other has: a group's planned passes stay, and a
+lone command's rest is split at its predicted time. A mixture
 runs the experts of each two chunks of a command as one run,
 which reads a layer's experts, and pads each one's last tile, once for both
 (`QwenTarget::addPrefillLayers`): of a group's pairs, streamed or not, and of
 the two chunks that a request with no other beside it, running or waiting, takes
-where it is no group (`CommandLimits::loneRows`). Such a command runs in a pass
+where it is no group (`CommandLimits::loneRows`), unless its prompt's head ends
+in them: a command publishes its states at its end, and requests that share the
+head wait for its state. Such a command runs in a pass
 a chunk, so that a request that arrives waits for no more than a chunk, and
 between its passes it stands aside for a chunk of any prompt that leads before
 it (`Scheduler::standsAside`), then goes on where it was; a group does not. Of
@@ -4558,7 +4561,8 @@ together only as the later one leads or one is overdue. A lane reads spilled
 history where it holds Index pages, a candidate where its restore brings
 them, and under `--kv-spill always` every Spill lane (`Engine::laneShapes`);
 a Spill lane whose pages no release took prefills as a Resident one does.
-The lanes of a command between its passes count past its rows.
+The lanes of a group between its passes count past its rows, that of a lone
+command past those of the layers it ran, here and where a prompt may lead it.
 A start still restoring its prefix from the SSD cache runs in no command before
 it lands, and a prompt it would lead then, once the prompt's first command ran
 (as the prompt stands while a command is between its passes), waits for it. A

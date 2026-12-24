@@ -581,6 +581,7 @@ public:
     return states_.checkpointState(kvBlock);
   }
   [[nodiscard]] bool stateResident(uint64_t kvBlock) const noexcept { return states_.stateResident(kvBlock); }
+  [[nodiscard]] bool stateWriting(uint64_t kvBlock) const noexcept { return states_.writing(kvBlock); }
   // The oldest idle point, if losing it costs less than losing `point`, a checkpoint on this request's own chain.
   [[nodiscard]] std::optional<CacheEvictionCandidate> cheaperIdlePoint(uint64_t requestId, uint64_t point) const;
   // False only while this publication is pinned.
@@ -599,8 +600,12 @@ public:
   void markReply(StateCheckpoint checkpoint, StateCache::Reply kind, bool spare = false) noexcept {
     states_.markReply(checkpoint, kind, spare);
   }
-  // Drops one spare, of this request's chain where one is named; whether it had one.
-  bool retireSpare(std::optional<uint64_t> requestId = std::nullopt) noexcept;
+  // Whether RAM holds a spare, which goes before any other state.
+  [[nodiscard]] bool holdsSpare() const noexcept;
+  // Drops one of them; whether there was one.
+  bool retireSpare() noexcept;
+  // Drops the spares of the request's chain, in either tier.
+  void retireSpares(uint64_t requestId) noexcept;
   [[nodiscard]] bool checkpointPinned(StateCheckpoint checkpoint) const noexcept {
     return states_.checkpointPinned(checkpoint);
   }

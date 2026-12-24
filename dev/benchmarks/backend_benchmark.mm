@@ -78,7 +78,7 @@ public:
   void batchCompleted(WorkKind kind, uint32_t width, uint32_t inputTokens,
                       uint32_t outputTokens,
                       uint32_t draftedTokens, uint32_t acceptedDraftTokens,
-                      double, double) override {
+                      double, double, double) override {
     lastBatch_ = {kind, width, inputTokens, outputTokens, draftedTokens,
                   acceptedDraftTokens};
     ++batchSequence_;
@@ -528,7 +528,8 @@ Measurement runRequest(engine::Engine &engine, Driver &driver,
   const auto began = Clock::now();
   engine.submit(std::move(request));
   driver.untilIdle([&](const BatchObservation &batch) {
-    if (batch.kind == WorkKind::Prefill)
+    // A pass before a command's last consumes none.
+    if (batch.kind == WorkKind::Prefill && batch.inputTokens)
       prefillBatchRows.push_back(batch.inputTokens);
   });
   const auto ended = Clock::now();

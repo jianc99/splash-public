@@ -1580,13 +1580,13 @@ void testALoneCommandRunsWhole() {
   require(two.plan().items[0].tokenCount == kChunk, "a prompt took more than a chunk beside another");
 }
 
-// A lone command stands aside between its passes for each shorter prompt, not for a longer one, and then goes on.
+// A lone command stands aside between its passes for each prompt shorter than its rest, and then goes on.
 void testALoneCommandStandsAside() {
   LoneSim sim;
   const BatchPlan first = sim.plan();
   sim.run(first);
-  sim.lane(2, 0, 7 * kChunk);
-  require(sim.plan().items == first.items, "a longer prompt ran between a command's passes");
+  sim.lane(2, 0, 5 * kChunk - 100);
+  require(sim.plan().items == first.items, "a prompt longer than a command's rest ran between its passes");
   for (const uint64_t id : {3, 4}) {
     sim.lane(id, 0, 100);
     const BatchPlan shorter = sim.plan();
@@ -1622,18 +1622,41 @@ void testAPromotedLoneCommandGoesOn() {
   require(sim.scheduler.promptProcessed(2) == 2 * kChunk, "a promoted lone command was abandoned");
 }
 
-// The first pass of a lone command that waits for its table rows sizes none after it, as a group's does.
+// The first pass of a lone command that waits for its table rows sizes none after it: the rest goes by its price, so that
+// each pass fits in G beside a request that arrived meanwhile.
 void testALoneCommandsReadsSizeNoPass() {
-  LoneSim sim;
-  sim.readMilliseconds = [](uint64_t, uint32_t) { return 400.0; };
-  sim.sampled = [](model::CommandSample &sample, const BatchPlan &) { sample.wallMilliseconds = 1'000.0; };
-  const BatchPlan first = sim.plan();
-  sim.run(first);
-  require(first.passes == 2 && sim.passes->plan.passes == 2, "the wait for a lone command's reads split its rest");
+  for (const double wait : {0.0, 5'000.0}) {
+    LoneSim sim;
+    sim.runCommand(sim.plan());
+    sim.readMilliseconds = [](uint64_t, uint32_t) { return 400.0; };
+    sim.sampled = [wait](model::CommandSample &sample, const BatchPlan &plan) {
+      sample.wallMilliseconds += plan.pass ? 0.0 : wait;
+    };
+    sim.run(sim.plan());
+    double longest = 0.0;
+    while (sim.passes)
+      longest = std::max(longest, sim.run(sim.passes->plan));
+    require(longest > kGap / 2 && longest <= kGap,
+            "the rest of a lone command that waited " + std::to_string(wait) + " ms for its reads ran in passes of " +
+                std::to_string(longest) + " ms");
+  }
 }
 
 // A group, as where K/V may spill, neither runs between a lone command's passes, even one promoted, nor stands aside.
 void testAGroupNeitherStandsInNorAside() {
+  // A short one in passes, before any command was timed, and one past a chunk in one pass, after one that took no time.
+  for (const uint32_t rows : {100u, kChunk + 100}) {
+    LoneSim lone(4 * kChunk);
+    if (rows > kChunk) {
+      lone.sampled = [](model::CommandSample &sample, const BatchPlan &) { sample.wallMilliseconds = 1.0; };
+      lone.runCommand(lone.plan());
+    }
+    lone.run(lone.plan());
+    lone.lane(2, 0, rows);
+    lone.shape(2, 0, true);
+    require(lone.plan().items == lone.passes->plan.items,
+            "a group of " + std::to_string(rows) + " rows ran between a lone command's passes");
+  }
   LoneSim sim(4 * kChunk);
   sim.leave(1);
   sim.lane(1, 0, 5 * kChunk, RequestPriority::Background);

@@ -143,7 +143,9 @@ class GeneratedTurnsTests(HarnessTestCase):
                     call["function"]["arguments"] = '{"path": "a changed name"}'
                     text = self.family.decode(conversation.text_tokens())
                     before = held[: len(held) - held[::-1].index(opens)]
-                    tag, *mark = conversation.harness.app.call_opening
+                    sent = conversation.runtime.requests[-1].frame
+                    self.assertGreater(sent.head_tokens, 0)
+                    tag, *mark = sent.call_opening
                     mark = self.family.decode([at for at in mark if at < 1 << 31])
                     said, called = before[len(asked) : -1], held[len(before) - 1 :]
                     self.assertEqual(tag, opens)

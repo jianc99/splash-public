@@ -32,8 +32,11 @@ void testLatencyWindowAndThroughput() {
     metrics.tokens(submitted, first, 2, first + 8.0);
   }
 
-  metrics.batchCompleted(WorkKind::Prefill, 1, 1000, 0, 0, 0, 100.0, 110.0);
-  metrics.batchCompleted(WorkKind::Decode, 4, 0, 8, 28, 4, 40.0, 45.0);
+  // A command in two passes, the last with its tokens, and the first pass of another.
+  metrics.batchCompleted(WorkKind::Prefill, 1, 0, 0, 0, 0, 40.0, 45.0, 40.0);
+  metrics.batchCompleted(WorkKind::Prefill, 1, 1000, 0, 0, 0, 60.0, 65.0, 100.0);
+  metrics.batchCompleted(WorkKind::Prefill, 2, 0, 0, 0, 0, 20.0, 25.0, 20.0);
+  metrics.batchCompleted(WorkKind::Decode, 4, 0, 8, 28, 4, 40.0, 45.0, 40.0);
   metrics.capacityFailed();
   metrics.metalFailed();
 
@@ -46,10 +49,10 @@ void testLatencyWindowAndThroughput() {
               close(snapshot.itlP95Milliseconds, 4.0) &&
               snapshot.itlSamples == 3,
           "per-token ITL samples are incorrect");
-  require(close(snapshot.prefillTokensPerSecond, 10000.0) &&
+  require(close(snapshot.prefillTokensPerSecond, 1000.0 * 1000.0 / 120.0) &&
               close(snapshot.decodeTokensPerSecond, 200.0) &&
               snapshot.prefillInputTokens == 1000 &&
-              close(snapshot.prefillWallMilliseconds, 100.0) &&
+              close(snapshot.prefillWallMilliseconds, 120.0) &&
               snapshot.decodeOutputTokens == 8 &&
               close(snapshot.decodeWallMilliseconds, 40.0),
           "batch throughput metrics are incorrect");

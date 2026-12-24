@@ -29,6 +29,8 @@ public:
              std::vector<std::vector<LaneCapture>> captures);
   // The items come without page tables, which the caller cuts again.
   void nextPass(std::vector<ModelBatchItem> &items, std::vector<std::vector<LaneCapture>> &captures) const;
+  // Adds a pass's time to the command's and returns that.
+  double ran(double milliseconds) { return command_.value().milliseconds += milliseconds; }
   // Advances to the next pass or ends the command; returns the ended lanes where it gives it up.
   [[nodiscard]] std::vector<uint64_t> passCompleted(const BatchPlan &plan);
   // Gives the command up once every lane has ended and no pass is in flight.
@@ -41,6 +43,7 @@ private:
     PassProgress progress;
     std::vector<ModelBatchItem> items;
     std::vector<std::vector<LaneCapture>> captures;
+    double milliseconds = 0.0;
   };
   [[nodiscard]] bool allEnded() const;
 
