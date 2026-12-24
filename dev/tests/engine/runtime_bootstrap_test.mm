@@ -152,11 +152,17 @@ public:
 
   std::vector<uint32_t> prefillRowClasses() const override { return {}; }
   std::string activationsDescription(uint32_t) const override { return "bf16"; }
-  model::WarmupStepResult warmupPrefill(uint32_t rows) override {
+  model::WarmupStepResult warmupPrefill(uint32_t rows, model::PrefillWarmup warmupKind) override {
     if (!rows || rows > model::ExecutionLimits::prefillTokenBudget)
       throw std::invalid_argument("invalid prefill warmup rows");
     prefillRows.push_back(rows);
+    prefillWarmups.push_back(warmupKind);
     return warmup(0);
+  }
+  bool runsDecodeWarmup(uint32_t width) const override {
+    using model::ExecutionLimits;
+    return width == 1 || (firstStart && std::ranges::binary_search(
+                                            ExecutionLimits::measuredLanes(ExecutionLimits::maximumBatchWidth), width));
   }
   model::WarmupStepResult warmupDecodeBatch(uint32_t width) override {
     if (width < 1 || width > model::ExecutionLimits::maximumBatchWidth) {
@@ -164,13 +170,12 @@ public:
     }
     return warmup(static_cast<int>(width));
   }
-  model::WarmupStepResult prepareDecodeBatch(uint32_t width) override {
-    if (width < 1 || width > model::ExecutionLimits::maximumBatchWidth) {
-      throw std::invalid_argument("invalid decode width");
+  void prepareDecodeBatches(std::span<const uint32_t> widths, const std::function<void(uint32_t)> &prepared) override {
+    for (const uint32_t width : widths) {
+      preparedWidths.push_back(width);
+      if (prepareHook) prepareHook(width);
+      prepared(width);
     }
-    preparedWidths.push_back(width);
-    if (prepareHook) prepareHook(width);
-    return {"prepared", 1.0, {}};
   }
   model::WarmupStepResult warmupCompositeStateRestore() override {
     return warmup(5);
@@ -184,6 +189,8 @@ public:
 
   std::vector<int> calls;
   std::vector<uint32_t> prefillRows;
+  std::vector<model::PrefillWarmup> prefillWarmups;
+  bool firstStart = true;
   // The widths whose pipelines a start created without their warmup, and
   // what a test has each preparation do.
   std::vector<uint32_t> preparedWidths;
@@ -257,6 +264,10 @@ void testAllNativeWarmupsPrecedeReady() {
   require(harness.executor().prefillRows ==
               std::vector<uint32_t>({model::ExecutionLimits::prefillTokenBudget, 1, 9, 17, 33}),
           "bootstrap did not warm a prefill of maximum rows and one of each row class");
+  using enum model::PrefillWarmup;
+  require(harness.executor().prefillWarmups ==
+              std::vector<model::PrefillWarmup>({Run, PipelinesOnly, PipelinesOnly, PipelinesOnly, PipelinesOnly}),
+          "bootstrap ran a row class's prefill");
   require(report.warmup.prefillRowClasses == WarmupStepStatus::Complete &&
               report.warmup.decodeBatches[2] == WarmupStepStatus::Complete,
           "bootstrap report omitted the row classes' prefills or the real B3 graph");
@@ -421,9 +432,7 @@ void testWarmupLeavesTheRestoreItsState() {
   require(restored && kept, "the budgets did not both keep the restore from its warmup and run it");
 }
 
-// At the tightest budgets a width's preparation may fail, for memory or
-// anything else: the start serves as it did without it, every width the
-// budget kept from its warmup MemoryLimited, the rest warmed.
+// A start whose preparation of the widths fails, for memory or anything else, serves as without it.
 void testAFailedPreparationStillServes() {
   const auto complete = memoryPlan().breakdown();
   const EngineMemoryPlan plan = test::requireMemoryPlan(
@@ -442,24 +451,19 @@ void testAFailedPreparationStillServes() {
     for (uint32_t lane = 1; lane < plan.breakdown().maximumBatchWidth; ++lane)
       require(report.warmup.decodeBatches[lane] == WarmupStepStatus::MemoryLimited,
               "a width whose preparation failed was reported warmed");
-    require(harness.executor().preparedWidths.size() == plan.breakdown().maximumBatchWidth - 1,
-            "a failed preparation stopped the others");
   }
 }
 
-// A start warms the widths whose step costs it measures
-// (ExecutionLimits::measuredLanes) and creates the others' cycles' pipelines
-// without a step: each such width is Prepared once its preparation ran, and
-// neither warmed nor prepared where it failed. A start of 16 lanes, or of the
-// most where the ceiling is fewer, prepares 9 to 15 lanes.
+// A start warms the first width and those whose step costs it measures. Every other is Prepared once its pipelines are
+// created without a step, and stays Pending where that fails.
 void testUnmeasuredWidthsArePrepared() {
   constexpr uint32_t lanes = std::min(16U, model::ExecutionLimits::maximumBatchWidth);
   ModelMemoryProfile profile = test::modelMemoryProfile(2 * kGiB, 1 * kGiB, 1 * kGiB);
   profile.footprint.runtime.lanes = lanes;
   const EngineMemoryPlan plan = test::requireMemoryPlan(device(), profile);
-  const std::vector<uint32_t> measured = model::ExecutionLimits::measuredLanes(lanes);
-  for (const bool fails : {false, true}) {
+  for (const auto &[fails, firstStart] : {std::pair{false, true}, {true, true}, {false, false}}) {
     Harness harness;
+    harness.executor().firstStart = firstStart;
     harness.executor().prepareHook = [&](uint32_t) {
       if (fails) throw std::logic_error("injected preparation failure");
     };
@@ -467,8 +471,8 @@ void testUnmeasuredWidthsArePrepared() {
     requireReady(report);
     std::vector<uint32_t> prepared;
     for (uint32_t width = 1; width <= lanes; ++width) {
-      const bool warmed = std::ranges::binary_search(measured, width);
-      if (!warmed) prepared.push_back(width);
+      const bool warmed = harness.executor().runsDecodeWarmup(width);
+      if (!warmed && (!fails || prepared.empty())) prepared.push_back(width);
       require(report.warmup.decodeBatches[width - 1] == (warmed  ? WarmupStepStatus::Complete
                                                          : fails ? WarmupStepStatus::Pending
                                                                  : WarmupStepStatus::Prepared),
@@ -476,7 +480,7 @@ void testUnmeasuredWidthsArePrepared() {
               "preparation went");
     }
     require(harness.executor().preparedWidths == prepared,
-            "a start prepared other widths than those it does not measure");
+            "a start prepared other widths than those it does not run");
     require(harness.progress == counted(lanes + 2, lanes + 2), "a prepared width was not counted done");
   }
 }
