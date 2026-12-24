@@ -2720,7 +2720,9 @@ times the GPU alone's time over their layers and the GPU alone's own 2,048-row
 commands 18.4-20.0 s against 2.4, while the Neural Engine's time over them
 stayed as it was; over minutes of cold prompts beside display sleep and wake,
 the screen saver, every core busy and memory at the system's warning, split
-commands took 0.80-1.33 of it.
+commands took 0.80-1.33 of it. On a 16-core one the median buffer took
+0.75-1.21 of the GPU alone's time, the same over 49K tokens of history as over
+none, and 2.6-6.9 beside such buffers all through a command.
 The split's int8 rounding moves its next-token distributions: on
 Qwen3.8-27B over prose and code prefixes of 0.8K to 8K tokens, its KL from the GPU alone in bf16 activations is
 about 3e-4 for the split's own rounding at an M5 Max's 0.21 of the channels,
