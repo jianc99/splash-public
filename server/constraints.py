@@ -3,13 +3,14 @@
 import threading
 from concurrent.futures import Future, wait
 
-from llguidance import LLMatcher, LLTokenizer
+from llguidance import LLMatcher, LLParserLimits, LLTokenizer
 from llguidance.numpy import allocate_token_bitmask, fill_next_token_bitmask
 
 from .errors import APIError, ConstraintError
 from .lru import LRUCache
 from .protocol import NO_PARENT
 from .tokenization import added_tokens
+from .tool_schema import MAX_OPTIONAL_PROPERTIES
 
 
 def guidance_tokenizer(tokenizer, **options):
@@ -18,6 +19,22 @@ def guidance_tokenizer(tokenizer, **options):
     from llguidance.hf import from_tokenizer
 
     return from_tokenizer(tokenizer, **options)
+
+
+# A row of the parser holds four items for each optional property that may come next,
+# and a mask reads some sixty rows, more than the default 50,000 items of 250.
+PARSER_LIMITS = LLParserLimits(
+    max_items_in_row=4 * MAX_OPTIONAL_PROPERTIES + 100,
+    step_max_items=300 * MAX_OPTIONAL_PROPERTIES,
+)
+
+
+def _refuse_failed(matcher):
+    """Raise where `matcher` failed: it then allows the stop tokens alone, as if the
+    output were over."""
+    if matcher.is_error():
+        # The lines after the first dump the parser state, output included.
+        raise ConstraintError(matcher.get_error().splitlines()[0])
 
 
 class TokenConstraint:
@@ -56,8 +73,7 @@ class TokenConstraint:
             children[parent_row].append(row)
         reached, forced = [False] * rows, [()] * rows
         self._reach(self.matcher, 0, reached, forced)
-        # Branches walk copies: after a rollback, LLGuidance 1.8.0 can return the mask
-        # of the branch it left.
+        # Branches walk copies, so that no matcher takes a token back.
         if simulation_tokens:
             walker = self.matcher.deep_copy()
             self._walk(walker, 0, simulation_tokens, children, reached, forced)
@@ -82,6 +98,7 @@ class TokenConstraint:
         reached[row] = True
         if row or len(forced) == 1:
             forced[row] = tuple(matcher.compute_ff_tokens()[: self.rows - 1])
+        _refuse_failed(matcher)
 
     def _walk(self, matcher, row, tokens, children, reached, forced):
         """Fills the rows below `row`, whose state `matcher` is in."""
@@ -94,6 +111,8 @@ class TokenConstraint:
             if branch.try_consume_tokens([token]):
                 self._reach(branch, child, reached, forced)
                 self._walk(branch, child, tokens, children, reached, forced)
+            else:
+                _refuse_failed(branch)
 
     def _consume_committed(self):
         with self._lock:
@@ -113,11 +132,8 @@ class TokenConstraint:
                 else self.matcher.consume_tokens(token_ids)
             )
             if not valid:
-                # The lines after the first dump the parser state, output included.
-                error = self.matcher.get_error()
-                raise ConstraintError(
-                    error.splitlines()[0] if error else "invalid token"
-                )
+                _refuse_failed(self.matcher)
+                raise ConstraintError("invalid token")
 
 
 class TokenizerContractError(ValueError):
@@ -289,10 +305,9 @@ class ConstraintFactory:
                 self.hits += 1
             return matcher
         try:
-            error = LLMatcher.validate_grammar(grammar, self.tokenizer)
-            if error:
-                raise _grammar_error(error)
-            matcher = LLMatcher(self.tokenizer, grammar, log_level=0)
+            matcher = LLMatcher(
+                self.tokenizer, grammar, log_level=0, limits=PARSER_LIMITS
+            )
             if matcher.is_error():
                 raise _grammar_error(matcher.get_error())
             for tokens, message in prefixes() if prefixes else ():

@@ -5,7 +5,7 @@ import unittest
 from types import SimpleNamespace
 
 import numpy as np
-from llguidance import LLMatcher
+from llguidance import LLMatcher, LLParserLimits
 from llguidance.numpy import allocate_token_bitmask, fill_next_token_bitmask
 
 from dev.tests.server_fixtures import grammar_tokenizers
@@ -28,7 +28,7 @@ class TokenConstraintTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         tokenizer, guidance = grammar_tokenizers()
-        cls.tokenizer = tokenizer
+        cls.tokenizer, cls.guidance = tokenizer, guidance
 
         # What an engine whose vocabulary is the tokenizer's, which stops at
         # <eos>, announces, with the mask rows of a draft of eight.
@@ -301,6 +301,19 @@ class TokenConstraintTest(unittest.TestCase):
         row0 = self.rows(constraint.masks((comma,), (NO_PARENT,))[0])[0]
         self.assertEqual(row0, fresh("[[1" + retained))
         self.assertIn(comma, row0)
+
+    def test_a_mask_past_the_parser_s_limits_fails(self):
+        # LLGuidance then fills it with the stop tokens alone.
+        limits = LLParserLimits(step_max_items=20)
+        grammar = '%llguidance {}\nstart: "x" ("a" | "b" | "c")*\n'
+        matcher = LLMatcher(self.guidance, grammar, log_level=0, limits=limits)
+        x, a = map(self.tokenizer.token_to_id, "xa")
+        constraint = self.constraint(matcher)
+        self.assertEqual(self.rows(constraint.masks((), ())[0]), [[x]])
+        for draft, committed in (((x, a), ()), ((), (x,))):
+            constraint.commit(committed)
+            with self.assertRaisesRegex(ConstraintError, "Too many items"):
+                constraint.masks(draft, chain(draft))
 
     def test_generated_tokens_advance_the_grammar_and_end_with_eos(self):
         a, b, c, eos = self.a, self.b, self.c, self.eos

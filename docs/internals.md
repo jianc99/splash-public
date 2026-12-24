@@ -4299,18 +4299,18 @@ rest and held back until they came (`EventStep::Kind::Hold`,
 each row's token and its parent row, and the server's grammar walks it depth
 first and only forward, on a copy of the request's committed matcher, each row
 with several children giving each but its last a copy of its own matcher, so
-each row's mask follows its own path. No matcher takes a token back: LLGuidance
-1.8.0 keeps its last mask keyed by its lexer state and parser row index, which
-another branch can reach again after a rollback with other parser rows under it
-(#790). A row whose token the grammar rejects there, and every row below it,
-takes its parent's mask, as the target never accepts it. With the masks come
-the tokens the grammar forces after each row's path, as pairs of a row and a
-token, which the next cycle proposes as its host chain where the path the
-lane retained ends at that row and its anchor begins them
-([Drafts](models.md#drafts)). A mask request the server leaves
-unanswered for 5 s fails that request with the retryable `mask_timeout` (HTTP
-503), and an ended request's lane needs no mask, so a stalled grammar holds the
-batch's command far shorter than the watchdog lets one take
+each row's mask follows its own path. No matcher takes a token back. A matcher
+past its parser's limits (`constraints.PARSER_LIMITS`), whose mask LLGuidance
+fills with the stop tokens alone, fails the request instead. A row whose token
+the grammar rejects there, and every row below it, takes its parent's mask, as
+the target never accepts it. With the masks come the tokens the grammar forces
+after each row's path, as pairs of a row and a token, which the next cycle
+proposes as its host chain where the path the lane retained ends at that row
+and its anchor begins them ([Drafts](models.md#drafts)). A mask request the
+server leaves unanswered for 5 s fails that request with the retryable
+`mask_timeout` (HTTP 503), and an ended request's lane needs no mask, so a
+stalled grammar holds the batch's command far shorter than the watchdog lets
+one take
 (`supervision::kCommandTimeout`).
 
 Prefill takes the ready lanes of the most urgent priority. Within it the lane

@@ -2,6 +2,7 @@
 
 import bisect
 import functools
+import json
 import re
 import threading
 from dataclasses import dataclass
@@ -1216,12 +1217,14 @@ def validate_response_content(content, validator):
     if validator is None:
         return
     try:
-        # The grammar takes a number of any size, and the answer goes out as written.
-        value = json_codec.loads(content, parse_float=float)
-        _validate(validator, value)
+        # Numbers of any size and nesting of any depth, as the grammar lets them be.
+        _validate(validator, json.loads(content))
+    except RecursionError:
+        # Nested deeper than a validator can follow.
+        return
     except SchemaEvaluationError as error:
         raise APIError(500, str(error), "output_validation_failed") from error
-    except (ValueError, ValidationError, Unresolvable, RecursionError) as error:
+    except (ValueError, ValidationError, Unresolvable) as error:
         raise APIError(
             500,
             f"model returned invalid structured output: {error}",

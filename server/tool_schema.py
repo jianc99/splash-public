@@ -10,6 +10,7 @@ import unicodedata
 from dataclasses import dataclass, field
 from fractions import Fraction
 from functools import cached_property
+from graphlib import CycleError, TopologicalSorter
 from typing import NamedTuple
 from urllib.parse import unquote
 
@@ -18,12 +19,14 @@ from jsonschema.exceptions import SchemaError
 
 from .errors import APIError
 from .schema_validation import (
+    LET_BE,
     SCHEMA_MAP_KEYWORDS,
     SUBSCHEMA_KEYWORDS,
     build_validator,
     check_schema,
     grammar_pattern,
     grammar_takes_pattern,
+    schemas_in,
     subschemas,
 )
 
@@ -242,21 +245,70 @@ WHITESPACE = rf"[ \t\n\r]{{0,{MAX_WHITESPACE}}}"
 WHITESPACE_RULE = f"WS: /{WHITESPACE}/"
 
 
-def _compiled_schemas(root):
-    """Each object the grammar compiles as a schema: where one can stand in `root`, or
-    where a local reference leads, even into literal data."""
+def _reached(root):
+    """Each schema object that a value of `root` can be held to: `root`, the schemas in
+    it and those its references lead to, but no definition that nothing refers to."""
     met, pending = set(), [root]
     while pending:
-        for node in subschemas(pending.pop()):
-            if isinstance(node, dict) and id(node) not in met:
-                met.add(id(node))
-                yield node
-                if str(node.get("$ref")).startswith("#/"):
-                    pending.append(_referenced(node, root))
+        node = pending.pop()
+        if not isinstance(node, dict) or id(node) in met:
+            continue
+        met.add(id(node))
+        yield node
+        if "$ref" in node:
+            pending.append(_referenced(node, root))
+        for keyword, value in node.items():
+            if keyword not in ("$defs", "definitions"):
+                pending.extend(schemas_in(keyword, value))
 
 
-# Stands for zero as an exclusive bound: LLGuidance compiles at most some 80 decimals.
-LEAST_NUMBER = 1e-64
+def _check_circles(root):
+    """Refuse references that only lead in a circle: no value is one of such a schema."""
+    needed = {}
+    for node in _reached(root):
+        schemas = [_referenced(node, root)] if "$ref" in node else []
+        schemas += _keyword(node, "allOf", list, [])
+        for keyword in ("anyOf", "oneOf"):
+            members = _keyword(node, keyword, list, [])
+            # Another member is a way out.
+            schemas += members if len(members) == 1 else []
+        needed[id(node)] = map(id, schemas)
+    try:
+        TopologicalSorter(needed).prepare()
+    except CycleError:
+        raise APIError(400, "schema references only lead in a circle") from None
+
+
+# In a row, before a required one or the object's end: the parser reads four items for
+# each at every token (constraints.PARSER_LIMITS).
+MAX_OPTIONAL_PROPERTIES = 500
+
+
+def _check_optional_properties(node):
+    """Refuse an object of more optional properties than the parser can choose from."""
+    required = {
+        name for name in _keyword(node, "required", list, []) if isinstance(name, str)
+    }
+    optional = 0
+    for name in _keyword(node, "properties", dict, {}):
+        optional = 0 if name in required else optional + 1
+        if optional > MAX_OPTIONAL_PROPERTIES:
+            raise APIError(
+                400,
+                "unsupported output schema: an object has more than "
+                f"{MAX_OPTIONAL_PROPERTIES} optional properties in a row",
+            )
+
+
+def _check_constants(node):
+    """Refuse a listed integer between two doubles: LLGuidance would write one of them."""
+    constants = _enumeration(node)
+    if constants and json.loads(json.dumps(constants), parse_int=float) != constants:
+        raise APIError(
+            400,
+            "unsupported output schema: a listed integer is beyond the 2**53 up to "
+            "which the output grammar holds each exactly",
+        )
 
 
 def _bound(node, keyword):
@@ -268,8 +320,6 @@ def _bound(node, keyword):
 def _restate_bounds(node):
     """State the bounds of `node` so that LLGuidance 1.11.0 lets every number within
     them be written, and end where it may."""
-    if "number" not in _keyword(node, "type", (str, list), "number"):
-        return
     step = _bound(node, "multipleOf")
     step = Fraction(repr(step)) if isinstance(step, float) and step > 0 else None
     limits = {}
@@ -281,38 +331,53 @@ def _restate_bounds(node):
             inclusive, exclusive = None, inclusive
         bounds = []
         if inclusive is not None:
-            # By steps of 0.25 it writes 2.5 as 2.50 alone, which a maximum of 2.5
-            # refuses. Half a step further is no other multiple.
-            exact = Fraction(repr(inclusive))
-            on_step = step and exact % step == 0
-            bounds.append(float(exact + outward * step / 2) if on_step else inclusive)
+            edge = Fraction(repr(inclusive))
+            if step and edge % step == 0:
+                # By steps of 0.25 it writes 2.5 as 2.50 alone, which a maximum of 2.5
+                # refuses. Half a step further is no other multiple.
+                edge += outward * step / 2
+            inclusive = float(edge)
+            if outward * Fraction(repr(inclusive)) > outward * edge:
+                # Of the two doubles around a large integer, the one within.
+                inclusive = math.nextafter(inclusive, -outward * math.inf)
+            bounds.append(inclusive)
         if exclusive is not None:
-            # Past an exclusive bound no number may end in 0: above 0, 0.50 goes on to
-            # 0.501. It can read a bound one double off, so the next is not enough.
-            inward = math.nextafter(exclusive, -outward * math.inf, steps=4)
-            bounds.append(inward if exclusive else -outward * LEAST_NUMBER)
+            # Past an exclusive bound it lets no number end in 0: 0.250 goes on to
+            # 0.2501. It can read a bound one double off, so the next is not enough.
+            bounds.append(math.nextafter(exclusive, -outward * math.inf, steps=4))
         if bounds:
             node.pop(other, None)
             node[keyword] = limits[keyword] = tightest(bounds)
     least, most = limits.get("minimum", -math.inf), limits.get("maximum", math.inf)
-    if limits and least < 0 <= most:
-        # It takes 0 for an exclusive bound of what such a range holds below it.
-        signs = {"anyOf": [{"maximum": -LEAST_NUMBER}, {"minimum": 0}]}
-        node["allOf"] = [*_keyword(node, "allOf", list, []), signs]
+    if 0 < least < 1e-300:
+        del node["minimum"]
+        sides = {"exclusiveMinimum": 0}, {"minimum": 1e-6}
+    elif 0 < -most < 1e-300:
+        del node["maximum"]
+        sides = {"exclusiveMaximum": 0}, {"maximum": -1e-6}
+    elif (
+        limits
+        and least < 0 <= most
+        and "number" in _keyword(node, "type", (str, list), "number")
+    ):
+        sides = limits, {"maximum": -1e-6}
+    else:
+        return
+    # It holds a range to zero as an exclusive bound, also from below where the range
+    # goes on above: from a millionth on, a second schema lets a number end in 0.
+    node["allOf"] = [*_keyword(node, "allOf", list, []), {"anyOf": list(sides)}]
 
 
 def _grammar_compatible_schema(schema):
     """The constraints of `schema` the grammar compiler takes."""
     output = copy.deepcopy(schema)
-    for node in subschemas(output):
-        if isinstance(node, dict):
-            node.pop("propertyNames", None)
-            pattern = node.get("pattern")
-            if not (isinstance(pattern, str) and grammar_takes_pattern(pattern)):
-                node.pop("pattern", None)
-    for node in _compiled_schemas(output):
-        if isinstance(node.get("pattern"), str):
-            node["pattern"] = grammar_pattern(node["pattern"])
+    for node in list(_reached(output)):
+        _check_optional_properties(node)
+        _check_constants(node)
+        node.pop("propertyNames", None)
+        pattern = node.pop("pattern", None)
+        if isinstance(pattern, str) and grammar_takes_pattern(pattern):
+            node["pattern"] = grammar_pattern(pattern)
         if isinstance(patterns := node.get("patternProperties"), dict):
             node["patternProperties"] = {
                 grammar_pattern(pattern): child for pattern, child in patterns.items()
@@ -358,6 +423,14 @@ def _pointer(path):
     )
 
 
+def _pointer_path(pointer):
+    """The path that `pointer`, a fragment, spells."""
+    return tuple(
+        part.replace("~1", "/").replace("~0", "~")
+        for part in unquote(pointer[2:]).split("/")
+    )
+
+
 def _schema_nodes(schema, path=()):
     """Each schema that subschemas() visits, with its path."""
     yield schema, path
@@ -389,17 +462,35 @@ def _schema_nodes(schema, path=()):
             yield from _schema_nodes(child, path + steps)
 
 
+def _nodes_everywhere(root):
+    """Each schema that _schema_nodes finds in `root` and then where a pointer alone
+    leads, as to OpenAPI's components, with its path and whether a pointer alone does."""
+    nodes = [(node, path, False) for node, path in _schema_nodes(root)]
+    met = {id(node) for node, _, _ in nodes}
+    for node, _, _ in nodes:
+        if isinstance(node, dict) and str(node.get("$ref")).startswith("#/"):
+            path = _pointer_path(node["$ref"])
+            for target, path in _schema_nodes(_referenced(node, root), path):
+                if id(target) not in met:
+                    met.add(id(target))
+                    nodes.append((target, path, True))
+    return nodes
+
+
 def unenforced_keywords(schema):
     """What the output grammar does not enforce of a valid `schema`, as (keyword, where,
-    why). oneOf counts, as the grammar enforces it as anyOf."""
+    why). oneOf counts, as the grammar enforces it as anyOf. Where a pointer alone leads,
+    what the check lets be does not count."""
     asserted = validators.validator_for(schema).VALIDATORS
     found = []
-    for node, path in _schema_nodes(schema):
+    for node, path, pointed in _nodes_everywhere(schema):
         if not isinstance(node, dict):
             continue
         where = _pointer(path)
         for keyword, idle in UNENFORCED_KEYWORDS.items():
             if keyword not in node or keyword not in asserted:
+                continue
+            if pointed and keyword in LET_BE:
                 continue
             if keyword == "if" and not {"then", "else"} & node.keys():
                 continue
@@ -415,7 +506,11 @@ def unenforced_keywords(schema):
                     f"{keyword} at {where} is not enforced by the output grammar",
                 )
             )
-        if isinstance(node.get("oneOf"), list) and len(node["oneOf"]) > 1:
+        if (
+            not pointed
+            and isinstance(node.get("oneOf"), list)
+            and len(node["oneOf"]) > 1
+        ):
             found.append(
                 (
                     "oneOf",
@@ -458,7 +553,7 @@ def _enforced_schema(schema, found):
     output = copy.deepcopy(schema)
     places = {where for _, where, _ in found}
     keywords = {keyword for keyword, _, _ in found}
-    for node, path in list(_schema_nodes(output)):
+    for node, path, _ in _nodes_everywhere(output):
         if not isinstance(node, dict) or _pointer(path) not in places:
             continue
         for keyword in keywords & set(node):
@@ -529,48 +624,13 @@ def _extended(node):
     return bool(unions and keys - unions - {"type"})
 
 
-def _applied(root):
-    """The schemas that apply to `root`'s instances, without definitions that nothing
-    refers to. A reference by anchor is read as reaching every definition."""
-    definitions = {
-        _pointer((key, name)): definition
-        for key in ("$defs", "definitions")
-        if isinstance(root, dict) and isinstance(root.get(key), dict)
-        for name, definition in root[key].items()
-    }
-    if definitions:
-        root = {
-            key: value
-            for key, value in root.items()
-            if key not in ("$defs", "definitions")
-        }
-    pending = [root]
-    while pending:
-        for node in subschemas(pending.pop()):
-            if not isinstance(node, dict):
-                continue
-            yield node
-            ref = node.get("$ref")
-            if not isinstance(ref, str) or not definitions:
-                continue
-            ref = "#" + unquote(ref[1:])
-            if ref.startswith("#/"):
-                # A pointer reaches one top-level definition, even when it continues into it.
-                pointer = "/".join(ref.split("/", 3)[:3])
-                if pointer in definitions:
-                    pending.append(definitions.pop(pointer))
-            else:
-                pending.extend(definitions.values())
-                definitions.clear()
-
-
 def _strict_schema(schema):
     """`schema` closed to undeclared properties and items. If other schemas extend a part
     of it, only the root closes, unless it is extended too or a reference may reuse it."""
-    if any(_extended(node) for node in _applied(schema)):
+    if any(_extended(node) for node in _reached(schema)):
         if _extended(schema) or any(
             node.keys() & {"$ref", "$dynamicRef", "$recursiveRef"}
-            for node in _applied(schema)
+            for node in _reached(schema)
         ):
             return schema
         output = schema.copy()
@@ -652,8 +712,7 @@ def _lookup_tool_reference(ref, root):
         return root
     if fragment.startswith("/"):
         current = root
-        for part in fragment[1:].split("/"):
-            part = part.replace("~1", "/").replace("~0", "~")
+        for part in _pointer_path(ref):
             if isinstance(current, list) and re.fullmatch(r"0|[1-9][0-9]*", part):
                 index = int(part)
                 if index < len(current):
@@ -1172,33 +1231,27 @@ def _free_arguments(syntax):
     return "\n".join(rules) + "\n"
 
 
-def _union_members(schema, root):
+def _union_members(schema, root, met):
     """The schemas that `schema`, through references and nested unions, is only a union
-    of; else `schema` itself."""
-    members, met = [], set()
-
-    def read(node):
-        # A union gains nothing from a schema met again.
-        if id(node) in met:
-            return
-        met.add(id(node))
-        inner = None
-        if isinstance(node, dict):
-            keys = node.keys() - SCHEMA_ANNOTATIONS - SCHEMA_IDENTIFIERS
-            if keys == {"$ref"}:
-                inner = [_referenced(node, root)]
-            elif keys in ({"anyOf"}, {"oneOf"}, {"allOf"}):
-                inner = _keyword(node, *keys, list, None)
-                if keys == {"allOf"} and inner is not None and len(inner) != 1:
-                    inner = None
-        if inner is None:
-            members.append(node)
-        else:
-            for member in inner:
-                read(member)
-
-    read(schema)
-    return members
+    of; else `schema` itself. `met` holds the ids of those read before."""
+    # A union gains nothing from a schema met again.
+    if id(schema) in met:
+        return
+    met.add(id(schema))
+    members = None
+    if isinstance(schema, dict):
+        keys = schema.keys() - SCHEMA_ANNOTATIONS - SCHEMA_IDENTIFIERS
+        if keys == {"$ref"}:
+            members = [_referenced(schema, root)]
+        elif keys in ({"anyOf"}, {"oneOf"}):
+            members = _keyword(schema, *keys, list, None)
+        elif keys == {"allOf"} and len(_keyword(schema, "allOf", list, [])) == 1:
+            members = schema["allOf"]
+    if members is None:
+        yield schema
+    else:
+        for member in members:
+            yield from _union_members(member, root, met)
 
 
 def _parameter_rules(rule, prefix, value_schema, syntax):
@@ -1208,7 +1261,7 @@ def _parameter_rules(rule, prefix, value_schema, syntax):
     if value_schema is False:
         return None
     rules, choices, structured = [], [], []
-    for member in _union_members(value_schema, value_schema):
+    for member in _union_members(value_schema, value_schema, set()):
         texts = _literal_texts(member, value_schema)
         if texts is None:
             types = schema_types(member, value_schema)
@@ -1462,6 +1515,7 @@ def normalize_response_format(value):
         validator = build_validator(schema)
     except SchemaError as error:
         raise APIError(400, f"invalid response schema: {error.message}") from error
+    _check_circles(schema)
     strict = kind == "json_schema" and value["json_schema"].get("strict")
     if strict is not None and not isinstance(strict, bool):
         raise APIError(400, "response_format.json_schema.strict must be a boolean")
@@ -1488,6 +1542,7 @@ def _check_tool_schema(name, schema):
         raise APIError(
             400, f"invalid tool schema for {name}: {error.message}"
         ) from error
+    _check_circles(schema)
 
 
 def redeclared(declarations):

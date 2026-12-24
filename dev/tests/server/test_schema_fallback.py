@@ -5,6 +5,7 @@ from unittest import mock
 
 from llguidance import LLMatcher
 
+from dev.tests.server.test_constraint_cache import ready_for
 from dev.tests.server_fixtures import (
     FakeConstraintFactory,
     FakeRuntime,
@@ -18,9 +19,9 @@ from dev.tests.server_fixtures import (
     rich_weather_tool,
 )
 from dev.tests.tool_output import argument_grammar, project, tool_policy
+from server import constraints, tool_schema
 from server import output as model_output
 from server import server as api
-from server import tool_schema
 from server.chat_format import QWEN, QWEN_XML
 
 
@@ -499,6 +500,146 @@ class SchemaFallbackTests(HarnessTestCase):
                         with self.assertRaises(api.APIError) as caught:
                             model_output.validate_response_content(answer, validator)
                         self.assertEqual(caught.exception.code, "invalid_model_output")
+
+    def answers(self, schema, strict=True):
+        """What tells whether the grammar of `schema` lets a text be the answer, and
+        whether the check takes it."""
+        schema, validator = tool_schema.normalize_response_format(
+            {
+                "type": "json_schema",
+                "json_schema": {"schema": schema, "strict": strict},
+            }
+        )
+        grammar = tool_schema.json_grammar(schema, False, chat_format=QWEN)
+        self.assertFalse(LLMatcher.validate_grammar(grammar, self.guidance))
+
+        def read(text):
+            matcher = LLMatcher(self.guidance, grammar, log_level=0)
+            written = (
+                matcher.consume_tokens(self.tokenizer.encode(text).ids)
+                and matcher.is_accepting()
+            )
+            try:
+                model_output.validate_response_content(text, validator)
+            except api.APIError:
+                return written, False
+            return written, True
+
+        return read
+
+    def test_the_grammar_and_the_check_read_a_schema_alike(self):
+        number, integer = {"type": "number"}, {"type": "integer"}
+        circle = [{"$ref": "#"}, integer]
+        for schema, values, others in (
+            # A number may be the text of its bound cut short.
+            ({**number, "minimum": 0, "maximum": 99.99}, "0 0.5 99.9 99.99", "99.991"),
+            ({**number, "minimum": 43.98}, "43.98 44 143.9", "43.9"),
+            # Past an exclusive bound a number may end in 0, on both sides of zero.
+            ({**number, "exclusiveMinimum": 0}, "0.5 0.50 10.0", "0 -1"),
+            ({**number, "minimum": -1, "exclusiveMaximum": 1}, "-0.50 0 0.90", "1 -2"),
+            ({**number, "maximum": 2.5, "multipleOf": 0.25}, "2.50 -0.25", "2.75 2.51"),
+            ({**integer, "exclusiveMaximum": 1e17}, "-5 0 7", "100000000000000000"),
+            ({**integer, "maximum": 10**16 - 1}, "9999999999999998", str(10**16)),
+            ({"pattern": '^[^"]+$'}, r'"é" "a\\b"', r'"a\"b"'),
+            ({"pattern": r"^[^\\]*$"}, r'"a\"b" "\n"', r'"a\\b"'),
+            ({"pattern": r"^\P{L}*$"}, r'"1\"\\"', '"é"'),
+            # \w is ASCII, as ECMA-262 has it.
+            ({"pattern": r"^\W*$"}, '"é!"', '"a"'),
+            (
+                {"patternProperties": {r"^\W$": integer}},
+                '{"é":1} {"a":"b"}',
+                '{"é":"b"}',
+            ),
+            ({"anyOf": circle}, "5", '"a"'),
+        ):
+            if "pattern" in schema:
+                schema["type"] = "string"
+            read = self.answers(schema)
+            for text in values.split():
+                with self.subTest(schema=schema, value=text):
+                    self.assertEqual(read(text), (True, True))
+            for text in others.split():
+                with self.subTest(schema=schema, other=text):
+                    self.assertFalse(read(text)[0])
+
+    def test_the_check_takes_what_the_grammar_writes_at_any_size(self):
+        node = {
+            "type": "object",
+            "properties": {"n": {"anyOf": [{"$ref": "#"}, {"type": "null"}]}},
+            "required": ["n"],
+        }
+        chain = '{"n":' * 2000 + "null" + "}" * 2000
+        for schema, text in ((node, chain), ({"type": "number"}, "1e999")):
+            with self.subTest(schema=schema):
+                self.assertEqual(self.answers(schema)(text), (True, True))
+
+    def test_what_a_reference_alone_reaches_is_enforced_or_not_checked(self):
+        for keywords, answer in (
+            ({"minItems": 1000}, "[1]"),
+            ({"multipleOf": 500}, "7"),
+            ({"dependentRequired": {"a": ["b"]}}, '{"a":1}'),
+            ({"pattern": "^(?=a)"}, '"b"'),
+        ):
+            schema = {"$ref": "#/components/a", "components": {"a": keywords}}
+            with self.subTest(keywords=keywords):
+                self.assertEqual(self.answers(schema, False)(answer), (True, True))
+                with self.assertRaisesRegex(api.APIError, "at #/components/a"):
+                    self.answers(schema)
+
+    def test_a_listed_integer_between_two_doubles_is_refused(self):
+        self.assertEqual(self.answers({"const": 2**60})(str(2**60)), (True, True))
+        for value in (2**53 + 1, [{"id": 1234567890123456789}], 10**400):
+            with (
+                self.subTest(value=value),
+                self.assertRaisesRegex(api.APIError, "beyond the 2[*]{2}53"),
+            ):
+                self.answers({"enum": [value, "other"]})
+
+    def test_references_that_only_lead_in_a_circle_are_refused(self):
+        a, b = {"$ref": "#/$defs/a"}, {"$ref": "#/$defs/b"}
+        for definitions in (
+            {"a": b, "b": a},
+            {"a": {"allOf": [{"type": "object"}, a]}},
+            {"a": {"type": "object", "properties": {"x": b}}, "b": {"anyOf": [b]}},
+        ):
+            schema = {"$defs": definitions, "properties": {"value": a}}
+            for refuse in (self.answers, self.policy):
+                with (
+                    self.subTest(definitions=definitions, refuse=refuse.__name__),
+                    self.assertRaises(api.APIError) as caught,
+                ):
+                    refuse(schema)
+                self.assertEqual(caught.exception.status, 400)
+                self.assertIn("in a circle", caught.exception.message)
+
+    def test_a_reference_to_a_union_of_listed_strings_lists_them(self):
+        speed = {"anyOf": [{"$ref": "#/$defs/names"}, {"type": "integer"}]}
+        schema = {
+            "$defs": {"names": {"enum": ["fast", "slow"]}, "speed": speed},
+            "type": "object",
+            "properties": {"value": {"$ref": "#/$defs/speed"}},
+            "required": ["value"],
+        }
+        self.verify(schema, "fast", ["quick", '"fast"', "2.5"], "fast")
+        self.verify(schema, "7", ["fas"], 7)
+
+    def test_an_object_of_many_optional_properties_is_held_or_refused(self):
+        most = tool_schema.MAX_OPTIONAL_PROPERTIES
+        names = [f"p{index}" for index in range(2 * most)]
+        schema = {
+            "type": "object",
+            "properties": dict.fromkeys(names, {"type": "integer"}),
+        }
+        with self.assertRaisesRegex(api.APIError, "optional properties in a row"):
+            self.answers(schema)
+        # A required one in between begins another row.
+        schema["required"] = names[most::most]
+        factory = constraints.ConstraintFactory(self.guidance, ready_for(self.guidance))
+        constraint = factory.create(
+            tool_schema.json_grammar(schema, False, chat_format=QWEN)
+        )
+        constraint.commit(self.tokenizer.encode('{"p7":1,"p').ids)
+        constraint.masks((), ())
 
     def test_unenforced_assertions_refuse_strict_answers_only(self):
         # In each dialect's error shape: Chat and Responses when asked strict, Messages

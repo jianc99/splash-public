@@ -35,11 +35,11 @@ def _finite_json_float(value):
     return number
 
 
-def loads(value, parse_float=_finite_json_float):
+def loads(value):
     """Parse strict JSON; ValueError for anything else or for nesting deeper than MAX_DEPTH."""
     try:
         document = json.loads(
-            value, parse_constant=_reject_json_constant, parse_float=parse_float
+            value, parse_constant=_reject_json_constant, parse_float=_finite_json_float
         )
     except RecursionError:
         # The parser's own bound, near 10,000 levels.

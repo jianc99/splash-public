@@ -859,11 +859,14 @@ class StructuredToolGrammarTest(unittest.TestCase):
                     keyword: unused,
                 }
                 self.assertIs(tool_schema._strict_schema(reached), reached)
-                # A nested pointer names the same definition, including
-                # escaped names and percent-encoded fragments.
+                # A name may be escaped and percent-encoded, and a pointer into a
+                # definition reaches that part alone.
                 reached[keyword] = {"u/v ~": unused["u"]}
-                reached["properties"]["q"]["$ref"] = f"#/{keyword}/u~1v%20~0/allOf/0"
+                reached["properties"]["q"]["$ref"] = f"#/{keyword}/u~1v%20~0"
                 self.assertIs(tool_schema._strict_schema(reached), reached)
+                reached["properties"]["q"]["$ref"] += "/allOf/0"
+                strict = tool_schema._strict_schema(reached)
+                self.assertIs(strict.get("additionalProperties"), False)
 
     def test_control_tokens_are_masked_inside_json_strings(self):
         grammar = tool_schema.json_grammar(SCHEMA, False, chat_format=QWEN)

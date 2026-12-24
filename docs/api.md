@@ -833,7 +833,7 @@ arguments are closed, so that an object or an array takes nothing it does not
 declare. Its values are written in the family's tags: raw text where any string
 may be the value, whose pattern, format and length go unenforced; otherwise one
 of the values each member of the value's union lists, as its text, or JSON of a
-member that lists none, leaving out array item bounds and `multipleOf` above 64
+member that lists none, leaving out array item bounds and `multipleOf` above 256
 and patterns the grammar cannot compile (look-around, word boundaries,
 backreferences). The framed schemas of a request's strict tools, whose grammars
 are built together, are limited to 16 MiB in all. Any other tool is framed when
@@ -844,9 +844,10 @@ its root schema as a grammar does, and the request's such tools share another
 first `\n</parameter>\n`, and an enumerated value that holds one returns 400.
 
 A strict tool's schema must pass that check, nest at most 64 levels of JSON
-objects and arrays, in which an object's `properties` map is a level of its
-own, and reference no remote document, or the request returns 400, as it does
-for one whose local references chain deeper than the server can follow in
+objects and arrays, in which an object's `properties` map is a level of its own,
+and reference no remote document, or the request returns 400, as it does for one
+the grammar cannot hold ([below](#structured-output)) and for one whose local
+references only lead in a circle or chain deeper than the server can follow in
 framing its grammar, but under Inkling, whose grammar takes the schema as JSON,
 unframed. Any other tool is declared as sent, and its parameters take the types
 its schema declares, valid or not; the arguments of one whose schema nests
@@ -903,27 +904,19 @@ Messages takes a schema in `output_config.format` (or
 `output_format`) as `{"type": "json_schema", "schema": ...}`. A schema nests at
 most 64 levels of JSON objects and arrays, as a strict tool's does, cannot
 reference a remote document, and cannot combine `unevaluatedProperties` with
-`patternProperties`. Validation matches an answer's strings, with the `regex`
-module, to the patterns of the schemas it can reach: where a schema can stand
-or a `$ref` leads. The `regex` module writes out what a counted repeat repeats
-once more than its minimum count (`a{3}` four times, `a+` twice, `a*` once),
-nested repeats multiplying, and the patterns of a schema may write out at most
-10,000 items of their parse more than they spell: a character, a class and each
-of its members, a group and each of its branches (`[0-9]{4}` writes out four
-more, `[0-9a-f]{4}` twelve). A group is written out again for each direction
-and fuzziness other than its own that a call reaches it in, as a call in a
-look-behind to a group outside one does, and `\X` counts as six items. A
-pattern that turns on full case folding (`(?i)` with `(?f)` or `(?V1)`) is
-refused.
+`patternProperties`. The output grammar and the validation of the answer read a
+schema's patterns alike, as the grammar's compiler does: Rust's `regex` syntax,
+in which `\w`, `\d` and `\p{L}` mean what they do in ECMA-262; no class takes
+U+0000. A schema whose references only lead in a circle returns 400, and so does
+one the grammar cannot hold: an object with more than 500 optional properties in
+a row, or a listed integer beyond 2^53 that no double equals. A number stays at
+least four doubles within an exclusive bound.
 `response_format` constrains generation and validates final output. A chat
-template that reads a `response_format` variable is given the request's, in
-Chat Completions' form whichever API sent it, and tells the model of it as it
-is written to: Muse Glimmer's states a JSON schema in its system message. No
-other template is given it, and the prompt then says nothing of the format:
-clients should describe their output requirements in their own messages.
-Matching one of an answer's strings to a pattern stops after 50 ms, and all of
-its matches after ten seconds of processor time: the answer then fails with
-`output_validation_failed`, a 500, or an error event in a stream.
+template that reads a `response_format` variable is given the request's, in Chat
+Completions' form whichever API sent it, and tells the model of it as it is
+written to: Muse Glimmer's states a JSON schema in its system message. No other
+template is given it, and the prompt then says nothing of the format: clients
+should describe their output requirements in their own messages.
 
 Some keywords the output grammar does not enforce: `not`, `if`/`then`/`else`,
 `dependentSchemas`, `dependentRequired`, `dependencies`, `propertyNames`,
@@ -948,12 +941,11 @@ strictness the request asks for, as in the API it speaks:
   `structured_output.keywords_not_enforced` and
   `splash_schema_keywords_not_enforced_total{keyword}`.
 
-Both look for these keywords only where a schema can stand. In an object that
-only a `$ref` reaches, such as one under `components`, strict mode accepts
-them, and the answer is checked there against `oneOf` as `anyOf`, not against
+In an object that only a `$ref` reaches, such as one under `components`, `oneOf`,
 `not`, `if`/`then`/`else`, `contains`, `uniqueItems`, `unevaluatedProperties`,
-`unevaluatedItems`, `$dynamicRef`, `$recursiveRef` or `disallow`, and against
-the others as the schema writes them.
+`unevaluatedItems`, `$dynamicRef`, `$recursiveRef` and `disallow` count as
+enforced: strict mode accepts them, and the answer is checked against `oneOf` as
+`anyOf` and not against the others.
 
 A strict tool's schema is never refused for such a keyword: its grammar leaves
 the keyword out, and calls are not validated.

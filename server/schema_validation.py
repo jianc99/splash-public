@@ -36,10 +36,6 @@ class _Validation(threading.local):
     # How many of the evaluations under way want only a verdict.
     verdicts_only = 0
 
-    def __init__(self):
-        # The matcher of each pattern an answer's strings were held to.
-        self.matchers = {}
-
 
 _validation = _Validation()
 
@@ -57,45 +53,41 @@ def grammar_pattern(pattern):
     return _CLASS.sub(r"[\1&&[^\\x00]]", pattern)
 
 
-def _pattern_grammar(pattern):
-    string = {"type": "string", "pattern": grammar_pattern(pattern)}
-    return f"%llguidance {{}}\nstart: %json {json.dumps(string)}\n"
-
-
-# Checking a pattern compiles a grammar, and a client sends the same schemas every turn.
-PATTERN_CHECK_CACHE_SIZE = 1024
-PATTERN_CHECK_CACHE_BYTES = 8 * 1024 * 1024
-_pattern_checks_lock = threading.Lock()
-_pattern_checks = LRUCache(PATTERN_CHECK_CACHE_BYTES, PATTERN_CHECK_CACHE_SIZE)
-
-
-def grammar_takes_pattern(pattern):
-    """Whether the grammar compiler takes a JSON Schema `pattern`: it rejects
-    look-around, word boundaries and backreferences."""
-
-    def check():
-        grammar = _pattern_grammar(pattern)
-        # The escapes are ASCII, so the length bounds the pattern's bytes.
-        return not LLMatcher.validate_grammar(grammar), len(grammar)
-
-    return memoized(_pattern_checks, _pattern_checks_lock, pattern, check)
-
-
+# Compiling a pattern takes its time, and a client sends the same schemas every turn.
+PATTERN_CACHE_SIZE = 1024
+PATTERN_CACHE_BYTES = 8 * 1024 * 1024
+_patterns_lock = threading.Lock()
+_patterns = LRUCache(PATTERN_CACHE_BYTES, PATTERN_CACHE_SIZE)
 # A token per byte.
 _BYTES = LLTokenizer("byte", slices=[])
 # The grammar that wrote a string took the same states of its pattern, within bounds.
 _UNBOUNDED = LLParserLimits(initial_lexer_fuel=2**62)
 
 
+def _pattern_matcher(pattern):
+    """The matcher of the strings a JSON Schema `pattern` lets the grammar write; False
+    where the grammar compiler refuses it, as it does look-around, word boundaries and
+    backreferences."""
+
+    def compiled():
+        string = {"type": "string", "pattern": grammar_pattern(pattern)}
+        grammar = f"%llguidance {{}}\nstart: %json {json.dumps(string)}\n"
+        matcher = LLMatcher(_BYTES, grammar, log_level=0, limits=_UNBOUNDED)
+        # The escapes are ASCII, so the length bounds the pattern's bytes.
+        return not matcher.is_error() and matcher, len(grammar)
+
+    return memoized(_patterns, _patterns_lock, pattern, compiled)
+
+
+def grammar_takes_pattern(pattern):
+    """Whether the grammar compiler takes a JSON Schema `pattern`."""
+    return bool(_pattern_matcher(pattern))
+
+
 def _matches(pattern, value):
     """Whether the grammar of `pattern` writes the string `value`: a second engine would
     read some patterns otherwise, and refuse what the grammar let the model write."""
-    matchers = _validation.matchers
-    if pattern not in matchers:
-        matchers[pattern] = LLMatcher(
-            _BYTES, _pattern_grammar(pattern), log_level=0, limits=_UNBOUNDED
-        )
-    matcher = matchers[pattern].deep_copy()
+    matcher = _pattern_matcher(pattern).deep_copy()
     # The grammar writes DEL as an escape alone.
     text = json.dumps(value, ensure_ascii=False).replace("\x7f", "\\u007f")
     # In parts, as a call keeps every other thread from running.
@@ -260,7 +252,8 @@ SUBSCHEMA_KEYWORDS = {
 }
 
 
-def _schemas_in(keyword, value):
+def schemas_in(keyword, value):
+    """The schemas that `keyword` holds in its `value`."""
     if keyword in SCHEMA_MAP_KEYWORDS and isinstance(value, dict):
         return value.values()
     if keyword == "dependencies" and isinstance(value, dict):
@@ -278,7 +271,7 @@ def subschemas(schema):
     if not isinstance(schema, dict):
         return
     for key, item in schema.items():
-        for child in _schemas_in(key, item):
+        for child in schemas_in(key, item):
             yield from subschemas(child)
 
 
@@ -313,7 +306,6 @@ def _bounded_class(base):
             validate(self, instance)
         finally:
             _validation.verdicts = None
-            _validation.matchers = {}
 
     # evolve takes the unbounded class a $schema names, which a reference can reach.
     def bounded_evolve(self, **changes):

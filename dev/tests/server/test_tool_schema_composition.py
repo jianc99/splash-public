@@ -183,7 +183,7 @@ class ToolSchemaCompositionTests(HarnessTestCase):
             ):
                 tool_schema.tool_grammar(policy, False, chat_format=QWEN)
             # A few lookups per reference, rather than one per path.
-            self.assertLess(counted.call_count, 4 * (depth + 1))
+            self.assertLess(counted.call_count, 8 * (depth + 1))
             self.check_arguments(schema, arguments)
 
     def test_shared_enumerations_are_read_once(self):

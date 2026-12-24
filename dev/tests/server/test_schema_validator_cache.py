@@ -268,15 +268,15 @@ class SchemaCheckCacheTests(unittest.TestCase):
             )
 
 
-class PatternCheckCacheTests(unittest.TestCase):
-    def test_pattern_checks_are_kept_within_a_byte_budget(self):
+class PatternCacheTests(unittest.TestCase):
+    def test_patterns_are_kept_within_a_byte_budget(self):
         # One larger than the budget is not kept.
-        validate = validation.LLMatcher.validate_grammar
         with (
-            empty_cache("_pattern_checks", 4096),
-            mock.patch.object(validation, "LLMatcher") as matcher,
+            empty_cache("_patterns", 4096),
+            mock.patch.object(
+                validation, "LLMatcher", side_effect=validation.LLMatcher
+            ) as matcher,
         ):
-            matcher.validate_grammar.side_effect = validate
             for pattern, checks in (
                 ("a" * 1500, 1),
                 ("a" * 1500, 1),
@@ -288,4 +288,4 @@ class PatternCheckCacheTests(unittest.TestCase):
                 ("a" * 1500, 6),
             ):
                 self.assertTrue(validation.grammar_takes_pattern(pattern))
-                self.assertEqual(matcher.validate_grammar.call_count, checks)
+                self.assertEqual(matcher.call_count, checks)
