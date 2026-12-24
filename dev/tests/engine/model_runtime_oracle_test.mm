@@ -1751,12 +1751,31 @@ void requirePrefillGroupMatchesItsChunks(model::Runtime &executor, const kv::Pag
   std::cout << "prefill_group_matches_its_chunks=PASS" << (vision ? " images=PASS" : " images=SKIP") << '\n';
 }
 
+// NaN in either format, which the recurrence carries into every row; without GDN layers, the values of the K/V pages,
+// as some GPU families give a key that is not finite no weight.
+void poisonLane(const metal::MetalBackend &backend, const model::QwenStateStorage &states, kv::PageStorage &pages,
+                uint32_t lane, std::span<const uint32_t> pageTable) {
+  if (!states.layout().target.layers) {
+    for (const uint32_t page : pageTable)
+      for (uint32_t layer = 0; layer < pages.layers().size(); ++layer) {
+        const auto spans = pages.layerSpans(pageOfLayer(pages.layout(), page, layer), layer);
+        for (const uint32_t tensor : {SPLASH_KV_VALUES, SPLASH_KV_VALUE_SCALES})
+          std::ranges::fill(spans[tensor], std::byte{0xFF});
+      }
+    return;
+  }
+  const metal::MetalBuffer recurrent =
+      recurrentHalf(backend, states.current(lane), states.layout().target);
+  std::memset(recurrent.contents(), 0xFF, recurrent.sizeBytes());
+}
+
 // A command, one of two lanes too, leaves run in passes (BatchPlan::passes) what it leaves run whole, bit for bit.
 // `lone`: CommandLimits::loneRows rows of a request alone, whose passes let another lane's chunk run between them.
 // `leads`, on staged expert tiles: led by its first rows (model::PrefillLead) it keeps to its rounding instead.
-void requirePrefillPassesMatchWhole(model::Runtime &executor, const kv::PageStorage &pages,
-                                    const model::QwenStateStorage &states, std::span<const uint32_t> chat,
-                                    bool vision, bool leads = false, bool lone = false) {
+void requirePrefillPassesMatchWhole(model::Runtime &executor, const metal::MetalBackend &backend,
+                                    kv::PageStorage &pages, const model::QwenStateStorage &states,
+                                    std::span<const uint32_t> chat, bool vision, bool leads = false,
+                                    bool lone = false) {
   const model::CommandLimits limits = executor.commandLimits();
   const uint32_t passes = limits.layers;
   const std::string check = leads ? "prefill_leads" : "prefill_passes";
@@ -1823,6 +1842,17 @@ void requirePrefillPassesMatchWhole(model::Runtime &executor, const kv::PageStor
         require(reservation != nullptr, "the buffers of a state to capture were refused");
         item.stateCaptures.push_back({boundary, std::move(reservation)});
       }
+      const bool stands = lone && split > 1;
+      EngineRequest other = makeRequest(id + 300, {prompt.begin() + 1, prompt.begin() + 1 + chunk}, 0);
+      const std::span<const uint32_t> inputs(other.prompt);
+      if (stands) {
+        other.images = request.images;
+        other.imagePixels = request.imagePixels;
+        for (ImageSpan &each : other.images) each.offset = kv::kPageTokens;
+        beginCold(executor, other, 1);
+        prefillChunk(executor, other.id, 0, inputs.first(kv::kPageTokens), besidePages);
+        if (image) poisonLane(backend, states, pages, 1, besidePages);
+      }
       BatchPlan plan{.kind = WorkKind::Prefill, .items = {{id, rows}}, .decodeStage = DecodeStage::Regular,
                      .passes = split, .lead = lead};
       for (; plan.pass < split; plan = followingPass(plan, executor.commandLimits().layers)) {
@@ -1836,15 +1866,18 @@ void requirePrefillPassesMatchWhole(model::Runtime &executor, const kv::PageStor
                   "a pass before a command's last committed something");
         else
           last = std::move(results[0]);
-        if (pass || split == 1 || besidePages.empty()) continue;
-        beginCold(executor, makeRequest(id + 300, {prompt.begin() + 1, prompt.begin() + 1 + chunk}, 0), 1);
+        if (pass || !stands) continue;
         const ModelStepResult beside =
-            prefillChunk(executor, id + 300, 0, tokens.subspan(1, chunk), besidePages, {}, {});
-        require(beside.failure.empty(), "a command that ran between another's passes failed: " + beside.failure);
-        executor.end(id + 300);
+            prefillChunk(executor, other.id, kv::kPageTokens, inputs.subspan(kv::kPageTokens), besidePages);
+        require(beside.failure.empty() != image,
+                "a finite lane between another's passes failed, or one that is not did not: " + beside.failure);
+        executor.end(other.id);
+        clearOracleBlocks(pages, besidePages);
       }
       captured = last.capturedStates;
       require(last.consumedPromptTokens == rows, "a command's last pass did not commit its rows");
+      require(!image || poolNamed(executor, "vision_arena").release(UINT64_MAX),
+              "an image whose rows a finite command read waits for an encode");
     }
     require(captured.size() == capturedAt.size(), "a command did not capture its states");
     Run result{last.scoreLogits, {}, states.metadata(0).lengths, bytesOf(states.current(0).stateBase),
@@ -1914,7 +1947,7 @@ void requirePrefillPassesMatchWhole(model::Runtime &executor, const kv::PageStor
   std::cout << check << "_match_whole=PASS rows=" << rows << (leads ? "" : " passes=3," + std::to_string(passes))
             << (vision ? " images=PASS" : " images=SKIP") << (lone ? " beside=PASS" : "") << '\n';
   if (!lone && limits.loneRows > chunk)
-    requirePrefillPassesMatchWhole(executor, pages, states, chat, vision, leads, true);
+    requirePrefillPassesMatchWhole(executor, backend, pages, states, chat, vision, leads, true);
   if (lone || leads) return;
 
   const uint32_t firstRows = grouped ? chunk / 2 : chunk / 4, secondRows = grouped ? chunk + chunk / 2 : chunk / 2;
@@ -2644,25 +2677,6 @@ void requireReplyStateMatchesCold(model::Runtime &executor, const model::QwenSta
           "a next turn resumed from its reply's state left the cold prefill's next token or bound");
   std::cout << "reply_state_cold=PASS\n";
 }
-
-// NaN in either format, which the recurrence carries into every row; without GDN layers, the values of the K/V pages,
-// as some GPU families give a key that is not finite no weight.
-void poisonLane(const metal::MetalBackend &backend, const model::QwenStateStorage &states, kv::PageStorage &pages,
-                uint32_t lane, std::span<const uint32_t> pageTable) {
-  if (!states.layout().target.layers) {
-    for (const uint32_t page : pageTable)
-      for (uint32_t layer = 0; layer < pages.layers().size(); ++layer) {
-        const auto spans = pages.layerSpans(pageOfLayer(pages.layout(), page, layer), layer);
-        for (const uint32_t tensor : {SPLASH_KV_VALUES, SPLASH_KV_VALUE_SCALES})
-          std::ranges::fill(spans[tensor], std::byte{0xFF});
-      }
-    return;
-  }
-  const metal::MetalBuffer recurrent =
-      recurrentHalf(backend, states.current(lane), states.layout().target);
-  std::memset(recurrent.contents(), 0xFF, recurrent.sizeBytes());
-}
-
 
 bool ringsHoldNonFinite(const model::QwenStateStorage &states, uint32_t lane) {
   for (const model::DFlashDraftRingLayer &layer : states.draft(lane))
@@ -7394,8 +7408,8 @@ int main(int argc, char **argv) {
       for (const uint32_t rows : {kGroupFixtureRows, kGroupFixtureRows / 2 + 512})
         requirePrefillGroupMatchesItsChunks(executor, pages, states, targetTokens->samplingSeed,
                                             model.descriptor.hasVision(), true, rows);
-      requirePrefillPassesMatchWhole(executor, pages, states, targetTokens->samplingSeed, model.descriptor.hasVision(),
-                                     true);
+      requirePrefillPassesMatchWhole(executor, backend, pages, states, targetTokens->samplingSeed,
+                                     model.descriptor.hasVision(), true);
       requirePathsIgnoreTheirSiblings(executor, backend, pages, model.descriptor, targetTokens->samplingSeed, states);
       requireScoreLaneIgnoresOtherPrompts(executor, pages, states, targetTokens->productionSeed, false);
       std::cout << "PASS model-runtime-oracle scope=siblings-only model=" << model.name()
@@ -7439,7 +7453,8 @@ int main(int argc, char **argv) {
     if (prefillGroupsOnly) {
       requirePrefillGroupMatchesItsChunks(executor, pages, states, samplingSeedTokens,
                                           model.descriptor.hasVision());
-      requirePrefillPassesMatchWhole(executor, pages, states, samplingSeedTokens, model.descriptor.hasVision());
+      requirePrefillPassesMatchWhole(executor, backend, pages, states, samplingSeedTokens,
+                                     model.descriptor.hasVision());
       std::cout << "PASS model-runtime-oracle scope=prefill-groups-only model=" << model.name()
                 << " (a prefill group leaves what its chunks' commands leave, and in passes what it leaves "
                    "whole)\n";
@@ -7586,7 +7601,7 @@ int main(int argc, char **argv) {
     requireReplyStateMatchesCold(executor, states, samplingSeedTokens, model.descriptor);
     requirePrefillGroupMatchesItsChunks(executor, pages, states, samplingSeedTokens,
                                         model.descriptor.hasVision());
-    requirePrefillPassesMatchWhole(executor, pages, states, samplingSeedTokens, model.descriptor.hasVision());
+    requirePrefillPassesMatchWhole(executor, backend, pages, states, samplingSeedTokens, model.descriptor.hasVision());
     requireBatchedLanesMatchReordered(executor, states, samplingSeedTokens, withRevision);
     requirePromptEndsShareOneHead(executor, samplingSeedTokens);
     requireConstrainedLaneSharesDecode(executor, states, model.descriptor, samplingSeedTokens);

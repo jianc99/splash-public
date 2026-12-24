@@ -1986,7 +1986,7 @@ void testTheMostLanesServeAlike(const char *metallibPath) {
     std::iota(seed.begin(), seed.end(), 11u);
     // Each request's window tables, which its items view.
     std::map<uint64_t, std::vector<std::vector<uint32_t>>> windows;
-    test::requireBatchedLanesMatchReordered(executor, states, seed, [&](ModelBatchItem each) {
+    const auto item = [&](ModelBatchItem each) {
       each.pageTableRevision = 1;
       std::vector<std::vector<uint32_t>> &tables = windows[each.requestId];
       tables.assign(unitPages, {});
@@ -1994,9 +1994,24 @@ void testTheMostLanesServeAlike(const char *metallibPath) {
         for (const uint32_t page : each.pageTable) tables[table].push_back(page + (table + 1) * kWindowStride);
       each.windowTables = tables;
       return each;
-    });
+    };
+    test::requireBatchedLanesMatchReordered(executor, states, seed, item);
+    // The last layer computes one row of each prompt in a chunk: nine pass a tile of eight.
+    const std::span<const uint32_t> prompt = std::span(seed).first(5);
+    std::array<uint32_t, 9> pages;
+    std::iota(pages.begin(), pages.end(), 0u);
+    BatchPlan chunk{.kind = WorkKind::Prefill, .decodeStage = DecodeStage::Regular};
+    std::vector<ModelBatchItem> items;
+    for (const uint32_t &lane : pages) {
+      executor.beginColdRequest({.id = 800 + lane, .prompt = prompt, .maxNewTokens = 4}, lane);
+      chunk.items.push_back({800 + lane, 5});
+      items.push_back(item({800 + lane, 0, 5, {&lane, 1}}));
+      items.back().inputTokens = prompt;
+    }
+    static_cast<void>(executor.prefill(chunk, items));
+    for (const ModelBatchItem &each : items) executor.end(each.requestId);
     require(bootstrap->resources().backend().pipelinesCreatedWhileServing() == 0,
-            what + ": a cycle of the start's lanes created pipelines while serving: " + log);
+            what + ": the start's lanes created pipelines while serving: " + log);
     const uint64_t laneBytes = uint64_t{config.lanes} * states.layout().laneBytes();
     const uint32_t cells = states.layout().target.layers ? 2 * config.lanes : 0;
     require(states.actualAllocatedBytes() == laneBytes && states.idleCells() == cells,
