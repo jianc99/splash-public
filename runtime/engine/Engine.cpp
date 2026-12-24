@@ -1073,9 +1073,7 @@ void Engine::completeAdmission(Request &active, CacheLookup &lookup,
   // A resume passes through its own reply, so only a start shows this.
   if (!resuming) {
     active.rendersReplies = lookup.rendersReply;
-    if (lookup.state)
-      cache_.noteResumed(lookup.state->kvBlock());
-    cache_.retireSpare(active.request.id);
+    cache_.retireSpares(active.request.id);
   }
   if (lookup.state) {
     active.unprovenState = lookup.state->kvBlock();
@@ -1385,7 +1383,9 @@ bool Engine::publishStateBoundary(Request &active, Request::StateBoundary object
       bool spared = false;
       const auto attempt = [&] {
         state = model_.snapshot(active.request.id);
-        if (!state && keeps && resident && active.latestCheckpoint && !checkpointShared(active)) {
+        // A spare goes first, once this is refused.
+        if (!state && keeps && resident && active.latestCheckpoint && !checkpointShared(active) &&
+            !cache_.holdsSpare()) {
           const Need refusal = governor().need(active.claim.id);
           spared = !spared && replay && refusal.bytes && !refusal.hostRefused && uncontended(active.request.id) &&
                    cache_.cheaperIdlePoint(active.request.id, active.latestCheckpoint.kvBlock);
@@ -1477,9 +1477,7 @@ Engine::Prepared Engine::prepare(const BatchPlan &plan, std::vector<ModelBatchIt
   }
   // A prefill takes back the memory it lent.
   if (prefill)
-    for (auto &[id, lane] : requests_)
-      if (lane.lane)
-        settleStaged(lane);
+    settleStaged();
   std::vector<BatchItem> admitted;
   admitted.reserve(plan.items.size());
   std::vector<Denied> denied;
@@ -1685,7 +1683,7 @@ void Engine::followCall(Request &active) {
   const auto &[tag, mark] = active.request.callOpening;
   if (tokens.back() == tag) {
     // The message before opened no call.
-    cache_.retireSpare(active.request.id);
+    cache_.retireSpares(active.request.id);
     active.beforeCall = {};
     active.callAt = static_cast<uint32_t>(tokens.size() - 1);
   }
@@ -2112,15 +2110,20 @@ uint32_t Engine::promptTokensHeld(uint64_t kvTokens) noexcept {
       std::min<uint64_t>(kvTokens > rows ? kvTokens - rows : 0, std::numeric_limits<uint32_t>::max()));
 }
 
-void Engine::settleStaged(Request &active) {
+bool Engine::settleStaged() {
+  return std::ranges::any_of(requests_, [&](auto &each) { return each.second.lane && settleStaged(each.second); });
+}
+
+bool Engine::settleStaged(Request &active) {
   const uint32_t at = model_.stagedReply(active.request.id, active.beforeCall ? model_.kNewest : active.callAt);
   const StateCheckpoint last = active.latestCheckpoint;
   if (!at || at > active.publishedTokens || !last ||
       cache_.checkpointState(last.kvBlock) != last || cache_.stateDepth(last.kvBlock) <= active.promptTokens ||
       checkpointPinned(active) || !retireCheckpoint(active))
-    return;
+    return false;
   if (std::shared_ptr<const CompositeState> state = model_.finishReply(active.request.id, at, {}))
     static_cast<void>(publishReply(active, at, std::move(state), true, active.lastTokenMilliseconds.value_or(0)));
+  return true;
 }
 
 bool Engine::saveStagedReply(Request &active) {
@@ -2191,7 +2194,7 @@ void Engine::vacateLane(Request &active, bool keepContinuation) {
       active.exactTokens.size() >= promptReplayBoundary(active) + WriteBehind::kMinimumTokens)
     cache_.markReply(active.latestCheckpoint, StateCache::Reply::Kept);
   if (!keepContinuation && active.callAt && !active.callOpened)
-    cache_.retireSpare(id);
+    cache_.retireSpares(id);
   if (passCommand_.holds(id))
     settleEnded(passCommand_.yield());
   discardPendingStateBoundaries(active);

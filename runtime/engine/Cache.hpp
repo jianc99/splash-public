@@ -599,9 +599,13 @@ public:
       kv_.noteReplyStart(chain[at], promptTokens % KvCache::pageTokens);
   }
   void markReply(StateCheckpoint checkpoint, StateCache::Reply kind) noexcept { states_.markReply(checkpoint, kind); }
-  void noteResumed(uint64_t block) noexcept { states_.noteResumed(block); }
-  // Drops one spare, of this request's chain that no prompt resumed from where one is named; whether it had one.
-  bool retireSpare(std::optional<uint64_t> requestId = std::nullopt) noexcept;
+  // Whether a reclaim would next take a spare. retireSpare drops that one, retireSpares those a request went on past.
+  [[nodiscard]] bool holdsSpare() const noexcept {
+    const auto first = states_.checkpointCandidate();
+    return first && states_.spare(first->id);
+  }
+  bool retireSpare() noexcept;
+  void retireSpares(uint64_t requestId) noexcept;
   [[nodiscard]] bool checkpointPinned(StateCheckpoint checkpoint) const noexcept {
     return states_.checkpointPinned(checkpoint);
   }

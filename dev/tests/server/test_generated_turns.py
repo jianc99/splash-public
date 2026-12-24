@@ -142,7 +142,7 @@ class GeneratedTurnsTests(HarnessTestCase):
                     call["function"]["arguments"] = '{"path": "a changed name"}'
                     text = self.family.decode(conversation.text_tokens())
                     before = held[: len(held) - held[::-1].index(opens)]
-                    tag, *mark = conversation.harness.app.call_opening
+                    tag, *mark = conversation.runtime.requests[-1].frame.call_opening
                     mark = self.family.decode([at for at in mark if at < 1 << 31])
                     said, called = before[len(asked) : -1], held[len(before) - 1 :]
                     self.assertEqual(tag, opens)
@@ -152,6 +152,26 @@ class GeneratedTurnsTests(HarnessTestCase):
                     self.assertEqual(prompt[: len(before)], before)
                     self.assertEqual(self.family.decode(prompt).split(), text.split())
                     self.assertIn("a changed name", text)
+
+    def test_a_second_reply_with_another_call_keeps_the_first_ones_tokens(self):
+        for self.family in served():
+            with self.subTest(self.family.name):
+                first, second = (Conversation(self, self.family) for _ in range(2))
+                second.harness, second.runtime = first.harness, first.runtime
+                _, held = first.turn(CALL)
+                [call] = CALL["tool_calls"]
+                other = call["function"] | {"arguments": {"path": "another.py"}}
+                other = CALL | {"tool_calls": [call | {"function": other}]}
+                tokens = second.generated(other)
+                tag = self.family.added[self.family.chat_format.call_syntax.call_tag]
+                at = len(tokens) - 1 - tokens[::-1].index(tag)
+                tokens[at:at] = self.family.tokenizer.encode(
+                    "\n", add_special_tokens=False
+                )
+                with mock.patch.object(second, "generated", return_value=tokens):
+                    _, also = second.turn(other)
+                self.assertEqual(first.turn()[0][: len(held)], held)
+                self.assertEqual(second.turn()[0][: len(also)], also)
 
     def test_a_reply_the_client_got_otherwise_encodes_as_its_text(self):
         for name, request, changes in (

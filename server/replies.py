@@ -35,9 +35,9 @@ class OpenTurn:
 
 class GeneratedTurns:
     """The turns generated here, each cut after every tag that may open a call, so that one
-    changed call leaves the parts before it. A part is found by the prompt text before it and
-    its own, which may differ only in whitespace beside a tag and in a close that the
-    template adds."""
+    changed call leaves the parts before it, or whole where another reply holds a part in
+    other tokens. Each is found by the prompt text before it and its own, which may differ
+    only in whitespace beside a tag and in a close that the template adds."""
 
     # Tokens for as much KV as a full SSD cache holds: a turn that goes before its KV
     # costs the conversation the KV past it.
@@ -103,6 +103,9 @@ class GeneratedTurns:
             return
         path = self.place()
         with self.lock:
+            # Another reply to the prompt has a part in other tokens: this one stays whole.
+            if any((self.kept.get(key) or part) != part for key, part in parts):
+                parts = [(_key(turn.before.copy(), self._written(tokens)), tokens)]
             for part in parts:
                 self._put(*part)
             if path is not None:
@@ -122,23 +125,26 @@ class GeneratedTurns:
             at = stop.end()
             known = self.digest(text, start, salt, known)
             texts = split(text[start : stop.start()])
+            written = [each.replace(self.quote, "").strip() for each in texts]
+            calls = [i for i in range(1, len(texts), 2) if texts[i] == self.call]
+            if calls and (tokens := self._held(known[0].copy(), written)):
+                yield start, stop.start(), tokens
+                continue
             digest, first = known[0].copy(), 0
-            calls = (i for i in range(1, len(texts), 2) if texts[i] == self.call)
             for last in (*calls, len(texts)):
-                written = [
-                    each.replace(self.quote, "").strip()
-                    for each in texts[first : last + 1]
-                ]
-                if last < len(texts):
-                    written.append("")
                 end = start + sum(map(len, texts[first : last + 1]))
-                key = _key(digest, written)
-                with self.lock:
-                    tokens = self.kept.get(key)
-                # The file's tokens may be damaged, or come from another tokenizer.
-                if tokens is not None and self._written(tokens) == written:
+                part = written[first : last + 1] + [""] * (last < len(texts))
+                if tokens := self._held(digest, part):
                     yield start, end, tokens
                 first, start = last + 1, end
+
+    def _held(self, digest, written):
+        """The tokens of the part that `written` adds to `digest`."""
+        key = _key(digest, written)
+        with self.lock:
+            tokens = self.kept.get(key)
+        # The file's tokens may be damaged, or come from another tokenizer.
+        return tokens if tokens and self._written(tokens) == written else None
 
     def persist(self, place):
         """Take back the turns in the file that place() names, and keep later ones there

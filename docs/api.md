@@ -616,8 +616,8 @@ too, and so is the state of each later such turn. A reply that ends within that
 shared page, a short tool call, keeps the opportunistic state: its next turn
 computes under 32 tokens again where memory ran short. The state before a call
 stays opportunistic whatever the conversation renders: where memory ran short,
-after a restart, or once a prompt went on past that state before any resumed from
-it, a next prompt that writes the call otherwise computes the whole reply again.
+after an idle release or a restart, or once a prompt went on past that state, a
+next prompt that writes the call otherwise computes the whole reply again.
 
 Chat and text completions include a llama-server-style `timings` object, both in
 non-streaming responses and in the final finish-reason chunk of a stream,

@@ -419,7 +419,9 @@ class PromptTokenizer:
     def _pieces(self, text, begin, salt, segmented=False, digest=None):
         """(end, tokens, whether another prompt may cut there) from `begin` on. What the
         server generated keeps its own tokens, uncut."""
-        turns = self.turns.find(text, begin, salt, self._parts, digest)
+        turns = self.turns.find(
+            text, begin, salt, self.added and self._tokens.split, digest
+        )
         for start, stop, generated in (*turns, (len(text), None, None)):
             if segmented and start - begin > _SEGMENT_CHARS:
                 for end, tokens in _segments(
@@ -437,9 +439,6 @@ class PromptTokenizer:
         for _, piece, _ in self._pieces(text, 0, salt):
             tokens.extend(piece)
         return tokens
-
-    def _parts(self, text):
-        return self._tokens.split(text)
 
     def split(self, text):
         """The tokens up to the last marker and the text after it, which encodes on its

@@ -1209,12 +1209,15 @@ size_t Cache::depthOnChain(uint64_t requestId, uint64_t block) const {
              : 0;
 }
 
-bool Cache::retireSpare(std::optional<uint64_t> requestId) noexcept {
-  for (auto next = states_.checkpointCandidate(); next && states_.spare(next->id);
-       next = states_.checkpointCandidate(next))
-    if (!requestId || (!states_.resumed(next->id) && depthOnChain(*requestId, next->id)))
-      return states_.retireCheckpointState(states_.checkpointState(next->id));
-  return false;
+bool Cache::retireSpare() noexcept {
+  return holdsSpare() && states_.retireCheckpointState(states_.checkpointState(states_.checkpointCandidate()->id));
+}
+
+void Cache::retireSpares(uint64_t requestId) noexcept {
+  if (const auto lane = requests_.find(requestId); lane != requests_.end())
+    for (const uint64_t block : lane->second.cachedBlocks)
+      if (states_.spare(block))
+        static_cast<void>(states_.retireCheckpointState(states_.checkpointState(block)));
 }
 
 bool Cache::recoveryPoint(uint64_t block) const {

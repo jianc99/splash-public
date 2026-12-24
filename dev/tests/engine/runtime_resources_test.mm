@@ -2191,7 +2191,7 @@ void testStartupGrowsByTheHostRule(const RuntimeResourcesConfig &config) {
 // independent copy and compare its continuation with an ordinary capture.
 void testABorrowedReplyRestoresLikeAnOrdinaryCapture(const char *metallibPath) {
   const test::TemporaryDirectory root("splash-borrowed-reply");
-  const auto config = loadableConfig(metallibPath, root.path(), "borrowed-reply-test");
+  const auto config = loadableConfig(metallibPath, root.path(), "borrowed-reply-test", {}, test::SyntheticFill::Hashed);
   const auto resources = RuntimeResources::create(config, 0);
   auto runtime = runtimeOf(*resources);
   auto &governor = resources->memoryGovernor();

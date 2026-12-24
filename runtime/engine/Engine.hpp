@@ -728,7 +728,8 @@ private:
   // True when the lane published a private capture as it returned its buffers.
   [[nodiscard]] bool saveStagedReply(Request &request);
   // Moves that page, the last before the call or one past it, to the buffers of the reply's page before it.
-  void settleStaged(Request &request);
+  bool settleStaged(Request &request);
+  bool settleStaged();
   void finish(Request &request, EngineFinishReason reason,
               std::span<const float> optionLogits);
   void finishFailure(Request &request, LaneEnd end);

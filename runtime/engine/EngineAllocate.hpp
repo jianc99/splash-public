@@ -104,10 +104,12 @@ auto Engine::allocate(Attempt &&attempt, const ClaimSpec &spec, Refusal refusal)
   };
   Admission &admission = result.admission;
   admission = tryOnce();
-  // As if no spare were kept: its buffers meet a state's claim, its bytes one that the engine's limit refused.
+  // As if no spare were kept: its buffers meet a state's claim. One that the engine's limit refused first takes the KV
+  // tail of the page that a lent one replaced, then a spare's bytes.
   constexpr bool forState = std::is_same_v<Admission, StateBuffers>;
   const Need &refused = ledger.claim(claim.id).refusal;
-  while (memoryDenied(admission) && (forState || (refused.bytes && !refused.hostRefused)) && cache_.retireSpare()) {
+  while (memoryDenied(admission) && (forState || (refused.bytes && !refused.hostRefused)) &&
+         ((!forState && settleStaged()) || cache_.retireSpare())) {
     if constexpr (!forState)
       governor.fund(model_.releaseIdleBuffer(true));
     admission = tryOnce();
