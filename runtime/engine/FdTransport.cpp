@@ -52,7 +52,7 @@ struct FdTransport::LoopWake {
   int writeFd;
   std::atomic<bool> controlPending{false};
   std::atomic<bool> shutdownRequested{false};
-  // Set once run() takes the input, which then hands its end to the loop.
+  // Once set, the input's end goes to the loop; before, it requests a shutdown.
   std::atomic<bool> inputTaken{false};
 
   LoopWake() {
@@ -100,8 +100,6 @@ struct FdTransport::LoopWake {
     notify();
   }
 
-  // The input ended (EOF). Once run() takes the input it hands that to the
-  // loop; before, the server has gone, and it is a shutdown request.
   void inputEnded() noexcept {
     if (!inputTaken.load(std::memory_order_acquire))
       requestShutdown();
@@ -131,17 +129,12 @@ struct FdTransport::LoopWake {
   }
 };
 
-// Reads the input on a thread of its own and queues it for the loop, which
-// takes it between ticks. The bytes, then the input's end or a read error,
-// reach the loop in the order they were read. Destruction stops the thread,
-// whether it waits for input or for room in the queue, and joins it.
+// Reads the input on a thread of its own and queues it for the loop in read order.
 class FdTransport::InputReader final {
 public:
   struct Input final {
-    // What each read returned, in order.
     std::deque<std::vector<uint8_t>> chunks;
-    // Set once the input has ended after these chunks: 0 at its end,
-    // otherwise the error that ended reading.
+    // Set once the input has ended after these chunks: 0, or the errno that ended reading.
     std::optional<int> end;
   };
 
@@ -178,8 +171,6 @@ public:
   InputReader(const InputReader &) = delete;
   InputReader &operator=(const InputReader &) = delete;
 
-  // Everything read since the last call, with the input's end once nothing
-  // read before it is left.
   [[nodiscard]] Input take() {
     Input input;
     {
@@ -218,8 +209,7 @@ private:
           return finish(EBADF);
         if (!descriptors[0].revents)
           continue;
-        // Only take() changes the room meanwhile, and only to more, so the
-        // queue never passes its bound.
+        // Only take() changes the room meanwhile, and only to more.
         const ssize_t count =
             ::read(fd_, buffer.data(), std::min(buffer.size(), room));
         if (count > 0) {
@@ -273,9 +263,7 @@ FdTransport::FdTransport(int inputFd, int outputFd, size_t inputQueueBytes)
     throw std::invalid_argument(
         "native transport requires valid fds and room for input");
   }
-  // Nonblocking so that a read after a spurious readiness returns EAGAIN and
-  // the reader goes back to poll, where its stop pipe can end it; without it
-  // ~InputReader could wait forever in read().
+  // Nonblocking: a read after a spurious readiness must return, so that the stop pipe can end the thread.
   inputFlags_ = fcntl(inputFd_, F_GETFL);
   if (inputFlags_ < 0)
     throwIo("fcntl(F_GETFL)");
@@ -310,7 +298,6 @@ void FdTransport::setControlHandler(ControlHandler handler) {
 NativeProcessExit FdTransport::run(NativeRuntime &loop) {
   std::shared_ptr<LoopWake> wake = wake_;
   loop.setCompletionNotifier([wake] { wake->notify(); });
-  // From here the loop takes the input's end (LoopWake::inputEnded).
   wake->inputTaken.store(true, std::memory_order_release);
   bool deferredControl = false;
 
@@ -352,8 +339,7 @@ NativeProcessExit FdTransport::run(NativeRuntime &loop) {
     if (loop.connectionMustClose())
       return loopEnded(loop);
 
-    // Input, completions, control notifications and shutdown all wake the
-    // loop through this pipe.
+    // Input, completions, control notifications and shutdown all wake the loop through this pipe.
     pollfd descriptor{wake->readFd, POLLIN, 0};
     int result;
     do {
@@ -365,8 +351,6 @@ NativeProcessExit FdTransport::run(NativeRuntime &loop) {
     }
     if (descriptor.revents & POLLIN)
       wake->drain();
-    // A zero result is a deadline, health-check or admission-retry wake; the
-    // next iteration takes input, runs control and ticks.
   }
   return loopEnded(loop);
 }
@@ -407,8 +391,7 @@ NativeProcessExit FdTransport::loopEnded(const NativeRuntime &loop) {
     return NativeProcessExit::EngineFailure;
   if (!outputError_)
     return NativeProcessExit::ProtocolFailure;
-  // A server that closed its end or is stopping the engine ends it as a
-  // shutdown, which still flushes a persistent cache.
+  // A server that closed its end asks for a shutdown, which still flushes a persistent cache.
   if (outputError_ == EPIPE || shutdownRequested())
     return NativeProcessExit::CleanEof;
   failure_ = "write(native output): " + std::string(std::strerror(outputError_));
@@ -418,9 +401,7 @@ NativeProcessExit FdTransport::loopEnded(const NativeRuntime &loop) {
 void FdTransport::writeAll(std::span<const uint8_t> bytes) {
   size_t offset = 0;
   while (offset < bytes.size()) {
-    // Once a shutdown is requested no write starts or resumes: the server
-    // may have stopped draining the pipe, and its one stop signal has
-    // already been spent, so nothing would end a blocked write.
+    // The server may have stopped draining the pipe, and nothing more would end a blocked write.
     if (shutdownRequested())
       outputFailed(EINTR);
     const ssize_t count =
@@ -443,8 +424,7 @@ void FdTransport::outputFailed(int error) {
 namespace {
 
 std::atomic<FdTransport *> gStoppingTransport{nullptr};
-// The Splash server that started this engine, while it was alive when the
-// signals were installed; zero for none.
+// The Splash server that started this engine; zero for none.
 pid_t gStoppingParent = 0;
 
 void requestShutdownFromSignal(int number, siginfo_t *info, void *) {

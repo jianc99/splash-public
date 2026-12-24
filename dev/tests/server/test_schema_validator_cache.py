@@ -97,9 +97,8 @@ class ValidatorCacheTests(unittest.TestCase):
         self.assertTrue(validator.is_valid({"b": 1}))
 
     def test_references_keep_patterns_bounded(self):
-        # A reference into an unknown keyword reaches a $schema the build
-        # leaves, and jsonschema would validate there with that dialect's
-        # class, which matches patterns with the unbounded standard engine.
+        # jsonschema validates past a $schema the build leaves with that dialect's own
+        # class, which matches with re.
         for container, dialect in (
             ("$defs", "https://json-schema.org/draft/2020-12/schema"),
             ("x-stash", "https://json-schema.org/draft/2020-12/schema"),
@@ -126,14 +125,12 @@ class ValidatorCacheTests(unittest.TestCase):
         self.assertIn(refusal, caught.exception.message)
 
     def test_patterns_are_refused_past_the_repeats_validation_compiles(self):
-        # The regex module writes out each counted repeat as it compiles a
-        # pattern, beyond any time limit: the larger of these would take
-        # gigabytes, the nested ones hundreds.
+        # The regex module writes out each counted repeat as it compiles, beyond any
+        # time limit.
         limit = validation.MAX_PATTERN_REPETITIONS
         repeats = f"repeat more than {limit} items"
-        # check_schema holds a pattern keyword to what re reads, and not a
-        # draft 4 patternProperties key, which the regex module reads as it
-        # reads it.
+        # check_schema holds a pattern keyword to what re reads, but not a draft 4
+        # patternProperties key.
         draft4 = {"$schema": "http://json-schema.org/draft-04/schema#"}
         for schema, refusal in (
             ({"type": "string", "pattern": f"x|a{{{limit + 1}}}"}, repeats),
@@ -194,10 +191,8 @@ class ValidatorCacheTests(unittest.TestCase):
             self.build({**draft4, "patternProperties": {key: {}}})
 
     def test_patterns_are_counted_no_further_than_the_bound(self):
-        # The regex module compiles a group again for a call from a
-        # look-behind and for one under a fuzzy match: twenty nested groups so
-        # called are forty copies of what the innermost holds, 80,840 items
-        # to count to the end, and 300 around 30,000 characters took 21 s.
+        # The regex module compiles a group again for a call from a look-behind or under
+        # a fuzzy match.
         limit = validation.MAX_PATTERN_REPETITIONS
         calls = "".join(f"(?<=(?{i}))(?:(?{i})){{e<=1}}" for i in range(1, 21))
         pattern = "x|" + "(" * 20 + "a" * 2000 + ")" * 20 + calls
@@ -314,9 +309,8 @@ class ValidatorCacheTests(unittest.TestCase):
         # A boolean schema holds no pattern.
         self.assertTrue(self.build(True).is_valid({"a": "x"}))
         self.assertFalse(self.build(False).is_valid(1))
-        # Validation reaching a cannot resolve t's $ref, to a name a
-        # $dynamicAnchor declares, in a dynamic scope that holds a's $id,
-        # which no crawl registers: it raises there and goes no further.
+        # Validation raises at t's $ref, to a $dynamicAnchor in a scope no crawl
+        # registers, and goes no further.
         anchored = {
             "$id": root,
             "type": "object",
@@ -345,17 +339,14 @@ class ValidatorCacheTests(unittest.TestCase):
         )
         self.assertTrue(validator.is_valid("José"))
         self.assertFalse(validator.is_valid("J0"))
-        # The regex module compiles nothing of a pattern it cannot compile: it
-        # takes '/users/{id}' for a fuzzy match's limits, '(?u)(?a)' sets two
-        # encodings, and '(?V0)(?V1)' two versions.
+        # It takes '/users/{id}' for a fuzzy match's limits; '(?u)(?a)' and '(?V0)(?V1)'
+        # contradict themselves.
         for pattern in ("/users/{id}", "*.py", "a)", "(?u)(?a)", "(?V0)(?V1)"):
             with self.subTest(pattern=pattern):
                 self.build({"$ref": "#/x-stash", "x-stash": {"pattern": pattern}})
 
     def test_the_walk_crawls_the_document_once(self):
-        # referencing crawls the whole document, every schema of it, on each
-        # lookup of an anchor or an $id from a registry it has not crawled,
-        # and the walk to the patterns looks up every $ref.
+        # referencing crawls it whole on each lookup from a registry it has not crawled.
         anchored = {
             "properties": {f"p{i}": {"$ref": f"#a{i}"} for i in range(50)},
             "$defs": {f"d{i}": {"$anchor": f"a{i}"} for i in range(50)},
@@ -499,9 +490,7 @@ class SchemaCheckCacheTests(unittest.TestCase):
                     self.assertEqual(checked.bytes, sum(len(key) for key in checked))
 
     def test_tools_take_schemas_only_a_validator_could_not_evaluate(self):
-        # Calls are not validated, so a strict tool's schema need only be
-        # valid; a response format is, and refuses what jsonschema would
-        # evaluate without bounds.
+        # Calls are not validated, so a strict tool's schema need only be valid.
         schema = {"patternProperties": {"^a": {}}, "unevaluatedProperties": False}
         self.tools(schema, strict=True)
         with self.assertRaises(APIError):
@@ -512,11 +501,7 @@ class SchemaCheckCacheTests(unittest.TestCase):
 
 class PatternCheckCacheTests(unittest.TestCase):
     def test_pattern_checks_are_kept_within_a_byte_budget(self):
-        # A request's patterns may be as large as its body. The checks of
-        # those the grammar compiler takes are kept within a budget of the
-        # patterns' bytes as well as of their count: one larger than the
-        # budget is not kept, and one that would outgrow it drops the least
-        # recently used.
+        # One larger than the budget is not kept.
         validate = tool_schema.LLMatcher.validate_grammar
         with (
             mock.patch.object(
