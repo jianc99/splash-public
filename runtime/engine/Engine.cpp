@@ -1426,7 +1426,7 @@ bool Engine::publishStateBoundary(Request &active, Request::StateBoundary object
   if (passed && active.callAt && active.callAt < objective.tokens && !checkpointShared(active) &&
       cache_.checkpointState(passed.kvBlock) == passed && cache_.stateDepth(passed.kvBlock) <= active.callAt) {
     active.beforeCall = passed;
-    cache_.markReply(passed, StateCache::Reply::Opportunistic, true);
+    cache_.markReply(passed, StateCache::Reply::Spare);
   } else if (!keeps)
     static_cast<void>(retireCheckpoint(active));
   active.latestCheckpoint = checkpoint ? cache_.checkpointState(block)
@@ -1686,6 +1686,7 @@ void Engine::followCall(Request &active) {
   if (tokens.back() == tag) {
     // The message before opened no call.
     cache_.retireSpare(active.request.id);
+    active.beforeCall = {};
     active.callAt = static_cast<uint32_t>(tokens.size() - 1);
   }
   const auto fits = [](uint32_t wanted, uint32_t token) { return wanted == kAnyToken || token == wanted; };

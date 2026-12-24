@@ -108,6 +108,8 @@ bool StateCache::reuseStoredState(uint64_t kvBlock, bool checkpoint) {
   Entry &entry = found->second;
   if (!checkpoint)
     makeOrdinary(kvBlock, entry);
+  else if (entry.reply == Reply::Spare)
+    entry.reply = Reply::Opportunistic;
   if (!entry.pins)
     entry.lastUsed = recency_.next();
   reindex(kvBlock, entry);
@@ -220,14 +222,12 @@ bool StateCache::retireCheckpointState(StateCheckpoint checkpoint) noexcept {
   return erase(checkpoint.kvBlock, true).evicted;
 }
 
-void StateCache::markReply(StateCheckpoint checkpoint, Reply kind, bool spare) noexcept {
+void StateCache::markReply(StateCheckpoint checkpoint, Reply kind) noexcept {
   const auto found = entries_.find(checkpoint.kvBlock);
   if (found == entries_.end() || !found->second.checkpoint || found->second.publication != checkpoint.publication ||
       (kind == Reply::Kept && found->second.reply == Reply::None))
     return;
   found->second.reply = kind;
-  if (spare)
-    found->second.lastUsed = 0;
   // A reply's kind also decides whether a reclaim writes it.
   reindex(checkpoint.kvBlock, found->second);
 }
@@ -368,7 +368,7 @@ std::vector<uint64_t> StateCache::pinnedBlocks() const {
 
 uint64_t StateCache::lastUsed(uint64_t kvBlock) const noexcept {
   const auto found = entries_.find(kvBlock);
-  return found == entries_.end() ? 0 : found->second.lastUsed;
+  return found == entries_.end() ? 0 : found->second.age();
 }
 
 bool StateCache::takesWrite(bool inUse) const noexcept {
@@ -643,8 +643,7 @@ void StateCache::release(uint64_t kvBlock) noexcept {
     if (!pinnedEntries_)
       std::terminate();
     --pinnedEntries_;
-    if (target.lastUsed)
-      target.lastUsed = recency_.next();
+    target.lastUsed = recency_.next();
     reindex(kvBlock, target);
     if (target.invalid)
       evict(kvBlock);
@@ -752,7 +751,7 @@ void StateCache::reindex(uint64_t kvBlock, Entry &target) noexcept {
   RecencyOrder::unlink(target.writeNode);
   const bool used = inUse(kvBlock);
   if (candidate(kvBlock, target)) {
-    (used ? inUse_ : target.checkpoint ? checkpoints_ : ordinary_).link(target.ramNode, target.lastUsed, kvBlock);
+    (used ? inUse_ : target.checkpoint ? checkpoints_ : ordinary_).link(target.ramNode, target.age(), kvBlock);
     if (writer(target))
       (used ? inUseWrites_ : target.checkpoint ? checkpointWrites_ : ordinaryWrites_)
           .link(target.writeNode, target.lastUsed, kvBlock);

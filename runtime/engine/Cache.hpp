@@ -598,9 +598,7 @@ public:
     if (const uint32_t at = promptTokens / KvCache::pageTokens; promptTokens % KvCache::pageTokens && at < chain.size())
       kv_.noteReplyStart(chain[at], promptTokens % KvCache::pageTokens);
   }
-  void markReply(StateCheckpoint checkpoint, StateCache::Reply kind, bool spare = false) noexcept {
-    states_.markReply(checkpoint, kind, spare);
-  }
+  void markReply(StateCheckpoint checkpoint, StateCache::Reply kind) noexcept { states_.markReply(checkpoint, kind); }
   void noteResumed(uint64_t block) noexcept { states_.noteResumed(block); }
   // Drops one spare, of this request's chain that no prompt resumed from where one is named; whether it had one.
   bool retireSpare(std::optional<uint64_t> requestId = std::nullopt) noexcept;

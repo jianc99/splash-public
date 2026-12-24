@@ -701,7 +701,6 @@ private:
   // Zero while no limit applies.
   [[nodiscard]] double resourceDeadline(const Request &request) const noexcept;
   void signalResourceProgress() noexcept;
-  // Judges the newest token of the reply.
   void followCall(Request &request);
   void apply(const Pending &command, std::span<const ModelStepResult> results,
              double cycleMilliseconds, double nowMilliseconds);

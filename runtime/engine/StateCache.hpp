@@ -154,13 +154,12 @@ public:
   [[nodiscard]] StateCheckpoint checkpointState(uint64_t kvBlock) const noexcept;
   // Ensures that this publication is no longer a disposable checkpoint; false only when it is pinned.
   bool retireCheckpointState(StateCheckpoint checkpoint) noexcept;
-  // How a reclaim treats a checkpoint taken from a reply: it drops an Opportunistic one unwritten, and writes a Kept
-  // one as any other. A reuse by another publication, or a use, ends the mark.
-  enum class Reply : uint8_t { None, Opportunistic, Kept };
-  // A spare one counts as never used, also once resumed from, which orders it before every other state.
-  void markReply(StateCheckpoint checkpoint, Reply kind, bool spare = false) noexcept;
+  // How a reclaim treats a checkpoint taken from a reply: it drops an Opportunistic one unwritten, a Spare one too and
+  // before every other state, and writes a Kept one as any. A reuse by another publication, or a use, ends the mark.
+  enum class Reply : uint8_t { None, Opportunistic, Kept, Spare };
+  void markReply(StateCheckpoint checkpoint, Reply kind) noexcept;
   [[nodiscard]] bool spare(uint64_t kvBlock) const noexcept {
-    return has(kvBlock, [](const Entry &at) { return at.checkpoint && !at.lastUsed; });
+    return has(kvBlock, [](const Entry &at) { return at.reply == Reply::Spare; });
   }
   // A prompt resumed from it, and others of its conversation may.
   void noteResumed(uint64_t kvBlock) noexcept {
@@ -336,7 +335,7 @@ private:
     std::shared_ptr<const CompositeState> ram;
     std::shared_ptr<const CompositeState> disk;
     uint32_t pins = 0;
-    uint64_t lastUsed = 0; // 0 for a spare
+    uint64_t lastUsed = 0;
     // The last restore through the state; the later of this and lastUsed orders the disk copies.
     uint64_t copyUsed = 0;
     bool checkpoint = false;
@@ -348,6 +347,7 @@ private:
     RecencyOrder::Node diskNode;
     // In the write order of its class while a reclaim could free it only by a write.
     RecencyOrder::Node writeNode;
+    [[nodiscard]] uint64_t age() const noexcept { return reply == Reply::Spare ? 0 : lastUsed; }
   };
   struct PendingOffload {
     uint64_t kvBlock;
@@ -364,9 +364,10 @@ private:
     const auto found = entries_.find(kvBlock);
     return found != entries_.end() && holds(found->second);
   }
-  // A RAM copy that leaves through a write while the tier takes one. An Opportunistic reply never does.
+  // A RAM copy that leaves through a write while the tier takes one. An Opportunistic or Spare reply never does.
   [[nodiscard]] static bool writer(const Entry &entry) noexcept {
-    return entry.ram && !entry.disk && entry.ram->writable() && entry.reply != Reply::Opportunistic;
+    return entry.ram && !entry.disk && entry.ram->writable() &&
+           (entry.reply == Reply::None || entry.reply == Reply::Kept);
   }
   // Through the staging buffer, or in place where the claim allows that.
   [[nodiscard]] bool tierTakes(const CompositeState &ram) const noexcept {

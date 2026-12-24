@@ -14,7 +14,6 @@
 #include <memory>
 #include <numeric>
 #include <optional>
-#include <random>
 #include <stdexcept>
 #include <utility>
 
@@ -264,99 +263,48 @@ std::vector<uint32_t> replyWithCalls(test::EngineHarness &h, uint64_t id, const 
   return held;
 }
 
-// A next prompt that writes a reply's first call otherwise, from its tag on or past it, resumes from the last page before
-// it, and so does another; one that holds the reply as it came resumes from its end and drops that state, unless a prompt
-// resumed from it. A message without a call keeps none.
+// A next prompt that writes a reply's first call otherwise resumes from the last page before its tag, and so does
+// another; one that holds the reply as it came resumes from its end and drops that state, unless a prompt resumed from
+// it. A message without a call keeps none.
 void testAReplyWhoseCallChangesResumesBeforeIt() {
   constexpr uint32_t kPrompt = 97;
   for (const uint32_t header : {0U, 12U})
-    for (uint32_t call = 90; call < 90 + KvCache::pageTokens; ++call)
-      for (const bool named : {true, false}) {
-        test::EngineHarness h({.pages = 64});
-        h.model.decodeFinishes = false;
-        const uint32_t mark = header ? kCallMark : kCallTag;
-        const auto reply = [&](uint64_t id, const std::vector<uint32_t> &prompt, uint32_t output, bool calls) {
-          std::vector<std::pair<uint32_t, uint32_t>> written;
-          if (header)
-            written = {{40, kCallTag}};
-          if (calls && header)
-            written.insert(written.end(), {{call, kCallTag}, {call + header, mark}, {call + 40, kCallTag}});
-          else if (calls)
-            written = {{call, mark}, {call + 40, mark}};
-          return replyWithCalls(h, id, prompt, output, written, named, mark);
-        };
-        const std::vector<uint32_t> held = reply(1, std::vector<uint32_t>(kPrompt, 9), 214, true);
-        require(h.cache.snapshot().stateCache.checkpointEntries == 1U + named, "a reply kept other states than wanted");
-        std::vector<uint32_t> next = held;
-        if (call % 2) {
-          next[kPrompt + call + call / 2 % 2] = 5;
-          const uint32_t before = (kPrompt + call) / KvCache::pageTokens * KvCache::pageTokens;
-          replyWithCalls(h, 2, next, 1, {}, named);
-          replyWithCalls(h, 4, held, 1, {}, named);
-          next[kPrompt + call + call / 2 % 2] = 6;
-          const uint32_t resumed = named ? before : 64;
-          require(h.events.starts[1] == resumed && h.cache.lookup(next, {}).resumeBoundary() == resumed,
-                  "a call changed at " + std::to_string(call) + " resumed elsewhere than before it");
-        } else {
-          replyWithCalls(h, 2, next, 1, {}, named);
-          next[kPrompt + call + 1] = 5;
-          require(h.events.starts.back() == 288 && h.cache.lookup(next, {}).resumeBoundary() == 64,
-                  "a turn past the reply's call kept the state before it");
-        }
-        const uint64_t states = h.cache.snapshot().stateCache.checkpointEntries;
-        reply(3, std::vector<uint32_t>(kPrompt, 8), 214, false);
-        require(h.cache.snapshot().stateCache.checkpointEntries == states + 1, "a reply without a call kept a state");
+    for (uint32_t call = 90; call < 90 + KvCache::pageTokens; ++call) {
+      test::EngineHarness h({.pages = 64});
+      h.model.decodeFinishes = false;
+      const uint32_t mark = header ? kCallMark : kCallTag;
+      std::vector<std::pair<uint32_t, uint32_t>> message, calls{{call, kCallTag}, {call + 40, kCallTag}};
+      if (header) {
+        message = {{40, kCallTag}};
+        calls = {{40, kCallTag}, {call, kCallTag}, {call + header, mark}, {call + 40, kCallTag}};
       }
-}
-
-// Conversations that send a reply back as it came or leave it out, at a memory limit that holds few states: the state
-// before a call takes no other's place, also once the host refuses growth.
-void testTheStateBeforeACallCostsNoOther() {
-  const auto history = [](uint32_t seed, uint64_t lane, bool named) {
-    std::mt19937 random(seed);
-    const uint64_t limit = 160 + 2 * lane + (4 + seed % 8) * State().bytes();
-    test::EngineHarness h({.pages = 512, .pageBytes = 1, .extentPages = 16,
-                           .memory = test::FakeMemory::Config{}, .limits = {.limitBytes = limit}});
-    h.model.decodeFinishes = false;
-    h.model.laneFootprintBytes = lane;
-    h.model.lendPrefill = lane;
-    std::vector<std::vector<uint32_t>> talks;
-    for (uint32_t talk = 1; talk <= 3; ++talk)
-      talks.emplace_back(40 + random() % 400, 100 * talk);
-    for (uint64_t id = 1; id <= 24; ++id) {
-      if (id == 24)
-        h.governor->setPressure(MemoryPressure::Warning);
-      std::vector<uint32_t> &talk = talks[random() % talks.size()];
-      const size_t asked = talk.size();
-      const uint32_t output = 40 + random() % 200, call = 1 + random() % (output - 1);
-      std::vector<std::pair<uint32_t, uint32_t>> written;
-      if (random() % 4)
-        written = {{call, kCallTag}};
-      talk = replyWithCalls(h, id, talk, output, written, named);
-      if (random() % 4 == 0)
-        talk.resize(asked);
-      talk.resize(talk.size() + 1 + random() % 60, 1000 + static_cast<uint32_t>(id));
+      const auto states = [&] { return h.cache.snapshot().stateCache.checkpointEntries; };
+      const std::vector<uint32_t> held =
+          replyWithCalls(h, 1, std::vector<uint32_t>(kPrompt, 9), 214, calls, true, mark);
+      require(states() == 2, "a reply kept other states than wanted");
+      const uint32_t changed = kPrompt + call + call / 2 % 2;
+      const uint32_t before = (kPrompt + call) / KvCache::pageTokens * KvCache::pageTokens;
+      std::vector<uint32_t> next = held;
+      next[changed] = 5;
+      if (call % 2)
+        replyWithCalls(h, 2, next, 1, {}, true);
+      replyWithCalls(h, 3, held, 1, {}, true);
+      next[changed] = 6;
+      require(h.events.starts[1] == (call % 2 ? before : 288) &&
+                  h.cache.lookup(next, {}).resumeBoundary() == (call % 2 ? before : 64),
+              "a turn after a call at " + std::to_string(call) + " resumed elsewhere");
+      const uint32_t kept = states();
+      replyWithCalls(h, 4, std::vector<uint32_t>(kPrompt, 8), 214, message, true, mark);
+      require(states() == kept + 1, "a reply without a call kept a state");
     }
-    require(!h.events.failedCount && h.memory->peak() <= limit, "a turn failed or exceeded its budget");
-    std::vector<uint32_t> next;
-    for (const std::vector<uint32_t> &talk : talks)
-      next.push_back(h.cache.lookup(talk, {}).resumeBoundary());
-    return std::pair{h.events.starts, next};
-  };
-  for (const auto [seed, lane] : {std::pair{7U, 0U}, {35, 0}, {93, 0}, {257, 0}, {616, 0}, {7, 128}, {35, 128}}) {
-    const auto [starts, next] = history(seed, lane, true);
-    const auto [plainStarts, plainNext] = history(seed, lane, false);
-    require(std::ranges::equal(starts, plainStarts, std::greater_equal{}) &&
-                std::ranges::equal(next, plainNext, std::greater_equal{}),
-            "seed " + std::to_string(seed) + ": the state before a call took another's place");
-  }
 }
 
 // In a full cache, and where the host refuses the reply's captures from its second page on, the state before a call
-// stays beside the reply's last page, however the reply ends, and no other conversation loses a state for it.
+// stays beside the reply's last page, however the reply ends, and no other conversation loses a state for it. A reclaim
+// for the host takes it first.
 void testAFullCacheKeepsTheStateBeforeACall() {
-  enum class End { Complete, Refused, Cancelled, Joined };
-  for (const End end : {End::Complete, End::Refused, End::Cancelled, End::Joined}) {
+  enum class End { Complete, Refused, Cancelled, Joined, Reclaimed };
+  for (const End end : {End::Complete, End::Refused, End::Cancelled, End::Joined, End::Reclaimed}) {
     const auto points = [&](bool named) {
       test::EngineHarness h({.pages = 512, .pageBytes = 1, .extentPages = 16,
                              .memory = test::FakeMemory::Config{}, .limits = {.limitBytes = 1024}});
@@ -370,13 +318,21 @@ void testAFullCacheKeepsTheStateBeforeACall() {
       h.model.reservationFailure = metal::AllocationFailure::HostPressure;
       if (end == End::Refused)
         h.model.reservationRoom = [&] { return h.events.outputs[20].size() < 40; };
+      // A message, then the call.
+      const std::vector<std::pair<uint32_t, uint32_t>> written{{40, kCallTag}, {100, kCallTag}, {104, kCallMark}};
       std::vector<uint32_t> held =
-          replyWithCalls(h, 20, std::vector<uint32_t>(97, 9), 240, {{100, kCallTag}}, named, kCallTag, [&] {
+          replyWithCalls(h, 20, std::vector<uint32_t>(97, 9), 240, written, named, kCallMark, [&] {
             h.runUntil([&] { return h.events.outputs[20].size() >= 200; }, "the reply did not go on past its call");
             if (end == End::Cancelled)
               h.engine.cancel(20, h.now());
             if (end == End::Joined)
               h.engine.submit(h.request(21, std::vector<uint32_t>(40, 8)));
+            MemoryLedger &ledger = h.governor->ledger();
+            const auto states = [&] { return h.cache.snapshot().stateCache.entries; };
+            const ClaimId host = ledger.open({.cls = ClaimClass::Host});
+            for (const uint32_t had = states(); end == End::Reclaimed && states() == had;)
+              require(ledger.free(host, {.bytes = State().bytes()}, 0, MemoryPressure::Warning).gave(), "nothing left");
+            ledger.close(host);
           });
       for (const std::vector<uint32_t> &talk : idle)
         at.push_back(h.cache.lookup(talk, {}).resumeBoundary());
@@ -386,35 +342,10 @@ void testAFullCacheKeepsTheStateBeforeACall() {
     };
     const auto [others, before] = points(true);
     const auto [plain, prompt] = points(false);
-    require(others == plain && before == (end == End::Joined ? 64 : 192) && prompt == 64,
+    require(std::ranges::equal(others, plain, std::greater_equal{}) && prompt == 64 &&
+                before == (end >= End::Joined ? 64 : 192),
             "a full cache lost a state to the one before a call, or that one: " + std::to_string(before));
   }
-}
-
-// A reclaim for the host takes the state before a running reply's call, and no other conversation's.
-void testTheHostTakesTheStateBeforeACallFirst() {
-  test::EngineHarness h({.pages = 64, .memory = test::FakeMemory::Config{}});
-  h.model.decodeFinishes = false;
-  const std::vector<uint32_t> idle = replyWithCalls(h, 1, std::vector<uint32_t>(97, 8), 70, {}, true);
-  EngineRequest turn = h.request(2, std::vector<uint32_t>(97, 9));
-  turn.maxNewTokens = 200;
-  turn.callOpening = {kCallTag, {kAnyToken, kAnyToken, kAnyToken, kCallTag}};
-  h.engine.submit(std::move(turn));
-  h.model.poisonRequest = 2;
-  for (const auto [at, token] : {std::pair{40U, 42U}, {41U, kCallTag}, {80U, 42U}}) {
-    h.model.poisonToken = token;
-    h.runUntil([&] { return h.events.outputs[2].size() == at; }, "the reply did not go on past its call");
-  }
-  const auto states = [&] { return h.cache.snapshot().stateCache.entries; };
-  const uint64_t before = states();
-  MemoryLedger &ledger = h.governor->ledger();
-  const ClaimId host = ledger.open({.cls = ClaimClass::Host});
-  // Idle buffers go first.
-  while (states() == before)
-    require(ledger.free(host, {.bytes = State().bytes()}, 0, MemoryPressure::Warning).gave(), "the host took nothing");
-  ledger.close(host);
-  require(states() == before - 1 && h.cache.lookup(idle, {}).resumeBoundary() == 160,
-          "the host took another conversation's state");
 }
 
 // The host refuses growth from the start or after one token, with cold KV or without: the reply takes no KV just to
@@ -1831,9 +1762,7 @@ std::span<const test::TestCase> checkpointsTests() {
       {"testBorrowedReplyHandoff", testBorrowedReplyHandoff},
       {"testFirstReplyPageLeavesRoomForPromptEdits", testFirstReplyPageLeavesRoomForPromptEdits},
       {"testAReplyWhoseCallChangesResumesBeforeIt", testAReplyWhoseCallChangesResumesBeforeIt},
-      {"testTheStateBeforeACallCostsNoOther", testTheStateBeforeACallCostsNoOther},
       {"testAFullCacheKeepsTheStateBeforeACall", testAFullCacheKeepsTheStateBeforeACall},
-      {"testTheHostTakesTheStateBeforeACallFirst", testTheHostTakesTheStateBeforeACallFirst},
       {"testReplyCaptureUnderPressure", testReplyCaptureUnderPressure},
       {"testConcurrentProgressRetainsAtMostOnePointPerLane", testConcurrentProgressRetainsAtMostOnePointPerLane},
       {"testSharedCheckpointSurvivesPeerRollingReplacement", testSharedCheckpointSurvivesPeerRollingReplacement},

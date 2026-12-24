@@ -4202,13 +4202,12 @@ no capture: one state more a reply that calls, 19.6 MiB on Qwen3.6-35B-A3B and
 46.9 MiB on Qwen3.8-27B, and on a windowed layout the units of its tail. A
 refused claim that a spare's buffers can meet, one for a state or for bytes past
 the engine's limit, takes the spares one by one before anything else is freed
-(`Engine::allocate`), and any other reclaim takes them before any other state,
-unwritten, so a spare costs no conversation a state. In a full cache a lone
-reply's later pages go to the memory prefill lends (below) before one of them
-takes the spare's buffers. A spare that no prompt resumed from goes once a
-later one went on past it (`Cache::retireSpare`). The server gives the prompt the
-model's own tokens up to the call (`GeneratedTurns`, which cuts a reply after
-each of these tags).
+(`Engine::allocate`), and any other reclaim takes them, unwritten, before any
+other state. In a full cache a lone reply's later pages go to the memory prefill
+lends (below) before one of them takes the spare's buffers. A spare that no
+prompt resumed from goes once a later one went on past it (`Cache::retireSpare`).
+The server gives the prompt the model's own tokens up to the call
+(`GeneratedTurns`, which cuts a reply after each of these tags).
 
 When the host refuses a capture short of critical pressure, or one would take the
 buffers of the reply's own spare, a lone Resident lane with no pass command may
@@ -4216,9 +4215,9 @@ borrow two slots in the prefill arena (`Runtime::borrowReply`). One holds the
 last complete page's state while the other takes the next. A probe cannot see
 either. Prefill or suspension discards them. Before that, and when the request
 ends, the last page past a spare takes the buffers of the reply's cached page
-before it, and so does the last page before a call once the call opened
+before it, and so does the last page before a call's tag once it came
 (`Engine::settleStaged`); a reply that never had a page cached keeps none before
-its call. If another request ends uncancelled and still alone,
+its call. If the request ends uncancelled and still alone,
 `Engine::saveStagedReply` can try once to publish a state at least a page
 past the prompt. It returns the lane first and copies into idle buffers,
 exchanging at most one running cell for a cached cell no larger. Without

@@ -812,8 +812,7 @@ public:
   // Whether decode cycles capture states, for which their lanes keep the draft windows current.
   [[nodiscard]] virtual bool capturesInDecode() const noexcept { return false; }
   // A lone decode may keep its reply's last two pages in unused prefill memory until the next prefill, suspension or
-  // end. stagedReply is the newest of them that holds at most `upTo` tokens, zero without one. finishReply saves one:
-  // without `fund` in idle buffers alone, with it just before end(), as it frees the lane first.
+  // end. finishReply saves one in idle buffers; with `fund` it frees the lane first, and end() must follow.
   [[nodiscard]] virtual std::shared_ptr<StateReservation> borrowReply(uint64_t) { return {}; }
   static constexpr uint32_t kNewest = std::numeric_limits<uint32_t>::max();
   [[nodiscard]] virtual uint32_t stagedReply(uint64_t, uint32_t /*upTo*/ = kNewest) const noexcept { return 0; }

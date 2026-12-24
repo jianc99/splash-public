@@ -246,7 +246,7 @@ class Frontend:
             ),
         )
         self.call_opening = wire.call_opening(
-            self.prompt_tokenizer.turns.call_id,
+            chat_format.call_open_id,
             self.prompt_tokenizer.tokens(chat_format.call_mark),
         )
         # As tokens; a prompt's head ends at the first of them.

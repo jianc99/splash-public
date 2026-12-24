@@ -790,7 +790,7 @@ void Engine::reserveReplyCapture(Request &active, std::vector<StateCapture> &sta
     spare = cache_.pinState(active.beforeCall.kvBlock);
   Reservation taken = reserve(claims && !spare);
   if (spare && !taken.buffers) {
-    // The memory prefill lends holds the page before the state before the call gives way.
+    // Memory that prefill lends comes before the spare's.
     taken.buffers = model_.borrowReply(active.request.id);
     spare.reset();
     if (!taken.buffers)

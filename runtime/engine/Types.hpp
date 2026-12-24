@@ -57,8 +57,7 @@ struct CacheSalt final {
   bool operator==(const CacheSalt &) const = default;
 };
 
-// A tool call opens with `tag`, which may open another message too; `mark` ends what only a call holds next, kAnyToken
-// before fewer tokens. All kAnyToken where no call may open.
+// `mark` ends what only a call holds from `tag` on, kAnyToken before fewer tokens. All kAnyToken where none may open.
 inline constexpr uint32_t kAnyToken = 0xFFFFFFFFU;
 struct CallOpening final {
   uint32_t tag = kAnyToken;

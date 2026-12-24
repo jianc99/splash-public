@@ -456,10 +456,10 @@ uint64_t QwenStateStorage::releaseOneIdle(bool keepLane) noexcept {
     }
   }
   const uint64_t before = backend_.memoryStats().allocatedBytes;
-  if (idleCachedCells())
-    pool_->cachedCells.pop_back();
-  else if (idleCells() > kept.cells)
+  if (idleCells() > kept.cells)
     pool_->cells.pop_back();
+  else if (idleCachedCells())
+    pool_->cachedCells.pop_back();
   else if (idleRings() > kept.rings)
     pool_->rings.pop_back();
   else if (idleWindows() > kept.windows)

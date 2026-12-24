@@ -3993,7 +3993,9 @@ std::shared_ptr<const CompositeState>
 Runtime::finishReply(uint64_t requestId, uint32_t tokens, const std::function<void(uint64_t)> &fund) {
   if (!tokens || stagedReply(requestId, tokens) != tokens)
     return {};
-  auto draft = std::exchange(*impl_->stagedDraft(tokens), {});
+  const auto draft = *impl_->stagedDraft(tokens);
+  while (auto *passed = impl_->stagedDraft(tokens))
+    passed->reset();
   if (fund) {
     // The decode ticket has drained, but a speculative next draft may still read the departing lane's rings.
     impl_->dropDraftAhead();
