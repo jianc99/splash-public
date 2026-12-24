@@ -218,7 +218,11 @@ void testOqhConfig(const std::filesystem::path &fixtures) {
   refuses(source.with(&SourceModel::config, "{", R"({"omlx_oqh":{"version":2,"tensors":{}},)"),
           "omlx_oqh tensors must not be empty", "empty oQh manifest accepted");
   refuses(mlxModel(fixtures, "qwen3.8-27b").with(&SourceModel::config, "{", declaration),
-          "oQh version 2 requires Qwen4-35B-A3B", "oQh on another target accepted");
+          "oQh version 2 requires a Qwen4Exp-family target", "oQh on a non-Qwen4Exp target accepted");
+  SourceModel flash = mlxModel(fixtures, "qwen3.8-flash-next");
+  flash.config = text(fixtures / "qwen3.8-flash-next" / "mlx-config.json");
+  require(inspect(flash.with(&SourceModel::config, "{", declaration)).oqh.size() == 2,
+          "oQh on another Qwen4Exp-family target was rejected");
 }
 
 // Each family's MLX config and draft config make its descriptor, with the

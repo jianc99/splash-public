@@ -1,39 +1,17 @@
-// GPU time of one GGUF projection through ops::Linear on the decode tiles at the row counts their plans step by: the
-// column tile at one and two rows, and at 8 to 64 rows (R8-R64) the Apple9 register tile where it holds them (up to 32)
-// and the staged tile (on the device policy's walk, a plan of 8 rows on its 8- and 16-row tiles, a gate/up pair in two
-// passes and, a rotated PQ2_0 one where the walks spread and the one-pass tile holds the rows, in one: pair), at every
-// K split, the measurements behind the tile rule and split law of runtime/ops/KernelCalibration.hpp:
+// GPU time of one GGUF projection on the tiles and K splits its plans choose from, the measurements behind
+// runtime/ops/KernelCalibration.hpp:
 //   gguf-projection-benchmark <metallib> <fmt[+fmt+fmt]> <N[+N+N]> <K> [none|residual|gateup|logits|mix|low] [rounds]
 //                             [prefill=R[,R...]|rows=R[,R...]]
-// The projection has one segment per format and width (up to three, fused, no epilogue), each a multiple of 64 columns.
-// With rows=, it times a decode step's tiles at those row counts alone, up to a step's most rows (512): the matrix tile
-// at each, the staged tile and its row groups up to the device's most (ops::stagedRowGroups), and past 32 rows the bf16
-// prefill tile (prefill) beside them; a gate/up pair takes at most 64 rows. mix and low are a hyper-connection
-// mix's up projection of four streams of columns with the stream average as its epilogue, and its down projection with
-// the low step (LinearEpilogue::HyperMix and HyperLow), on the tiles that apply them, and on each tile followed by the
-// step's own dispatch (+apart).
-// With prefill=, it times the bf16 prefill tile instead, one case per chunk of R rows (more than 32), the staged tile
-// and its row groups up to the device's most at every K split on the policy's walk too, and past 64 the decode tiles'
-// two passes, a plan of 64 rows and one of the rest (passes64), and for segments the int8 prefill tile takes
-// (quant_prefill_int8_format) that tile (prefill int8) and its GEMM alone on the codes
-// the scratch holds (int8 codes, as a SwiGLU's up runs on its gate's); gateup is then the up projection's gated
-// epilogue, and logits the vocabulary head's plain projection into fp32 rows, on the decode tiles alone. Each median
-// is followed by the first and third quartiles of its rounds. The weights stay DRAM-cold: a command streams every copy of a ring of at least 384 MiB once, each
-// projection with the next copy (decode gate/up: the gate and up weights of two copies). The register tile reads the
-// activation table its producers write alongside their output (LinearBuffers::prepared), prepared once and not timed.
-// The cases run in ABBA order after a warm-up; printed are the medians of `rounds` (20) commands in ms per projection,
-// the device policy's choice marked with * (a prefill chunk's; ^ a decode step's where it differs). Widths emulate core counts: the policy's split law counts threadgroups per
-// core. GGUF_PROJECTION_CASES=prefix[,prefix...] times only the decode cases whose label starts with one, and the
-// policy's.
-// PQ2_0 projections of whole rotation blocks run rotated, as Prism's are stored, their decode cases also on the int8
-// tiles of 16 rows on (int8, int8pair: LinearConfig::decodeInt8; past 32 rows in row groups, int8RowGroups), each time
-// including the input's rotation, and in prefill mode at each chunk of up to 128 rows (int8-<rows>).
-// The float formats float-bf16 and float-f32, and float-<fmt> for the native rows of a quantized format (an MLX
-// checkpoint's quantized router), time the float projection (ops::addGgufFloat: the router's, the QSA indexer's, F32
-// alpha/beta) instead, one tensor per width of any multiple of 8 columns, two in one dispatch as the
-// indexer's query and key run, on both float tiles at one to four lanes or each prefill chunk of R rows (the
-// accelerator tile from 16 rows), their grids with the column tiles on x or the row tiles (rows first:
-// ops::selectFloatPlan), what the device takes for every width marked with *.
+// One segment per format and width, up to three, fused, each a multiple of 64 columns. The default times the decode
+// tiles at 1, 2 and 8 to 64 rows; rows= a decode step's tiles at those counts (to 512); prefill= the prefill tiles at
+// chunks of R rows (past 32), the int8 one also on the codes a gate left (int8 codes).
+// mix and low are a hyper-connection's up and down projections with their epilogues, and each tile with the step's own
+// dispatch (+apart).
+// Printed are the medians and quartiles of `rounds` (20) commands in ms a projection, in ABBA order; * marks a chunk's
+// plan and ^ a decode step's where it differs. A command streams each copy of a ring of 384 MiB once, so the weights
+// stay DRAM-cold. GGUF_PROJECTION_CASES=prefix[,prefix...] times only the cases whose labels start with one.
+// PQ2_0 projections of whole rotation blocks run rotated, with the int8 tiles beside (int8, int8pair).
+// float-bf16, float-f32 and float-<fmt> time the float projection (ops::addGgufFloat) on both float tiles and grids.
 #include "../tests/engine/GgufFormatReference.hpp"
 #include "metal/CommandGraph.hpp"
 #include "metal/MetalBackend.hpp"
@@ -87,7 +65,7 @@ MetalBuffer upload(MetalBackend &backend, const std::vector<uint8_t> &bytes) {
 }
 
 // One plan, printed on its line (L<lanes> or R<rows>) under its label; an int8 prefill plan on the codes the scratch
-// already holds when `codes` (LinearInput::Int8, as a SwiGLU's up runs after its gate).
+// already holds when `codes`, as a SwiGLU's up runs after its gate.
 struct Case {
   std::string line, label;
   LinearPlan plan;
@@ -329,8 +307,10 @@ int main(int argc, char **argv) {
       }
       const Linear linear(backend.capabilities(), Int8Activations::On, StepKind::Prefill),
           decodeLinear(backend.capabilities(), Int8Activations::On, StepKind::Decode);
-      const bool fine = linear.calibration().projection.fineStagedRows;
-      const uint32_t mostStagedRows = fine ? kMaximumFineStagedRows : kMaximumStagedRows;
+      const bool fragments = linear.calibration().projection.stagedFragments;
+      const uint32_t mostStagedRows = fragments ? kMaximumFragmentStagedRows : kMaximumStagedRows;
+      // Linear refuses the matrix and int8 prefill tiles on other lanes.
+      const bool quads = linear.calibration().matmulLanes == MatmulLanes::Quads;
       std::vector<Case> cases;
       for (const uint32_t rows : prefillRows) {
         const LinearWorkload w{{N, K}, rows, epilogue};
@@ -340,8 +320,9 @@ int main(int argc, char **argv) {
         if (!logits)
           cases.push_back({"R" + std::to_string(rows), "prefill", Linear::plan(w, config, FloatOutput::BFloat16),
                            config == policy, {}});
-        if (!logits && std::all_of(images.begin(), images.end(),
-                                   [](const Image &i) { return quant_prefill_int8_format(i.format); })) {
+        if (!logits && quads && std::all_of(images.begin(), images.end(), [](const Image &i) {
+              return quant_prefill_int8_inputs(i.format) != 0;
+            })) {
           const LinearConfig int8{.tile = LinearTile::GgufPrefillInt8};
           cases.push_back({"R" + std::to_string(rows), "prefill int8", Linear::plan(w, int8, FloatOutput::BFloat16),
                            int8 == policy, {}});
@@ -362,15 +343,15 @@ int main(int argc, char **argv) {
         for (uint32_t splits = 1; rows <= mostStagedRows && splits <= LinearConfig::kMaximumSplits; splits *= 2) {
           if (!stagedTakesSplits(K, splits)) continue;
           const LinearConfig staged{.tile = LinearTile::GgufStaged, .splits = splits, .spread = decode.spread,
-                                    .fineRows = fine};
+                                    .fragments = fragments};
           cases.push_back({"R" + std::to_string(rows),
-                           "staged" + std::to_string(stagedTileRows(rows, fine)) + " S" + std::to_string(splits) +
+                           "staged" + std::to_string(stagedTileRows(rows, fragments)) + " S" + std::to_string(splits) +
                                (staged == decode ? "^" : ""),
                            Linear::plan(w, staged, destination), staged == policy, {}});
           // A rotated PQ2_0 projection's int8 tiles at the same plan, in their row groups (int8RowGroups).
           LinearConfig int8 = staged;
           int8.decodeInt8 = true;
-          int8.fineRows = false;
+          int8.fragments = false;
           if (rotated && decodeInt8TakesSplits(K, splits))
             cases.push_back({"R" + std::to_string(rows),
                              "int8-" + std::to_string(stagedStorageRows(rows, false, true)) + " S" +
@@ -417,10 +398,8 @@ int main(int argc, char **argv) {
                            column == policy, {}});
         }
         if (rows <= GGUF_COLUMN_ROWS) continue;
-        // The matrix tile, on a family whose calibration plans it (Linear refuses it elsewhere), at every K split
-        // that keeps a group per simdgroup (a gate/up as its two passes).
-        for (uint32_t splits = 1; !pairGate && splits <= LinearConfig::kMaximumSplits &&
-                                  linear.calibration().matmulLanes == MatmulLanes::Quads &&
+        // The matrix tile at every K split that keeps a group per simdgroup (a gate/up as its two passes).
+        for (uint32_t splits = 1; quads && !pairGate && splits <= LinearConfig::kMaximumSplits &&
                                   K / 32 >= splits * GGUF_COLUMN_SPLITS;
              splits *= 2) {
           const LinearConfig matrix{.tile = LinearTile::GgufMatrix, .splits = splits};
@@ -452,7 +431,7 @@ int main(int argc, char **argv) {
             if (hyper) {
               if (registerTile) continue;
               addHyper("staged S" + std::to_string(splits),
-                       {.tile = tile, .splits = splits, .spread = wide.spread, .fineRows = fine});
+                       {.tile = tile, .splits = splits, .spread = wide.spread, .fragments = fragments});
               continue;
             }
             // A plan of 8 rows stages on the 8-row tile and on the 16-row tile (staged16); a gate/up pair on the
@@ -464,7 +443,7 @@ int main(int argc, char **argv) {
                 if (sixteenRows && (registerTile || rows > GGUF_TABLE16_ROWS)) continue;
                 const LinearConfig config{.tile = tile, .splits = splits, .spread = !registerTile && wide.spread,
                                           .oneGateUpPass = onePass, .sixteenRows = sixteenRows,
-                                          .fineRows = !registerTile && fine};
+                                          .fragments = !registerTile && fragments};
                 const LinearPlan plan = Linear::plan(w, config, FloatOutput::BFloat16);
                 cases.push_back({line,
                                  std::string(registerTile ? "register" : onePass ? "pair" : "staged") +
@@ -474,7 +453,7 @@ int main(int argc, char **argv) {
                 if (rotated && !registerTile && decodeInt8TakesSplits(K, splits) && plan.storageRows() >= 16) {
                   LinearConfig int8 = config;
                   int8.decodeInt8 = true;
-                  int8.fineRows = false;
+                  int8.fragments = false;
                   cases.push_back({line,
                                    std::string(onePass ? "int8pair" : "int8") + (sixteenRows ? "16" : "") + " S" +
                                        std::to_string(splits),
@@ -545,7 +524,7 @@ int main(int argc, char **argv) {
                               .residual = epilogue == LinearEpilogue::Residual || epilogue == LinearEpilogue::HyperMix
                                               ? residual : MetalBuffer{},
                               .gateScratch = gate, .scratch = scratch,
-                              .prepared = c.codes ? PreparedInput{input, LinearInput::Int8}
+                              .prepared = c.codes ? PreparedInput{input, int8PrefillInput(images.back().format)}
                                           : c.plan.input() == LinearInput::Table16 ? table
                                                                                    : PreparedInput{}};
         const uint32_t step = epilogue == LinearEpilogue::GateUp ? 2 : 1;

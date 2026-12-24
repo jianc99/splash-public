@@ -361,17 +361,8 @@ class BackendRegressionTests(unittest.TestCase):
         units=None,
         two_steps=None,
     ):
-        """A checkout whose backend-benchmark prints canned output of every
-        scenario and logs the scenarios it was given, and whose
-        weight-digests prints one image of digest and logs the arguments
-        after its library in digests.log. Its benchmark serves context tokens
-        and has the Neural Engine split: it reports share and minimum_rows as
-        calibrated, no rows for share 0, or runs the share --ane-ffn-share
-        gives, in whole units of `units` where given, and the rows
-        --ane-ffn-minimum-rows gives, else 512, unless honours_share is
-        false, and logs what it was given. Its start logs its split: a
-        calibrated one of `two_steps`, a share in two steps from 1024 rows,
-        reports the larger share, as RuntimeResources::aneFfnShare."""
+        """A checkout whose backend-benchmark and weight-digests print canned output and
+        log their arguments; its split is `share` and `minimum_rows`, or `two_steps`."""
         checkout = root / name
         (checkout / "build/engine-tests").mkdir(parents=True)
         (checkout / "build/splash.metallib").write_text("")
@@ -431,9 +422,8 @@ class BackendRegressionTests(unittest.TestCase):
 
     @staticmethod
     def run_main(root: Path, *options: str, prompts=None, samples=2) -> int:
-        """main with these options on the fake checkouts under root and an
-        installed model whose tokenizer and chat template give prompts, by
-        default the benchmark's built-in ones."""
+        """main with these options on the fake checkouts under root and an installed
+        model whose tokenizer and template give prompts."""
         models = root / "models"
         assembly = models / ".resolved/assembly"
         assembly.mkdir(parents=True)
@@ -638,9 +628,7 @@ class BackendRegressionTests(unittest.TestCase):
             self.assertEqual(document["prompts"], str(path))
 
     def test_both_builds_load_the_compared_images_as_the_options_say(self):
-        # The options stream the routed experts and the PLE table in each
-        # build's weight-digests, and only where they are given; the result
-        # records them and its report names them.
+        # Only where they are given; the result records them and its report names them.
         streamed = ["--expert-memory", "7G", "--ple-memory", "2G"]
         for options, reported in (
             ([], "weight bytes: 1 images PASS"),
@@ -675,11 +663,7 @@ class BackendRegressionTests(unittest.TestCase):
                 self.assertIn(reported, printed.getvalue().splitlines())
 
     def test_every_round_runs_the_split_the_candidate_calibrates(self):
-        # The baseline would calibrate a split of two shares, 0.26 in one
-        # step and 0.44 in two, and report 0.44 from 531 rows; the
-        # candidate's start calibrates 10 of 34 units from 832 rows before
-        # the rounds, and all four rounds, the baseline's first among them,
-        # run that split.
+        # The baseline alone would calibrate a split of two steps, 0.44 from 531 rows.
         calibrated = 1 - 24 / 34
         with TemporaryDirectory() as directory:
             root = Path(directory).resolve()

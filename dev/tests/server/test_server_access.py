@@ -240,9 +240,8 @@ class ServerAccessTests(unittest.TestCase):
                     self.assertTrue(
                         headers["Content-Type"].startswith("text/event-stream")
                     )
-        # A page of any other origin is refused before the request is read, a
-        # preflight too, and learns nothing. The refusal names the flag, and
-        # the server prints it once, as the browser hides it from the page.
+        # Before the request is read, a preflight too; printed once, as the browser
+        # hides the refusal from the page.
         with mock.patch.object(http_security, "print_status") as printed:
             for method, extra in (
                 ("POST", key),

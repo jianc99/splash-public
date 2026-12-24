@@ -33,9 +33,7 @@
 #include <utility>
 #include <vector>
 
-// While set, a write of this test's files fails with this error, as a full
-// volume fails it: the slot file's pwrite is this one in the test binary,
-// which otherwise passes the call on.
+// Fails the slot file's pwrite, which this binary defines.
 static std::atomic<int> failingWrites{0};
 
 extern "C" ssize_t pwrite(int descriptor, const void *data, size_t bytes, off_t offset) {
@@ -48,9 +46,7 @@ extern "C" ssize_t pwrite(int descriptor, const void *data, size_t bytes, off_t 
   return next(descriptor, data, bytes, offset);
 }
 
-// While set, this test's files find a volume that returns no blocks, as HFS+
-// and exFAT refuse a punch: the slot file's fcntl is this one in the test
-// binary, which otherwise passes the call and its argument on.
+// Refuses its punches, as HFS+ and exFAT do; this binary defines its fcntl.
 static std::atomic<bool> refusingPunches{false};
 // While set, each punch takes this long first, as on slow storage.
 static std::atomic<int> punchMilliseconds{0};
@@ -173,9 +169,7 @@ static void testScatteredSpans() {
   whole.push_back(std::byte{0});
   require(!file.read(slot, {std::span(whole).subspan(1)}, {})->wait(),
           "a read past the pages a write stored succeeded");
-  // Less than was written, across the first chunk's end into odd addresses:
-  // the read takes the two chunks its spans reach, the second ending with
-  // the payload's pages, and nothing around them.
+  // Less than was written, across the first chunk's end into odd addresses.
   std::vector<std::byte> head(3 * 4096 + 3), tail((1 << 20) + 5);
   const uint64_t readBefore = budget->readBytes();
   require(file.read(slot, {std::span(head).subspan(3), std::span(tail).subspan(5)}, {})->wait() &&
@@ -188,9 +182,7 @@ static void testScatteredSpans() {
           "a partial read returned the wrong bytes or wrote outside its spans");
 }
 
-// Spans of the given sizes, carved from `storage`: each starts at an address
-// aligned like slot offsets, as a Metal buffer does, or where `aligned` is
-// false one byte past one.
+// Each aligned as a Metal buffer is, or where `aligned` is false one byte past.
 using Shape = std::vector<std::pair<size_t, bool>>;
 static std::vector<std::span<std::byte>> placeSpans(std::vector<std::byte> &storage,
                                                     const Shape &shape) {
@@ -539,9 +531,7 @@ static void testAFileCutShortSaysWhatItLeftBehind() {
                    : std::string(", none cut")));
 }
 
-// A slot an earlier process wrote checks the whole segment a read touches, so its first bytes need a buffer that
-// holds the segment: one of their own size reads them in the process that wrote the slot and not in the next, and
-// one of the slot's size reads them in both.
+// A read checks the whole segment it touches.
 static void testAnAdoptedSlotsFirstBytesNeedTheSegmentsRoom() {
   constexpr size_t size = 4 * kHostPageBytes, prefix = kHostPageBytes;
   Directory directory;
@@ -653,9 +643,7 @@ static std::vector<std::byte> patterned(size_t size, uint32_t seed) {
   return bytes;
 }
 
-// A slot counts the host pages of the payload it was acquired for: a quota holds as many shorter
-// payloads as its bytes allow beside whole ones, through release and reuse by a payload of
-// another size, and the file keeps no more on the volume than the quota counts.
+// Through release and reuse by payloads of other sizes, and on the volume too.
 static void testSlotsCountTheirPayloads() {
   constexpr size_t page = kHostPageBytes, size = 4 * page;
   Directory directory;
@@ -717,11 +705,7 @@ static void testSlotsCountTheirPayloads() {
   file.seal();
 }
 
-// A clean stop seals the KV file with an end to its punches (RuntimeResources::closePersistentCache,
-// supervision::kDrain): on storage that takes 10 ms a punch, the punches of 200 freed slots take 2 s,
-// and the sync after them waits past an end 0.1 s away for one punch and itself; the slots whose punch
-// had not started keep their records, which the next process frees. Punches that start by the end
-// land.
+// Slots whose punch had not started keep their records, which the next process frees.
 static void testSealedPunchesStopAtTheirEnd() {
   using namespace std::chrono_literals;
   constexpr size_t size = kHostPageBytes;
@@ -803,9 +787,7 @@ static void testTheFileEndsWithItsLastSlot() {
   file.seal();
 }
 
-// On a volume that returns no blocks a slot keeps whatever was stored in it, so it counts whole:
-// the quota bounds the file as it bounds the slots. A punch that fails later counts the slots
-// after it whole too.
+// Also the slots after a punch that fails later.
 static void testVolumeWithoutHolesCountsWholeSlots() {
   constexpr size_t page = kHostPageBytes, size = 4 * page;
   const std::vector<std::byte> payload = patterned(page, 3);
@@ -849,10 +831,7 @@ static void testVolumeWithoutHolesCountsWholeSlots() {
   refusingPunches = false;
 }
 
-// A punch that fails leaves its slot's blocks in the file, which goes on counting them, and what
-// is written there next counts with them, the larger of the two: a larger payload stays whole
-// when the file ends below it and when the file grows again, a smaller one leaves the blocks
-// under it counted, and the punch that succeeds returns all of them.
+// What is written there next counts with them, the larger of the two; the next punch returns all.
 static void testAFailedPunchLeavesItsBlocksCounted() {
   constexpr size_t page = kHostPageBytes, size = 4 * page;
   const std::vector<std::byte> small = patterned(page, 1), whole = patterned(size, 2), other = patterned(size, 3);
@@ -887,9 +866,7 @@ static void testAFailedPunchLeavesItsBlocksCounted() {
             "a write past the file's end returned blocks of a payload written over what a failed punch left");
     file.seal();
   }
-  // A whole payload in the lower slot, whose punch fails once a page is on its way there: the
-  // page's slot was acquired while the volume returned blocks, so it takes a page of the quota,
-  // and the file goes on counting the whole payload's blocks, which it holds.
+  // The punch fails once a page is on its way to the slot, so the page's slot takes a page of the quota.
   Directory directory;
   auto budget = std::make_shared<DiskBudget>(4 * size);
   SlotFile file(size, budget, directory.persistence());
@@ -943,9 +920,7 @@ static void testAFailedPunchOfAHoleLeavesItsBlocksCounted() {
           "a punch of a slot a hole a failed punch left lay in did not return it");
 }
 
-// A file whose earlier process kept every slot whole on the volume, as one that returned no hole
-// around a shorter payload left it: its records and payloads are what this process writes, so the
-// next one takes them back as they are, counts each by its payload's pages, and returns the rest.
+// They are counted by their payloads' pages, and the rest goes back to the volume.
 static void testAdoptionReturnsTheHolesAnEarlierProcessKept() {
   constexpr size_t page = kHostPageBytes, size = 4 * page;
   Directory directory;
@@ -1025,6 +1000,7 @@ static void testTheLimitBoundsLiveSlots() {
   require(first && second && !file.acquire(size), "the limit did not bound live slots");
   budget->setLimitBytes(size - 1);
   require(!file.takesWrite(), "a file took a write under a limit that holds no slot");
+  require(file.stagingState(size, true, false).floorBytes == size, "a short limit gave the staging back");
   budget->setLimitBytes(size);
   require(file.takesWrite(), "a file took no write under a limit that holds a slot");
   first.reset();

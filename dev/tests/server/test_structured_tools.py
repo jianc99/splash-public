@@ -118,10 +118,7 @@ class StructuredToolGrammarTest(unittest.TestCase):
         self.assertFalse(self.accepts(text, **settings), text)
 
     def test_a_grammar_applies_by_choice_and_strict_tools(self):
-        # An auto choice of parallel tools none of which is strict leaves the
-        # output free; a choice that requires a call, one that allows a single
-        # call, and a strict tool need the call envelope, and strict tools
-        # have their arguments pinned.
+        # An auto choice of parallel tools that are not strict leaves the output free.
         named = {"type": "function", "function": {"name": "finish"}}
         cases = (
             ({}, frozenset(), False),
@@ -212,9 +209,8 @@ class StructuredToolGrammarTest(unittest.TestCase):
         self.assert_not_complete(CALL + "\n" + CALL, choice=named, schema=None)
 
     def test_a_call_with_too_many_parameters_fails_where_it_begins(self):
-        # The grammar compiles, but the parser cannot admit every parameter
-        # name of a strict tool at once: requests check each strict call's
-        # opening before prefill.
+        # The grammar compiles, but the parser cannot admit every name at once: checked
+        # before prefill.
         properties = {f"p{index}": {"type": "string"} for index in range(1100)}
         tools = strict_tools(
             {"function": {"name": "wide", "parameters": {"properties": properties}}}
@@ -354,6 +350,7 @@ class StructuredToolGrammarTest(unittest.TestCase):
                                 {"type": "null"},
                             ]
                         },
+                        "price": {"type": "number", "minimum": 0, "maximum": 99.99},
                         "limit": {
                             "anyOf": [
                                 {"enum": ["auto"]},
@@ -373,6 +370,7 @@ class StructuredToolGrammarTest(unittest.TestCase):
             "</function>\n</tool_call>"
         )
         for name, taken, refused in (
+            ("price", ("99.9", "99.99", "0"), ("99.991", "100")),
             ("unit", ("celsius", "null"), ("fahrenheit", '"celsius"')),
             ("limit", ("auto", "5"), ("banana", "0")),
             ("count", ("3",), ("abc", "-1")),
@@ -535,10 +533,7 @@ class StructuredToolGrammarTest(unittest.TestCase):
                 self.assert_not_complete(text, **settings)
 
     def test_what_the_grammar_writes_reads_back_whole(self):
-        # A value may hold the tags in any order but its own close followed by
-        # a tag, and a JSON value any text in its strings; a name neither
-        # starts nor ends with the space reading strips, and is no longer than
-        # reading takes.
+        # A value may hold the tags in any order but its own close before a tag.
         note = {
             "type": "function",
             "function": {
@@ -589,10 +584,8 @@ class StructuredToolGrammarTest(unittest.TestCase):
                     self.assert_not_complete(call.format(name, "1"), **settings)
 
     def test_a_tool_with_an_invalid_schema_takes_free_arguments(self):
-        # Its schema, which breaks its dialect's meta-schema, builds no
-        # grammar: a grammar holds its calls to the tags alone, beside a
-        # strict tool or a response format too. Its values still convert by
-        # the types it declares, n as an integer.
+        # A grammar holds its calls to the tags alone; its values still convert by the
+        # types it declares.
         invalid = {
             "type": "function",
             "function": {
@@ -771,10 +764,8 @@ class StructuredToolGrammarTest(unittest.TestCase):
         self.assertTrue(matcher.is_accepting())
 
     def test_a_strict_tool_whose_parameters_say_nothing_takes_no_arguments(self):
-        # Parameters of only annotations and identifiers describe no object
-        # at all, which strict mode reads as one that takes no properties:
-        # the arguments schema closes, and a parameter the model adds is
-        # refused by the grammar.
+        # Only annotations and identifiers: strict mode reads an object without
+        # properties.
         for parameters in NO_ARGUMENT_PARAMETERS:
             with self.subTest(parameters=parameters):
                 tools = strict_tools(
@@ -808,9 +799,7 @@ class StructuredToolGrammarTest(unittest.TestCase):
                 self.assertTrue(matcher.is_accepting())
 
     def test_a_strict_json_tool_takes_an_object_its_parameters_close(self):
-        # The same for a call whose arguments are one JSON value (Inkling 2's):
-        # an object its parameters close, not any value, though they name no
-        # type.
+        # Though they name no type.
         tokenizer = inkling2_tokenizer()
         chat_format = inkling2_format(tokenizer)
         eos_id = tokenizer.convert_tokens_to_ids("<|content_model_end_sampling|>")
@@ -859,9 +848,7 @@ class StructuredToolGrammarTest(unittest.TestCase):
                     )
 
     def test_strict_closing_reads_only_the_definitions_a_reference_reaches(self):
-        # An allOf in a definition nothing refers to extends no schema that
-        # applies, so the rest closes; one a reference reaches still leaves
-        # the schema as declared.
+        # An allOf in a definition nothing refers to extends no schema that applies.
         for keyword in ("$defs", "definitions"):
             with self.subTest(keyword=keyword):
                 unused = {"u": {"allOf": [{"type": "string"}]}}
@@ -971,10 +958,8 @@ class StructuredToolProjectionTest(unittest.TestCase):
         )
 
     def finalize(self, text, job, incomplete=False, size=None, stop_sequence=None):
-        """Project `text` as a request does, whole or in chunks of `size`
-        characters, and finalize it as the token limit or `stop_sequence`
-        ended it. Returns the content, the calls and the text the stream
-        sends, the finish's owed text included."""
+        """Project `text`, whole or in chunks of `size`, as the limit or `stop_sequence`
+        ended it: the content, the calls and the text streamed."""
         projector = model_output.StreamingToolCallProjector(
             job.tool_policy, job.public_id, True, syntax=QWEN_XML
         )

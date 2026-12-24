@@ -199,7 +199,7 @@ class ConstraintCacheTests(unittest.TestCase):
         # More grammar symbols than the compiler can index make it panic, or
         # refuse the grammar's size.
         array = {"type": "array", "maxItems": tool_schema.MAX_GRAMMAR_BOUND}
-        oversized = {"properties": {f"p{i}": array for i in range(1000)}}
+        oversized = {"properties": {f"p{i}": array for i in range(4000)}}
         for schema, reason in (
             (unsatisfiable, "minItems (5) is greater than maxItems (2)"),
             (oversized, "too large to compile|too big"),

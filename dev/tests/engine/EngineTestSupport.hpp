@@ -28,10 +28,15 @@ namespace splash::test {
 
 class Events final : public engine::EngineEventSink {
 public:
-  void batchCompleted(WorkKind kind, uint32_t, uint32_t, uint32_t,
-                      uint32_t drafted, uint32_t accepted, double,
-                      double cycleMilliseconds) override {
+  void batchCompleted(WorkKind kind, uint32_t, uint32_t inputTokens, uint32_t,
+                      uint32_t drafted, uint32_t accepted, double wallMilliseconds,
+                      double cycleMilliseconds, double commandMilliseconds) override {
     cycles.emplace_back(kind, cycleMilliseconds);
+    if (kind == WorkKind::Prefill) {
+      prefillMilliseconds += wallMilliseconds;
+      if (inputTokens)
+        prefillCommands.push_back(commandMilliseconds);
+    }
     draftedTokens += drafted;
     acceptedDraftTokens += accepted;
   }
@@ -113,6 +118,9 @@ public:
   std::vector<std::pair<uint64_t, std::vector<uint32_t>>> pixelRequests;
   // Each completed command's kind and engine cycle.
   std::vector<std::pair<WorkKind, double>> cycles;
+  // The wall time of each completed prefill command, and that of all their passes.
+  std::vector<double> prefillCommands;
+  double prefillMilliseconds = 0.0;
   // The draft tokens of every completed command, as /status sums them.
   uint32_t draftedTokens = 0;
   uint32_t acceptedDraftTokens = 0;

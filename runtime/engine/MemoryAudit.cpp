@@ -46,8 +46,6 @@ std::string_view memoryAuditErrorName(MemoryAuditError error) {
 MemoryAuditResult auditActualMemory(const EngineMemoryPlan &plan,
                                     ActualMemoryReport actual) {
   const EngineMemoryBreakdown &budget = plan.breakdown();
-  // Vision weights are absent without a vision tower. Loading already
-  // requires them for a model with vision.
   if (!actual.targetWeightsBytes || !actual.draftWeightsBytes ||
       !actual.stateAllocatedBytes || !actual.sharedPrefillBytes ||
       !actual.sharedDecodeBytes || !actual.kvAllocatedBytes ||
@@ -57,12 +55,7 @@ MemoryAuditResult auditActualMemory(const EngineMemoryPlan &plan,
                 "warmup memory report is incomplete", actual);
   }
 
-  // The plan takes the weight categories from what loaded, so they are
-  // counted but have no bound of their own. A buffer a loader does not report
-  // is unclassified backend memory, which the pipeline and runtime reserves
-  // bound; only the arenas, KV storage, the readers of spilled KV and their
-  // tables, the disk tier's state staging, the Neural Engine split and the
-  // streamed table have planned category bounds.
+  // Weights have no bound of their own; the reserves bound a buffer no category reports.
   uint64_t categorized = 0;
   for (const uint64_t weights : {actual.targetWeightsBytes,
                                  actual.draftWeightsBytes,
@@ -99,9 +92,7 @@ MemoryAuditResult auditActualMemory(const EngineMemoryPlan &plan,
                   "categorized memory sum overflowed", actual);
     }
   }
-  // The streamed table's row cache is host memory: bounded by its plan like
-  // the categories, but outside Metal's footprint, beside which it takes its
-  // part of the hard budget.
+  // Host memory: part of the hard budget, but outside Metal's footprint.
   if (actual.streamedTableBytes > budget.streamedTableBytes) {
     std::ostringstream message;
     message << "streamed table actual bytes " << actual.streamedTableBytes
@@ -122,9 +113,7 @@ MemoryAuditResult auditActualMemory(const EngineMemoryPlan &plan,
     return fail(MemoryAuditError::ArithmeticOverflow,
                 "elastic memory sum overflowed", actual);
   }
-  // The expert store starts at its floor, the chunks above it the plan's
-  // all the same (hostHeldBackBytes): until it grows into them, state and
-  // KV may take what it has not, which the ledger takes back for its growth.
+  // State and KV may take the held-back bytes the expert store has not grown into.
   const uint64_t weightsGrown = actual.targetWeightsBytes > budget.targetWeightsBytes
                                     ? actual.targetWeightsBytes - budget.targetWeightsBytes
                                     : 0;
@@ -173,11 +162,7 @@ MemoryAuditResult auditActualMemory(const EngineMemoryPlan &plan,
         "pipeline and runtime allocations exceed their explicit reserve",
         actual);
   }
-  // Metal's device peak holds the backend's buffers at their peak and the
-  // memory outside them (pipelines, driver allocations). Predict it from the
-  // backend's own peak and that memory as measured, rather than the reserves
-  // that bound it, so that the rule measures the accounting rather than the
-  // reserves' unused part. Within the reserves, the sum cannot overflow.
+  // From what was measured, not the reserves, so that only the accounting is tested.
   const uint64_t predicted = actual.backendPeakAllocatedBytes + deviceUntracked;
   uint64_t difference = actual.devicePeakAllocatedBytes > predicted
                             ? actual.devicePeakAllocatedBytes - predicted

@@ -78,7 +78,7 @@ public:
   void batchCompleted(WorkKind kind, uint32_t width, uint32_t inputTokens,
                       uint32_t outputTokens,
                       uint32_t draftedTokens, uint32_t acceptedDraftTokens,
-                      double, double) override {
+                      double, double, double) override {
     lastBatch_ = {kind, width, inputTokens, outputTokens, draftedTokens,
                   acceptedDraftTokens};
     ++batchSequence_;
@@ -528,7 +528,8 @@ Measurement runRequest(engine::Engine &engine, Driver &driver,
   const auto began = Clock::now();
   engine.submit(std::move(request));
   driver.untilIdle([&](const BatchObservation &batch) {
-    if (batch.kind == WorkKind::Prefill)
+    // A pass before a command's last consumes none.
+    if (batch.kind == WorkKind::Prefill && batch.inputTokens)
       prefillBatchRows.push_back(batch.inputTokens);
   });
   const auto ended = Clock::now();
@@ -611,7 +612,7 @@ void evictAllCompositeState(engine::Cache &resources) {
 }
 
 // `width` lanes of one prompt decoded together: under --verify-rows all
-// their outputs agree, every lane verifying every row of a draft's block;
+// their outputs agree, every lane verifying up to eight rows;
 // under auto the step their measured costs choose may give them other rows,
 // whose rounding may part them.
 DecodeThroughputMeasurement
@@ -1299,7 +1300,7 @@ int main(int argc, char **argv) {
     std::vector<std::string> performanceFailures;
     for (uint32_t width = 1; width <= lanes; ++width) {
       if (!std::ranges::binary_search(warmedWidths, width)) {
-        static_cast<void>(executor->prepareDecodeBatch(width));
+        executor->prepareDecodeBatches({&width, 1}, [](uint32_t) {});
         continue;
       }
       decodeWarmupWall.push_back(executor->warmupDecodeBatch(width).wallSeconds * 1000.0);

@@ -243,9 +243,7 @@ def prometheus_metrics(status):
     lines = ["# HELP splash_info Splash runtime metrics."]
 
     def family(name, samples):
-        """`samples` of the metric `name`, under its type: a counter where
-        the name ends in `_total`, as Prometheus names counters, else a
-        gauge."""
+        """`samples` of `name`: a counter where that ends in `_total`, else a gauge."""
         if samples:
             kind = "counter" if name.endswith("_total") else "gauge"
             lines.append(f"# TYPE {name} {kind}")
@@ -364,17 +362,13 @@ def usage_dict(result, job):
 
 
 def timings_dict(result):
-    """llama-server-compatible counts and request lifecycle timings.
-
-    Counts are final totals. Rates exclude cached prompt tokens and the first
-    emission respectively: those tokens precede the intervals being measured.
-    These are elapsed request intervals, not isolated GPU execution times.
-    """
+    """llama-server's fields: elapsed intervals of the request, not GPU time; the rates
+    leave out the cached prompt tokens and the first emission, which precede them."""
     latency = result.metrics["request_latency"]
     prompt_ms = latency.get("start_to_first_token_ms", 0.0)
     prompt_rate = result.prefill_tokens * 1000.0 / prompt_ms if prompt_ms else 0.0
     timings = {
-        "prompt_n": result.prompt_tokens,
+        "prompt_n": result.prefill_tokens,
         "prompt_ms": prompt_ms,
         "prompt_per_second": prompt_rate if math.isfinite(prompt_rate) else 0.0,
         "predicted_n": result.completion_tokens,
@@ -391,9 +385,8 @@ def timings_dict(result):
 
 
 def metrics_dict(result):
-    # The first native emission can contain a whole speculative block. Its
-    # generation precedes TTFT, so none of those tokens belong in the interval
-    # from first emission to Done. Native command throughput lives in /status.
+    # The first emission can hold a whole speculative block, generated before the interval
+    # measured here.
     decode_tokens = max(0, result.completion_tokens - result.first_token_batch_tokens)
     latency = {}
     intervals = (
