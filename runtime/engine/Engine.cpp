@@ -1615,17 +1615,19 @@ bool Engine::gainsIndexPages(std::optional<KvMode> mode, uint64_t processed) con
 std::vector<LaneShape> Engine::laneShapes(std::span<const PrefillAdmission> candidates) const {
   std::vector<LaneShape> shapes;
   const auto spills = [&](KvMode mode) { return config_.spill.always && mode == KvMode::Spill; };
-  const uint32_t loneRows = model_.commandLimits().loneRows;
   for (const auto &[id, active] : requests_)
     if (active.lane && scheduler_.phase(id) == Phase::Prefill) {
-      const uint32_t processed = scheduler_.promptProcessed(id), head = headBoundary(active);
+      const uint32_t processed = scheduler_.promptProcessed(id);
+      const auto states = std::span(active.stateBoundaries).subspan(active.stateBoundaryCursor);
       shapes.push_back({.requestId = id,
                         .indexPages = cache_.indexPages(id),
                         .gainsIndexPages = gainsIndexPages(active.kvMode, processed),
                         .rowCap = std::min(active.rowCap.value_or(active.fittingRows), active.fittingRows),
                         .spill = spills(active.kvMode) || cache_.holdsIndexPages(id),
-                        .ended = active.pendingEnd.has_value(),
-                        .endsHead = processed < head && head - processed <= loneRows});
+                        .ended = active.pendingEnd.has_value()});
+      // The last state lies at the prompt's end.
+      if (states.size() > 1)
+        shapes.back().checkpointRows = states.front().disposable ? states.front().tokens - processed : 0;
     }
   for (const PrefillAdmission &candidate : candidates) {
     const Request &active = requests_.at(candidate.requestId);

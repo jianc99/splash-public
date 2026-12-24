@@ -892,7 +892,7 @@ void testAPromptLeadsBesideItsReads() {
     require(leads(80.0) == priced, "a command with a lead priced another");
   }
   sim.scheduler.finish(id);
-  sim.lane(3, 0, 8000);
+  sim.lane(3, 0, 2 * kChunk);
   reads = {};
   require(sim.plan().items.front().tokenCount == 2 * kChunk, "a prompt alone got no command of two chunks");
   const uint32_t one = leads(80.0).end, two = leads(80.0, 80.0).end;
@@ -1554,7 +1554,8 @@ void testACommandHoldsOneLanePastAChunk() {
 
 // --- Groups, the bound, passes -----------------------------------------------------------------------------
 
-// A dense 27B target where a request alone runs two chunks a command (CommandLimits::loneRows), and prompt 1 of five.
+// A dense 27B target where a request alone runs two chunks a command (CommandLimits::loneRows), and prompt 1 of five
+// with a checkpoint every two.
 class LoneSim final : public Sim {
 public:
   explicit LoneSim(uint32_t commandRows = 2 * kChunk)
@@ -1564,8 +1565,26 @@ public:
           return result;
         }()) {
     lane(1, 0, 5 * kChunk);
+    shapes.push_back({.requestId = 1, .checkpointRows = 2 * kChunk});
   }
 };
+
+// A lone command takes a second chunk only to end at the prompt's next checkpoint or its end, where others get and ask
+// for states.
+void testALoneCommandEndsAtAState() {
+  LoneSim sim;
+  constexpr uint32_t none = std::numeric_limits<uint32_t>::max();
+  for (const auto [checkpoint, rows] : {std::pair{0u, kChunk}, {kChunk - 64, kChunk}, {kChunk + 64, kChunk + 64},
+                                        {2 * kChunk, 2 * kChunk}, {2 * kChunk + 64, kChunk}, {none, kChunk}}) {
+    sim.shapes.front().checkpointRows = checkpoint;
+    require(sim.plan().items[0].tokenCount == rows,
+            "a lone command held other than " + std::to_string(rows) + " rows, a checkpoint after " +
+                std::to_string(checkpoint));
+  }
+  sim.leave(1);
+  sim.lane(2, 0, 2 * kChunk - 100);
+  require(sim.plan().items[0].tokenCount == 2 * kChunk - 100, "a lone command did not hold its prompt's end");
+}
 
 // A prompt alone runs whole, a pass a chunk, and beside another it gets one chunk.
 void testALoneCommandRunsWhole() {
@@ -1596,6 +1615,10 @@ void testALoneCommandStandsAside() {
     sim.run(shorter);
     sim.scheduler.finish(id);
   }
+  // The second chunk counts as run once begun, as a command of its own would.
+  sim.step();
+  sim.lane(5, 0, 3 * kChunk + 100);
+  require(sim.passes && sim.plan().items == first.items, "a prompt longer than what a begun chunk leaves ran before it");
   while (sim.passes)
     sim.step();
   const SchedulerSnapshot counts = sim.scheduler.snapshot();
@@ -3224,6 +3247,7 @@ constexpr test::TestCase kTests[] = {
     {"testAReadyPeerDoesNotBoundAStreamingLeader", testAReadyPeerDoesNotBoundAStreamingLeader},
     {"testUntimedUnitsSizeNothing", testUntimedUnitsSizeNothing},
     {"testACommandHoldsOneLanePastAChunk", testACommandHoldsOneLanePastAChunk},
+    {"testALoneCommandEndsAtAState", testALoneCommandEndsAtAState},
     {"testALoneCommandRunsWhole", testALoneCommandRunsWhole},
     {"testALoneCommandStandsAside", testALoneCommandStandsAside},
     {"testAPromotedLoneCommandGoesOn", testAPromotedLoneCommandGoesOn},

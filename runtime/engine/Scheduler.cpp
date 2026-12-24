@@ -405,7 +405,10 @@ bool Scheduler::lonePasses() const noexcept {
 uint32_t Scheduler::processedBetweenPasses(const Request &request, const PlanInputs &in) const {
   const BatchItem *const item = in.passes ? itemOf(in.passes->plan.items, request.spec.id) : nullptr;
   const uint32_t rows = item ? item->tokenCount : 0;
-  return request.promptProcessed + (item && lonePasses() ? rows * in.passes->plan.layer / limits_.layers : rows);
+  if (!item || !lonePasses())
+    return request.promptProcessed + rows;
+  const uint32_t ran = rows * in.passes->plan.layer / limits_.layers;
+  return request.promptProcessed + std::min(rows, (ran + kChunk - 1) / kChunk * kChunk);
 }
 
 Scheduler::Lane Scheduler::lane(const Request &request, uint32_t processed, const PlanInputs &in) const {
@@ -427,7 +430,7 @@ double Scheduler::restMilliseconds(const Lane &lane) const {
   const model::PrefillLane rest{lane.processed, lane.remaining()};
   const PrefillCost::Line line = lineOf(lane, rest.rows);
   // Each command past the first pays the fixed part again.
-  const uint32_t further = (rest.rows - 1) / groupRows(lane);
+  const uint32_t further = (std::max(rest.rows, 1u) - 1) / groupRows(lane);
   return line.at(rest.rows, work_.prefillWork({&rest, 1}).attentionPairs) + further * line.fixed;
 }
 
@@ -456,12 +459,16 @@ bool Scheduler::standsAside(const BatchPlan &plan, const PlanInputs &in) const {
 }
 
 uint32_t Scheduler::groupRows(const Lane &lane) const {
-  return groups(lane) ? limits_.commandRows : alone(lane) && !lane.shape.endsHead ? limits_.loneRows : kChunk;
+  return groups(lane) ? limits_.commandRows : alone(lane) ? limits_.loneRows : kChunk;
 }
 
 uint32_t Scheduler::ownRows(const Lane &lane) const {
+  // The requests that share a prompt's prefix get its states, and it learns of them, where a command ends: a lone one
+  // takes a second chunk only to end at its next checkpoint or with its prompt.
+  const uint32_t end = std::min(lane.shape.checkpointRows, lane.remaining());
+  const uint32_t lone = end > limits_.loneRows ? kChunk : std::max(end, kChunk);
   return tilesDown(std::min({uncontendedRows(lane.remaining(), groupRows(lane)), limits_.commandRows,
-                             lane.shape.rowCap}),
+                             lane.shape.rowCap, groups(lane) ? limits_.commandRows : lone}),
                    lane.remaining());
 }
 

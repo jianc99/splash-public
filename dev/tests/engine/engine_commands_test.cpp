@@ -383,16 +383,16 @@ void testALoneCommandKeepsItsLimitsBetweenPasses() {
 
 // A prompt that arrives between a lone command's passes runs before the next only where it leads what they left to do.
 void testALoneCommandStandsAsideForWhatLeadsItsRest() {
-  for (const auto [tokens, leads] : {std::pair{1500u, true}, {4500u, false}}) {
+  for (const auto [tokens, leads] : {std::pair{1500u, true}, {6500u, false}}) {
     PassingEngine passing;
     passing.model.streamedExperts = false;
     passing.model.loneRows = 2 * model::ExecutionLimits::prefillTokenBudget;
-    passing.submit(1, 5000);
+    passing.submit(1, 7000);
     passing.tickUntil([&] { return passing.prefills() == 1 && !passing.engine.commandInFlight(); },
                       "the lone prompt did not run a pass");
     passing.submit(2, tokens);
     passing.tickUntil([&] { return idle(passing.engine); }, "the prompts did not end");
-    require((passing.commands[1].lanes == std::vector<uint64_t>{2}) == leads,
+    require(passing.commands[0].passes == 2 && (passing.commands[1].lanes == std::vector<uint64_t>{2}) == leads,
             "a lone command's rest and a prompt of " + std::to_string(tokens) + " tokens ran in the wrong order");
     // The time of a command in passes is all its passes', whatever ran between them.
     const std::vector<double> &commands = passing.events.prefillCommands;
@@ -401,23 +401,56 @@ void testALoneCommandStandsAsideForWhatLeadsItsRest() {
   }
 }
 
-// A lone prompt takes one chunk where its head ends, so a request that shares the head waits for one alone.
-void testASharedHeadWaitsForNoSecondChunk() {
+// A request that shares a lone prompt's prefix starts no later, and from no earlier state, than where each command is a
+// chunk.
+void testASharedPrefixWaitsForNoSecondChunk() {
+  // The prompt, its head, the tokens shared, and the prefill during which the request that shares them arrives.
+  struct Case final { uint32_t tokens, head, shared; size_t prefill; };
+  for (const auto &[tokens, head, shared, prefill] :
+       {Case{7000, 1000, 1000, 1}, {7000, 1000, 5200, 2}, {7000, 2500, 3600, 1}, {5700, 0, 5500, 1}}) {
+    const auto follow = [&](uint32_t chunks) {
+      PassingEngine passing;
+      passing.model.streamedExperts = false;
+      passing.model.loneRows = chunks * model::ExecutionLimits::prefillTokenBudget;
+      size_t prefills = 0;
+      passing.model.commandTimes = [&](const BatchPlan &plan, std::span<const ModelBatchItem> items) {
+        uint32_t rows = 0;
+        for (const ModelBatchItem &item : items)
+          rows += item.tokenCount;
+        prefills += plan.kind == WorkKind::Prefill;
+        return test::CommandTimes{.wallMilliseconds = rows * 0.1 / plan.passes};
+      };
+      std::vector<uint32_t> prompt(tokens, 1);
+      EngineRequest first = request(1, prompt);
+      first.headTokens = head;
+      passing.engine.submit(std::move(first));
+      passing.tickUntil([&] { return prefills == prefill; }, "the lone prompt did not run");
+      prompt.resize(shared);
+      prompt.resize(shared + 200, 2);
+      passing.engine.submit(request(2, prompt));
+      passing.tickUntil([&] { return passing.events.outputs.contains(2); }, "the request that follows got no token");
+      const std::pair result{passing.events.starts.back(), passing.events.prefillMilliseconds};
+      passing.tickUntil([&] { return idle(passing.engine); }, "the prompts did not end");
+      return result;
+    };
+    const auto one = follow(1), two = follow(2);
+    require(two.first >= one.first && two.second <= one.second + 1e-6,
+            "a request that shares " + std::to_string(shared) + " tokens started at " + std::to_string(two.first) +
+                " after " + std::to_string(two.second) + " ms, not " + std::to_string(one.first) + " after " +
+                std::to_string(one.second));
+  }
+}
+
+// The end of a lone prompt's head cuts no command short, which would cost the prompt a further one.
+void testALonePromptsHeadCostsNoCommand() {
   PassingEngine passing;
   passing.model.streamedExperts = false;
   passing.model.loneRows = 2 * model::ExecutionLimits::prefillTokenBudget;
-  std::vector<uint32_t> prompt(9000, 1);
-  EngineRequest first = request(1, prompt);
-  first.headTokens = 1000;
-  passing.engine.submit(std::move(first));
-  passing.tickUntil([&] { return passing.engine.commandInFlight(); }, "the lone prompt did not start");
-  prompt.resize(1000);
-  prompt.resize(1200, 2);
-  passing.engine.submit(request(2, prompt));
-  passing.tickUntil([&] { return idle(passing.engine); }, "the prompts did not end");
-  require(passing.commands[0].passes == 1 && passing.commands[1].lanes.front() == 2 &&
-              passing.events.starts.back() == 992,
-          "a request that shares a lone prompt's head waited for more than a chunk of it");
+  EngineRequest prompt = request(1, std::vector<uint32_t>(3000, 1));
+  prompt.headTokens = 2500;
+  passing.engine.submit(std::move(prompt));
+  passing.tickUntil([&] { return idle(passing.engine); }, "the lone prompt did not end");
+  require(passing.prefills() == 2, "a prompt of two chunks ran in " + std::to_string(passing.prefills()));
 }
 
 // The SSD's time for a prompt's table rows reaches the plans: a first pass that may wait for them, however short, sizes
@@ -1761,7 +1794,8 @@ std::span<const test::TestCase> commandsTests() {
       {"testShortPromptsShareACommandInPasses", testShortPromptsShareACommandInPasses},
       {"testALoneCommandKeepsItsLimitsBetweenPasses", testALoneCommandKeepsItsLimitsBetweenPasses},
       {"testALoneCommandStandsAsideForWhatLeadsItsRest", testALoneCommandStandsAsideForWhatLeadsItsRest},
-      {"testASharedHeadWaitsForNoSecondChunk", testASharedHeadWaitsForNoSecondChunk},
+      {"testASharedPrefixWaitsForNoSecondChunk", testASharedPrefixWaitsForNoSecondChunk},
+      {"testALonePromptsHeadCostsNoCommand", testALonePromptsHeadCostsNoCommand},
       {"testAPromptsTableReadsReachItsPlans", testAPromptsTableReadsReachItsPlans},
       {"testAHigherPriorityIsNotHeldBehindPasses", testAHigherPriorityIsNotHeldBehindPasses},
       {"testLanesCancelledBetweenPassesHoldNoArrivalBack", testLanesCancelledBetweenPassesHoldNoArrivalBack},

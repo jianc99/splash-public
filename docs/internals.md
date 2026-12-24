@@ -4413,10 +4413,11 @@ runs the experts of each two chunks of a command as one run,
 which reads a layer's experts, and pads each one's last tile, once for both
 (`QwenTarget::addPrefillLayers`): of a group's pairs, streamed or not, and of
 the two chunks that a request with no other beside it, running or waiting, takes
-where it is no group (`CommandLimits::loneRows`), unless its prompt's head ends
-in them: a command publishes its states at its end, and requests that share the
-head wait for its state. Such a command runs in a pass
-a chunk, so that a request that arrives waits for no more than a chunk, and
+where it is no group (`CommandLimits::loneRows`) and they end at the prompt's
+next checkpoint, with no other state before it, or at the prompt's end
+(`Scheduler::ownRows`): requests that share the prefix get its states, and are
+given ones of their own, where a command ends. Such a command runs in a pass a
+chunk, so that a request that arrives waits for no more than a chunk, and
 between its passes it stands aside for a chunk of any prompt that leads before
 it (`Scheduler::standsAside`), then goes on where it was; a group does not. Of
 the places the arena has for what a chunk carries from layer to layer, a command
@@ -4562,7 +4563,7 @@ history where it holds Index pages, a candidate where its restore brings
 them, and under `--kv-spill always` every Spill lane (`Engine::laneShapes`);
 a Spill lane whose pages no release took prefills as a Resident one does.
 The lanes of a group between its passes count past its rows, that of a lone
-command past those of the layers it ran, here and where a prompt may lead it.
+command past the chunks its layers began, here and where a prompt may lead it.
 A start still restoring its prefix from the SSD cache runs in no command before
 it lands, and a prompt it would lead then, once the prompt's first command ran
 (as the prompt stands while a command is between its passes), waits for it. A
