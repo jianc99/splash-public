@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
-"""Enforce production dependency boundaries, keep notes that live outside the
-repository out of it, bound the engine's size, and keep Hugging Face tokens
-out of CI."""
+"""Enforce production dependency boundaries, the engine's size, no references to notes
+outside the repository, and no Hugging Face tokens in CI."""
 
 from __future__ import annotations
 
@@ -33,21 +32,17 @@ OPERATOR_WORKSPACE_POLICY_NAMES: tuple[str, ...] = (
 OPERATOR_WORKSPACE_POLICY = re.compile(
     r"\b(?:" + "|".join(OPERATOR_WORKSPACE_POLICY_NAMES) + r")\b"
 )
-# The standard library's steady clocks, which count sleep on macOS, and the
-# timed waits that measure on them; production measures durations on
-# AwakeClock and wall-clock instants on system_clock.
+# They count sleep on macOS: production measures durations on AwakeClock and instants on
+# system_clock.
 SLEEP_COUNTING_CLOCK = re.compile(
     r"\b(?:steady_clock|high_resolution_clock|wait_for|try_lock_for"
     r"|try_acquire_for)\b"
 )
-# Residency sets attached to a command queue or a command buffer: Metal makes
-# all of one resident before each command buffer starts, so every command
-# would wait for memory it does not use. A command makes resident what its
-# encoders use (MetalBackend::setTableReach, AddressTable).
+# Metal makes all of an attached set resident before each command buffer; a command
+# names what it uses (MetalBackend::setTableReach).
 ATTACHED_RESIDENCY_SET = re.compile(r"\b(?:addResidencySets?|useResidencySets?)\b")
-# A GPU address written into a table: the backend declares the memory a table
-# reaches only as its writer names it (MetalBackend::setTableReach), so page
-# storage is the one production writer of addresses.
+# The backend declares the memory a table reaches only as its writer names it, so page
+# storage is the one writer of addresses.
 GPU_ADDRESS = re.compile(r"\bgpuAddress\s*\(\s*\)")
 GPU_ADDRESS_WRITERS = frozenset({"runtime/ops/PageStorage.cpp"})
 # The variables huggingface_hub reads a token from, and the repository
@@ -55,9 +50,8 @@ GPU_ADDRESS_WRITERS = frozenset({"runtime/ops/PageStorage.cpp"})
 HUGGING_FACE_TOKEN = re.compile(
     r"\b(?:HF_TOKEN|HUGGING_FACE_HUB_TOKEN)\b|\bsecrets\s*(?:\.\s*|\[\s*['\"])HF_"
 )
-# Engine files that assemble concrete models or parse their options: they may
-# name models and mechanisms. Every other engine file but the status writer
-# (ENGINE_REPORTING, ruled in check()) is policy.
+# Engine files that build concrete models or parse their options; every other one but
+# the status writer is policy.
 ENGINE_ASSEMBLY = frozenset(
     {
         "runtime/engine/Bootstrap.hpp",
@@ -71,11 +65,8 @@ ENGINE_ASSEMBLY = frozenset(
     }
 )
 ENGINE_REPORTING = frozenset({"runtime/engine/Status.hpp", "runtime/engine/Status.cpp"})
-# Identifier word parts (identifier_parts): engine policy decides from what
-# the model reports (costs, pools, shape), never from which model
-# (MODEL_FAMILY_PARTS, below) or mechanism serves it. An identifier names a
-# mechanism when it holds every word of one of these, in any order
-# (names_mechanism).
+# Engine policy decides from what the model reports, never from its family or mechanism.
+# An identifier names one by holding all of its words, in any order.
 MODEL_MECHANISM_WORDS = (
     ("expert",),
     ("indexer",),
@@ -102,9 +93,7 @@ ENGINE_MODEL_BOUNDARY = frozenset(
         "model/WeightMemory.hpp",
     }
 )
-# The concrete models' headers: their names hold the words a model family
-# goes by (family_words), and startup and the status writer name none of the
-# types they define (concrete_model_types).
+# Startup and the status writer name none of the types these define.
 CONCRETE_MODEL_HEADERS = (
     "model/DFlashDraft.hpp",
     "model/Flint.hpp",
@@ -127,15 +116,8 @@ CONCRETE_MODEL_HEADERS = (
     "model/Runtime.hpp",
     "model/WeightStore.hpp",
 )
-# The layers, top down: each layer's sources (a directory, a file, or with
-# "/*" the files directly in a directory) and the layers they may include or
-# import besides their own. A source is in the layer of the most specific
-# member that holds it, so a file listed in a layer leaves its directory's.
-# The frontend reaches the engine through the wire protocol alone; engine
-# assembly, which builds the concrete model and its operators, is the one
-# part of the engine that reaches below the model's interface; the interface
-# exposes no model internals; ANE programs run on Metal's buffers; kernels
-# are the shaders and their ABI headers.
+# Top down: each layer's sources (a directory, a file, or "/*", the files directly in
+# one) and the layers they may include. The most specific member holds a source.
 LAYERS: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (
     ("frontend", ("server/", "splash", "install/", "app/"), ()),
     ("startup", ("runtime/main.mm",), ("engine assembly", "engine", "shared")),
@@ -161,15 +143,11 @@ LAYERS: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (
     ("kernels", ("runtime/metal/kernels/", "runtime/metal/abi/"), ()),
     ("shared", ("runtime/*",), ()),
 )
-# The includes that cross a layer today, as (source, include): this list only
-# shrinks. An entry goes when the dependency goes, not only its include (an
-# interface header may still bring the same header in), and an entry whose
-# include is gone or no longer crosses a layer is an error.
+# Includes that cross a layer today, as (source, include). The list only shrinks: one
+# that is gone or no longer crosses is an error.
 LAYER_EXCEPTIONS: frozenset[tuple[str, str]] = frozenset(
     {
-        # Types the model interface exposes from below it: model/Model.hpp
-        # includes ops/PagedKv.hpp and ops/Vision.hpp, ElasticPool.hpp and
-        # WeightMemory.hpp include metal/Allocation.hpp.
+        # Types the model interface exposes from below it.
         ("runtime/engine/Engine.hpp", "ops/Vision.hpp"),
         ("runtime/engine/KvCache.hpp", "ops/PagedKv.hpp"),
         ("runtime/engine/KvPool.hpp", "ops/PagedKv.hpp"),
@@ -200,10 +178,8 @@ LAYER_EXCEPTIONS: frozenset[tuple[str, str]] = frozenset(
 # A runtime source a frontend file names outside its comments, as a path to
 # read or build from.
 RUNTIME_PATH = re.compile(r"(?<![\w.-])runtime/[\w./-]*\w")
-# References to notes kept outside the repository: amendments, design drafts,
-# attempt logs, reports of a merge and rulings stamped with a time, the stamp
-# a few words after whose ruling it is. Code, comments and docs carry their
-# own reasons.
+# References to notes outside the repository: amendments, drafts, logs, reports and
+# rulings stamped with a time.
 OUTSIDE_NOTE = re.compile(
     r"\bamend/|\bDESIGN(?:-\w|[ ]§|[ ]section\b)|\bAMENDMENTS\b|\bATTEMPTS\b"
     r"|(?i:\bmerge[ ]report)"
@@ -217,21 +193,9 @@ PROSE_PATH = re.compile(
     r"(?:md|py|hpp|h|cpp|cc|c|mm|m|metal|swift|json|jsonl|txt|sh|mk|yml|toml"
     r"|js|css|html|jinja|tsv))(?![\w/])"
 )
-# The files that hold such references today, and how many: the list only
-# shrinks, a file above or below its count is an error, and the check is
-# strict once the list is empty.
-NOTE_ALLOWANCE: dict[str, int] = {
-    "dev/tests/engine/TimingProfile.cpp": 6,
-    "dev/tests/engine/native_loop_memory_test.cpp": 1,
-    "dev/tests/engine/pressure_serving_test.mm": 3,
-    "dev/tests/engine/q8_page_storage_test.mm": 1,
-    "dev/tests/engine/qwen_state_storage_test.mm": 1,
-    "dev/tests/engine/runtime_resources_test.mm": 1,
-    "dev/tests/engine/timing_profile_test.cpp": 1,
-}
 # runtime/engine's production lines, which go down unless the owner raises
 # them; why each raise was made is in the git log of this line.
-ENGINE_LINE_BUDGET = 37_316
+ENGINE_LINE_BUDGET = 31_312
 C_LIKE_SUFFIXES = SOURCE_SUFFIXES | {".swift"}
 HASH_COMMENT_SUFFIXES = {"", ".sh", ".bash", ".fish", ".mk", ".yml", ".yaml", ".toml"}
 C_LIKE_COMMENT = re.compile(
@@ -262,9 +226,8 @@ def relative(path: Path) -> str:
 
 
 def include_paths(path: Path, text: str) -> list[str]:
-    """Each include of a runtime source as the path below runtime/ the
-    compiler reads: a quoted include beside the including file if it is
-    there, else on -Iruntime."""
+    """Each include as the path below runtime/ the compiler reads: a quoted one beside
+    the including file if there, else on -Iruntime."""
     result = []
     for delimiter, include in INCLUDE.findall(text):
         beside = posixpath.normpath((path.parent / include).as_posix())
@@ -275,10 +238,8 @@ def include_paths(path: Path, text: str) -> list[str]:
 
 
 def holds(member: str, path: str) -> bool:
-    """Whether a layer's member holds a repository path: the file itself, a
-    directory and what it contains, or with "/*" a file directly in the
-    directory that exists, since a standard header's name (<cstdint>) would
-    look like one."""
+    """Whether a layer's member holds a path; "/*" only a file that exists, as <cstdint>
+    would look like one."""
     if member.endswith("/*"):
         return posixpath.dirname(path) == member[:-2] and (ROOT / path).is_file()
     return path in (member, member.rstrip("/")) or (
@@ -416,8 +377,8 @@ def note_references(
 
 
 def check_note_references() -> list[str]:
-    """Every file's references to notes outside the repository beyond its
-    allowance, and allowances above what their files hold."""
+    """References to notes outside the repository and missing repository
+    paths in repository files."""
     files = repository_files()
     known = set(files)
     directories = {
@@ -433,18 +394,7 @@ def check_note_references() -> list[str]:
         except UnicodeDecodeError:
             continue
         found = note_references(name, text, known, directories)
-        allowance = NOTE_ALLOWANCE.get(name, 0)
-        if len(found) > allowance:
-            errors += [f"{name}: {reference}" for reference in found]
-        elif len(found) < allowance:
-            errors.append(
-                f"{name}: holds {len(found)} references to notes outside the "
-                f"repository, its allowance {allowance}: lower it"
-            )
-    errors += [
-        f"{name}: has a note allowance but is not in the repository"
-        for name in sorted(set(NOTE_ALLOWANCE) - set(files))
-    ]
+        errors += [f"{name}: {reference}" for reference in found]
     return errors
 
 
@@ -468,10 +418,8 @@ def check_engine_size(lines: int) -> list[str]:
 
 
 def identifier_parts(identifier: str) -> list[str]:
-    """The lower-cased words of an identifier, split at underscores, numbers
-    and case changes. An uppercase run before a capitalized word is a word of
-    its own (PLERows: ple, rows); a single capital is the start of the word
-    after it (DFlashDraft: dflash, draft)."""
+    """The lower-cased words of an identifier: PLERows is ple, rows, and DFlashDraft
+    dflash, draft."""
     return [part.lower() for part in IDENTIFIER_PART.findall(identifier)]
 
 
@@ -490,11 +438,8 @@ def family_names(path: Path) -> list[tuple[str, str]]:
 def family_words(
     families: list[tuple[str, str]], headers: tuple[str, ...]
 ) -> frozenset[str]:
-    """The words a family goes by: the first word of a family's name and of
-    its draft's repository after the owner, the model's brand (Qwen, Ornith,
-    Flint), and those of either that a concrete model header's name holds
-    too (DFlash). Numbers are not words, and a name's other words (Flash,
-    Next, a size, the repository's owner) are no family's."""
+    """The first word of a family's name and of its draft's repository, and those of
+    either that a concrete model header's name holds."""
     header_words = {
         part for header in headers for part in identifier_parts(Path(header).stem)
     }
@@ -618,13 +563,8 @@ def imported_modules(tree: ast.AST, package: str) -> set[str]:
 
 
 def check_server_dependencies() -> list[str]:
-    # Request bridges and model-output handling must not import HTTP, prompt
-    # preparation or the dialects that render answers. The wire transport
-    # stays independent of those adapters. The dialects (server/dialects)
-    # read a request and render a generation the handler collects, and reach
-    # the engine through nothing else. Each API has one owner: a dialect
-    # imports no other dialect, and frontend and chat_messages, which every
-    # dialect reaches, import none.
+    # The dialects read a request and render a generation, and import neither the engine
+    # nor one another; request bridges import no HTTP.
     upper = {"frontend", "chat_messages", "dialects"}
     forbidden = {
         "backend": upper,
@@ -666,10 +606,8 @@ def check_server_dependencies() -> list[str]:
 
 
 def check_package_imports() -> list[str]:
-    # The server and the installer each import their own modules one way,
-    # relatively, never by their package's name. The installer's script
-    # entry points name their package in a PEP 366 header, their one use of
-    # __package__.
+    # Relatively, one way. Only the installer's script entry points name their package,
+    # in a PEP 366 header.
     header = ast.dump(
         ast.parse('__name__ == "__main__" and not __package__', mode="eval").body
     )
@@ -779,9 +717,7 @@ def check() -> list[str]:
             ENGINE_ASSEMBLY | ENGINE_REPORTING
         ):
             errors.extend(check_model_names(name, text))
-        # Startup passes the model's options through and the status writer
-        # renders its telemetry: both may name mechanisms, but neither a family
-        # nor a concrete model's type.
+        # Both may name mechanisms, but neither a family nor a concrete model's type.
         if name == "runtime/main.mm" or name in ENGINE_REPORTING:
             role = "startup" if name == "runtime/main.mm" else "status writer"
             errors.extend(check_model_names(name, text, role, mechanisms=False))

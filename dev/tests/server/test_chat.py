@@ -309,9 +309,7 @@ assert.equal(fresh.requests[0].headers.Authorization, undefined);
 """)
 
     def test_pdfs_attach_as_files_within_the_models_limits(self):
-        # A model that reads PDFs takes them as it takes images, chosen or
-        # pasted: shown by name, sent as file parts, and held back over the PDF
-        # limit /v1/models gives, which the server would refuse.
+        # Held back over the PDF limit /v1/models gives.
         self.run_chat(r"""
 (async () => {
   class Storage extends Map {
@@ -368,10 +366,8 @@ assert.equal(fresh.requests[0].headers.Authorization, undefined);
 """)
 
     def test_a_reload_keeps_pdfs_and_each_question_with_its_answer(self):
-        # A chat saved with its PDFs has them again once the page reloads. A
-        # question never goes alone, which would leave two answers in a row: an
-        # attachment that can't be kept says so in its place, as one too large
-        # to store does, and an exchange that can't be read goes whole.
+        # A question never goes alone; an attachment that can't be kept says so in its
+        # place.
         self.run_chat(r"""
 (async () => {
   class Storage extends Map {
@@ -810,9 +806,7 @@ for (const [name, overrides, shouldSend] of [
 """)
 
     def test_a_streaming_reply_highlights_each_closed_fence_once(self):
-        # A reply renders again for each piece of it that streams, and
-        # highlighting is quadratic in one long word in several languages.
-        # Each piece highlighted every fence again, the open one too.
+        # Highlighting is quadratic in one long word in several languages.
         self.run_chat(r"""
 (async () => {
   const storage = new Map();
@@ -855,10 +849,7 @@ for (const [name, overrides, shouldSend] of [
 """)
 
     def test_a_long_run_of_blank_lines_before_more_text_renders_at_once(self):
-        # The blank lines around a reply are trimmed for each piece of it that
-        # streams. A pattern anchored at the end, tried at each of these line
-        # breaks, took over a minute for each piece after them, past
-        # run_chat's timeout.
+        # A pattern anchored at the end is quadratic in the line breaks.
         self.run_chat(r"""
 (async () => {
   const chat = createChat();
@@ -1219,9 +1210,7 @@ assert.deepEqual(chat.requests[0].body.messages, [{role:'user', content:'new pro
 
 class ChatPageTest(HarnessTestCase):
     def test_a_proxy_can_serve_the_page_under_a_path(self):
-        # A proxy that serves the server under a path strips the path from what
-        # it forwards, so every URL the page names must resolve under that path
-        # to a route the server serves.
+        # The proxy strips the path, so every URL the page names must resolve under it.
         harness = self.harness(FakeRuntime())
         page = harness.request("GET", "/")[2].decode()
         calls = re.findall(r"fetch\((['\"`])(.*?)\1", page)
