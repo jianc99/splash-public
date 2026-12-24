@@ -518,10 +518,12 @@ class DownloadTest(unittest.TestCase):
         dones = [event["done"] for event in self.events()]
         self.assertEqual(dones, sorted(dones))
         self.assertEqual(dones[-1], 500)
-        # The next repository of the process goes over HTTPS at once.
+        # The rest of the process goes over HTTPS, also after a download of cached files.
+        self.download()
         (self.blobs / blob("model-1.safetensors")).unlink()
         self.download()
-        self.assertEqual(self.workers, [1, 1, 4, 4])
+        self.assertEqual(self.workers, [1, 1, 4, 4, 4])
+        self.assertTrue(constants.HF_HUB_DISABLE_XET)
 
     def test_a_drop_that_ends_https_taken_for_speed_goes_on_over_xet(self):
         """HTTPS must be faster still to be taken again."""
@@ -589,6 +591,7 @@ class DownloadTest(unittest.TestCase):
         # HTTPS brings the rest of it.
         self.assertEqual(self.workers, [1, 1, 4])
         self.assertEqual(self.downloads[1], ["model-2.safetensors"])
+        self.assertNotIn("downloading over HTTPS", self.stdout.getvalue())
 
     def test_https_brings_the_rest_once_a_file_over_50_gb_came(self):
         from huggingface_hub import constants
@@ -713,9 +716,10 @@ class DownloadTest(unittest.TestCase):
 
 
 class XetWatchTest(unittest.TestCase):
-    def watch(self, gigabytes, xet, https):
+    def watch(self, gigabytes, xet, https, waits=0):
         """The second the watch leaves Xet at, None where it does not, and those it asks
-        HTTPS at. xet, https: the MB a second each brings at a second."""
+        HTTPS at. xet, https: the MB a second each brings at a second. waits: the seconds
+        another process holds the file."""
         sizes = [gb * 10**9 for gb in gigabytes]
         counted = mock.Mock(left=sum(sizes))
         second, left, asked = 0, [], []
@@ -727,6 +731,7 @@ class XetWatchTest(unittest.TestCase):
             for _ in range(int(seconds)):
                 counted.left -= min(counted.left, xet(second) * 10**6)
                 second += 1
+            counted.bar.total = second > waits
             after = [sum(sizes[n:]) for n in range(1, len(sizes) + 1)]
             counted.file = next(
                 (REPO, size, rest)
@@ -765,81 +770,101 @@ class XetWatchTest(unittest.TestCase):
             ("a crawl from the start", [24, 12], pace(0.02), 5, 60),
             ("one of 11 MB", [0.011], pace(0.02), 5, 60),
             ("a fifth of HTTPS", [24], pace(1), 5, 60),
-            ("a crawl at 3 GB", [24], pace(10, (300, ever, 0.02)), 5, 600),
-            ("a crawl after 15 s", [24], pace(0.02, (0, 15, 10)), 5, 360),
-            ("one with bursts", [24], lambda t: 0.02 if t % 300 > 29 else 5, 5, 360),
-            ("a crawl at 20 of 23 GB", [23], pace(50, (400, ever, 0.02)), 5, 780),
-            # hf_xet counts no byte it brings again.
-            ("nothing counted", [23], pace(50, (400, ever, 0)), 5, 780),
-            # Not at the end of a file, but as the next begins.
-            ("a fifth at 4.5 GB", [5, 5, 5], pace(10, (450, ever, 1)), 5, 960),
+            ("a crawl after 15 s", [24], pace(0.02, (0, 15, 10)), 5, 120),
+            ("one with bursts", [24], lambda t: 0.02 if t % 300 > 29 else 5, 5, 120),
+            ("a crawl at 3 GB", [24], pace(10, (300, ever, 0.02)), 5, 960),
+            # hf_xet counts no byte it brings again after a drop.
+            ("nothing counted", [24], pace(10, (300, ever, 0)), 5, 960),
+            # Not at the end of a file.
+            ("a crawl at 4.5 GB", [5, 5, 5], pace(10, (450, ever, 1)), 15, 960),
             ("once the file over 50 GB came", [51, 40], pace(10), 50, 5130),
         ):
             with self.subTest(name):
                 self.assertEqual(self.watch(gigabytes, xet, pace(https))[0], left)
 
     def test_any_other_transfer_stays_on_xet_and_asks_little(self):
-        pace, ever, doubled = self.pace, 10**9, [60 * 2**n for n in range(11)]
+        pace, ever = self.pace, 10**9
+        # xet, https; then how often HTTPS is asked, each time after twice as long.
         for name, gigabytes, xet, https, asked in (
-            ("a short one", 4, pace(40), pace(1000), []),
-            ("a healthy one", 23, pace(40), pace(50), doubled[:4]),
-            ("a slow line", 23, pace(0.3), pace(0.3), doubled),
-            ("not by the margin", 23, pace(1), pace(1.9), doubled[:9]),
+            ("a healthy one", 23, pace(40), pace(50), 4),
+            ("a slow line", 23, pace(0.3), pace(0.3), 11),
+            ("not by the margin", 23, pace(1), pace(1.9), 9),
+            ("the end of a file", 23, pace(40, (572, ever, 0.02)), pace(5), 7),
+            ("a count that falls back", 23, pace(40, (30, 30, -1)), pace(50), 4),
+            ("a silent line", 40, pace(40, (400, 300, 0)), pace(50), 5),
+            ("a slow one, silent", 0.6, pace(2, (90, 400, 0)), pace(0.8), 4),
             (
-                "the end of a file",
-                23,
-                pace(40, (572, ever, 0.02)),
-                pace(5),
-                doubled[:7],
+                "both better again",
+                24,
+                pace(10, (420, 510, 1)),
+                pace(9, (420, 510, 1)),
+                6,
             ),
+            ("Xet slow for 8 minutes", 40, pace(40, (100, 480, 0.3)), pace(8), 5),
             (
-                "a count that falls back",
-                23,
-                pace(40, (0, 30, -1)),
-                pace(0),
-                doubled[:4],
-            ),
-            # hf_xet replaces a silent connection after 300 s.
-            ("a silent line", 40, pace(40, (400, 300, 0)), pace(50), doubled[:5]),
-            (
-                "a line slow for both",
+                "both slow for a while",
                 24,
                 pace(10, (405, 330, 0.02)),
                 pace(4, (405, 330, 0.02)),
-                [*doubled[:4], 660, 1320, 2640],
+                6,
             ),
-            (
-                "a jumping pace",
-                40,
-                lambda now: 10 - now // 60 % 2 * 9,
-                pace(5),
-                doubled[:7],
-            ),
+            ("a jumping pace", 40, lambda now: 10 - now // 60 % 2 * 9, pace(5), 7),
         ):
             with self.subTest(name):
-                self.assertEqual(self.watch([gigabytes], xet, https), (None, asked))
+                times = [60 * 2**n for n in range(asked)]
+                self.assertEqual(self.watch([gigabytes], xet, https), (None, times))
 
-    def test_https_is_timed_after_its_first_bytes(self):
-        def pace(*chunks, error=None):
-            def serve(*file, **options):
+    def test_xet_is_not_judged_while_another_process_holds_the_file(self):
+        slow = self.pace(3, (0, 700, 0), (1000, 130, 0))
+        self.assertEqual(self.watch([5], slow, self.pace(1), 700)[0], None)
+
+    def test_a_download_that_ends_while_https_is_timed_leaves_nothing(self):
+        counted, done = mock.Mock(left=1, file=(REPO, 1, 0)), threading.Event()
+        counted.bar.total = 1
+        with (
+            mock.patch.object(hub, "XET_LOOK", 0.001),
+            mock.patch.object(hub, "_https_pace", lambda *file: done.set() or 1),
+            mock.patch.object(hub, "left_xet", None),
+        ):
+            hub._watch_xet(mock.Mock(), counted, done, 2)
+            self.assertIsNone(hub.left_xet)
+
+    def test_https_is_timed_with_its_request_and_the_disk(self):
+        repo = mock.Mock(blobs=tempfile.gettempdir(), revision=COMMIT)
+        repo.name = REPO
+
+        def pace(*chunks, disk=0, error=None):
+            """chunks: (the second each comes at, its bytes)."""
+            second = 0
+
+            def serve():
                 nonlocal second
                 for second, size in chunks:
                     yield bytes(size)
                 if error:
                     raise error
 
-            second = 0
+            def sync(file):
+                nonlocal second
+                second += disk
+
+            response = mock.Mock(iter_bytes=serve)
+            stream = mock.Mock(return_value=contextlib.nullcontext(response))
             with (
-                mock.patch.object(hub, "_range", serve),
+                mock.patch("huggingface_hub.utils.http_stream_backoff", stream),
+                mock.patch.object(hub.os, "fsync", sync),
                 mock.patch.object(hub.time, "monotonic", lambda: second),
             ):
-                return hub._https_pace(REPO, COMMIT, "model.safetensors")
+                came = hub._https_pace(repo, "model.safetensors")
+            # As a download asks: a proxy may treat a part otherwise.
+            self.assertNotIn("range", map(str.lower, stream.call_args[1]["headers"]))
+            return came
 
-        self.assertEqual(pace((9, 700), (10, 4000), (11, 6000)), 5000)
-        self.assertEqual(pace((9, 700), (10, 0)), 0)
-        # Ten seconds are long enough.
-        steady = [(9 + n, 100) for n in range(1, 12)]
-        self.assertEqual(pace((9, 0), *steady, (21, 10**6)), 100)
+        self.assertEqual(pace((2, 4000), (4, 6000)), 2500)
+        self.assertEqual(pace((2, 4000), (4, 6000), disk=6), 1000)
+        # 10 MB are enough, and ten seconds.
+        self.assertEqual(pace((1, 11 * 10**6), (9, 10**7)), 11 * 10**6)
+        self.assertEqual(pace((5, 100), (11, 1000), (12, 10**6)), 100)
         self.assertEqual(pace((9, 100), error=OSError()), 0)
 
     def test_the_pinned_huggingface_hub_ends_a_transfer_so(self):

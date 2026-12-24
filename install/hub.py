@@ -7,7 +7,6 @@ import errno
 import fcntl
 import hashlib
 import importlib.util
-import itertools
 import json
 import os
 import shutil
@@ -89,11 +88,11 @@ LOG_PROGRESS_SECONDS = 30
 # Seconds a download's caller waits on it at a time, the longest Ctrl+C
 # takes to reach that caller (_interruptible).
 INTERRUPT_INTERVAL = 0.1
-# Seconds Xet is looked at a time, the looks it is judged by, as hf_xet replaces a silent
-# connection after 300 s, and how many times sooner HTTPS must bring a file for Xet to be
-# left (_watch_xet).
+# Seconds Xet is looked at a time, the looks it is judged by, twice the 300 s after which
+# hf_xet replaces a silent connection, and how many times sooner HTTPS must bring a file
+# for Xet to be left (_watch_xet).
 XET_LOOK = 30
-XET_LOOKS = 12
+XET_LOOKS = 20
 XET_MARGIN = 2
 
 # Whether Repository.download reports its progress as JSON lines on stdout,
@@ -1107,32 +1106,30 @@ def _remove_partial_files(blobs):
 
 def _watch_xet(repo, counted, done, margin):
     """Leave Xet once HTTPS, timed then, would bring a file from its start margin times
-    sooner than Xet its rest. Xet's pace is the mean of the last XET_LOOKS that brought
-    something, no less than the last one's, and its best look before there are so many.
-    HTTPS is asked each time the download has lasted twice as long, and where Xet fell
-    behind the best pace known of the line, but not with margin looks or less to go."""
+    sooner than Xet its rest. HTTPS is timed after two looks and each time Xet has lasted
+    twice as long. Xet's pace is the mean of those of its last XET_LOOKS that brought
+    something, no less than the last one's."""
     global left_xet
     from huggingface_hub import constants
     from huggingface_hub.utils._xet import abort_xet_session
 
-    looks, best, due = deque(maxlen=XET_LOOKS), 0.0, 2
-    for look in itertools.count(1):
+    paces, look, due = deque(maxlen=XET_LOOKS), 0, 2
+    while True:
         before = counted.left
         if done.wait(XET_LOOK):
             return
-        left = counted.left
-        looks.append(max(before - left, 0) / XET_LOOK)
-        mean = sum(looks) / max(sum(map(bool, looks)), 1)
-        pace = max(looks if look < XET_LOOKS else (mean, looks[-1]))
-        best = max(best, pace)
-        name, size, after = counted.file
-        if size > constants.MAX_HTTP_DOWNLOAD_SIZE or left <= after:
+        left, (name, size, after) = counted.left, counted.file
+        if not getattr(counted.bar, "total", 0):
             continue
-        needed = margin * pace * size / (left - after)
-        if (look >= due or best > needed) and left > margin * XET_LOOK * pace:
-            best, due = _https_pace(repo.name, repo.revision, name), 2 * look
-            if best > needed and not done.is_set():
-                break
+        look += 1
+        paces.append(max(before - left, 0) / XET_LOOK)
+        if look < due or size > constants.MAX_HTTP_DOWNLOAD_SIZE:
+            continue
+        due = 2 * look
+        pace = max(sum(paces) / max(sum(map(bool, paces)), 1), paces[-1])
+        https = _https_pace(repo, name)
+        if https * (left - after) > margin * pace * size and not done.is_set():
+            break
     left_xet = XET_SLOWER
     # Again until it took: between two files there is nothing to end.
     while not done.wait(INTERRUPT_INTERVAL):
@@ -1169,24 +1166,22 @@ def _fetch(repo, names, counted, margin=XET_MARGIN):
         counted.received = 0
 
     files = {name: size for name in names for size, _ in repo.missing([name])}
-    large = max(files.values(), default=0) > constants.MAX_HTTP_DOWNLOAD_SIZE
+    large = [n for n in files if files[n] > constants.MAX_HTTP_DOWNLOAD_SIZE]
     allowed = left_xet or not constants.HF_HUB_DISABLE_XET
     if allowed and importlib.util.find_spec("hf_xet"):
-        before, left, done = left_xet, sum(files.values()), threading.Event()
+        before, todo = left_xet, large if left_xet else files
+        left, done = sum(files.values()), threading.Event()
         watch = (repo, counted, done, margin)
         threading.Thread(target=_watch_xet, args=watch, daemon=True).start()
         try:
-            for name in sorted(files, key=files.get, reverse=True):
-                large = files[name] > constants.MAX_HTTP_DOWNLOAD_SIZE
-                if left_xet and not large:
-                    break
+            for name in sorted(todo, key=files.get, reverse=True):
                 left -= files[name]
                 counted.file = name, files[name], left
                 download([name], xet=True)
-            else:
+            if not left_xet:
                 return download(names, xet=True)
         except RuntimeError as error:
-            if large:
+            if counted.file[0] in large:
                 raise models.ModelError(
                     f"Xet download from {repo.name} failed ({reason(error)}), and HTTPS "
                     "brings no file over 50 GB: try again"
@@ -1211,26 +1206,46 @@ def _fetch(repo, names, counted, margin=XET_MARGIN):
     return _fetch(repo, names, counted, 2 * margin)
 
 
-def _https_pace(repo_id, revision, name):
-    """The bytes a second HTTPS brings of a file after its first, for 10 MB or 10 s; 0
-    where it fails."""
-    from huggingface_hub import constants
+def _https_pace(repo, name):
+    """The bytes a second HTTPS brings onto the disk of the first 10 MB, or 10 s, of a
+    file, asked for whole as a download asks; 0 where it fails."""
+    from huggingface_hub import constants, hf_hub_url
+    from huggingface_hub.utils import (
+        build_hf_headers,
+        hf_raise_for_status,
+        http_stream_backoff,
+    )
 
-    once = {"retry_on_exceptions": (), "retry_on_status_codes": ()}
-    chunks = _range(repo_id, revision, name, 0, constants.DOWNLOAD_CHUNK_SIZE, **once)
-    with suppress(models.ModelError, *network_errors()):
-        next(chunks, None)
-        came, begun = 0, time.monotonic()
-        for chunk in chunks:
-            came += len(chunk)
-            if time.monotonic() - begun > constants.HF_HUB_DOWNLOAD_TIMEOUT:
+    came, begun = 0, time.monotonic()
+    with (
+        suppress(*network_errors()),
+        tempfile.TemporaryFile(dir=repo.blobs, buffering=0) as file,
+        http_stream_backoff(
+            "GET",
+            hf_hub_url(repo.name, name, revision=repo.revision),
+            headers=build_hf_headers(),
+            timeout=constants.HF_HUB_DOWNLOAD_TIMEOUT,
+            retry_on_exceptions=(),
+            retry_on_status_codes=(),
+        ) as response,
+    ):
+        hf_raise_for_status(response)
+        for chunk in response.iter_bytes():
+            came += file.write(chunk)
+            if (
+                came >= constants.DOWNLOAD_CHUNK_SIZE
+                or time.monotonic() - begun > constants.HF_HUB_DOWNLOAD_TIMEOUT
+            ):
                 break
+        os.fsync(file.fileno())
         return came / (time.monotonic() - begun)
     return 0.0
 
 
-def _range(repo_id, revision, name, start, length, **options):
-    """length bytes of a file at revision from start, as one range request brings them."""
+def read_range(repo_id, revision, name, start, length):
+    """length bytes of a file at revision from start, by one range request, retried
+    where the connection drops."""
+    import httpx
     from huggingface_hub import constants, hf_hub_url
     from huggingface_hub.utils import (
         build_hf_headers,
@@ -1245,28 +1260,19 @@ def _range(repo_id, revision, name, start, length, **options):
         "Accept-Encoding": "identity",
     }
     url = hf_hub_url(repo_id, name, revision=revision)
-    timeout = constants.HF_HUB_DOWNLOAD_TIMEOUT
-    with http_stream_backoff(
-        "GET", url, headers=headers, timeout=timeout, **options
-    ) as response:
-        hf_raise_for_status(response)
-        if response.status_code != 206:
-            raise models.ModelError(f"the Hub did not serve a range of {name}")
-        yield from response.iter_bytes()
-
-
-def read_range(repo_id, revision, name, start, length):
-    """length bytes of a file at revision from start, by one range request, retried
-    where the connection drops."""
-    import httpx
-
     for attempt in range(3):
-        data = bytearray()
         try:
-            for chunk in _range(repo_id, revision, name, start, length):
-                data += chunk
-                if len(data) > length:
-                    break
+            with http_stream_backoff(
+                "GET", url, headers=headers, timeout=constants.HF_HUB_DOWNLOAD_TIMEOUT
+            ) as response:
+                hf_raise_for_status(response)
+                if response.status_code != 206:
+                    raise models.ModelError(f"the Hub did not serve a range of {name}")
+                data = bytearray()
+                for chunk in response.iter_bytes():
+                    data += chunk
+                    if len(data) > length:
+                        break
         except (httpx.NetworkError, httpx.RemoteProtocolError, httpx.TimeoutException):
             if attempt == 2:
                 raise
@@ -1383,19 +1389,22 @@ def _network_counter():
     """A tqdm class for snapshot_download that counts in `received` the bytes
     its network bar is told have arrived, and draws none of its bars. `left`: the bytes
     still to come, as _download_progress counts them. `file`: the name and size of the
-    one Xet brings, and the bytes of those after it."""
+    one Xet brings, and the bytes of those after it. `bar`: the network bar, whose total
+    stays 0 while another process holds the file."""
     from huggingface_hub.utils import tqdm
 
     lock = threading.Lock()
 
     class Counted(tqdm):
         received = left = 0
-        file = None, 0, 0
+        file, bar = (None, 0, 0), None
 
         def __init__(self, *args, **kwargs):
             self.network = kwargs.get("name") == NETWORK_BAR
             kwargs["disable"] = True
             super().__init__(*args, **kwargs)
+            if self.network:
+                Counted.bar = self
 
         def update(self, n=1):
             if self.network and n:

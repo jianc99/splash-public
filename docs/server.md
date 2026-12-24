@@ -34,11 +34,11 @@ one its terms accepted on its Hub page. A model's files download one at a time
 over Xet, Hugging Face's storage, which fetches each over many connections; a
 Xet download that fails, as when Hugging Face answers 429 Too Many Requests,
 starts again over HTTPS from the files it finished. So does one much slower than
-HTTPS: Splash times at most 10 MB of the file over HTTPS after a minute, then
-ever more seldom and where Xet slows down, and leaves Xet once HTTPS would bring
-the whole file in half the time that Xet, at its pace of the last six
-minutes, needs for the rest of it. Should that download break off, it goes on
-over Xet. `HF_HUB_DISABLE_XET=1 splash serve …` downloads over HTTPS from the
+HTTPS: Splash times at most 10 MB of the file over HTTPS after a minute, and
+again each time the download has lasted twice as long, and leaves Xet once HTTPS
+would bring the whole file in half the time that Xet, at its pace of the last
+ten minutes, needs for the rest of it. Should that download break off, it goes
+on over Xet. `HF_HUB_DISABLE_XET=1 splash serve …` downloads over HTTPS from the
 start, as does the app, opened again, with `export HF_HUB_DISABLE_XET=1` in
 `~/.zshrc`; a file over 50 GB comes over Xet only. Ctrl+C
 stops serving, and a second Ctrl+C stops the engine at once; stop before
