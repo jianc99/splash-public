@@ -21,12 +21,7 @@ class ServeRecordTests(unittest.TestCase):
         )
 
     def test_a_record_other_than_starting_or_ready_is_best_effort(self):
-        """A later phase before ready, a step of the warm-up, a refusal or a
-        failure that cannot be recorded is a warning line of its own, naming
-        the record and the system's error, and raises nothing: the start, or
-        the failure it records, stays as it was. So do the records of a
-        server that was ready, of its engine's relaunch and of that engine
-        serving: the server serves on."""
+        """A warning line names the record and the system's error."""
         for path, reason in self.unwritable:
             for write in (
                 partial(serve_record.entered, phase="loading"),
@@ -58,10 +53,7 @@ class ServeRecordTests(unittest.TestCase):
     def test_a_starting_or_ready_record_that_cannot_be_written_fails_the_start(
         self,
     ):
-        """The app takes a start for ready from its record alone: a starting
-        record, which replaces an earlier process's, or a ready record that
-        cannot be written raises, naming the record and the system's error,
-        and logs nothing of its own."""
+        """The app takes a start for ready from its record alone."""
         for path, reason in self.unwritable:
             for write in (serve_record.starting, serve_record.ready):
                 with (

@@ -30,11 +30,7 @@ std::span<std::byte> KvReadBuffer::hold(uint64_t bytes) {
 
 std::optional<std::span<const std::byte>> readKvCopy(const KvCopy &copy, kv::SlotRange range,
                                                      KvReadBuffer &buffer) {
-  // The aligned range around the bytes, and a unit more: an adopted copy
-  // reads the whole segments a range touches (SlotFile::readAt), and a range
-  // of segments (the index, a block's record, a layer's, a whole page's)
-  // leaves at most the room after a record, less than a unit, outside
-  // (kv::SlotFormat).
+  // An adopted copy reads the whole segments a range touches (SlotFile::readAt), so the hold is a unit more.
   return copy.readAt(range.offset, range.bytes,
                      buffer.hold(alignUp(range.offset % kAlignment + range.bytes) + kAlignment));
 }

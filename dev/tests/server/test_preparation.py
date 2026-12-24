@@ -71,10 +71,7 @@ class WatchedLock:
 
 class PreparationTests(HarnessTestCase):
     def test_a_request_waits_for_the_pdf_worker_without_a_preparation_slot(self):
-        # One worker renders PDFs. A request that waits for it, while another
-        # PDF renders, gives its preparation slot back, so the only slot
-        # prepares other requests meanwhile, and takes it again to finish; a
-        # request whose PDF fails to render ends without one.
+        # The only slot prepares other requests meanwhile.
         app = make_frontend(
             ImagePadTokenizer(),
             SimpleNamespace(status=lambda: {}, strict_thinking_stats=lambda: {}),
