@@ -188,6 +188,7 @@ TEST_DFLASH_BATCH_CONTROL_TEST := $(ENGINE_TEST_BUILD)/dflash-batch-control
 TEST_DRAFT_ATTENTION_TEST := $(ENGINE_TEST_BUILD)/draft-attention
 TEST_GDN_DECODE_TEST := $(ENGINE_TEST_BUILD)/gdn-decode
 TEST_DRAFT_SELECTOR_TEST := $(ENGINE_TEST_BUILD)/draft-selector
+TEST_DRAFT_SELECTOR_LONG_TEST := $(ENGINE_TEST_BUILD)/draft-selector-15
 TEST_DRAFT_HEAD_TEST := $(ENGINE_TEST_BUILD)/draft-head
 TEST_TARGET_SAMPLING_TEST := $(ENGINE_TEST_BUILD)/target-sampling
 TEST_TARGET_SAMPLING_WIDE_TEST := $(ENGINE_TEST_BUILD)/target-sampling-16
@@ -227,7 +228,6 @@ TEST_STATE_CODEC_AIR := $(ENGINE_TEST_BUILD)/state-codec-test.air
 # convolution-mix-kernels checks the gates' kernels against: in the
 # production-and-test library.
 TEST_MESSAGE_GATE_AIR := $(ENGINE_TEST_BUILD)/message-gate-test.air
-TEST_RMS_NORM_EPILOGUE_AIR := $(ENGINE_TEST_BUILD)/rms-norm-epilogue-test.air
 # The NVFP4 KV codec's steps one input a thread (kv_nvfp4_test.metal), which
 # paged-attention-plan checks against its fp64 reference: in the
 # production-and-test library.
@@ -239,6 +239,7 @@ TEST_Q8_LIB := $(ENGINE_TEST_BUILD)/q8-paged-kv.metallib
 TEST_Q8_KERNEL_SOURCES := \
 	runtime/metal/kernels/shared/paged_attention.metal \
 	runtime/metal/kernels/prefill/chunk_attention.metal \
+	runtime/metal/kernels/decode/lane_attention.metal \
 	runtime/metal/kernels/shared/attention_splits.metal \
 	runtime/metal/kernels/shared/kv_path_commit.metal \
 	runtime/metal/kernels/shared/sparse_attention.metal
@@ -359,6 +360,7 @@ TEST_METAL_TARGETS := $(TEST_DRAFT_PREPARATION) \
 	$(TEST_DRAFT_ATTENTION_TEST) \
 	$(TEST_GDN_DECODE_TEST) \
 	$(TEST_DRAFT_SELECTOR_TEST) \
+	$(TEST_DRAFT_SELECTOR_LONG_TEST) \
 	$(TEST_DRAFT_HEAD_TEST) \
 	$(TEST_TARGET_SAMPLING_TEST) \
 	$(TEST_TARGET_SAMPLING_WIDE_TEST) \
@@ -381,7 +383,7 @@ TEST_METAL_TARGETS := $(TEST_DRAFT_PREPARATION) \
 TEST_KERNEL_CONFIG_TARGETS := $(TEST_Q8_KERNEL_AIRS) $(TEST_RESIDENCY_AIR) \
 	$(TEST_Q8_ATTENTION_LIB) $(TEST_GGUF_DEQUANT_AIR) $(TEST_GGUF_DEQUANT_LIB) $(TEST_GGUF_MOE_AIR) \
 	$(TEST_ATTENTION_STORE_AIR) $(TEST_STATE_CODEC_AIR) $(TEST_MESSAGE_GATE_AIR) \
-	$(TEST_RMS_NORM_EPILOGUE_AIR) $(TEST_MIX_CONV_PRECISION_AIR) $(TEST_KV_NVFP4_AIR)
+	$(TEST_MIX_CONV_PRECISION_AIR) $(TEST_KV_NVFP4_AIR)
 # Every other output that records the test configuration, including
 # standalone benchmarks, real-model tests and intermediate test AIRs/metallibs.
 TEST_CONFIG_TARGETS := $(filter-out $(LIB) $(HOST_STEP_LIB) $(TEST_KERNEL_CONFIG_TARGETS), \
@@ -603,8 +605,9 @@ $(TEST_DRAFT_ATTENTION_TEST): dev/tests/engine/draft_attention_metal_test.mm \
 		$(ENGINE_LIBRARY) $(LIB)
 $(TEST_GDN_DECODE_TEST): dev/tests/engine/gdn_decode_metal_test.mm \
 		$(ENGINE_LIBRARY) $(LIB)
-$(TEST_DRAFT_SELECTOR_TEST): dev/tests/engine/draft_selector_metal_test.mm \
+$(TEST_DRAFT_SELECTOR_TEST) $(TEST_DRAFT_SELECTOR_LONG_TEST): dev/tests/engine/draft_selector_metal_test.mm \
 		$(ENGINE_LIBRARY) $(LIB)
+$(TEST_DRAFT_SELECTOR_LONG_TEST): ENGINE_TEST_CXXFLAGS += -DDRAFT_SELECTOR_POSITIONS=15
 $(TEST_DRAFT_HEAD_TEST): dev/tests/engine/draft_head_metal_test.mm \
 		$(ENGINE_LIBRARY) $(LIB)
 $(TEST_TARGET_SAMPLING_TEST): dev/tests/engine/target_sampling_metal_test.mm \
@@ -645,6 +648,7 @@ $(TEST_INKLING2_TARGET): dev/tests/engine/inkling2_target_test.mm \
 $(TEST_MUSE_GLIMMER_IMAGE_ROWS): dev/tests/engine/muse_glimmer_image_rows_test.mm \
 		$(ENGINE_INSTRUMENTED_RUNTIME_OBJECT) $(ENGINE_LIBRARY) $(LIB)
 $(TEST_MUSE_GLIMMER_TARGET): dev/tests/engine/muse_glimmer_target_test.mm \
+		$(ENGINE_INSTRUMENTED_METAL_OBJECT) $(ENGINE_INSTRUMENTED_ANE_OBJECT) \
 		$(ENGINE_INSTRUMENTED_RUNTIME_OBJECT) $(ENGINE_LIBRARY) $(LIB)
 $(TEST_TEACHER_LOGITS): dev/benchmarks/teacher_logits.mm \
 		dev/tools/LoadOptions.hpp \
@@ -681,7 +685,7 @@ $(TEST_MODEL_CONFIGURATION) $(TEST_DRAFT_PREPARATION) $(TEST_GGUF_PROJECTION) $(
 		$(TEST_CONVOLUTION_MIX_KERNELS) \
 		$(TEST_GDN_METAL_TEST) $(TEST_STATE_CODEC_TEST) $(TEST_ATTENTION_PLAN) $(TEST_LINEAR_PLAN) \
 		$(TEST_DFLASH_BATCH_CONTROL_TEST) $(TEST_DRAFT_ATTENTION_TEST) \
-		$(TEST_GDN_DECODE_TEST) $(TEST_DRAFT_SELECTOR_TEST) $(TEST_DRAFT_HEAD_TEST) \
+		$(TEST_GDN_DECODE_TEST) $(TEST_DRAFT_SELECTOR_TEST) $(TEST_DRAFT_SELECTOR_LONG_TEST) $(TEST_DRAFT_HEAD_TEST) \
 		$(TEST_TARGET_SAMPLING_TEST) $(TEST_TARGET_SAMPLING_WIDE_TEST) $(TEST_DENSE_ATTENTION_TEST) $(TEST_INKLING_VISION_METAL_TEST) \
 		$(TEST_MUSE_GLIMMER_VISION_METAL_TEST) $(TEST_MUSE_GLIMMER_IMAGE_ROWS) \
 		$(TEST_DENSE_LINEAR_TEST) $(TEST_Q8_METAL_TEST) $(TEST_Q8_STORAGE_TEST) $(TEST_ATTENTION_VARIANTS) \
@@ -730,9 +734,8 @@ $(TEST_BACKEND_BENCHMARK): dev/benchmarks/backend_benchmark.mm \
 $(TEST_Q8_AIR): dev/tests/engine/q8_page_format_oracle.metal runtime/metal/abi/ExecutionGeometry.h
 $(TEST_METAL_BACKEND_AIR): dev/tests/engine/metal_backend_test.metal
 $(TEST_ATTENTION_STORE_AIR): dev/tests/engine/attention_store_test.metal $(KERNEL_HEADERS)
-$(TEST_RMS_NORM_EPILOGUE_AIR): dev/tests/engine/rms_norm_epilogue_test.metal $(KERNEL_HEADERS)
 
-$(TEST_Q8_AIR) $(TEST_METAL_BACKEND_AIR) $(TEST_ATTENTION_STORE_AIR) $(TEST_RMS_NORM_EPILOGUE_AIR): | $(ENGINE_TEST_BUILD)
+$(TEST_Q8_AIR) $(TEST_METAL_BACKEND_AIR) $(TEST_ATTENTION_STORE_AIR): | $(ENGINE_TEST_BUILD)
 	$(RUN_CONFIGURED) $(METAL) $(TEST_METALFLAGS) -c $(filter %.metal,$^) -o $@
 
 $(ENGINE_TEST_BUILD)/kernels/%.air: runtime/metal/kernels/%.metal \
@@ -774,8 +777,7 @@ $(TEST_HOST_STEP_LIB): $(TEST_HOST_STEP_AIR)
 # message_gate_test.metal's reference path and kv_nvfp4_test.metal's codec
 # steps. It relinks whenever the production library does.
 $(TEST_PRODUCTION_LIB): $(PRODUCTION_AIRS) $(TEST_METAL_BACKEND_AIR) $(TEST_GGUF_MOE_AIR) $(TEST_ATTENTION_STORE_AIR) \
-		$(TEST_STATE_CODEC_AIR) $(TEST_MESSAGE_GATE_AIR) $(TEST_RMS_NORM_EPILOGUE_AIR) $(TEST_MIX_CONV_PRECISION_AIR) \
-		$(TEST_KV_NVFP4_AIR) \
+		$(TEST_STATE_CODEC_AIR) $(TEST_MESSAGE_GATE_AIR) $(TEST_MIX_CONV_PRECISION_AIR) $(TEST_KV_NVFP4_AIR) \
 		$(LIB)
 
 $(TEST_GGUF_DEQUANT_LIB) $(TEST_Q8_LIB) $(TEST_Q8_ATTENTION_LIB) $(TEST_METAL_BACKEND_LIB) \
@@ -788,22 +790,8 @@ verify-build-identity: $(TARGET) $(BUILD_ID_HEADER) $(BUILD_ID_STAMP)
 		--header $(BUILD_ID_HEADER) --stamp $(BUILD_ID_STAMP) \
 		$(BUILD_ID_CONSTANT_ARGS) --binary $(TARGET)
 
-# Metal kernel tests run with GPU-side bounds checking so a kernel that writes
-# past host-sized scratch fails here instead of corrupting memory under the
-# real model. (The API debug layer is not enabled: it misestimates the 32-row
-# prefill kernels' threadgroup memory, which Metal itself reports as 32768.)
-# The kernels that validation compiles to other values than they give without
-# it run again without it: gguf-projection's af8g32 prefill, which only
-# Apple9's compiles otherwise but every GPU runs again, as make tells no
-# family apart, and the bitwise sections of the tests that have them.
-# relative-attention runs again whole: its splits hand their partials and sums
-# to the last of them through coherent memory and fences, which validation's
-# instrumented code may order otherwise; without it they run as production
-# runs them. runtime-resources and pressure-serving run without it alone: a
-# start's memory audit holds Metal's own count of the process's memory to the
-# backend's buffers and what it measured outside them, and validation adds
-# memory of its own there (226 MB on a 10-core M4, 10% of the peak), which the
-# audit has no account of.
+# GPU-side bounds checking; docs/validate.md names the tests that run again, or only, without it. The API debug layer
+# stays off, as it misestimates the threadgroup memory of the 32-row prefill kernels.
 METAL_TEST_ENV := MTL_SHADER_VALIDATION=1
 test-engine: test-engine-cpu test-engine-metal
 
@@ -888,12 +876,15 @@ test-engine-metal: $(TEST_METAL_TARGETS)
 	$(METAL_TEST_ENV) $(TEST_GGUF_DEQUANT) $(TEST_GGUF_DEQUANT_LIB)
 	$(METAL_TEST_ENV) $(TEST_GGUF_ROTATION) $(LIB)
 	$(METAL_TEST_ENV) $(TEST_GGUF_PROJECTION) $(TEST_PRODUCTION_LIB)
-	GGUF_PROJECTION_ONLY=prefill SPLASH_TEST_FORMATS=af8g32 $(TEST_GGUF_PROJECTION) $(TEST_PRODUCTION_LIB)
+	GGUF_PROJECTION_ONLY=prefill,int8 SPLASH_TEST_FORMATS=af4g64,af6g64,af8g32,q4k,q5k,iq3xxs,iq4nl,nvfp4 \
+		$(TEST_GGUF_PROJECTION) $(TEST_PRODUCTION_LIB)
 	$(METAL_TEST_ENV) $(TEST_TRELLIS) $(LIB)
 	$(METAL_TEST_ENV) $(TEST_TRELLIS_LINEAR) $(LIB)
 	$(METAL_TEST_ENV) $(TEST_TRELLIS_MOE) $(LIB)
 	$(METAL_TEST_ENV) $(TEST_LORA_PROJECTION) $(LIB)
 	$(METAL_TEST_ENV) $(TEST_LORA_PEFT) $(LIB)
+	$(TEST_LORA_PEFT) $(LIB) muse
+	$(TEST_LORA_PEFT) $(LIB) formats
 	$(METAL_TEST_ENV) $(TEST_ANE_FFN) $(LIB) kernels
 	$(TEST_ANE_FFN) $(LIB) split
 	$(TEST_ANE_FFN) $(LIB) faults
@@ -917,6 +908,7 @@ test-engine-metal: $(TEST_METAL_TARGETS)
 	$(METAL_TEST_ENV) $(TEST_CONVOLUTION_MIX_KERNELS) $(TEST_PRODUCTION_LIB)
 	$(TEST_CONVOLUTION_MIX_KERNELS) $(TEST_PRODUCTION_LIB) bitwise
 	$(METAL_TEST_ENV) $(TEST_ATTENTION_PLAN) $(TEST_PRODUCTION_LIB)
+	$(TEST_ATTENTION_PLAN) $(TEST_PRODUCTION_LIB) 16x2-sparse-int8
 	$(METAL_TEST_ENV) $(TEST_ATTENTION_VARIANTS) $(TEST_PRODUCTION_LIB)
 	$(METAL_TEST_ENV) $(TEST_ATTENTION_VARIANTS_KV2) $(TEST_PRODUCTION_LIB)
 	$(METAL_TEST_ENV) $(TEST_RELATIVE_ATTENTION) $(LIB)
@@ -939,6 +931,7 @@ test-engine-metal: $(TEST_METAL_TARGETS)
 	$(METAL_TEST_ENV) $(TEST_DRAFT_ATTENTION_TEST) $(LIB)
 	$(METAL_TEST_ENV) $(TEST_GDN_DECODE_TEST) $(LIB)
 	$(METAL_TEST_ENV) $(TEST_DRAFT_SELECTOR_TEST) $(LIB)
+	$(METAL_TEST_ENV) $(TEST_DRAFT_SELECTOR_LONG_TEST) $(LIB)
 	$(METAL_TEST_ENV) $(TEST_DRAFT_HEAD_TEST) $(LIB)
 	$(METAL_TEST_ENV) $(TEST_TARGET_SAMPLING_TEST) $(LIB)
 	$(METAL_TEST_ENV) $(TEST_TARGET_SAMPLING_WIDE_TEST) $(LIB)
@@ -953,42 +946,12 @@ test-engine-metal: $(TEST_METAL_TARGETS)
 	$(TEST_PRESSURE_SERVING) $(LIB)
 
 .PHONY: test-real test-vision-real
-# Select by the installed family's vision weights. Muse has separate
-# references for the INT4 and BF16 towers, each with a -video companion.
-# Nothing is printed when the installation serves no vision (vision_format
-# none: --language-only, or a GGUF without an mmproj). vision-encoder runs
-# twice on each: under shader validation, where it holds the fp32 parity on
-# real shapes and compares no embedding digests (validation compiles the
-# shaders to other bits), and without it, where it compares the fixture's
-# pinned digests too.
-# ORACLE_ARGS: options every run of the runtime oracle takes besides its own,
-# as the oracle takes them (model_runtime_oracle_test.mm), an option given
-# twice taking its later value. A block-sparse target's spill check runs in
-# each but the last: by default, with two staging buffers, and at 32K tokens
-# with the cache's default window, so a --spill-tokens here replaces the
-# size of each. The last checks a branched lane's path against the
-# same step with its tree's other rows replaced, and on a target whose expert
-# tiles follow their routes the states captured inside commands, on a backend
-# that runs every expert tile on the staged tile (--siblings-only). Each stops
-# before its prompts, naming what fits, where the memory
-# plan's limit leaves less than it holds beside the weights: up to 4.3 GB
-# for Qwen3.8-Flash-Next's default checks, and 5.9 GB for its 32K check (on
-# the 24 GB M6, 11-02: the spill runtime's arenas 2.27 GB, four FP32 lane
-# states 1.11 GB, 17 Full extents 1.84 GB, the hot block cache's floor for
-# two lanes 0.61 GB, Index extents and staging). On a 24 GB Mac every run
-# takes ORACLE_ARGS="--expert-memory 6656M --ple-memory 237M", or
-# "--expert-memory 5632M --ple-memory 237M" where the installation serves
-# vision, whose default checks alone fit only up to about 7700M of experts
-# (docs/validate.md). Without --ple-memory the oracle loads
-# Qwen3.8-Flash-Next's PLE table whole (the weights then need 37555 MiB, M6
-# 11-03) where splash serve streams it; 237M is the row cache splash serve
-# gives it on the M6. Qwen4-35B-A3B's runs take --ple-memory 198M, about the
-# row cache splash serve gives its 10986 MiB table (199 MiB, docs/validate.md).
+# Muse's INT4 and BF16 towers have references of their own, each with a -video companion. vision-encoder compares their
+# digests only without shader validation, which compiles the kernels to other bits.
+# ORACLE_ARGS: options of every run of the runtime oracle besides its own, which they replace. docs/validate.md says what
+# each run checks and what a 24 GB Mac takes.
 ORACLE_ARGS ?=
-# The lanes of the oracle's batched and sibling runs: by default eight, the
-# most a step holds on the decode tiles; up to the runtime's 64 where the
-# Mac's memory holds them, the checks of branched and sibling paths running
-# the widths up to 32, where a step holds a verify block a lane.
+# The lanes of the oracle's batched and sibling runs.
 ORACLE_LANES ?= 8
 VISION_FIXTURE_FAMILY := from dev.tools.vision_reference import fixture_family; \
 	from pathlib import Path; import sys; print(fixture_family(Path(sys.argv[1])))
@@ -1000,7 +963,7 @@ test-vision-real: preflight $(TARGET) $(TEST_VISION_ENCODER_TEST) $(LIB)
 				$(METAL_TEST_ENV) $(TEST_VISION_ENCODER_TEST) $(LIB) "$(MODEL_ROOT)" "$$fixture" && \
 				$(TEST_VISION_ENCODER_TEST) $(LIB) "$(MODEL_ROOT)" "$$fixture" || exit 1; \
 			done; \
-		else echo "vision parity: skipped, the installation serves text only"; fi
+		else echo "vision parity: skipped, no reference for a text-only installation or an MLX affine tower"; fi
 
 test-real: test-vision-real $(TEST_MODEL_RUNTIME_ORACLE)
 	$(TEST_MODEL_RUNTIME_ORACLE) $(LIB) "$(MODEL_ROOT)" --ane-ffn-share 0 $(ORACLE_ARGS)

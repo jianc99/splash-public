@@ -65,13 +65,14 @@ class ResponseTimingsTests(HarnessTestCase):
                                 response["usage"]["completion_tokens"],
                             )
                             self.assertEqual(
-                                timings["prompt_n"], response["usage"]["prompt_tokens"]
+                                timings["prompt_n"] + timings["cache_n"],
+                                response["usage"]["prompt_tokens"],
                             )
                         count = sum(map(len, batches))
                         self.assertEqual(
                             timings,
                             {
-                                "prompt_n": 2,
+                                "prompt_n": 2 - cached,
                                 "prompt_ms": 1.0,
                                 "prompt_per_second": (2 - cached) * 1000.0,
                                 "predicted_n": count,
@@ -83,9 +84,7 @@ class ResponseTimingsTests(HarnessTestCase):
                         )
 
     def test_messages_and_responses_report_chats_timings(self):
-        # The same generation's timings, in a complete response and in the
-        # event that ends a stream: Messages message_delta, Responses
-        # response.completed or, at the output limit, response.incomplete.
+        # Also in the event that ends a stream.
         def timings(path, body, reason="stop"):
             harness = Harness(FakeRuntime(Plan([[14, 15], [14, 15, 4]], reason)))
             try:

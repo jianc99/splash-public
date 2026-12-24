@@ -1,6 +1,7 @@
 import json
 import math
 import os
+import signal
 import socket
 import subprocess
 import sys
@@ -221,6 +222,18 @@ class DocumentWorkerTests(unittest.TestCase):
         self.assertFalse(document_worker._workers)
         self.assertFalse(documents._cache)
 
+    def test_a_worker_whose_server_is_gone_ends_by_the_clock(self):
+        limits = json.dumps(asdict(full_render_limits()))
+        # Its PDF never comes: it waits and takes no CPU time.
+        source, written = os.pipe()
+        self.addCleanup(os.close, source)
+        self.addCleanup(os.close, written)
+        process = document_worker._start(
+            ["-m", "server.document_worker", limits, "0.1"], source, subprocess.DEVNULL
+        )
+        self.addCleanup(document_worker._stop, process)
+        self.assertEqual(process.wait(timeout=20), -signal.SIGALRM)
+
     def test_spawn_failure_is_transient_and_leaves_no_worker(self):
         with mock.patch.object(
             document_worker.subprocess, "Popen", side_effect=OSError
@@ -233,13 +246,8 @@ class DocumentWorkerTests(unittest.TestCase):
         self.assertFalse(documents._cache)
 
     def test_a_disk_that_cannot_hold_its_files_refuses_the_pdf_for_now(self):
-        # The PDF the worker reads and the file it writes its pages to: a
-        # disk that cannot hold either refuses the PDF with the 503 of one
-        # the server cannot take now, as a worker that cannot start does,
-        # before any worker starts. The PDF is written unbuffered, the rest
-        # of it again where the disk filled (FillingDisk), which a buffered
-        # file, or a write that left the rest unwritten, would not; each
-        # file is closed.
+        # FillingDisk takes part of a write: the rest must be written again, not left to
+        # a buffer.
         payload = pdf_bytes()
         sources, made = [], []
 
@@ -387,9 +395,8 @@ class SandboxTests(unittest.TestCase):
             )
 
     def test_each_start_follows_an_upgrade_of_the_interpreter(self):
-        # An upgrade under a running server repoints a link on the way to the
-        # interpreter (Homebrew's opt, uv's minor version), and the kernel
-        # checks the next worker by the new real paths.
+        # An upgrade repoints a link on the way to the interpreter, and the kernel
+        # checks real paths.
         with tempfile.TemporaryDirectory() as folder:
             base = Path(os.path.realpath(folder))
             old, new = base / "3.13.1", base / "3.13.2"
@@ -430,10 +437,8 @@ class SandboxTests(unittest.TestCase):
         self.assertEqual(refused, (document_worker.SANDBOX_FAILED, b""))
 
     def test_a_framework_interpreter_starts_its_app(self):
-        # Homebrew's and python.org's interpreter is a launcher that resolves
-        # its folder and starts the framework's Python.app, as CI's does;
-        # Homebrew's prefix is a link (/opt/homebrew/opt), and the kernel
-        # checks what starts by its real path.
+        # Homebrew's and python.org's interpreter is a launcher that starts the
+        # framework's Python.app.
         with tempfile.TemporaryDirectory() as folder:
             real = Path(os.path.realpath(folder), "Cellar", "Versions", "3.13")
             app = real / "Resources" / "Python.app" / "Contents" / "MacOS" / "Python"
