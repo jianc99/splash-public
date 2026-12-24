@@ -259,6 +259,13 @@ struct ExpertStore::Impl {
       const ExpertChunkLayout own = chunkLayout.withoutLoan();
       return own.first(own.floorChunks) == uint64_t{blocks} * experts;
     }
+    // A last chunk that stays without the loan takes the place behind the whole ones, or its own again.
+    void moveLastChunk() {
+      const uint32_t place = chunkLayout.chunkOf(chunkLayout.slots);
+      if (chunkLayout.slots == slots || place == chunkLayout.chunks) return;
+      std::swap(buffers[place], buffers.back());
+      chunks.exchange(place, withLoan.chunks - 1);
+    }
   };
   struct Block final {
     uint32_t size = 0;
@@ -974,7 +981,7 @@ void ExpertStore::Impl::move(Size &size, uint32_t from, uint32_t to) {
   // Without plane1 its region is meta's and has no run of its own.
   const std::vector<metal::MetalBuffer> &regions = *size.chunks.planes();
   const uint32_t fromChunk = size.chunkLayout.chunkOf(from), toChunk = size.chunkLayout.chunkOf(to);
-  const uint64_t fromLocal = from - size.chunkLayout.first(fromChunk), toLocal = to - size.chunkLayout.first(toChunk);
+  const uint64_t fromLocal = size.chunkLayout.inChunk(from), toLocal = size.chunkLayout.inChunk(to);
   for (uint32_t z = 0; z < 3; ++z)
     for (uint32_t plane = 0; plane < 3; ++plane) {
       const uint64_t bytes = size.layout[z].planes[plane];
@@ -1031,7 +1038,7 @@ void ExpertStore::Impl::countBounds() {
     const ExpertChunkLayout &layout = size.chunkLayout;
     counters.capChunks += layout.chunks;
     for (uint32_t chunk = 0; chunk < layout.chunks; ++chunk) {
-      const uint64_t bytes = size.buffers[chunk].sizeBytes();
+      const uint64_t bytes = arenaBytes(size.layout, layout.held(chunk));
       counters.capBytes += bytes;
       if (chunk < layout.floorChunks) counters.floorBytes += bytes;
       if (chunk < layout.floorChunks && chunk >= layout.floorChunks - layout.loanChunks) counters.loanBytes += bytes;
@@ -1046,7 +1053,7 @@ void ExpertStore::Impl::countLive() {
     const uint32_t live = size.chunks.liveChunks();
     counters.chunks += live;
     for (uint32_t chunk = 0; chunk < live; ++chunk) counters.arenaBytes += size.buffers[chunk].sizeBytes();
-    counters.slots += size.chunkLayout.first(live);
+    counters.slots += size.recycling.size();
   }
   counters.liveBytes = fixedBytes + counters.arenaBytes;
 }
@@ -1485,6 +1492,7 @@ void ExpertStore::release() {
     std::ranges::fill(size.ownerBlock, kNoSlot);
     std::ranges::fill(size.ownerExpert, kNoSlot);
     size.recycling.reset();
+    size.moveLastChunk();
     size.chunkLayout = size.withLoan;
   }
   impl.backend.releaseMemory(impl.staging);
@@ -1532,6 +1540,7 @@ bool ExpertStore::returnLoan(const metal::AllocationAdmission &admit) {
   impl.requireWorking();
   if (!impl.mayShrink()) return false;
   uint64_t kept = impl.counters.loanBytes;
+  if (!kept) return true;
   std::vector<uint32_t> live;
   const auto last = [&](uint32_t index) { return impl.sizes[index].buffers[live[index] - 1].sizeBytes(); };
   const auto giveBack = [&](uint32_t index) {
@@ -1542,7 +1551,8 @@ bool ExpertStore::returnLoan(const metal::AllocationAdmission &admit) {
     Impl::Size &size = impl.sizes[index];
     size.chunkLayout = size.chunkLayout.withoutLoan();
     live.push_back(size.chunks.liveChunks());
-    while (live[index] > size.chunkLayout.chunks) giveBack(index);
+    const ExpertChunkLayout &own = size.chunkLayout;
+    while (live[index] > (own.slots < size.slots ? own.chunkOf(own.slots) : own.chunks)) giveBack(index);
   }
   while (kept) {
     const uint32_t index = impl.shrinkingSize(live);
@@ -1550,9 +1560,11 @@ bool ExpertStore::returnLoan(const metal::AllocationAdmission &admit) {
     giveBack(index);
   }
   impl.countBounds();
-  for (uint32_t index = 0; index < impl.sizes.size(); ++index)
+  for (uint32_t index = 0; index < impl.sizes.size(); ++index) {
     if (live[index] < impl.sizes[index].chunks.liveChunks())
       static_cast<void>(impl.shrink(index, live[index], "on loan"));
+    impl.sizes[index].moveLastChunk();
+  }
   impl.publish();
   return true;
 }

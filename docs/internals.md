@@ -1313,7 +1313,9 @@ through every projection, and runs only one of each kind
   selects on its nineteen devices, and the kernels its prefill attention runs after each
   history it plans, are these chunks', and that no class's chunk repeats the
   most rows'. Each prefill also creates its chunk's
-  kernels after the longest history the target serves, the
+  kernels after the longest history the target serves, those its last layer
+  runs over the one row it computes of each prompt where more share the chunk
+  (on Apple9 the staged tile's other heights), the
   draft rebuild a restored lane's first chunk begins with, which no other
   command runs, so a memory-limited restore warmup leaves none of its kernels
   to serving, and what a state captured inside a chunk runs, which no warmup
@@ -2658,8 +2660,9 @@ values over each token's input peak; it leaves its output's token scales to the
 GPU's join, in fp32. While serving, any failure of the ANE's work stops the
 split for the life of the process (`runtime/ane/Handoff.mm`): an evaluation
 that fails, cannot start or has not completed 2 s after the GPU raised its
-event (Metal fails a command buffer whose wait stays unmet for 5 s), or a value
-the join reads that is not finite. The CPU then raises the event to the GPU's
+event, or after the evaluation before it reported where that is later (Metal
+fails a command buffer whose wait stays unmet for 5 s), or a value the join
+reads that is not finite. The CPU then raises the event to the GPU's
 last wait, the chunk runs again on the GPU alone, which computes what it would
 have, as does every chunk after it, and the engine logs `Warning · Neural
 Engine FFN split stopped (...)`. A split that loses to the GPU alone pauses,

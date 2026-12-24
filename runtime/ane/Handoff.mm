@@ -18,7 +18,7 @@ namespace splash::ane {
 namespace {
 
 enum class Phase : uint8_t { Queued, Started, Succeeded, Failed };
-// `started`: when the event was seen to reach `ready`; `ran`: from then, or the last job's report if later, to its own.
+// `started`: when the event was seen to reach `ready`; `ran`: its time (State::ranFor) at its report.
 struct Job final {
   Phase phase = Phase::Queued;
   AwakeClock::time_point started{};
@@ -46,6 +46,19 @@ struct Handoff::State final {
     retire(std::move(why));
   }
 
+  // A started job's time so far, its wait behind the last job to report not counted. Under `mutex`.
+  [[nodiscard]] AwakeClock::duration ranFor(const Job &job) const {
+    return AwakeClock::now() - std::max(job.started, lastReport);
+  }
+
+  static void expireAfter(std::shared_ptr<State> state, uint64_t id, AwakeClock::duration left) noexcept {
+    // dispatch_time counts mach absolute time, which stops while the Mac sleeps, as AwakeClock does.
+    const auto delay = std::chrono::duration_cast<std::chrono::nanoseconds>(left).count();
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, delay), dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0),
+                   ^{
+                     expired(state, id);
+                   });
+  }
   static void reached(std::shared_ptr<State> state, uint64_t id) noexcept {
     {
       std::lock_guard lock(state->mutex);
@@ -54,19 +67,17 @@ struct Handoff::State final {
       job->second.phase = Phase::Started;
       job->second.started = AwakeClock::now();
     }
-    // dispatch_time counts mach absolute time, which stops while the Mac sleeps, as AwakeClock does.
-    const auto bound = std::chrono::duration_cast<std::chrono::nanoseconds>(state->bound).count();
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, bound), dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0),
-                   ^{
-                     expired(state, id);
-                   });
+    expireAfter(state, id, state->bound);
   }
   static void expired(const std::shared_ptr<State> &state, uint64_t id) noexcept {
     try {
       std::lock_guard lock(state->mutex);
-      const auto job = state->jobs.find(id);
-      if (job != state->jobs.end() && job->second.phase == Phase::Started)
-        state->fail(job->second.phase, "an evaluation did not complete within " + secondsText(state->bound) + " s");
+      const auto found = state->jobs.find(id);
+      if (found == state->jobs.end() || found->second.phase != Phase::Started) return;
+      if (const auto left = state->bound - state->ranFor(found->second); left > AwakeClock::duration::zero())
+        expireAfter(state, id, left);
+      else
+        state->fail(found->second.phase, "an evaluation did not complete within " + secondsText(state->bound) + " s");
     } catch (...) {
     }
   }
@@ -84,9 +95,8 @@ struct Handoff::State final {
         state->fail(job.phase, "an evaluation failed");
         return;
       }
-      const AwakeClock::time_point now = AwakeClock::now();
-      if (job.phase == Phase::Started) job.ran = now - std::max(job.started, state->lastReport);
-      state->lastReport = now;
+      if (job.phase == Phase::Started) job.ran = state->ranFor(job);
+      state->lastReport = AwakeClock::now();
       job.phase = Phase::Succeeded;
     } catch (...) {
     }

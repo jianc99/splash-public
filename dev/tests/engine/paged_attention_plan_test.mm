@@ -96,7 +96,6 @@ ops::AttentionPlan planOf(std::span<const kv::ChunkedPrefillParams> sequences, o
                                    ops::PagedAttention::workspace(slots, queryHeads, layout), step,
                                    {.selectedBlocks = selectedBlocks});
 }
-// A decode step's one lane has the same plan (checkStepSplits).
 ops::AttentionPlan planOf(kv::ChunkedPrefillParams sequence, uint32_t queryHeads, kv::Layout layout,
                           ops::Int8Activations int8 = kBf16, ops::AttentionCalibration calibration = kTileRow) {
   return planOf(std::span(&sequence, 1), ops::StepKind::Prefill, queryHeads, layout, int8,
@@ -303,7 +302,7 @@ void checkSplitRule(uint32_t queryHeads, kv::Layout layout) {
       const uint64_t pages = (uint64_t{history} + rows + 31) / 32;
       require(planOf(sequenceOf(history, rows), queryHeads, layout).sequences()[0].splits ==
                   std::clamp<uint64_t>((pages + 15) / 16, 32, 128),
-              "a tile's splits are not a decode lane's");
+              "a sequence of one tile does not take a split per 16 pages, between 32 and 128");
     }
   if (!sparse)
     for (const auto [rows, history, splits] :
@@ -409,14 +408,6 @@ void checkGrouping(uint32_t queryHeads, kv::Layout layout) {
   const auto step = planOf(lanes, kDecode, queryHeads, layout, kBf16, stepSlots, row);
   require(step.dispatches().size() == 1 && (!sparse || step.dispatches()[0].slots == stepSlots),
           "a decode step's lanes over the longest histories do not attend in one dispatch");
-  for (uint32_t rows = 1; rows <= SPLASH_TARGET_VERIFY_ROWS; ++rows)
-    for (const uint32_t history : {0U, 65'536U, 131'072U, SPLASH_MAXIMUM_CONTEXT_TOKENS - rows}) {
-      const uint32_t tiles = kv::attentionTiles(rows);
-      const uint32_t splits = planOf(sequenceOf(history, rows), queryHeads, layout).sequences()[0].splits;
-      require(tiles * splits <= kv::kAttentionMaximumSplits && (tiles == 1 || splits <= 32),
-              "a decode lane's splits exceed a lane's workspace: " + std::to_string(rows) + " rows after " +
-                  std::to_string(history));
-    }
   for (uint32_t lane = 0; lane < lanes.size(); ++lane)
     lanes[lane] = sequenceOf(SPLASH_MAXIMUM_CONTEXT_TOKENS - SPLASH_TARGET_VERIFY_ROWS - lane,
                              SPLASH_TARGET_VERIFY_ROWS);

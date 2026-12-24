@@ -1444,10 +1444,12 @@ void startCreatesPipelines(const std::string &name, const ExecutionPlans &plans,
   steps.push_back(SPLASH_MAXIMUM_STEP_ROWS);
   std::vector<FormatSet> sets = formatSets();
   sets.push_back({"q8_0+bf16", {GGUF_FMT_Q80, GGUF_FMT_BF16}});
+  sets.push_back({"iq3_xxs+q4_k+q4_k+q8_0", {GGUF_FMT_IQ3XXS, GGUF_FMT_Q4K, GGUF_FMT_Q4K, GGUF_FMT_Q80}});
   for (const ProjectionCase &c : {ProjectionCase{"27b-down", 5120, 17408, 1}, {"27b-gate-up", 17408, 5120, 1},
                                   {"27b-gdn-input", 16640, 5120, 3}, {"35b-gdn-input", 12288, 2048, 2},
                                   {"35b-output", 2048, 4096, 1}, {"35b-shared-gate-up", 512, 2048, 1},
-                                  {"flash-next-hyper-down", 320, 10240, 1}, {"narrow-1024x5120", 1024, 5120, 1}}) {
+                                  {"flash-next-hyper-down", 320, 10240, 1}, {"narrow-1024x5120", 1024, 5120, 1},
+                                  {"muse-attention-input", 8704, 6656, 4}}) {
     std::vector<std::pair<UnitFormats, size_t>> units;
     for (const FormatSet &set : sets) {
       const Projection p = projection(c, set), gate = projection(c, set, 1);
@@ -1463,9 +1465,11 @@ void startCreatesPipelines(const std::string &name, const ExecutionPlans &plans,
           if (c.segments > 1 && epilogue != LinearEpilogue::None) continue;
           const Projection *pair = epilogue == LinearEpilogue::GateUp ? &gate : nullptr;
           const uint32_t last = pair ? std::min<uint32_t>(most, kMaximumDecodeTileRows) : most;
-          const auto named = [&](uint32_t rows, bool alternates) {
-            return library.projectionNames(*linear, linear->plan(p, rows, epilogue, pair), p, pair, alternates);
+          const auto named = [&](uint32_t rows, bool alternates, uint32_t chunk = 0) {
+            return library.projectionNames(*linear, linear->plan(p, rows, epilogue, pair, chunk), p, pair, alternates);
           };
+          // The last layer computes a row a prompt of a chunk, on the chunk's tiles.
+          const uint32_t prompts = created == &chunks ? SPLASH_MAXIMUM_BATCH_WIDTH : 0;
           const auto missed = [&](uint32_t rows, const std::string &how) {
             misses.push_back(name + " " + c.name + " " + set.name + " e" + std::to_string(unsigned(epilogue)) + ": " +
                              what + " of " + std::to_string(rows) + " rows " + how);
@@ -1477,6 +1481,9 @@ void startCreatesPipelines(const std::string &name, const ExecutionPlans &plans,
             std::optional<std::set<std::string>> each = named(rows, true);
             ++(each ? encoded : refused);
             if (each) names.merge(*each);
+            for (const uint32_t read : *created)
+              if (read < rows && read <= prompts)
+                if (std::optional<std::set<std::string>> part = named(read, true, rows)) names.merge(*part);
           }
           for (uint32_t rows = GGUF_FRAGMENT_ROWS; rows <= last; rows += rows < 512 ? GGUF_FRAGMENT_ROWS : 64) {
             const std::optional<std::set<std::string>> each = named(rows, false);
@@ -1485,6 +1492,13 @@ void startCreatesPipelines(const std::string &name, const ExecutionPlans &plans,
             if (!each) continue;
             for (const std::string &pipeline : *each)
               if (names.insert(pipeline).second) missed(rows, "creates " + pipeline + " while it waits");
+            // Past the staged tile's rows no tile names its kernels by them.
+            const uint32_t reads = rows <= kMaximumFineStagedRows ? std::min(rows - 1, prompts) : 0;
+            for (uint32_t read = GGUF_FRAGMENT_ROWS; read <= reads; read += GGUF_FRAGMENT_ROWS)
+              if (const std::optional<std::set<std::string>> part = named(read, false, rows))
+                for (const std::string &pipeline : *part)
+                  if (names.insert(pipeline).second)
+                    missed(rows, "creates " + pipeline + " for " + std::to_string(read) + " prompts while it waits");
           }
         }
     }
@@ -1544,6 +1558,22 @@ void decodeClassesHold(const std::string &name, const ExecutionPlans &plans, std
       misses.push_back(name + ": the class of " + std::to_string(first) + " rows lies between none of its own tile's");
   }
   if (between.empty() == fine) misses.push_back(name + ": a start measures another family's classes");
+  // Whole 8 rows a tile may cost a start a tenth more measured rows than classes of 16 would.
+  static constexpr uint32_t kCoarse[] = {1, 3, 9, 17, 25, 33, 49, 65, 97, 129, 145, 161, 193, 257, 385};
+  for (const uint32_t lanes : {8U, model::ExecutionLimits::maximumBatchWidth})
+    for (const bool rising : {false, true}) {
+      const auto measured = [&](std::span<const uint32_t> classes, std::span<const uint32_t> derived, bool whole8) {
+        const model::StepCosts costs(lanes, classes, model::ExecutionLimits::stepRows(lanes), rising, derived);
+        uint64_t sum = 0;
+        for (const uint32_t width : model::ExecutionLimits::measuredLanes(lanes))
+          for (const StepRows &step : costs.steps(width))
+            sum += step.rows <= kMaximumRegisterRows || step.rows > kMaximumStagedRows ? step.rows
+                                                                                      : stagedTileRows(step.rows, whole8);
+        return sum;
+      };
+      if (fine && 10 * measured(dense, between, true) > 11 * measured(kCoarse, {}, false))
+        misses.push_back(name + ": a start of " + std::to_string(lanes) + " lanes measures over a tenth more rows");
+    }
   // Up to the staged tile's most rows each class holds one oQh kernel and one count of stored rows; past the decode
   // tiles none is priced by a line.
   const bool stages = trellisStaged(plans.calibration());

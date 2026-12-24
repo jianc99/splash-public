@@ -829,9 +829,10 @@ int main(int argc, const char *argv[]) {
     for (const std::string &shape : shapes) {
       const AttentionShape geometry = shapeOf(shape, format);
       const std::string name = modelName(shape);
-      // As the shape's model starts (QwenHybridLayout::activations); the sparse shapes score no INT8 queries.
+      // As the shape's model starts (QwenHybridLayout::activations).
       const ExecutionPlans plans(backend.capabilities(),
-                                 shape == "muse-full" || isInkling(shape) ? Int8Activations::Off : Int8Activations::On);
+                                 shape == "q4" || shape == "muse-full" || isInkling(shape) ? Int8Activations::Off
+                                                                                           : Int8Activations::On);
       const uint32_t shapeExtentPages =
           extentPages ? extentPages : test::attentionLayout(geometry, modelLayers(shape)).maximumExtentPages();
       // Only the sparse shapes' kernels attend through lists.

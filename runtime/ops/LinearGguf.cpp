@@ -606,9 +606,6 @@ LinearInput Linear::addGgufInt8(metal::CommandGraph &graph, const LinearBuffers 
     if (!quant_prefill_int8_inputs(s.kernelFormat()))
       throw std::invalid_argument(std::string("the int8 prefill tile does not take ") + s.name() + " weights");
   const std::string epilogue(1, epilogueSuffix(pair ? LinearEpilogue::None : w.epilogue));
-  // Fewer rows run the bf16 tile, whose kernels a graph that never runs names too.
-  if (graph.preparesAlternates() && p.shape().formats.prefillLookups)
-    addGgufPrefill(graph, b, p, Linear::plan(w, {.tile = LinearTile::GgufPrefill}, plan.destination()), nullptr);
   LinearInput held = b.prepared.source.sameView(b.input) ? b.prepared.layout : LinearInput::Plain;
   metal::InlineVector<PrefillSegments, kFusedSegments> dispatches = prefillSegments(p, w);
   std::ranges::stable_sort(dispatches, {}, layoutOf);

@@ -892,7 +892,7 @@ public:
   // The fewest rows of each class of prefill chunk whose pipelines the start creates.
   [[nodiscard]] virtual std::vector<uint32_t> prefillRowClasses() const = 0;
   [[nodiscard]] virtual std::string activationsDescription(uint32_t contextTokens) const = 0;
-  // Actual rows, 1..prefillTokenBudget, not padded ones.
+  // Actual rows, not padded ones: 1..prefillTokenBudget, or for PipelinesOnly any of prefillRowClasses() too.
   virtual WarmupStepResult warmupPrefill(uint32_t rows, PrefillWarmup warmup = PrefillWarmup::Run) = 0;
   [[nodiscard]] virtual bool runsDecodeWarmup(uint32_t width) const = 0;
   virtual WarmupStepResult warmupDecodeBatch(uint32_t width) = 0;

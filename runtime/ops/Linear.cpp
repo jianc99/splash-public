@@ -433,6 +433,10 @@ PreparedInput Linear::addPlan(metal::CommandGraph &graph, LinearBuffers b, const
   requireBytes(b.scratch.counters, scratch.counters, "projection counters");
   // A trellis plan's rotated rows have another size, which is checked where they are written.
   if (p.rotation && !selected.trellis_) requireBytes(b.scratch.rotated, rotatedBytes(k, rows), "projection rotated input");
+  // Fewer rows run the bf16 tile, whose kernels a graph that never runs names too.
+  if (graph.preparesAlternates() && selected.configuration().tile == LinearTile::GgufPrefillInt8 &&
+      p.shape().formats.prefillLookups)
+    addGguf(graph, b, p, plan(w, {.tile = LinearTile::GgufPrefill}, selected.destination()), gate);
   return addGguf(graph, b, p, selected, gate);
 }
 

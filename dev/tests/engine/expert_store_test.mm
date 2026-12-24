@@ -1592,6 +1592,45 @@ int streamedLoanOfTwoSizes(MetalBackend &backend, const MoeShape &shape, const s
   return failures;
 }
 
+// A size whose last chunk is short comes back to its own slots without the loan, and to all of them after a release.
+int streamedLoanBesideAShortChunk(MetalBackend &backend, const MoeShape &shape, const std::filesystem::path &directory) {
+  std::mt19937 rng(243);
+  if (shape.experts < 256) return 0;
+  const Model m = makeModel(backend, shape, Q5K, true, rng);
+  ExpertFile file(m, directory / "short.bin");
+  const uint64_t cap = shape.experts * 3 / 2 + 3;
+  ExpertStoreOptions options = storeOptions(arenaBytes(m, cap) + kSpareBytes, file.blocks, shape);
+  options.elasticChunkBytes = options.loanBytes = arenaBytes(m, shape.experts / 8);
+  ExpertStore store(backend, file.blocks, shape, options);
+  std::array<BlockMoeWeights, 2> streamed{m.weights, m.weights};
+  for (uint32_t block = 0; block < 2; ++block) store.bind(block, streamed[block]);
+  growToCap(store);
+  const ExpertStoreStats lent = store.stats();
+  const StepPlan plan = prefillStep(shape, kRaggedChunkRows);
+  Buffers b;
+  bool same = lent.loanBytes != 0;
+  uint64_t own = 0;
+  for (uint32_t round = 0; round < 2; ++round) {
+    same &= store.returnLoan(splash::test::admitAll);
+    growToCap(store);
+    own = store.stats().slots;
+    same &= own == cap && store.stats().liveBytes == lent.liveBytes - lent.loanBytes;
+    for (uint32_t block = 0; block < 2; ++block) {
+      freshRows(backend, b, shape, rng);
+      const std::vector<uint16_t> want = runWeights(backend, m.weights, b, plan);
+      same &= runWeights(backend, streamed[block], b, plan) == want &&
+              slotsHoldTheirExperts(m, streamed[block], b, plan.plan);
+    }
+    store.release();
+    same &= store.restore(splash::test::admitAll);
+    growToCap(store);
+    same &= store.stats().slots == lent.slots;
+  }
+  printf("a store of %llu slots and %llu bytes of a loan keeps %llu without it: %s\n", (unsigned long long)cap,
+         (unsigned long long)lent.loanBytes, (unsigned long long)own, same ? "ok" : "FAIL");
+  return !same;
+}
+
 // BF16 and Q8_0 experts whose gate and up a checkpoint fuses in one tensor (experts.gate_up_proj), and BF16 ones whose
 // file's data starts on an odd byte.
 int streamedFusedExperts(MetalBackend &backend, const MoeShape &shape, const std::filesystem::path &directory) {
@@ -2224,6 +2263,7 @@ int main(int argc, const char *argv[]) {
                     streamedFusedExperts(backend, shape, directory.path()) +
                     streamedStartsAtItsFloor(backend, shape, directory.path()) +
                     streamedLoanOfTwoSizes(backend, shape, directory.path()) +
+                    streamedLoanBesideAShortChunk(backend, shape, directory.path()) +
                     streamedSkippedLoadAfterShrink(argv[1], shape, directory.path()) +
                     streamedChunkLimit(backend, shape, directory.path()) +
                     streamedSourceChanges(argv[1], shape, directory.path());

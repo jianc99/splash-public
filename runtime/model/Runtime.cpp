@@ -1890,6 +1890,7 @@ struct Runtime::Impl {
 
   // Creates the pipelines of a chunk after the longest history, without running it. It overwrites the chunk's
   // inputs, which every prompt writes anew. The FFN is planned on the GPU, where it runs once the ANE split stops.
+  // The last layer ends in one row a prompt, on the chunk's tiles: a chunk of more prompts names their other heights.
   void prepareLongestPrefill(const Request &entry, uint32_t rows) {
     const uint32_t context = geometry.target.contextTokens(), history = context - rows;
     const std::vector<uint32_t> tokens(context);
@@ -1898,10 +1899,7 @@ struct Runtime::Impl {
     const GdnParityBuffers &in = states.current(entry.stateLane), &out = states.next(entry.stateLane);
     QwenTargetRequest request = targetRequest(entry);
     request.tokens = tokens;
-    const QwenTargetPrefillSequence sequence{.rows = rows,
-                                             .tokens = std::span(tokens).subspan(history),
-                                             .request = std::move(request),
-                                             .chunk = chunkParams(history, rows, pages),
+    const QwenTargetPrefillSequence sequence{.request = std::move(request),
                                              .pageTables = tables.pages,
                                              .indexTable = tables.index,
                                              .convolutionIn = in.convolutionLayers,
@@ -1910,14 +1908,27 @@ struct Runtime::Impl {
                                              .recurrentOut = out.recurrentLayers,
                                              .auxiliaryIn = in.auxiliary,
                                              .auxiliaryOut = out.auxiliary};
-    const QwenTargetPrefillChunk chunk{prefillBuffers(*prefillArena, 0), std::span(&sequence, 1), rows, nullptr};
-    // The ops add their plans' alternates too.
-    CommandGraph graph;
-    graph.prepareAlternates();
-    SpilledKvReads reads;
-    static_cast<void>(targetModel->addPrefill(graph, std::span(&chunk, 1), kvPages, reads,
-                                              {0, geometry.target.layers}, nullptr));
-    backend.preparePipelines(graph.dispatches());
+    const auto prepare = [&](uint32_t prompts, uint32_t firstLayer) {
+      std::vector<QwenTargetPrefillSequence> sequences(prompts, sequence);
+      for (uint32_t row = 0; row < prompts; ++row) {
+        QwenTargetPrefillSequence &prompt = sequences[row];
+        prompt.lane = prompt.rowBegin = row;
+        prompt.rows = row + 1 < prompts ? 1 : rows - row;
+        prompt.tokens = std::span(tokens).subspan(history, prompt.rows);
+        prompt.chunk = chunkParams(history, prompt.rows, pages);
+      }
+      const QwenTargetPrefillChunk chunk{prefillBuffers(*prefillArena, 0), sequences, rows, nullptr};
+      // The ops add their plans' alternates too.
+      CommandGraph graph;
+      graph.prepareAlternates();
+      SpilledKvReads reads;
+      static_cast<void>(targetModel->addPrefill(graph, std::span(&chunk, 1), kvPages, reads,
+                                                {firstLayer, geometry.target.layers}, nullptr));
+      backend.preparePipelines(graph.dispatches());
+    };
+    prepare(1, 0);
+    for (const uint32_t prompts : prefillClasses)
+      if (prompts > 1 && prompts < rows && prompts <= geometry.target.lanes) prepare(prompts, geometry.target.layers - 1);
   }
 
   // Creates the pipelines of every prepared decode step after the longest history, without running them. It
@@ -3671,7 +3682,8 @@ Runtime::prefillAsync(const BatchPlan &plan,
         if (!image.rows)
           continue;
         Impl::ImageRows &rows = *image.rows;
-        if (rows.encoding) {
+        // The chunk read them, whichever command encoded them.
+        if (!rows.encoded && image.span.offset < chunkEnd) {
           rows.encoding = false;
           rows.encoded = true;
           rows.pixels = MetalBuffer{};

@@ -281,17 +281,19 @@ void times(MetalBackend &backend) {
                    : std::string("a failure")) +
               " for 8 jobs of " + std::to_string(kPace.count()) + " ms in a command of " + std::to_string(command) +
               " ms");
-  // Of two jobs ready at once, one a lane, the second's wait behind the first is in no time.
-  ane::Handoff lanes(backend, kBound);
-  Agent one(Behaviour::Succeed, kLayers, markers, kPace);
+  // Of two jobs ready at once, one a lane, the second's wait behind the first is in no time, nor in its bound.
+  ane::Handoff lanes(backend, 4 * kBound);
+  Agent one(Behaviour::Succeed, kLayers, markers, kBound * 5 / 2);
   const auto start = AwakeClock::now();
   for (uint32_t lane = 0; lane < ane::Handoff::kLanes; ++lane) {
     const uint64_t ready = lanes.next(lane), done = lanes.next(lane);
     lanes.event(lane).signal(ready);
     lanes.queue(ready, done, one.start(), lane);
   }
+  static_cast<void>(awaitValue(lanes.event(1), 2, 8 * kBound));
   const std::optional<ane::Handoff::Ran> both = lanes.finish();
-  require(both && both->total <= AwakeClock::now() - start, "finish() counted a job's wait behind the other lane's");
+  require(both && both->total <= AwakeClock::now() - start,
+          "a job's wait behind the other lane's counted in its time or its bound: " + lanes.reason());
   std::cout << "PASS finish() reports the agent's time over a command's jobs\n";
 }
 

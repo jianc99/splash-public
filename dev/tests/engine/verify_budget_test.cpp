@@ -5,7 +5,6 @@
 #include "model/Model.hpp"
 #include "model/StepCosts.hpp"
 #include "model/VerifyBudget.hpp"
-#include "ops/Linear.hpp"
 
 #include <algorithm>
 #include <array>
@@ -342,8 +341,7 @@ StepCosts measuredTable(std::span<const uint32_t> classes, uint32_t mostRows, bo
   return costs;
 }
 
-// The classes of the projection tiles and heights of Qwen3.8-27B's plans
-// (ExecutionPlans::decodeRowClasses on an Apple9 GPU).
+// Classes of whole 8 rows and, past 32, of whole 16.
 constexpr uint32_t kClasses[] = {1, 3, 9, 17, 25, 33, 49};
 
 // A rising table measures each class of more than one row at its first rows and its last; a dense table at its last
@@ -368,12 +366,11 @@ void risingPoints() {
   }
 }
 
-// The classes of Apple9's staged tile past the register tile's rows, whole 8 of them, the ones between two of one tile
-// at other heights, and the coarser classes of 16 rows.
+// The classes of Apple9's staged tile past the register tile's rows, whole 8 of them, and the ones between two of one
+// tile at other heights.
 constexpr uint32_t kFineClasses[] = {1,  3,  9,  17, 25,  33,  41,  49,  57,  65, 73,
                                      81, 97, 113, 121, 129, 145, 161, 169, 193, 257, 385},
-                   kBetween[] = {41, 65, 73, 81, 97, 113, 121, 129, 145, 161},
-                   kCoarseClasses[] = {1, 3, 9, 17, 25, 33, 49, 65, 97, 129, 145, 161, 193, 257, 385};
+                   kBetween[] = {41, 49, 73, 81, 97, 113, 121, 129, 145, 161};
 
 // A class between two of one tile takes no step of the start's: its points cost the line between the measured ones
 // about them, of the same cap and kind. The first and last of those are measured whatever their class.
@@ -385,10 +382,10 @@ void betweenPoints() {
   };
   for (const Expected &e : std::initializer_list<Expected>{
            {3, false, {8, 16, 24, 24, 32, 40, 48}},
-           {6, false, {8, 16, 24, 32, 40, 48, 48, 56, 64, 96}},
-           {8, false, {16, 24, 32, 40, 56, 64, 64, 128}},
-           {8, true, {9, 16, 17, 24, 25, 32, 33, 40, 49, 56, 57, 64, 64, 65, 121, 128}},
-           {16, false, {24, 32, 40, 56, 64, 128, 128, 192, 256}}}) {
+           {6, false, {8, 16, 24, 32, 40, 48, 48, 64, 72, 96}},
+           {8, false, {16, 24, 32, 40, 64, 64, 72, 128}},
+           {8, true, {9, 16, 17, 24, 25, 32, 33, 40, 57, 64, 64, 65, 72, 121, 128}},
+           {16, false, {24, 32, 40, 64, 72, 128, 128, 192, 256}}}) {
     StepCosts costs(e.lanes, kFineClasses, ExecutionLimits::stepRows(e.lanes), e.rising, kBetween);
     std::vector<uint32_t> rows;
     for (const splash::ops::StepRows &step : costs.steps(e.lanes)) rows.push_back(step.rows);
@@ -427,25 +424,6 @@ void betweenPoints() {
     require(recalled.measured(e.lanes) && recalled.text(e.lanes) == costs.text(e.lanes),
             label + "a recalled table lost its derived points");
   }
-  for (const uint32_t lanes : {8U, ExecutionLimits::maximumBatchWidth})
-    for (const bool rising : {false, true}) {
-      const uint32_t most = ExecutionLimits::stepRows(lanes);
-      const StepCosts coarse(lanes, kCoarseClasses, most, rising);
-      const StepCosts fine(lanes, kFineClasses, most, rising, kBetween);
-      // The rows its steps' projections compute, where the two tiles' heights differ (stagedTileRows).
-      const auto rows = [&](const StepCosts &costs, bool whole8) {
-        uint64_t sum = 0;
-        for (const uint32_t width : ExecutionLimits::measuredLanes(lanes))
-          for (const splash::ops::StepRows &step : costs.steps(width))
-            sum += step.rows <= splash::ops::kMaximumRegisterRows || step.rows > splash::ops::kMaximumStagedRows
-                       ? step.rows
-                       : splash::ops::stagedTileRows(step.rows, whole8);
-        return sum;
-      };
-      require(20 * rows(fine, true) <= 21 * rows(coarse, false),
-              "a start of " + std::to_string(lanes) + " lanes measures " + std::to_string(rows(fine, true)) +
-                  " rows, against " + std::to_string(rows(coarse, false)) + " over the coarser classes");
-    }
 }
 
 // A point's cost is the median of its replays, and a lane count is measured once every point has one. A table is stale

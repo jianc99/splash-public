@@ -181,11 +181,11 @@ void floorsAskedFor() {
 }
 
 // A loan adds whole chunks to the floor, nearly all it may take, beside a floor of half the slots or of all; without it
-// the size keeps its own floor and, but for the odd slots of its last chunk, its own slots.
+// the size keeps its own floor and slots.
 void loans() {
   for (const auto &[planes, name] : kLayouts)
     for (const uint32_t floor : {2048u, 4096u}) {
-      const uint64_t group = alignedSlotsOf(planes), loan = 1400;
+      const uint64_t loan = 1400;
       const ExpertChunkLayout layout = streamedExpertChunkLayout(planes, 4096, floor, 512, UINT64_MAX,
                                                                  chunkBytes(planes, 512), loan);
       const uint64_t lent = uint64_t{layout.loanChunks} * layout.chunkSlots;
@@ -193,8 +193,7 @@ void loans() {
       checked(layout, planes, static_cast<uint32_t>(4096 + lent), UINT64_MAX, what);
       const ExpertChunkLayout own = layout.withoutLoan();
       require(lent <= loan && lent > loan * 9 / 10 && layout.first(layout.floorChunks) == floor + lent &&
-                  own.first(own.floorChunks) == floor && own.first(own.chunks) <= 4096 &&
-                  own.first(own.chunks) + own.chunks * group > 4096,
+                  own.first(own.floorChunks) == floor && own.first(own.chunks) == 4096,
               what + ": lends " + std::to_string(lent) + " slots, and " + std::to_string(own.first(own.chunks)) +
                   " stay without it");
       const ExpertChunkLayout more = checked(layout.withLoanChunk(), planes, layout.slots + layout.chunkSlots,
@@ -202,9 +201,12 @@ void loans() {
       require(more.withoutLoan().chunks == own.chunks && more.withoutLoan().floorChunks == own.floorChunks,
               what + ": a chunk more changes what stays without it");
     }
-  // Whole regions of eight slots would leave four of the twelve above the floor behind.
+  const ExpertChunkLayout odd =
+      streamedExpertChunkLayout(kEighths, 4396, 2048, 512, UINT64_MAX, chunkBytes(kEighths, 512)).withLoanChunk();
+  require(odd.withoutLoan().first(odd.withoutLoan().chunks) == 4396, "eighths: a last chunk went with the loan");
+  // Whole regions of eight slots would leave four of the twelve above the floor in a chunk of their own.
   require(!streamedExpertChunkLayout(kEighths, 524, 512, 512, UINT64_MAX, UINT64_MAX / 2, 16).loanChunks,
-          "eighths: a loan cut the slots above the floor short");
+          "eighths: a loan cut chunks for few of the slots above the floor");
   // Chunks of 248 slots, cut from 255 for whole regions, hold the 10,239 above the floor in 42, not 40.
   const ExpertChunkLayout full = streamedExpertChunkLayout(kEighths, 11263, 1024, 512, UINT64_MAX,
                                                            chunkBytes(kEighths, 256), 1500);

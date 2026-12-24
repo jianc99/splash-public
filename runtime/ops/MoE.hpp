@@ -134,6 +134,8 @@ public:
   // Between commands, once no slot in use lies past the first `chunks` chunks; every copy then names
   // those alone. Throws std::invalid_argument unless 1 to chunks().
   void keep(uint32_t chunks);
+  // Two chunks take each other's place, for every copy, under the same rule.
+  void exchange(uint32_t one, uint32_t other);
   // Whether `of` checked the chunks for these slots and segments.
   [[nodiscard]] bool checkedFor(uint32_t slots, const QuantizedSegment &gate, const QuantizedSegment &up,
                                 const QuantizedSegment &down) const noexcept;
@@ -153,6 +155,7 @@ private:
 
   // Shared by every copy; planes[k - 1] holds the first k chunks' views.
   struct Live final {
+    void name(const std::vector<metal::MetalBuffer> &views);
     std::vector<std::shared_ptr<const std::vector<metal::MetalBuffer>>> planes;
     std::atomic<uint32_t> count = 0;
   };

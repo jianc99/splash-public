@@ -90,7 +90,7 @@ public:
   void withPrefillFfn(const PrefillFfnUse &use) override;
 
 private:
-  // A resident request's state lane, once the storage checked that its committed state can be cached.
+  // Throws unless the request is resident.
   [[nodiscard]] uint32_t residentLane(uint64_t requestId) const;
   void finishRestore(uint64_t requestId, uint32_t boundary, bool restoreDraft);
   void prepareWarmupDecode(uint64_t requestId, uint32_t anchor);

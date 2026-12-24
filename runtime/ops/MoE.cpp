@@ -555,6 +555,13 @@ void MoE::addExpertLoad(metal::CommandGraph &graph, const metal::MetalBuffer &st
   graph.addresses(chunks.planes(), true);
 }
 
+void ExpertChunks::Live::name(const std::vector<metal::MetalBuffer> &views) {
+  planes.clear();
+  for (auto end = views.begin(); end != views.end();)
+    planes.push_back(std::make_shared<const std::vector<metal::MetalBuffer>>(views.begin(),
+                                                                             end += MOE_EXPERT_CHUNK_ADDRESSES));
+}
+
 ExpertChunks ExpertChunks::of(std::vector<metal::MetalBuffer> planes, uint32_t floorSlots, uint32_t chunkSlots,
                               uint32_t slots, const QuantizedSegment &gate, const QuantizedSegment &up,
                               const QuantizedSegment &down) {
@@ -617,9 +624,7 @@ ExpertChunks ExpertChunks::of(std::vector<metal::MetalBuffer> planes, uint32_t f
   }
   ExpertChunks chunks;
   chunks.live_ = std::make_shared<Live>();
-  for (uint64_t live = 1; live <= count; ++live)
-    chunks.live_->planes.push_back(std::make_shared<const std::vector<metal::MetalBuffer>>(
-        planes.begin(), planes.begin() + static_cast<std::ptrdiff_t>(live * MOE_EXPERT_CHUNK_ADDRESSES)));
+  chunks.live_->name(planes);
   chunks.live_->count.store(static_cast<uint32_t>(count), std::memory_order_release);
   chunks.floorSlots_ = floorSlots;
   chunks.chunkSlots_ = chunkSlots;
@@ -638,6 +643,13 @@ void ExpertChunks::keep(uint32_t chunks) {
     throw std::invalid_argument("MoE expert chunks keep " + std::to_string(chunks) + " of " +
                                 std::to_string(this->chunks()) + " chunks");
   live_->count.store(chunks, std::memory_order_release);
+}
+
+void ExpertChunks::exchange(uint32_t one, uint32_t other) {
+  std::vector<metal::MetalBuffer> views = *live_->planes.back();
+  const auto chunk = views.begin() + one * MOE_EXPERT_CHUNK_ADDRESSES;
+  std::swap_ranges(chunk, chunk + MOE_EXPERT_CHUNK_ADDRESSES, views.begin() + other * MOE_EXPERT_CHUNK_ADDRESSES);
+  live_->name(views);
 }
 
 ExpertChunks residentExpertChunks(const BlockMoeWeights &weights) {

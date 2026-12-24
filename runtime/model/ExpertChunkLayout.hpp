@@ -39,13 +39,16 @@ struct ExpertChunkLayout final {
     return {slots + chunkSlots, floorSlots, chunkSlots, chunks + 1, floorChunks + 1, loanChunks + 1,
             slotsWithoutLoan};
   }
+  // Behind its whole chunks the size keeps the last chunk, if it is shorter and its own slots fill it.
   [[nodiscard]] ExpertChunkLayout withoutLoan() const noexcept {
     ExpertChunkLayout own = *this;
     if (!loanChunks) return own;
     own.floorChunks -= loanChunks;
-    if (slotsWithoutLoan < slots)
-      own.chunks = std::max(own.floorChunks, 1 + (slotsWithoutLoan - floorSlots) / chunkSlots);
     own.loanChunks = 0;
+    if (slotsWithoutLoan == slots) return own;
+    const uint32_t rest = (slotsWithoutLoan - floorSlots) % chunkSlots, last = (slots - floorSlots) % chunkSlots;
+    own.slots = slotsWithoutLoan - rest + (last <= rest ? last : 0);
+    own.chunks = own.chunkOf(own.slots - 1) + 1;
     return own;
   }
   [[nodiscard]] uint32_t first(uint32_t chunk) const noexcept {
@@ -55,6 +58,10 @@ struct ExpertChunkLayout final {
   [[nodiscard]] uint32_t held(uint32_t chunk) const noexcept { return first(chunk + 1) - first(chunk); }
   [[nodiscard]] uint32_t chunkOf(uint32_t slot) const noexcept {
     return slot < floorSlots ? 0 : 1 + (slot - floorSlots) / chunkSlots;
+  }
+  // The slot's place in its chunk.
+  [[nodiscard]] uint32_t inChunk(uint32_t slot) const noexcept {
+    return slot < floorSlots ? slot : (slot - floorSlots) % chunkSlots;
   }
 };
 
@@ -108,8 +115,8 @@ struct ExpertSlotGroup final {
   uint64_t chunkSlots =
       std::min(std::max({fewest, elasticBytes / group.bytes * group.slots, group.slots}), largestSlots);
   if (chunkSlots < fewest) throw detail::tooManyExpertChunks(slots);
-  // The loan's chunks divide the slots above the floor, which whole regions may cut by a 32nd. The store takes back one
-  // chunk at a time, so twice as many must hold a sixteenth more of the loan.
+  // The loan's chunks divide the slots above the floor, but for a 32nd at most. The store takes back one chunk at a
+  // time, so twice as many must hold a sixteenth more of the loan.
   uint64_t loanChunks = 0;
   const uint64_t cut = above ? above : loan, fewestParts = (cut + chunkSlots - 1) / chunkSlots;
   double best = 0.0;

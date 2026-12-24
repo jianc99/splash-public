@@ -144,8 +144,8 @@ struct DraftTokenRun {
 };
 static_assert(sizeof(DraftTokenRun) == 20, "Draft token runs are 20 bytes on both sides");
 
-// Lane l proposes from the first run that holds place[l]; runs are in descending order of `lanes`. `shards` is a power
-// of two.
+// Lane l proposes from the tokens of every run of more than place[l] lanes; runs are in descending order of `lanes`.
+// `shards` is a power of two.
 struct SelectorBatchParams {
   uint32_t positions;
   uint32_t anchor[SPLASH_MAXIMUM_BATCH_WIDTH];
