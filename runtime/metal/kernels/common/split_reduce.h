@@ -37,14 +37,38 @@ inline bool split_arrive_last_simdgroup(device atomic_uint *counter, uint splits
   return true;
 }
 
-// `own` is split `self`'s partial, `partial(s)` every other's.
-template <typename T, typename Partial>
-inline T split_sum(T own, uint self, uint splits, Partial partial) {
+// The first `count` sums of load(split, i) over the splits, a split at a time, so that its loads are in flight together.
+template <ushort N, class T, class Load>
+__attribute__((always_inline)) inline void split_sums(thread T (&sums)[N], uint splits, uint count, Load load) {
 #pragma clang fp reassociate(off)
-  T total = T(0);
+#pragma unroll
+  for (ushort i = 0; i < N; ++i) sums[i] = T(0.0f);
   for (uint s = 0; s < splits; ++s)
-    total += s == self ? own : partial(s);
-  return total;
+#pragma unroll
+    for (ushort i = 0; i < N; ++i)
+      if (i < count) sums[i] += load(s, i);
+}
+// `threads` share a tile's sums: load(split, row, column) gives four columns of partials, and store(row, column, sum)
+// takes one or, of a float2x4, two sums. Each thread loads as many rows, as a condition of its own would part the loads.
+template <uint Columns, class T = float4, class Load, class Store>
+__attribute__((always_inline)) inline void split_add(uint splits, uint rows, uint threads, uint thread_index, Load load,
+                                                     Store store) {
+  constexpr ushort Pass = 128 / sizeof(T);   // 32 registers of sums and as many of loads
+  const uint step = threads * 4 / Columns, count = (rows + step - 1) / step, column = thread_index % (Columns / 4) * 4;
+  const auto row = [&](uint i) { return thread_index / (Columns / 4) + i * step; };
+  if (row(0) >= rows) return;
+  for (uint first = 0; first < count; first += Pass) {
+    T sums[Pass];
+    split_sums(sums, splits, count - first, [&](uint s, uint i) { return load(s, min(row(first + i), rows - 1), column); });
+#pragma unroll
+    for (ushort i = 0; i < Pass; ++i)
+      if (first + i < count && row(first + i) < rows)
+#pragma unroll
+        for (ushort c = 0; c < 4; ++c) {
+          if constexpr (is_same_v<T, float4>) store(row(first + i), column + c, sums[i][c]);
+          else store(row(first + i), column + c, sums[i][0][c], sums[i][1][c]);
+        }
+  }
 }
 
 inline void split_release(device atomic_uint *counter, uint thread_index) {

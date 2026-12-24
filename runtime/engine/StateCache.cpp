@@ -220,12 +220,14 @@ bool StateCache::retireCheckpointState(StateCheckpoint checkpoint) noexcept {
   return erase(checkpoint.kvBlock, true).evicted;
 }
 
-void StateCache::markReply(StateCheckpoint checkpoint, Reply kind) noexcept {
+void StateCache::markReply(StateCheckpoint checkpoint, Reply kind, bool spare) noexcept {
   const auto found = entries_.find(checkpoint.kvBlock);
   if (found == entries_.end() || !found->second.checkpoint || found->second.publication != checkpoint.publication ||
       (kind == Reply::Kept && found->second.reply == Reply::None))
     return;
   found->second.reply = kind;
+  if (spare)
+    found->second.lastUsed = 0;
   // A reply's kind also decides whether a reclaim writes it.
   reindex(checkpoint.kvBlock, found->second);
 }

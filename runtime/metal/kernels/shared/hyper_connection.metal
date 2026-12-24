@@ -182,10 +182,11 @@ inline void hyper_norm_stream_rows(device Stream *streams, device const float *n
   device coherent(device) float *parts = partials + ulong(first_row) * kStreams * kStreams;
   if (tid < rows * kStreams) parts[(r * kStreams + s) * kStreams + j] = own;
   if (!split_arrive_last(counters + group, kStreams, tid, arrival)) return;
-  if (tid < rows * kStreams) {
-    const float dot = split_sum(own, s, kStreams, [&](uint t) { return parts[(r * kStreams + t) * kStreams + j]; });
-    weights[(first_row + r) * kStreams + j] = 2.0f * splash_sigmoid(dot / kStreams);
-  }
+  split_add<kStreams>(kStreams, rows, kRowThreads, tid, [&](uint t, uint row, uint) {
+    return *reinterpret_cast<device coherent(device) const float4 *>(parts + (row * kStreams + t) * kStreams);
+  }, [&](uint row, uint of, float dot) {
+    weights[(first_row + row) * kStreams + of] = 2.0f * splash_sigmoid(dot / kStreams);
+  });
   split_release(counters + group, tid);
 }
 

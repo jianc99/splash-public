@@ -47,7 +47,7 @@ _MAGIC = b"SPLH"
 _HEADER = struct.Struct("<4sHHQ")
 # Replay can update the integer deadlines without decoding sampling floats.
 _REQUEST_HEAD = struct.Struct("<QBBQQ")
-_REQUEST = struct.Struct(_REQUEST_HEAD.format + "IIIffIffffQIIIQQIIIII")
+_REQUEST = struct.Struct(_REQUEST_HEAD.format + "IIIffIffffQIIIQQIIIIIIIIII")
 _IMAGE_SPAN = struct.Struct("<IIIIIIQQ")
 # Cancel and Stop: one request id.
 _REQUEST_END = struct.Struct("<Q")
@@ -85,7 +85,7 @@ assert (
     and sys.byteorder == "little"
 )
 assert _HEADER.size == FRAME_HEADER_BYTES
-assert _REQUEST.size == 122
+assert _REQUEST.size == 142
 assert _IMAGE_SPAN.size == 40
 assert _READY.size == 21
 assert _START.size == 27
@@ -304,6 +304,17 @@ class ThinkingBudget:
 # The request frame's budget value without a budget.
 _NO_THINKING_BUDGET = 0xFFFFFFFF
 
+_CALL_MARK_TOKENS = 4
+_ANY_TOKEN = 0xFFFFFFFF
+
+
+def call_opening(tag=None, mark=()):
+    """A request's call_opening: the token of a call's tag, and the first tokens of what
+    then only a call holds."""
+    mark = tuple(mark[:_CALL_MARK_TOKENS])
+    padding = (_ANY_TOKEN,) * (_CALL_MARK_TOKENS - len(mark))
+    return (_ANY_TOKEN if tag is None else tag, *padding, *mark)
+
 
 @dataclass(slots=True, frozen=True)
 class RequestFrame:
@@ -331,6 +342,8 @@ class RequestFrame:
     # Where the system prompt and tools end; 0 without them. It must leave at
     # least one prompt token.
     head_tokens: int = 0
+    # The engine keeps the reply's state before its first call.
+    call_opening: tuple[int, ...] = call_opening()
 
 
 @dataclass(slots=True, frozen=True)
@@ -1081,6 +1094,7 @@ def _request_frame(request: RequestFrame) -> bytearray:
         ),
         request.head_tokens,
         len(start),
+        *request.call_opening,
     )
     for index, span in enumerate(request.image_spans):
         _IMAGE_SPAN.pack_into(

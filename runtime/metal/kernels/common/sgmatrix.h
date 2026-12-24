@@ -23,10 +23,11 @@ __attribute__((always_inline)) inline thread vec<T, 2> &te(thread simdgroup_matr
 
 // c += a x b. A simdgroup_matrix that outlives this call would be kept in
 // thread memory, not registers.
-template <typename T>
+template <typename T, typename U = T>
 __attribute__((always_inline)) inline void
-mma_acc(thread float2 &c, vec<T, 2> a, vec<T, 2> b) {
-  simdgroup_matrix<T, 8, 8> A, B;
+mma_acc(thread float2 &c, vec<T, 2> a, vec<U, 2> b) {
+  simdgroup_matrix<T, 8, 8> A;
+  simdgroup_matrix<U, 8, 8> B;
   simdgroup_matrix<float, 8, 8> C, D;
   te(A) = a;
   te(B) = b;

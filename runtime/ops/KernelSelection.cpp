@@ -156,14 +156,17 @@ bool registers(const RegisterBoundary &boundary, FormatClass formatClass, uint32
          4 * columnTiles * tiles < uint64_t{boundary.belowQuarters[size_t(formatClass)][tiles - 1]} * cores;
 }
 
-// Several row groups split as one group over as many times the columns, since each group stores its own partials.
+// Each row group stores its own partials, so several split as one over as many times the columns, and one of Apple9's
+// 64 rows as two of 32.
 LinearConfig staged(const ProjectionCalibration &p, uint32_t n, uint32_t k, uint32_t rows, uint32_t bits16,
                     uint32_t cores, Passes passes) {
-  const bool fine = p.fineStagedRows;
-  const StagedRowGroups groups = stagedRowGroups(std::min(rows, fine ? kMaximumFineStagedRows : kMaximumStagedRows), fine);
-  const SplitChoice choice = splitsFor(p.stagedSplits, groups.groups * n, k, groups.groups > 1 ? groups.rows : rows,
+  const bool fragments = p.stagedFragments;
+  const StagedRowGroups groups =
+      stagedRowGroups(std::min(rows, fragments ? kMaximumFineStagedRows : kMaximumStagedRows), fragments);
+  const uint32_t counted = groups.groups * (fragments && groups.rows == kMaximumDecodeTileRows ? 2 : 1);
+  const SplitChoice choice = splitsFor(p.stagedSplits, counted * n, k, groups.groups > 1 ? groups.rows : rows,
                                        bits16, cores, passes);
-  return {.tile = LinearTile::GgufStaged, .splits = choice.splits, .oneGateUpPass = choice.onePass, .fineRows = fine};
+  return {.tile = LinearTile::GgufStaged, .splits = choice.splits, .oneGateUpPass = choice.onePass, .fragments = fragments};
 }
 
 // Zero bits means float segments alone or unknown formats: those never take the 16-row tile.
@@ -205,7 +208,6 @@ bool runsMatrix(const KernelCalibration &calibration, uint32_t k, const UnitForm
   return calibration.matmulLanes == MatmulLanes::Quads && k / 32 >= GGUF_COLUMN_SPLITS && !unit.decodeInt8Takes();
 }
 
-// On Apple9 fused tensors past one staged tile go to the prefill tile: staged row groups take a dispatch per tensor.
 LinearConfig bf16Projection(const KernelCalibration &calibration, StepKind step, LinearWorkload w,
                             const UnitFormats &unit, std::span<const UnitFormats> pairTensors) {
   const auto [n, k] = w.matrix;
@@ -213,9 +215,8 @@ LinearConfig bf16Projection(const KernelCalibration &calibration, StepKind step,
   const uint32_t cores = calibration.cores;
   const bool matrix = runsMatrix(calibration, k, unit);
   const bool keepMatrix = step == StepKind::Decode && unit.keepDecodeMatrix;
-  if ((matrix ? !keepMatrix && prefillTakes(calibration, w.rows, w.matrix, unit)
-              : w.rows > decodeTileRows(p, step)) ||
-      (p.fineStagedRows && unit.fused && w.epilogue == LinearEpilogue::None && w.rows > kMostFineGroupRows))
+  if (matrix ? !keepMatrix && prefillTakes(calibration, w.rows, w.matrix, unit)
+             : w.rows > decodeTileRows(p, step))
     return {.tile = LinearTile::GgufPrefill};
   const bool gateUp = w.epilogue == LinearEpilogue::GateUp;
   // The column tile's only gate/up form is one format in one pass, and it reads no split planes.
@@ -330,9 +331,8 @@ UnitFormats unitFormats(std::span<const Projection *const> projections) noexcept
                      segments.front().formatId == gates.front().formatId;
     return unit;
   }
-  unit.fused = up->destination == FloatOutput::BFloat16 && !up->planOutputs() &&
-               std::ranges::count_if(segments, [](const QuantizedSegment &s) { return !s.isFloat(); }) > 1;
-  unit.keepDecodeMatrix = unit.fused && up->keepDecodeMatrix;
+  unit.keepDecodeMatrix = up->keepDecodeMatrix && up->destination == FloatOutput::BFloat16 && !up->planOutputs() &&
+                          std::ranges::count_if(segments, [](const QuantizedSegment &s) { return !s.isFloat(); }) > 1;
   return unit;
 }
 
@@ -424,10 +424,6 @@ std::vector<LinearConfig> decodeConfigurations(const KernelCalibration &calibrat
   }
   if (registers(p.decodeRegister, FormatClass::FourBitsOrMore, tableTiles(w.rows), n / GGUF_TILE_COLUMNS, cores))
     configurations.push_back(staged(p, n, k, w.rows, 0, cores, Passes::Two));
-  // One of several tensors may run the prefill tile where the shape's stages.
-  named.fused = true;
-  const LinearConfig fused = bf16Projection(calibration, step, w, named, {});
-  if (fused.tile == LinearTile::GgufPrefill && fused != configurations.front()) configurations.push_back(fused);
   if (w.epilogue == LinearEpilogue::GateUp && unit.decodeInt8Takes() && cores >= p.onePassFromCores &&
       w.rows <= kMaximumPairRows)
     configurations.push_back(staged(p, n, k, w.rows, 0, cores, Passes::One));

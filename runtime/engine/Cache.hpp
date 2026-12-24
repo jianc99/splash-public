@@ -598,7 +598,11 @@ public:
     if (const uint32_t at = promptTokens / KvCache::pageTokens; promptTokens % KvCache::pageTokens && at < chain.size())
       kv_.noteReplyStart(chain[at], promptTokens % KvCache::pageTokens);
   }
-  void markReply(StateCheckpoint checkpoint, StateCache::Reply kind) noexcept { states_.markReply(checkpoint, kind); }
+  void markReply(StateCheckpoint checkpoint, StateCache::Reply kind, bool spare = false) noexcept {
+    states_.markReply(checkpoint, kind, spare);
+  }
+  // Drops one spare, of this request's chain where one is named; whether it had one.
+  bool retireSpare(std::optional<uint64_t> requestId = std::nullopt) noexcept;
   [[nodiscard]] bool checkpointPinned(StateCheckpoint checkpoint) const noexcept {
     return states_.checkpointPinned(checkpoint);
   }

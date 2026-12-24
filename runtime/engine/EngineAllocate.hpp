@@ -96,15 +96,17 @@ auto Engine::allocate(Attempt &&attempt, const ClaimSpec &spec, Refusal refusal)
     ledger.refused(claim.id, {});
     // Even a retry can start wholly from the pool after the previous attempt freed a state.
     if constexpr (std::is_same_v<Admission, StateAdmission>) {
-      if (!pooledStartFitsElseWritesAhead(start, spec, claim.id)) {
-        denial.projection = true;
+      denial.projection = !pooledStartFitsElseWritesAhead(start, spec, claim.id);
+      if (denial.projection)
         return StateAdmission{.failure = StateFailure::MemoryPressure};
-      }
     }
     return attempt();
   };
   Admission &admission = result.admission;
   admission = tryOnce();
+  // As if no spare were kept, before anything else is freed.
+  while (memoryDenied(admission) && cache_.retireSpare())
+    admission = tryOnce();
   // Stops at a repeated need, as a spill can return a Full extent that the retry buys back. Only spill moves, which go
   // one way, reset the needs tried.
   std::vector<std::pair<Need, bool>> freedFor;

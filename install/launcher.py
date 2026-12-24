@@ -25,7 +25,7 @@ if __name__ == "__main__" and not __package__:
 # The launcher runs before .venv exists: standard library modules only.
 from server import diagnostics, serve_options, serve_record, unix_socket
 
-from . import clients, paths
+from . import cached, clients, paths
 from . import models as model_artifacts
 
 ROOT = paths.ROOT
@@ -385,15 +385,20 @@ def _check_port(host, port):
 
 
 def _installed_base(model, **options):
-    link = model_artifacts.selection_link(paths.MODELS, model, **options)
+    from . import assembly
+
+    def selected(spelling):
+        return model_artifacts.Selection.of(paths.MODELS, spelling, **options)
+
+    assembly.relink(paths.MODELS)
+    base = selected(model)
+    link = base.link
     if model_artifacts.installation_kind(link) == model_artifacts.ASSEMBLY:
-        return link
-    if link.parent != paths.MODELS / ".selections" or link.is_symlink():
+        return base
+    if link.parent != base.models_root / ".selections" or link.is_symlink():
         return None
 
     # Options put the model's original spelling in the selection hash.
-    from . import assembly
-
     found = None
     for other in link.parent.glob("*"):
         if not model_artifacts.is_hex_digest(other.name, 64) or not other.is_symlink():
@@ -401,16 +406,15 @@ def _installed_base(model, **options):
         record = assembly.recorded(other)
         if not record or not assembly.matches_hub_model(record, model):
             continue
-        if other != model_artifacts.selection_link(
-            paths.MODELS, record["model"], **options
-        ):
+        base = selected(record["model"])
+        if other != base.link:
             continue
         if found is not None:
             raise LauncherError(
                 f"multiple installations match {model}, use the exact model ID",
                 serve_record.MODEL,
             )
-        found = other
+        found = base
     return found
 
 
@@ -456,9 +460,16 @@ def _prepare_start(args, locks):
                 draft_model=None if local_draft else args.draft_model,
                 draft_revision=args.draft_revision,
             )
-            if base is not None:
+            if base is None:
+                continue
+            if cached.present(
+                base.link, language_only=args.language_only, local_draft=local_draft
+            ):
                 _ensure_runtime()
-                return _prepare_local_model(args, locks, installed=base)
+            else:
+                # Set up again, as a GGUF model in a renamed data directory.
+                _ensure_installed(base)
+            return _prepare_local_model(args, locks, installed=base.link)
     _ensure_installed(selection)
     if args.lora:
         return _prepare_local_model(args, locks, installed=selection.link)

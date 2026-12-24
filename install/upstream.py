@@ -973,6 +973,7 @@ def _validate_processor(config, family):
 def prepare(selection):
     """Start selection's model, installing what it needs, and return what it did:
     UPDATED or another outcome."""
+    assembly.relink(selection.models_root)
     kind = models.installation_kind(selection.link)
     if kind == models.PACKAGE:
         models.refuse_package(
@@ -1069,6 +1070,7 @@ def remove(selection):
     """Remove selection's installation, unless a server holds it, and what nothing else
     uses, and return the bytes freed in the Hub cache."""
     root = selection.models_root
+    assembly.relink(root)
     with models.installation_lock(root):
         if models.installation_kind(selection.link) != models.ASSEMBLY:
             raise models.ModelError(f"{selection.model} is not installed in {root}")

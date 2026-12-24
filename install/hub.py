@@ -5,10 +5,8 @@ from __future__ import annotations
 
 import errno
 import fcntl
-import functools
 import hashlib
 import importlib.util
-import inspect
 import json
 import os
 import shutil
@@ -26,6 +24,8 @@ from . import models
 from .clients import LOOPBACK_HOSTS, PROXY_VARIABLES
 from .paths import PIN_OWNERS
 
+# Where macOS mounts disks, each under its name, or another while that is taken.
+VOLUMES = Path("/Volumes")
 # Seconds the Hub may take to resolve a revision before the installed
 # assembly starts without it.
 HUB_TIMEOUT = 5
@@ -89,14 +89,17 @@ LOG_PROGRESS_SECONDS = 30
 # Seconds a download's caller waits on it at a time, the longest Ctrl+C
 # takes to reach that caller (_interruptible).
 INTERRUPT_INTERVAL = 0.1
-# Seconds after which hf_xet replaces a silent connection, and HTTPS taken for its pace
-# ends (_resume_https).
-XET_SILENCE = 300
-# Seconds Xet is looked at a time, the looks it is judged by, and how many times sooner
-# HTTPS must bring a file for Xet to be left (_watch_xet).
-XET_LOOK = 30
-XET_LOOKS = 2 * XET_SILENCE // XET_LOOK
-XET_MARGIN = 2
+# Seconds of a slot, over which Xet's pace is measured (_watch_xet).
+XET_SLOT = 15
+# Xet crawls where XET_SLOTS slots in a row each bring under XET_CRAWL bytes a second, and
+# under XET_KEPT bytes of the file came: HTTPS then only has to be sooner.
+XET_SLOTS = 4
+XET_CRAWL = 50_000
+XET_KEPT = 256_000_000
+# Else Xet is judged by ten minutes, twice what hf_xet waits for a silent connection, and
+# HTTPS may take a fiftieth of its time: all that is lost where HTTPS breaks off.
+XET_WINDOW = 40
+XET_MARGIN = 50
 
 # Whether Repository.download reports its progress as JSON lines on stdout,
 # for a front end (report_json_progress).
@@ -129,6 +132,8 @@ def reason(error) -> str:
     redacted and, for denied access, how to authenticate."""
     from huggingface_hub.errors import HfHubHTTPError
 
+    if isinstance(error, json.JSONDecodeError):
+        return "what came is no JSON, as where a network's sign-in page answers"
     message = " ".join(str(error).split()) or type(error).__name__
     if secret := token():
         message = message.replace(secret, "[redacted]")
@@ -165,7 +170,10 @@ def failure_kind(error) -> str | None:
         return "not_found"
     if status in (401, 403):
         return "auth"
-    if isinstance(error, (httpx.ConnectError, httpx.TimeoutException, SOCKSError)):
+    if isinstance(
+        error,
+        (httpx.ConnectError, httpx.TimeoutException, SOCKSError, json.JSONDecodeError),
+    ):
         return "offline"
     if isinstance(error, (httpx.NetworkError, httpx.RemoteProtocolError)):
         return "interrupted"
@@ -176,11 +184,11 @@ def failure_kind(error) -> str | None:
 
 def network_errors():
     """What a Hub request raises where the Hub, the network, the cache or a proxy fails:
-    httpx raises socksio's errors as they are."""
+    httpx raises socksio's errors as they are, and a page that is no JSON as json's."""
     import httpx
     from socksio.exceptions import SOCKSError
 
-    return (OSError, httpx.HTTPError, SOCKSError)
+    return (OSError, httpx.HTTPError, SOCKSError, json.JSONDecodeError)
 
 
 @contextmanager
@@ -303,10 +311,21 @@ def _kernel_path(folder: Path) -> Path:
 
 
 def pin_owners(installation: Path) -> set[str]:
-    """pin_owner's, and the one an earlier release gave installation where the models
-    root was named in another case."""
+    """pin_owner's, the one an earlier release gave installation where the models root
+    was named in another case, and those of its links while its disk was mounted under
+    another name."""
     earlier = installation.parent.resolve() / installation.name
-    return {pin_owner(installation), hashlib.sha256(os.fsencode(earlier)).hexdigest()}
+    owners = {pin_owner(installation), hashlib.sha256(os.fsencode(earlier)).hexdigest()}
+    link = _owner_link(installation)
+    if link.is_relative_to(VOLUMES):
+        with suppress(OSError):
+            volume = _volume(link.parent)
+            owners |= {
+                owner
+                for owner, former, recorded in _owner_records()
+                if recorded == volume and _on_volume(former, volume) == link
+            }
+    return owners
 
 
 def _listed(folder: Path, name: str) -> str:
@@ -379,6 +398,21 @@ def record_owner(installation: Path):
             _publish(record, content)
 
 
+def _owner_records() -> list[tuple[str, Path, str]]:
+    """The owner, link and volume of each record of record_owner's."""
+    try:
+        paths = list(PIN_OWNERS.iterdir())
+    except FileNotFoundError:
+        return []
+    records = []
+    for path in paths:
+        # One being written, or none, names no link.
+        with suppress(models.ModelError, KeyError, TypeError):
+            record = models.read_json(path)
+            records.append((path.name, Path(record["link"]), record["volume"]))
+    return records
+
+
 def _pin_scope(snapshot: Path, ref: Path) -> Path | None:
     """The folder this pin keeps: a component's own, else the whole snapshot. None once
     its owner is missing on the volume its record names."""
@@ -396,15 +430,16 @@ def _pin_scope(snapshot: Path, ref: Path) -> Path | None:
             return snapshot
         if ref.read_bytes() != snapshot.name.encode():
             return snapshot
+        if (link := _on_volume(link, volume)) is None:
+            return snapshot
         try:
             status = link.lstat()
         except (FileNotFoundError, NotADirectoryError):
-            return None if _volume(link.parent) == volume else snapshot
+            return None
         if (
             stat.S_ISDIR(status.st_mode)
             and (root := snapshot.resolve()) in link.parents
             and link.resolve() == link
-            and _volume(link.parent) == volume
             and components.pinned_adapter(root, link)
         ):
             return link
@@ -417,38 +452,37 @@ def known_models_roots() -> list[Path] | None:
     """The other models roots of this account whose installations may link Hub files;
     None where one cannot be told gone, as on a volume not mounted."""
     # Derived from PIN_OWNERS so a test that moves those reads no real models root.
-    roots, gone = {PIN_OWNERS.parent / "models"}, set()
+    roots, seen = {PIN_OWNERS.parent / "models"}, set()
     try:
-        records = list(PIN_OWNERS.iterdir())
-    except FileNotFoundError:
-        records = []
+        records = _owner_records()
     except OSError:
         return None
-    for path in records:
-        try:
-            record = models.read_json(path)
-            link, volume = Path(record["link"]), record["volume"]
-        except (models.ModelError, KeyError, TypeError, ValueError):
-            continue  # a record being written, or none: it names no root
+    for _, link, volume in records:
         root = link.parent.parent
-        if (
-            not isinstance(volume, str)
-            or _in_snapshot(link)
-            or root in roots
-            or (root, volume) in gone
-        ):
+        if not isinstance(volume, str) or _in_snapshot(link) or (root, volume) in seen:
             continue
+        seen.add((root, volume))
         try:
+            if not os.path.lexists(root) and not (root := _on_volume(root, volume)):
+                return None
             root.lstat()
         except (FileNotFoundError, NotADirectoryError):
-            if _volume(root) != volume:
-                return None
-            gone.add((root, volume))
             continue
         except OSError:
             return None
         roots.add(root)
     return sorted(roots)
+
+
+def _on_volume(path: Path, volume: str) -> Path | None:
+    """path where volume is mounted now, there or not; None while it is not mounted."""
+    if _volume(path) == volume:
+        return path
+    if path.is_relative_to(VOLUMES):
+        for disk in VOLUMES.glob("*"):
+            if _volume(disk) == volume:
+                return disk.joinpath(*path.relative_to(VOLUMES).parts[1:])
+    return None
 
 
 def _volume(path: Path) -> str | None:
@@ -568,7 +602,7 @@ def _remove_references(folder, commit):
 def _remove_repository(folder):
     """Remove the folders the Hub cache keeps of a repository, then its own,
     unless something else, a user's file or another tool's, lies in it."""
-    for name in ("snapshots", "blobs", "refs", ".no_exist"):
+    for name in ("snapshots", "blobs", "refs", "trees", ".no_exist"):
         if (folder / name).exists():
             shutil.rmtree(folder / name)
     with suppress(OSError):
@@ -638,7 +672,8 @@ def _file(path, status=os.lstat):
 
 def repair_pins(installation: Path, snapshots):
     """Pin a verified installation's (snapshot, repository ID) pairs again, record their
-    owner and retire its older pins; a read-only cache is a warning."""
+    owner and retire its older pins, by each of its owners; a read-only cache is a
+    warning."""
     try:
         pins = [pin(path, repo_id, installation) for path, repo_id in snapshots]
     except OSError as error:
@@ -651,7 +686,7 @@ def repair_pins(installation: Path, snapshots):
         return
     if pins:
         record_owner(installation)
-    retire_other_pins(pins)
+    retire_other_pins(pins, [r for p, _ in snapshots for r in pins_of(p, installation)])
 
 
 class Repository:
@@ -950,7 +985,8 @@ def _cached_commits(name, revision, installation):
             commits += [
                 source.get("revision")
                 for source in sources.values()
-                if isinstance(source, dict) and source.get("repo") == name
+                if isinstance(source, dict)
+                and str(source.get("repo")).lower() == name.lower()
             ]
         refs = [
             ref
@@ -1108,34 +1144,41 @@ def _remove_partial_files(blobs):
             pass  # a live download holds it
 
 
-def _watch_xet(repo, counted, done, margin):
-    """Leave Xet once HTTPS would bring a file from its start margin times sooner than Xet
-    its rest. HTTPS is timed after one look and each time Xet has lasted twice as long, and
-    judged a look later, as both may just have recovered. Xet's pace is the mean of those of
-    its last XET_LOOKS that brought something, no less than those beside the timing."""
+def _watch_xet(repo, counted, done):
+    """Leave Xet once HTTPS, timed, would bring all that is missing sooner than Xet its
+    rest, by any margin where Xet crawls, else by XET_MARGIN. What earlier goes at the file
+    cost counts to HTTPS, and without a crawl this one, which is lost where HTTPS fails."""
     global left_xet
     from huggingface_hub import constants
     from huggingface_hub.utils._xet import abort_xet_session
 
-    paces, due, https = [], 1, 0
+    paces, due = [], XET_SLOTS
     while True:
         before = counted.received
-        if done.wait(XET_LOOK):
+        if done.wait(XET_SLOT):
             return
-        came, begun, (name, size) = counted.received, counted.begun, counted.file
-        # Nothing came yet: another process may hold the file.
-        if came == begun or size > constants.MAX_HTTP_DOWNLOAD_SIZE:
+        name, size, begun = counted.file
+        came = counted.received - before
+        # Where nothing came, the line is down or another process holds the file.
+        if came <= 0 or size > constants.MAX_HTTP_DOWNLOAD_SIZE:
             continue
-        paces.append((came - before) / XET_LOOK)
-        if https:
-            some = [pace for pace in paces[-XET_LOOKS:] if pace]
-            pace = max(sum(some) / max(len(some), 1), *paces[-2:])
-            if https * (size - came + begun) > margin * pace * size:
+        paces.append(came / XET_SLOT)
+        if len(paces) < due:
+            continue
+        looks, margin = paces[-XET_SLOTS:], 1
+        if max(looks) >= XET_CRAWL or counted.received - counted.begun >= XET_KEPT:
+            if len(paces) < XET_WINDOW:
+                continue
+            looks, margin, begun = paces[-XET_WINDOW:], XET_MARGIN, time.monotonic()
+        # No less than the last: the line may just have recovered.
+        pace = max(sum(looks) / len(looks), looks[-1])
+        # The seconds HTTPS may take.
+        left = (counted.fetch - counted.received) / pace / margin
+        left -= begun - counted.asked[name]
+        if left > 0:
+            if _https_pace(repo, name) * left > counted.fetch - counted.begun:
                 break
-            https = 0
-        elif len(paces) >= due:
-            due = 2 * len(paces) + 1
-            https = _https_pace(repo, name)
+            due = len(paces) + XET_SLOTS
     left_xet = XET_SLOWER
     # Again until it took: between two files there is nothing to end.
     while not done.wait(INTERRUPT_INTERVAL):
@@ -1143,75 +1186,36 @@ def _watch_xet(repo, counted, done, margin):
 
 
 def _https_pace(repo, name):
-    """The bytes a second HTTPS brings onto the disk of a file asked for whole, as a
-    download asks: its first 10 MB, or what a tenth of a look brings, as they take their
-    share of the line from Xet; 0 where it fails."""
+    """The bytes a second HTTPS brings of a file asked for whole, as a download asks, until
+    a fifth of a slot after its answer; 0 where it fails."""
     from huggingface_hub import constants, hf_hub_url
-    from huggingface_hub.utils import (
-        build_hf_headers,
-        hf_raise_for_status,
-        http_stream_backoff,
-    )
+    from huggingface_hub.utils import build_hf_headers, get_session, hf_raise_for_status
 
     came, asked = 0, time.monotonic()
     with (
         suppress(*network_errors()),
-        tempfile.TemporaryFile(dir=repo.blobs, buffering=0) as file,
-        http_stream_backoff(
+        get_session().stream(
             "GET",
             hf_hub_url(repo.name, name, revision=repo.revision),
             headers=build_hf_headers(),
             timeout=constants.HF_HUB_DOWNLOAD_TIMEOUT,
-            retry_on_exceptions=(),
-            retry_on_status_codes=(),
         ) as response,
     ):
         hf_raise_for_status(response)
-        until = time.monotonic() + XET_LOOK / 10
+        until = time.monotonic() + XET_SLOT / 5
         for chunk in response.iter_bytes():
-            came += file.write(chunk)
-            if came >= constants.DOWNLOAD_CHUNK_SIZE or time.monotonic() > until:
+            came += len(chunk)
+            if time.monotonic() > until:
                 break
-        os.fsync(file.fileno())
         return came / (time.monotonic() - asked)
-    return 0.0
+    return 0
 
 
-def _resume_https():
-    """Have huggingface_hub's HTTPS wait for a line that is away and go on from the bytes
-    that came, as hf_xet does, until XET_SILENCE brought none: it would delete them."""
-    import httpx
-    from huggingface_hub import file_download
-    from socksio.exceptions import SOCKSError
-
-    http_get = inspect.unwrap(file_download.http_get)
-
-    @functools.wraps(http_get)
-    def resume(url, temp_file, *, tqdm_class, **options):
-        if "_tqdm_bar" in options:  # http_get's own call, after some breaks.
-            return http_get(url, temp_file, **options)
-        bar = (tqdm_class or _network_counter())(total=options["expected_size"])
-        options["_tqdm_bar"], came = bar, None
-        while True:
-            try:
-                return http_get(url, temp_file, resume_size=temp_file.tell(), **options)
-            except (httpx.HTTPError, SOCKSError) as error:
-                if temp_file.tell() != came:
-                    came, since = temp_file.tell(), time.monotonic()
-                silent = time.monotonic() - since > XET_SILENCE
-                if silent or failure_kind(error) in ("auth", "not_found"):
-                    raise
-            time.sleep(1)
-
-    file_download.http_get = resume
-
-
-def _fetch(repo, names, counted, margin=XET_MARGIN):
+def _fetch(repo, names, counted):
     """snapshot_download of repo's names: over Xet one file at a time, as four can make
-    the Hub answer 429, the largest first; one that fails, or is much slower than HTTPS,
-    goes on over HTTPS, for the rest of the process but for files over 50 GB, which only
-    Xet brings. HTTPS that was taken for its pace and fails gives way to Xet again, and
-    must then be twice as much faster."""
+    the Hub answer 429, the largest first; where that fails, or HTTPS is much sooner, over
+    HTTPS for the rest of the process, but for files over 50 GB, which only Xet brings.
+    HTTPS taken for its pace gives way to Xet again where it fails."""
     global left_xet
     from huggingface_hub import constants, snapshot_download
 
@@ -1238,22 +1242,30 @@ def _fetch(repo, names, counted, margin=XET_MARGIN):
 
     files = {name: size for name in names for size, _ in repo.missing([name])}
     large = [n for n in files if files[n] > constants.MAX_HTTP_DOWNLOAD_SIZE]
+    # hf_xet raises a ConnectionError where it gets no token, later a RuntimeError.
+    failures = (RuntimeError, *network_errors())
     allowed = left_xet or not constants.HF_HUB_DISABLE_XET
     if allowed and importlib.util.find_spec("hf_xet"):
         before, done = left_xet, threading.Event()
-        watch = (repo, counted, done, margin)
+        watch = (repo, counted, done)
         threading.Thread(target=_watch_xet, args=watch, daemon=True).start()
         try:
             for name in sorted(large if before else files, key=files.get, reverse=True):
-                counted.file = name, files[name]
+                begun = time.monotonic()
+                counted.asked.setdefault(name, begun)
+                counted.file = name, files[name], begun
                 download([name], xet=True)
             if not left_xet:
                 return download(names, xet=True)
-        except RuntimeError as error:
+        except failures as error:
+            kind = failure_kind(error)
+            if kind in ("auth", "not_found", "disk"):
+                raise  # HTTPS would meet it too.
             if counted.file[0] in large:
                 raise models.ModelError(
                     f"Xet download from {repo.name} failed ({reason(error)}), and HTTPS "
-                    "brings no file over 50 GB: try again"
+                    "brings no file over 50 GB: try again",
+                    kind=kind,
                 ) from error
             left_xet = left_xet or f"failed ({reason(error)})"
         finally:
@@ -1265,16 +1277,14 @@ def _fetch(repo, names, counted, margin=XET_MARGIN):
             f"cannot download {repo.name} without Xet, which alone brings files over "
             "50 GB: unset HF_HUB_DISABLE_XET"
         )
-    if left_xet == XET_SLOWER:
-        _resume_https()
     try:
         return download(names, xet=False)
-    except network_errors() as error:
+    except failures as error:
         if left_xet != XET_SLOWER or failure_kind(error) == "disk":
             raise
         again("HTTPS", f"failed ({reason(error)})", "Xet")
     left_xet, constants.HF_HUB_DISABLE_XET = None, False
-    return _fetch(repo, names, counted, 2 * margin)
+    return _fetch(repo, names, counted)
 
 
 def read_range(repo_id, revision, name, start, length):
@@ -1296,6 +1306,7 @@ def read_range(repo_id, revision, name, start, length):
     }
     url = hf_hub_url(repo_id, name, revision=revision)
     for attempt in range(3):
+        data, dropped = bytearray(), None
         try:
             with http_stream_backoff(
                 "GET", url, headers=headers, timeout=constants.HF_HUB_DOWNLOAD_TIMEOUT
@@ -1303,11 +1314,16 @@ def read_range(repo_id, revision, name, start, length):
                 hf_raise_for_status(response)
                 if response.status_code != 206:
                     raise models.ModelError(f"the Hub did not serve a range of {name}")
-                data = bytearray()
-                for chunk in response.iter_bytes():
-                    data += chunk
-                    if len(data) > length:
-                        break
+                # Raised in here, a drop would have the backoff ask again, for nobody.
+                try:
+                    for chunk in response.iter_bytes():
+                        data += chunk
+                        if len(data) > length:
+                            break
+                except httpx.HTTPError as error:
+                    dropped = error
+            if dropped:
+                raise dropped
         except (httpx.NetworkError, httpx.RemoteProtocolError, httpx.TimeoutException):
             if attempt == 2:
                 raise
@@ -1420,14 +1436,15 @@ def _network_counter():
     """A tqdm class for snapshot_download that draws none of its bars and counts in
     `received` how many of the bytes to `fetch` came: those whole when the call `begun`, and
     the most one of its bars counts, the network's or, where Xet compressed them, the bytes
-    written. `file`: the name and size of the one Xet brings."""
+    written. `file`: the one Xet brings, its name, its size and when that began; `asked`:
+    when Xet was first asked for each."""
     from huggingface_hub.utils import tqdm
 
     lock = threading.Lock()
 
     class Counted(tqdm):
         fetch = received = begun = 0
-        file = None, 0
+        file, asked = (None, 0, 0), {}
 
         def __init__(self, *args, **kwargs):
             self.came = Counted.begun

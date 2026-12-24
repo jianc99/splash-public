@@ -20,6 +20,7 @@ from dev.tests.installer_fixtures import (
     blob_bytes,
     draft_dir,
     fake_hub,
+    link_by_path,
     mlx_target,
     prepared_towers,
     selection,
@@ -294,7 +295,7 @@ class InstalledComponentsTests(unittest.TestCase):
         link = models.selection_link(root, MODEL, **options)
         link.symlink_to(base.link.resolve())
         lookup = launcher._installed_base
-        self.assertEqual(lookup(MODEL.lower(), **options), link)
+        self.assertEqual(lookup(MODEL.lower(), **options).link, link)
         for name, value in options.items():
             with self.subTest(option=name):
                 self.assertIsNone(
@@ -469,11 +470,56 @@ class InstalledComponentsTests(unittest.TestCase):
                 self.assertEqual(prepare(), former)
                 self.assertEqual((former / "model.json").read_bytes(), written)
 
-    def test_an_update_after_a_rename_retires_the_component_selection(self):
+    def test_a_renamed_folder_serves_the_installed_commit_without_the_hub(self):
+        repo, first, second = "someone/Qwen4-35B-A3B-GGUF", "b" * 40, "e" * 40
+        for commit in (first, second):
+            self.fake.publish(repo, commit, qwen4_gguf)
+            self.fake.publish(MODEL, commit, lambda p: mlx_target(p, DENSE))
+        gguf, lora = repo + ":Q2_0", {"lora": self.lora}
+        draft = {"draft": draft_dir(self.root / "Qwen4", QWEN4)}
+        for name, model, spelled, text, own, installs in (
+            ("GGUF with a draft", gguf, gguf, True, draft, 1),
+            ("full GGUF by another spelling", gguf, gguf.lower(), False, lora, 1),
+            ("linked by path", MODEL, MODEL, True, lora, 0),
+            ("linked by path, as installed", MODEL, MODEL, True, {}, 1),
+        ):
+            with self.subTest(name):
+                root = Path(tempfile.mkdtemp(dir=self.root))
+                source = model.split(":")[0], "main"
+                self.fake.branches[source] = first
+                link = self.install(model, text=text, root=root / "data").link
+                if name.startswith("linked by path"):
+                    link_by_path(link)
+                # Another data directory takes the branch's next commit.
+                self.fake.branches[source] = second
+                self.install(model, text=text, root=root / "other")
+                data = (root / "data").rename(root / "renamed")
+                base = selection(data, spelled, language_only=text)
+                with (
+                    mock.patch("huggingface_hub.constants.HF_HUB_OFFLINE", True),
+                    mock.patch.object(launcher.paths, "MODELS", base.models_root),
+                    mock.patch.object(
+                        launcher, "_ensure_installed", side_effect=upstream.prepare
+                    ) as install,
+                    contextlib.redirect_stdout(io.StringIO()),
+                ):
+                    served = assembly.verify(self.serve(base, **own), full=True)
+                self.assertEqual(served["sources"]["target"]["revision"], first)
+                self.assertEqual(install.call_count, installs)
+                assembly.verify(base.link)
+
+    def test_an_update_after_a_rename_retires_the_component_selection_once_unheld(self):
         data = self.root / "data"
         local._from_installation(self.lora_arguments(self.install(root=data)))
+        data = data.rename(self.root / "renamed")
+        (component,) = data.glob("models/.selections/components-*")
+        self.fake.publish(MODEL, "c" * 40, lambda p: mlx_target(p, DENSE))
+        _, hold = assembly.hold(component)
+        with hold:
+            self.install(root=data)
+            self.assertTrue(component.is_symlink())
         self.fake.publish(MODEL, "d" * 40, lambda p: mlx_target(p, DENSE))
-        base = self.install(root=data.rename(self.root / "renamed"))
+        base = self.install(root=data)
         self.assertEqual(models.selection_links(base.models_root), [base.link])
         self.assertFalse(self.fake.snapshot(MODEL, "a" * 40).exists())
         current = assembly.verify(local._from_installation(self.lora_arguments(base)))

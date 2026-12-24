@@ -23,9 +23,8 @@ namespace {
 constexpr size_t kFusedSegments = std::extent_v<decltype(GgufDecodeFusedParams::cols)>;
 static_assert(QUANT_TILE_ROWS % GGUF_TILE_COLUMNS == 0, "an int8 prefill column tile lies inside one plane tile");
 
-std::string decodeKernel(bool int8, const std::string &format, uint32_t rows, std::string_view suffix = {}) {
-  std::string name = std::string(int8 ? "gguf_decode_int8_" : "gguf_decode_") + format + "_m" + std::to_string(rows);
-  return suffix.empty() ? name : name + "_" + std::string(suffix);
+std::string decodeKernel(bool int8, const std::string &format, const std::string &tile) {
+  return (int8 ? "gguf_decode_int8_" : "gguf_decode_") + format + "_" + tile;
 }
 std::string prefillKernel(const std::string &format, char epilogue) {
   return std::string("gguf_prefill_") + format + "_" + epilogue;
@@ -213,7 +212,7 @@ void LinearPlan::requireConfiguration() const {
   const LinearConfig &c = config_;
   if (c.spread && c.tile != LinearTile::GgufStaged)
     throw std::invalid_argument("only the staged block tile spreads its walks");
-  if (c.fineRows && (c.tile != LinearTile::GgufStaged || c.decodeInt8 || c.oneGateUpPass))
+  if (c.fragments && (c.tile != LinearTile::GgufStaged || c.decodeInt8 || c.oneGateUpPass || c.spread))
     throw std::invalid_argument(
         "only a staged block plan in bf16 activations, a gate/up pair's in two passes, holds whole 8 rows");
   if (workload_.epilogue == LinearEpilogue::HyperLow && c.tile != LinearTile::GgufColumn &&
@@ -275,7 +274,7 @@ void LinearPlan::requireConfiguration() const {
   }
   if (!c.validSplits() || !stagedTakesSplits(k, c.splits))
     throw std::invalid_argument("staged block splits take whole pairs of 32-input steps");
-  if (!c.decodeInt8 && workload_.rows > (c.fineRows ? kMaximumFineStagedRows : kMaximumStagedRows))
+  if (!c.decodeInt8 && workload_.rows > (c.fragments ? kMaximumFineStagedRows : kMaximumStagedRows))
     throw std::invalid_argument(
         "the staged block tile runs plans of up to 128 rows, in whole 8 of up to 192, the int8 tiles of any");
 }
@@ -288,13 +287,17 @@ uint32_t LinearPlan::storageRows() const noexcept {
   if (config_.tile == LinearTile::GgufRegister) return tableTiles(workload_.rows) * GGUF_TABLE16_ROWS;
   if (config_.tile == LinearTile::GgufPrefill || config_.tile == LinearTile::GgufPrefillInt8)
     return prefillStorageRows(workload_.rows);
-  return stagedStorageRows(workload_.rows, config_.sixteenRows, config_.decodeInt8, config_.fineRows);
+  return stagedStorageRows(workload_.rows, config_.sixteenRows, config_.decodeInt8, config_.fragments);
 }
 
 uint32_t LinearPlan::rowGroups() const noexcept {
   if (config_.tile != LinearTile::GgufStaged) return 1;
   return config_.decodeInt8 ? int8RowGroups(storageRows()).groups
-                            : stagedRowGroups(workload_.rows, config_.fineRows).groups;
+                            : stagedRowGroups(workload_.rows, config_.fragments).groups;
+}
+
+uint32_t LinearPlan::stagedColumns() const noexcept {
+  return config_.fragments || config_.oneGateUpPass ? GGUF_STAGED_COLUMNS : GGUF_TILE_COLUMNS;
 }
 
 LinearScratchSize LinearPlan::scratchSize() const noexcept {
@@ -329,10 +332,9 @@ LinearScratchSize LinearPlan::scratchSize() const noexcept {
     return {gguf_prefill_int8_table_bytes(k, storageRows()), gguf_int8_tiles_sums_bytes(k, storageRows()), 0, 0};
   // Split: [split][row][column] fp32 partials, one row group after another, and a counter per column tile of each.
   const uint64_t columns = config_.oneGateUpPass ? 2 * uint64_t{n} : n;
-  const uint32_t tile = config_.oneGateUpPass ? GGUF_STAGED_COLUMNS : GGUF_TILE_COLUMNS;
   return config_.splits > 1
       ? LinearScratchSize{0, 0, uint64_t{config_.splits} * storageRows() * columns * sizeof(float),
-                          uint64_t{rowGroups()} * (n / tile) * sizeof(uint32_t)}
+                          uint64_t{rowGroups()} * (n / stagedColumns()) * sizeof(uint32_t)}
       : LinearScratchSize{};
 }
 
@@ -446,10 +448,17 @@ void Linear::addGgufStaged(metal::CommandGraph &graph, const LinearBuffers &b,
   const std::vector<QuantizedSegment> &segments = p.blocks().segments;
   const uint32_t rows = plan.storageRows(), splits = config.splits;
   const auto [partials, counters] = splitScratch(b, splits);
-  // Row groups are the grid's z, and kernels are named by one group's rows.
-  const uint32_t groups = plan.rowGroups(), height = rows / groups;
+  // Row groups are the grid's z. One group's rows name a kernel, or on Apple9 the simdgroups that share them.
+  const uint32_t groups = plan.rowGroups(), height = rows / groups,
+                 simdgroups = config.fragments ? gguf_fragment_simdgroups(height) : 1;
+  const std::string tile = config.fragments ? "s" + std::to_string(simdgroups) : "m" + std::to_string(height);
+  const uint32_t tileColumns = plan.stagedColumns();
+  const metal::DispatchSize threads{simdgroups * tileColumns, 1, 1};
+  const auto specializeRows = [&] {
+    if (config.fragments) graph.specialize({{GGUF_CONSTANT_FRAGMENT_ROWS, height}});
+  };
   const auto tileGrid = [&](uint32_t columns) {
-    return metal::DispatchSize{columns / GGUF_TILE_COLUMNS, splits, groups};
+    return metal::DispatchSize{columns / tileColumns, splits, groups};
   };
   if (config.decodeInt8)
     for (const Projection *q : {&p, gate})
@@ -459,11 +468,12 @@ void Linear::addGgufStaged(metal::CommandGraph &graph, const LinearBuffers &b,
             throw std::invalid_argument("the int8 tiles take segments of one format, whole blocks of it per split");
   const auto tensor = [&](const QuantizedSegment &s, char epilogue, const metal::MetalBuffer &output,
                           const metal::MetalBuffer &aux) {
-    graph.add(decodeKernel(config.decodeInt8, s.name(), height),
+    graph.add(decodeKernel(config.decodeInt8, s.name(), tile),
               {b.input, s.plane0, s.plane1Slot(), s.meta, output, partials, counters, aux},
               GgufDecodeParams{k, splits, n, s.columnOffset, config.spread},
-              tileGrid(s.outputSize), {GGUF_STAGED_THREADS, 1, 1});
+              tileGrid(s.outputSize), threads);
     specializeEpilogue(graph, epilogue, plan.destination());
+    specializeRows();
   };
   const auto fused = [&] {
     const SegmentOrder order = heaviestFirst(segments);
@@ -472,29 +482,28 @@ void Linear::addGgufStaged(metal::CommandGraph &graph, const LinearBuffers &b,
     bindings.insert(bindings.end(), {b.output, partials, counters});
     if (config.decodeInt8) {
       // Each format has an int8 kernel of its own, specialized to the dispatch's row groups.
-      graph.add(std::string("gguf_decode_int8_") + segments.front().name() + "_fused_m" + std::to_string(height),
-                std::move(bindings), params, tileGrid(segmentColumns(p)), {GGUF_STAGED_THREADS, 1, 1});
+      graph.add(decodeKernel(true, std::string(segments.front().name()) + "_fused", tile), std::move(bindings), params,
+                tileGrid(segmentColumns(p)), threads);
       graph.specialize({{GGUF_CONSTANT_INT8_ROW_GROUPS, groups}});
       return;
     }
-    graph.add("gguf_decode_fused_m" + std::to_string(height), std::move(bindings), params, tileGrid(segmentColumns(p)),
-              {GGUF_STAGED_THREADS, 1, 1});
+    graph.add(decodeKernel(false, "fused", tile), std::move(bindings), params, tileGrid(segmentColumns(p)), threads);
     specializeFormats(graph, order);
+    specializeRows();
   };
   if (config.oneGateUpPass) {
     const auto [g, u] = onePassTensors(p, *gate);
     if (!quant_decode_int8_format(u.formatId))
       throw std::invalid_argument("the staged block tile runs gate and up in one pass in PQ2_0 alone");
-    graph.add(decodeKernel(config.decodeInt8, u.name(), rows, "gate_up"),
+    graph.add(decodeKernel(config.decodeInt8, u.name(), tile + "_gate_up"),
               {b.input, g.plane0, g.plane1Slot(), g.meta, u.plane0, u.plane1Slot(), u.meta, b.output, partials,
                counters},
               GgufDecodeParams{k, splits, n, u.columnOffset, config.spread},
               {u.outputSize / GGUF_STAGED_COLUMNS, splits, 1}, {GGUF_GATE_UP_THREADS, 1, 1});
     return;
   }
-  // The fused kernels write bf16 only; the bf16 one runs one row group, as on Apple9 offsets by group give wrong rows.
-  if (segments.size() > 1 && w.epilogue == LinearEpilogue::None && plan.destination() == FloatOutput::BFloat16 &&
-      (groups == 1 || config.decodeInt8)) {
+  // The fused kernels write bf16 only.
+  if (segments.size() > 1 && w.epilogue == LinearEpilogue::None && plan.destination() == FloatOutput::BFloat16) {
     fused();
     return;
   }

@@ -19,9 +19,8 @@ struct UnitFormats final {
   bool rotated = false;
   // A gate/up pair of single tensors of one format, which the one-pass kernels need.
   bool oneFormat = false;
-  // Several quantized tensors run in one dispatch into bf16 rows. A shape alone cannot tell.
-  bool fused = false;
-  // Projection::keepDecodeMatrix. Shape-only planning covers both tiles anyway.
+  // Projection::keepDecodeMatrix, of several quantized tensors in one dispatch into bf16 rows. Shape-only planning
+  // covers both tiles anyway.
   bool keepDecodeMatrix = false;
   // Only over a rotated input does one int8 scale per rotation block hold each row's values evenly.
   [[nodiscard]] bool decodeInt8Takes() const noexcept { return rotated && segments.decodeInt8Takes; }

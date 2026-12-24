@@ -72,7 +72,7 @@ enum class LinearEpilogue : uint8_t {
   HyperMix     // gates the residual streams by sigmoid(v) and writes their mean
 };
 enum class LinearTile : uint8_t {
-  GgufStaged,       // dequantizes the weights into threadgroup memory for matmul2d; optional K splits
+  GgufStaged,       // dequantizes the weights into threadgroup memory for its matmuls; optional K splits
   GgufPrefill,      // the same for any rows, in row groups of 48 and 32; unsplit
   GgufRegister,     // bf16 8x8 matrix operations over an activation table, up to kMaximumRegisterRows
   GgufPrefillInt8,  // int8 activations against the weights' exact codes; not exact, K splits in one threadgroup
@@ -126,24 +126,22 @@ struct MatrixRowGroups final {
 inline constexpr uint32_t kMaximumPairRows = 32;
 // The int8 decode tiles' simdgroups hold two sums of every row; longer plans run row groups.
 inline constexpr uint32_t kMaximumInt8Rows = 32;
-// `fine` is for Apple9, whose matmul computes 8 rows as fast a row as 16. Bounds take the coarse value, the larger one.
-[[nodiscard]] constexpr uint32_t stagedGroupRows(uint32_t rows, bool fine = false) noexcept {
-  return rows <= 8 ? 8 : fine ? (rows + 7) / 8 * 8 : (rows + 15) / 16 * 16;
+// `fragments` is for Apple9, whose fragments take whole 8 rows. Bounds take the coarse value, the larger one.
+[[nodiscard]] constexpr uint32_t stagedGroupRows(uint32_t rows, bool fragments = false) noexcept {
+  return rows <= 8 ? 8 : fragments ? (rows + 7) / 8 * 8 : (rows + 15) / 16 * 16;
 }
 // The row groups of one staged dispatch, all of one height: groups of mixed heights would compute fewer rows but need
-// more pipelines at start. `fine` picks the groups that compute the fewest rows, and of those the fewest groups.
-inline constexpr uint32_t kFewestFineGroupRows = 24, kMostFineGroupRows = 56;
+// more pipelines at start. `fragments` picks the groups that compute the fewest rows, and of those the fewest groups.
+inline constexpr uint32_t kFewestFineGroupRows = 24;
 inline constexpr uint32_t kMaximumFineStagedRows = GGUF_FINE_STAGED_ROWS;
 struct StagedRowGroups final {
   uint32_t rows = 0, groups = 0;
 };
-[[nodiscard]] constexpr StagedRowGroups stagedRowGroups(uint32_t rows, bool fine = false) noexcept {
-  if (!fine)
-    return rows <= kMaximumDecodeTileRows ? StagedRowGroups{stagedGroupRows(rows), 1}
-                                          : StagedRowGroups{stagedGroupRows((rows + 1) / 2), 2};
-  if (rows <= kMostFineGroupRows) return {stagedGroupRows(rows, true), 1};
+[[nodiscard]] constexpr StagedRowGroups stagedRowGroups(uint32_t rows, bool fragments = false) noexcept {
+  if (rows <= kMaximumDecodeTileRows) return {stagedGroupRows(rows, fragments), 1};
+  if (!fragments) return {stagedGroupRows((rows + 1) / 2), 2};
   StagedRowGroups fewest;
-  for (uint32_t groups = (rows + kMostFineGroupRows - 1) / kMostFineGroupRows;; ++groups) {
+  for (uint32_t groups = (rows + kMaximumDecodeTileRows - 1) / kMaximumDecodeTileRows;; ++groups) {
     const uint32_t height = stagedGroupRows((rows + groups - 1) / groups, true);
     if (height < kFewestFineGroupRows) return fewest;
     if (!fewest.groups || height * groups < fewest.rows * fewest.groups) fewest = {height, groups};
@@ -151,16 +149,16 @@ struct StagedRowGroups final {
 }
 // The most rows of a hyper-connection's up projection on Apple9's row groups; past them the prefill tile fuses the mix.
 inline constexpr uint32_t kMostStagedMixRows = 160;
-[[nodiscard]] constexpr uint32_t stagedTileRows(uint32_t rows, bool fine = false) noexcept {
-  const StagedRowGroups groups = stagedRowGroups(rows, fine);
+[[nodiscard]] constexpr uint32_t stagedTileRows(uint32_t rows, bool fragments = false) noexcept {
+  const StagedRowGroups groups = stagedRowGroups(rows, fragments);
   return groups.rows * groups.groups;
 }
 // The int8 tiles are 16 or 32 rows high; past one staged tile's rows they store whole groups of 32.
 [[nodiscard]] constexpr uint32_t stagedStorageRows(uint32_t rows, bool sixteenRows, bool decodeInt8 = false,
-                                                  bool fine = false) noexcept {
+                                                  bool fragments = false) noexcept {
   if (decodeInt8 && rows > kMaximumDecodeTileRows)
     return (rows + kMaximumInt8Rows - 1) / kMaximumInt8Rows * kMaximumInt8Rows;
-  return sixteenRows || decodeInt8 ? std::max(16u, stagedTileRows(rows)) : stagedTileRows(rows, fine);
+  return sixteenRows || decodeInt8 ? std::max(16u, stagedTileRows(rows)) : stagedTileRows(rows, fragments);
 }
 // Groups of 32 rows, or of 16 where 32 do not divide the stored rows.
 struct Int8RowGroups final {
@@ -210,8 +208,8 @@ struct LinearConfig final {
   bool oneGateUpPass = false;
   // GgufStaged of at most 8 rows on the 16-row tile, whose padding rows are discarded.
   bool sixteenRows = false;
-  // GgufStaged in bf16 with tiles and row groups of any whole 8 rows (Apple9).
-  bool fineRows = false;
+  // GgufStaged in bf16 by fragments, with tiles and row groups of any whole 8 rows (Apple9).
+  bool fragments = false;
   // GgufStaged of rotated PQ2_0 segments in int8 activations, with one scale per row and rotation block.
   bool decodeInt8 = false;
   [[nodiscard]] constexpr bool validSplits() const noexcept {
@@ -299,6 +297,8 @@ public:
   [[nodiscard]] uint32_t storageRows() const noexcept;
   // Kernels are named by the rows of one group.
   [[nodiscard]] uint32_t rowGroups() const noexcept;
+  // The columns of one threadgroup of the staged tile.
+  [[nodiscard]] uint32_t stagedColumns() const noexcept;
   // The layout this plan's producer must write: plain for a rotated projection, which prepares its own table.
   [[nodiscard]] LinearInput input() const noexcept;
   // The int8 rows a prompt's producer may write in place of bf16 ones: Plain where anything else reads those.

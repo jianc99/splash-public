@@ -68,13 +68,13 @@ inline void project(device const bfloat *input, Planes planes, Planes up, device
       }
     device atomic_uint *counter = counters + p.out_offset / GGUF_COLUMN_COLUMNS + tile;
     if (!split_arrive_last_simdgroup(counter, p.splits, lane)) return;
+    float totals[Rows * Tensors];
+    split_sums(totals, p.splits, p.rows * Tensors, [&](uint s, uint i) {
+      const uint t = i % Tensors, r = i / Tensors;
+      return s == split ? sums[t][r] : partials[at(s, t, r)];
+    });
 #pragma unroll
-    for (ushort t = 0; t < Tensors; ++t)
-#pragma unroll
-      for (ushort r = 0; r < Rows; ++r) {
-        if (r >= p.rows) break;
-        sums[t][r] = split_sum(sums[t][r], split, p.splits, [&](uint s) { return partials[at(s, t, r)]; });
-      }
+    for (ushort i = 0; i < Rows * Tensors; ++i) sums[i % Tensors][i / Tensors] = totals[i];
     split_release(counter, lane);
   }
 #pragma unroll

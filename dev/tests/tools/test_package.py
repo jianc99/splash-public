@@ -389,6 +389,15 @@ class PackageTests(unittest.TestCase):
                 self.assertEqual(results[0], results[1])
                 self.assertTrue(results[0][0].is_relative_to(root / "home"))
 
+    def test_every_account_can_read_the_bottle_a_private_umask_built(self):
+        self.addCleanup(os.umask, os.umask(0o077))
+        with tempfile.TemporaryDirectory() as folder:
+            brew = Path(folder) / "brew"
+            brew.write_text("#!/bin/sh\numask\n")
+            brew.chmod(0o755)
+            with mock.patch.dict(os.environ, PATH=f"{folder}:{os.environ['PATH']}"):
+                self.assertEqual(package_brew.run_brew(folder, capture=True), "0022\n")
+
     def test_bottle_trust_is_local_to_the_temporary_formula(self):
         for supports_trust in (True, False):
             with (

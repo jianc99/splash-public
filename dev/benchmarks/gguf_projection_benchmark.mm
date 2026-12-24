@@ -307,7 +307,7 @@ int main(int argc, char **argv) {
       }
       const Linear linear(backend.capabilities(), Int8Activations::On, StepKind::Prefill),
           decodeLinear(backend.capabilities(), Int8Activations::On, StepKind::Decode);
-      const bool fine = linear.calibration().projection.fineStagedRows;
+      const bool fine = linear.calibration().projection.stagedFragments;
       const uint32_t mostStagedRows = fine ? kMaximumFineStagedRows : kMaximumStagedRows;
       // Linear refuses the matrix and int8 prefill tiles on other lanes.
       const bool quads = linear.calibration().matmulLanes == MatmulLanes::Quads;
@@ -343,7 +343,7 @@ int main(int argc, char **argv) {
         for (uint32_t splits = 1; rows <= mostStagedRows && splits <= LinearConfig::kMaximumSplits; splits *= 2) {
           if (!stagedTakesSplits(K, splits)) continue;
           const LinearConfig staged{.tile = LinearTile::GgufStaged, .splits = splits, .spread = decode.spread,
-                                    .fineRows = fine};
+                                    .fragments = fine};
           cases.push_back({"R" + std::to_string(rows),
                            "staged" + std::to_string(stagedTileRows(rows, fine)) + " S" + std::to_string(splits) +
                                (staged == decode ? "^" : ""),
@@ -351,7 +351,7 @@ int main(int argc, char **argv) {
           // A rotated PQ2_0 projection's int8 tiles at the same plan, in their row groups (int8RowGroups).
           LinearConfig int8 = staged;
           int8.decodeInt8 = true;
-          int8.fineRows = false;
+          int8.fragments = false;
           if (rotated && decodeInt8TakesSplits(K, splits))
             cases.push_back({"R" + std::to_string(rows),
                              "int8-" + std::to_string(stagedStorageRows(rows, false, true)) + " S" +
@@ -431,7 +431,7 @@ int main(int argc, char **argv) {
             if (hyper) {
               if (registerTile) continue;
               addHyper("staged S" + std::to_string(splits),
-                       {.tile = tile, .splits = splits, .spread = wide.spread, .fineRows = fine});
+                       {.tile = tile, .splits = splits, .spread = wide.spread, .fragments = fine});
               continue;
             }
             // A plan of 8 rows stages on the 8-row tile and on the 16-row tile (staged16); a gate/up pair on the
@@ -443,7 +443,7 @@ int main(int argc, char **argv) {
                 if (sixteenRows && (registerTile || rows > GGUF_TABLE16_ROWS)) continue;
                 const LinearConfig config{.tile = tile, .splits = splits, .spread = !registerTile && wide.spread,
                                           .oneGateUpPass = onePass, .sixteenRows = sixteenRows,
-                                          .fineRows = !registerTile && fine};
+                                          .fragments = !registerTile && fine};
                 const LinearPlan plan = Linear::plan(w, config, FloatOutput::BFloat16);
                 cases.push_back({line,
                                  std::string(registerTile ? "register" : onePass ? "pair" : "staged") +
@@ -453,7 +453,7 @@ int main(int argc, char **argv) {
                 if (rotated && !registerTile && decodeInt8TakesSplits(K, splits) && plan.storageRows() >= 16) {
                   LinearConfig int8 = config;
                   int8.decodeInt8 = true;
-                  int8.fineRows = false;
+                  int8.fragments = false;
                   cases.push_back({line,
                                    std::string(onePass ? "int8pair" : "int8") + (sixteenRows ? "16" : "") + " S" +
                                        std::to_string(splits),

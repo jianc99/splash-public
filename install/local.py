@@ -210,13 +210,9 @@ def _from_installation(args):
         or link.parent.parent.resolve() != root
     ):
         raise ModelError(f"{link} is not an installation of {args.installed}")
-    selected = {
-        name: entry
-        for name, entry in record["files"].items()
-        if not (args.language_only and name.startswith("vision/"))
-        and not (args.draft_model and name.startswith("draft/"))
-        and not name.startswith("lora/")
-    }
+    selected = assembly.reused(
+        record, language_only=args.language_only, local_draft=args.draft_model
+    )
     component = assembly.component_link(root, link)
     previous = assembly.recorded(component)
     # Only target shards always came from the verified base. A local draft

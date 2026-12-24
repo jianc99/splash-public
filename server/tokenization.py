@@ -190,7 +190,7 @@ class PromptTokenizer:
         lanes,
         *,
         quote_literals=(),
-        turn=("", (), {}),
+        turn=("", (), {}, ""),
     ):
         self.tokenizer = tokenizer
         self.marker = marker
@@ -417,8 +417,8 @@ class PromptTokenizer:
         return tokens
 
     def _pieces(self, text, begin, salt, segmented=False, digest=None):
-        """(end, tokens, whether another prompt may cut there) from `begin` on. Turns
-        that the server generated keep their own tokens, uncut."""
+        """(end, tokens, whether another prompt may cut there) from `begin` on. What the
+        server generated keeps its own tokens, uncut."""
         turns = self.turns.find(text, begin, salt, self._parts, digest)
         for start, stop, generated in (*turns, (len(text), None, None)):
             if segmented and start - begin > _SEGMENT_CHARS:
@@ -439,7 +439,7 @@ class PromptTokenizer:
         return tokens
 
     def _parts(self, text):
-        return [unquoted(part) for part in self._tokens.split(text)]
+        return self._tokens.split(text)
 
     def split(self, text):
         """The tokens up to the last marker and the text after it, which encodes on its

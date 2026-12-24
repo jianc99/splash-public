@@ -112,7 +112,7 @@ struct ProjectionCalibration final {
   // The int8 decode tiles take a plan that stores at least this many rows (a 16-row plan counts 16).
   uint32_t decodeInt8FromRows;
   // The staged tile takes any whole 8 rows, and longer plans take the row groups that compute the fewest.
-  bool fineStagedRows = false;
+  bool stagedFragments = false;
   // A prefill chunk's plans of up to this many rows run the decode tiles where the matrix tile does not take them.
   uint32_t prefillDecodeTileRows;
   // The int8 prefill tile needs weights whose scales cover this many inputs, as it converts its sums once a scale.
@@ -340,7 +340,7 @@ inline constexpr ProjectionCalibration kApple9Projection{
     .sixteenRowBelowBits16 = 0,
     // Apple9's matrix operations share the FP32 pipe and multiply int8 no faster than bf16.
     .decodeInt8FromRows = kNever,
-    .fineStagedRows = true,
+    .stagedFragments = true,
     .prefillDecodeTileRows = kApple9PrefillDecodeTileRows,
     .prefillInt8Inputs = kNever,
     // Used by the oQh projections' tile alone.

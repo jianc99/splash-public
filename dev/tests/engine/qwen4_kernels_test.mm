@@ -657,6 +657,8 @@ void hyperMixUpTest(MetalBackend &backend, bool exact) {
           const bool staged = own.tile == ops::LinearTile::GgufStaged, apart = staged && rows <= ops::kMostStagedMixRows;
           stepsMix &= step.size() == (apart ? 0 : 1);
           stagedSteps += staged;
+          // Apple9's fragments round as its matmul2d does, and as no later family's.
+          if (policy == &apple9 && backend.capabilities().appleGpuFamily != 9) continue;
           if (apart) cases.emplace_back(rows, ops::LinearConfig{.tile = ops::LinearTile::GgufPrefill}, own);
           for (const ops::LinearConfig &config : step) cases.emplace_back(rows, config, own);
         }

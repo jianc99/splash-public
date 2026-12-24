@@ -33,15 +33,14 @@ repositories need no login; private or gated ones need `HF_TOKEN` or `hf auth lo
 one its terms accepted on its Hub page. A model's files download one at a time
 over Xet, Hugging Face's storage, which fetches each over many connections; a
 Xet download that fails, as when Hugging Face answers 429 Too Many Requests,
-starts again over HTTPS from the files it finished. So does one much slower than
-HTTPS: after half a minute, and again each time the download has lasted twice as
-long, Splash times HTTPS on at most 10 MB of the file, for about 3 seconds, and
-leaves Xet where HTTPS would bring the whole file in half the time that Xet, at
-its pace of the last ten minutes, needs for the rest of it. That download goes
-on where the line breaks; should it fail, Xet takes over again.
-`HF_HUB_DISABLE_XET=1 splash serve …` downloads over HTTPS from the start, as
-does the app, opened again, with `export HF_HUB_DISABLE_XET=1` in `~/.zshrc`; a
-file over 50 GB comes over Xet only. Ctrl+C
+goes on over HTTPS from the files it finished. So does one that crawls, under
+50 KB/s for a minute before 256 MB of a file have come, if HTTPS, timed for
+about 3 seconds, would bring what is missing sooner. Later, or at another pace,
+HTTPS must bring it in a fiftieth of the time Xet needs at its pace of the last
+ten minutes, as it starts the file again and may break off; Xet then takes over
+once more. `HF_HUB_DISABLE_XET=1 splash serve …` downloads over HTTPS from the
+start, as does the app, opened again, with `export HF_HUB_DISABLE_XET=1` in
+`~/.zshrc`; a file over 50 GB comes over Xet only. Ctrl+C
 stops serving, and a second Ctrl+C stops the engine at once; stop before
 upgrading.
 
@@ -1820,12 +1819,11 @@ port still finds Splash serving there, the
 [tester installer](package.md#private-test-releases) still sees every server,
 and a checkout's builds still wait for one another.
 
-The data directory can be renamed: no model is downloaded again. A GGUF model,
-or one installed by 1.9.1 or earlier, is set up again at its first start under
-the new name; any other is installed there as it was. Start one under the new
-name before deleting or updating a model of another data directory or checkout,
-which until then takes the renamed one for deleted and may free the files its
-models link.
+The data directory can be renamed: no model is downloaded again. A GGUF model is
+set up again at its first start under the new name; any other is installed there
+as it was. Start one under the new name before deleting or updating a model of
+another data directory or checkout, which until then takes the renamed one for
+deleted and may free the files its models link.
 
 ## API model aliases
 

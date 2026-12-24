@@ -249,11 +249,8 @@ uint32_t Linear::storageRows(uint32_t rows, ProjectionShape shape) const {
     validate(w);
     unit.oneFormat = epilogue == LinearEpilogue::GateUp;
     const LinearWorkload selected = selectedWorkload(w, shape.planOutputs);
-    for (const bool fused : {false, true}) {
-      unit.fused = fused;
-      storage = std::max(
-          storage, LinearPlan(w, selectProjection(calibration_, int8Activations_, step_, selected, unit)).storageRows());
-    }
+    storage = std::max(
+        storage, LinearPlan(w, selectProjection(calibration_, int8Activations_, step_, selected, unit)).storageRows());
   }
   return storage;
 }

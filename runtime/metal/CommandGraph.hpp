@@ -107,7 +107,7 @@ public:
     dispatch.addresses = {nextIndex(dispatch), std::move(buffers), writes};
   }
 
-  // Specializes the last dispatch's pipeline; indices below the highest that are not named are 0.
+  // Specializes the last dispatch's pipeline, further at each call; indices below the highest that are not named are 0.
   struct FunctionConstant {
     uint32_t index;
     uint32_t value;
@@ -115,7 +115,6 @@ public:
   void specialize(std::initializer_list<FunctionConstant> constants) {
     if (dispatches_.empty()) throw std::logic_error("function constants need a dispatch");
     std::vector<uint32_t> &values = dispatches_.back().constants;
-    values.clear();
     for (const FunctionConstant &constant : constants) {
       if (values.size() <= constant.index) values.resize(constant.index + 1, 0);
       values[constant.index] = constant.value;

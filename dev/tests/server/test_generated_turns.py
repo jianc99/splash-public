@@ -4,6 +4,7 @@ replies (replies.GeneratedTurns), so that it extends the cached KV."""
 import json
 import tempfile
 from pathlib import Path
+from random import Random
 from unittest import mock
 
 from dev.tests.server.test_quoted_tokens import served
@@ -128,6 +129,57 @@ class GeneratedTurnsTests(HarnessTestCase):
                 for message in [CALL_IN_REASONING] * allowed + [CALL, ANSWER]:
                     _, held = conversation.turn(message)
                     self.assert_extends(conversation, held)
+
+    def test_a_changed_call_keeps_the_tokens_before_it(self):
+        for self.family in served():
+            chat_format = self.family.chat_format
+            opens = self.family.added[chat_format.call_syntax.call_tag]
+            allowed = chat_format.calls_in_reasoning
+            for message in [CALL_IN_REASONING] * allowed + [CALL]:
+                with self.subTest(self.family.name, content=message["content"]):
+                    conversation = Conversation(self, self.family)
+                    asked, held = conversation.turn(message)
+                    [call] = conversation.messages[-2]["tool_calls"]
+                    call["function"]["arguments"] = '{"path": "a changed name"}'
+                    text = self.family.decode(conversation.text_tokens())
+                    before = held[: len(held) - held[::-1].index(opens)]
+                    tag, *mark = conversation.harness.app.call_opening
+                    mark = self.family.decode([at for at in mark if at < 1 << 31])
+                    said, called = before[len(asked) : -1], held[len(before) - 1 :]
+                    self.assertEqual(tag, opens)
+                    self.assertNotIn(mark, self.family.decode(said))
+                    self.assertIn(mark, self.family.decode(called))
+                    prompt, _ = conversation.turn()
+                    self.assertEqual(prompt[: len(before)], before)
+                    self.assertEqual(self.family.decode(prompt).split(), text.split())
+                    self.assertIn("a changed name", text)
+
+    def test_random_histories_read_as_their_text(self):
+        random, kept = Random(1), 0
+        for self.family in served():
+            tokenizer = Conversation(self, self.family).harness.app.prompt_tokenizer
+            turns, stop = tokenizer.turns, self.family.chat_format.stop_tokens[-1]
+            tags = [
+                tag for tag in self.family.chat_format.tags if tag in self.family.added
+            ]
+            for _ in range(20):
+                text = ""
+                for _ in range(8):
+                    text += turns.opening
+                    turn = tokenizer.open_turn(text, tokenizer.encode(text), 0)
+                    parts = random.choices(
+                        (*["t1", " ", "\n\n", "中"] * 3, *tags), k=12
+                    )
+                    tokens = [each for part in parts for each in tokenizer.tokens(part)]
+                    turns.keep(turn, tokens)
+                    if random.random() < 0.5:
+                        parts[random.randrange(12)] = random.choice(("t2", "", "\n"))
+                    text += "".join(parts) + stop
+                encoded = tokenizer.encode(text)
+                kept += list(encoded) != tokenizer.tokens(text)
+                read = self.family.decode(encoded)
+                self.assertEqual("".join(read.split()), "".join(text.split()))
+        self.assertGreater(kept, 50)
 
     def test_a_reply_the_client_got_otherwise_encodes_as_its_text(self):
         for name, request, changes in (

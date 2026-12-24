@@ -605,6 +605,8 @@ public:
   }
   uint32_t stagedReply(uint64_t id) const noexcept override { return id == borrower ? staged : 0; }
   std::shared_ptr<const CompositeState> finishReply(uint64_t id, const std::function<void(uint64_t)> &fund) override {
+    if (!stagedReply(id))
+      return {};
     auto &entry = requests.at(id);
     releaseLane(id);
     entry.resident = false;

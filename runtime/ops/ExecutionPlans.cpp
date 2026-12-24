@@ -150,9 +150,9 @@ std::vector<uint32_t> ExecutionPlans::decodeRowClasses(uint32_t mostRows,
 
 std::vector<uint32_t> ExecutionPlans::betweenRowClasses(bool trellis) const {
   std::vector<uint32_t> between;
-  if (!calibration().projection.fineStagedRows) return between;
-  for (const auto &[first, last] : {std::pair{kMaximumRegisterRows + 1, kMostFineGroupRows},
-                                    {kMostFineGroupRows + 1, trellis ? kMaximumDecodeTileRows : kMaximumFineStagedRows}})
+  if (!calibration().projection.stagedFragments) return between;
+  for (const auto &[first, last] : {std::pair{kMaximumRegisterRows + 1, kMaximumDecodeTileRows},
+                                    {kMaximumDecodeTileRows + 1, trellis ? kMaximumDecodeTileRows : kMaximumFineStagedRows}})
     for (uint32_t rows = stagedTileRows(first, true) + 1; stagedTileRows(rows, true) < stagedTileRows(last, true);
          rows = stagedTileRows(rows, true) + 1)
       between.push_back(rows);

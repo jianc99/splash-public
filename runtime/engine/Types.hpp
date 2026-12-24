@@ -57,6 +57,15 @@ struct CacheSalt final {
   bool operator==(const CacheSalt &) const = default;
 };
 
+// A tool call opens with `tag`, which may open another message too; `mark` ends what only a call holds next, kAnyToken
+// before fewer tokens. All kAnyToken where no call may open.
+inline constexpr uint32_t kAnyToken = 0xFFFFFFFFU;
+struct CallOpening final {
+  uint32_t tag = kAnyToken;
+  std::array<uint32_t, 4> mark{kAnyToken, kAnyToken, kAnyToken, kAnyToken};
+  bool operator==(const CallOpening &) const = default;
+};
+
 struct EngineRequest final {
   uint64_t id = 0;
   RequestPriority priority = RequestPriority::Normal;
@@ -66,6 +75,7 @@ struct EngineRequest final {
   uint32_t generationPromptTokens = 0;
   // Where the system prompt and tools end, which other conversations may share. Zero when there is none.
   uint32_t headTokens = 0;
+  CallOpening callOpening;
   std::vector<ImageSpan> images;
   // Of the images whose pixels are not omitted, in span order. A request from the protocol starts with none: the engine
   // asks for them.

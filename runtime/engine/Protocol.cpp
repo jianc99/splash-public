@@ -792,7 +792,8 @@ ProtocolResult<ClientMessage> decodeRequest(std::vector<uint8_t> &&payload,
       !reader.u64(request.cacheSalt.hi) || !reader.u32(thinking.tokens) ||
       !reader.u32(thinkingEndCount) || !reader.u32(thinking.alsoEnds) ||
       !reader.u32(request.headTokens) ||
-      !reader.u32(thinkingStartCount)) {
+      !reader.u32(thinkingStartCount) || !reader.u32(request.callOpening.tag) ||
+      !std::ranges::all_of(request.callOpening.mark, [&](uint32_t &token) { return reader.u32(token); })) {
     return failure<ClientMessage>(
         makeIssue(FailureClass::ProtocolFatal, IssueCode::InvalidPayloadLength,
                   0, "request fixed payload is truncated"));

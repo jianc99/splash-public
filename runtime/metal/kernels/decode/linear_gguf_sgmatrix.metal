@@ -243,42 +243,33 @@ inline void decode(device const bfloat *table, device const float *sums, device 
       }
     }
   }
-  if (splits > 1) {
-    // Partials [lane][split][8 rows][columns], a counter per tile of destination columns: segments never share one.
-    const uint stride = p.out_stride;
-    device atomic_uint *counter = counters + (p.out_offset + base) / GGUF_TILE_COLUMNS;
-#pragma unroll
-    for (uint r = 0; r < L; ++r)
-#pragma unroll
-      for (uint nf = 0; nf < 2; ++nf) {
-        device coherent(device) float *slot =
-            partials + ((ulong(r) * splits + tg.y) * 8 + fn) * stride + p.out_offset + base + nf * 8 + fm;
-        slot[0] = acc[r][nf].x;
-        slot[stride] = acc[r][nf].y;
-      }
-    if (!split_arrive_last(counter, splits, tid, arrival)) return;
+  const uint column0 = p.out_offset + tg.x * GGUF_TILE_COLUMNS, stride = p.out_stride;
+  const auto store = [&](uint row, uint column, float v) {
+    gguf_decode_store(out, v, aux, ulong(row) * stride + column0 + column, epilogue);
+  };
+  // Partials [lane][split][8 rows][columns], a counter per tile of destination columns: segments never share one.
+  const auto partial = [&](uint s, uint row, uint column) {
+    return partials + ((ulong(row / 8) * splits + s) * 8 + row % 8) * stride + column0 + column;
+  };
+  const auto each = [&](auto take) __attribute__((always_inline)) {
 #pragma unroll
     for (uint r = 0; r < L; ++r)
 #pragma unroll
       for (uint nf = 0; nf < 2; ++nf)
-        acc[r][nf] = split_sum(acc[r][nf], tg.y, splits, [&](uint s) {
-          device coherent(device) float *slot =
-              partials + ((ulong(r) * splits + s) * 8 + fn) * stride + p.out_offset + base + nf * 8 + fm;
-          return float2(slot[0], slot[stride]);
-        });
-    split_release(counter, tid);
+#pragma unroll
+        for (uint i = 0; i < 2; ++i) take(r * 8 + fn + i, sg * GGUF_REGISTER_COLUMNS + nf * 8 + fm, acc[r][nf][i]);
+  };
+  if (splits == 1) {
+    each(store);
+    return;
   }
-#pragma unroll
-  for (uint r = 0; r < L; ++r)
-#pragma unroll
-    for (uint nf = 0; nf < 2; ++nf) {
-      const uint column = p.out_offset + base + nf * 8 + fm;
-#pragma unroll
-      for (uint i = 0; i < 2; ++i) {
-        const ulong at = ulong(r * 8 + fn + i) * p.out_stride + column;
-        gguf_decode_store(out, acc[r][nf][i], aux, at, epilogue);
-      }
-    }
+  each([&](uint row, uint column, float v) { *partial(tg.y, row, column) = v; });
+  device atomic_uint *counter = counters + column0 / GGUF_TILE_COLUMNS;
+  if (!split_arrive_last(counter, splits, tid, arrival)) return;
+  split_add<GGUF_TILE_COLUMNS>(splits, L * 8, GGUF_REGISTER_THREADS, tid, [&](uint s, uint row, uint column) {
+    return *reinterpret_cast<device coherent(device) const float4 *>(partial(s, row, column));
+  }, store);
+  split_release(counter, tid);
 }
 
 } // namespace gguf_sg

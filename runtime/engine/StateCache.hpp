@@ -157,7 +157,11 @@ public:
   // How a reclaim treats a checkpoint taken from a reply: it drops an Opportunistic one unwritten, and writes a Kept
   // one as any other. A reuse by another publication, or a use, ends the mark.
   enum class Reply : uint8_t { None, Opportunistic, Kept };
-  void markReply(StateCheckpoint checkpoint, Reply kind) noexcept;
+  // A spare one counts as never used, which orders it before every other state; a use ends that.
+  void markReply(StateCheckpoint checkpoint, Reply kind, bool spare = false) noexcept;
+  [[nodiscard]] bool spare(uint64_t kvBlock) const noexcept {
+    return has(kvBlock, [](const Entry &at) { return at.checkpoint && !at.lastUsed; });
+  }
   // Pinned: retireCheckpointState refuses it.
   [[nodiscard]] bool checkpointPinned(StateCheckpoint checkpoint) const noexcept {
     return has(checkpoint.kvBlock, [&](const Entry &at) {
@@ -324,7 +328,7 @@ private:
     std::shared_ptr<const CompositeState> ram;
     std::shared_ptr<const CompositeState> disk;
     uint32_t pins = 0;
-    uint64_t lastUsed = 0;
+    uint64_t lastUsed = 0; // 0 for a spare
     // The last restore through the state; the later of this and lastUsed orders the disk copies.
     uint64_t copyUsed = 0;
     bool checkpoint = false;

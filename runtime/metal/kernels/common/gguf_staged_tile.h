@@ -2,6 +2,7 @@
 #include "metal/abi/Gguf.h"
 #include "metal/kernels/common/gguf_staged.h"
 #include "metal/kernels/common/gguf_tile.h"
+#include "metal/kernels/common/sgmatrix.h"
 
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 #include <metal_stdlib>
@@ -57,6 +58,33 @@ template <class Acc, class Fn> inline void gguf_elements(thread Acc &acc, Fn fn)
     const auto index = acc.get_multidimensional_index(i);
     fn(uint(index[1]), uint(index[0]), float(acc[i]));
   }
+}
+
+// A lane's sums of `live` 8 x 8 fragments by 32 columns, for Apple9, which has no unit for matmul2d.
+template <ushort Rows> struct StagedFragments {
+  float2 at[Rows / 8][GGUF_STAGED_COLUMNS / 8];
+  sgmatrix::Lane lane;
+  uint live;
+};
+// fn(0) to fn(N - 1): the compiler leaves loops as large as these rolled, with their values in thread memory.
+template <ushort N, class Fn> __attribute__((always_inline)) inline void staged_opened(Fn fn) {
+  if constexpr (N > 1) staged_opened<N - 1>(fn);
+  fn(ushort(N - 1));
+}
+template <ushort Rows> inline void gguf_zero(thread StagedFragments<Rows> &acc) {
+#pragma unroll
+  for (ushort r = 0; r < Rows / 8; ++r)
+#pragma unroll
+    for (ushort c = 0; c < GGUF_STAGED_COLUMNS / 8; ++c) acc.at[r][c] = 0.0f;
+}
+template <ushort Rows, class Fn>
+__attribute__((always_inline)) inline void gguf_elements(thread StagedFragments<Rows> &acc, Fn fn) {
+  staged_opened<Rows / 8>([&](ushort r) __attribute__((always_inline)) {
+    if (r >= acc.live) return;
+#pragma unroll
+    for (ushort i = 0; i < GGUF_STAGED_COLUMNS / 4; ++i)
+      fn(uint(r * 8 + acc.lane.fm), uint(i / 2 * 8 + acc.lane.fn + i % 2), acc.at[r][i / 2][i % 2]);
+  });
 }
 
 // Where a tile's walk of K starts. With `spread`, golden-ratio offsets keep the tiles from all fetching the same
@@ -261,6 +289,54 @@ template <class F> struct StagedColumn {
     if (unit != step / F::MetaGroups) hdr = F::loadMeta(meta + ulong(unit) * QUANT_TILE_ROWS * F::MetaBytes);
   }
 };
+
+// gguf_staged_steps with fragments: the simdgroups stage a step each and all multiply every step.
+template <class F, ushort Simdgroups, ushort Rows>
+inline void gguf_fragment_steps(device const bfloat *input, device uchar *w0, device uchar *w1, device uchar *meta,
+                                uint input_size, uint origin, threadgroup half *stage, threadgroup half2 *tl, uint lane,
+                                uint simdgroup, uint step_begin, uint step_end, thread StagedFragments<Rows> &acc) {
+  constexpr ushort Stage = GGUF_STAGED_COLUMNS * GGUF_STAGED_STEP;
+  constexpr ushort Columns = GGUF_STAGED_COLUMNS / 8, Inputs = GGUF_STAGED_STEP / 8;
+  const auto barrier = [] {
+    if constexpr (Simdgroups == 1) simdgroup_barrier(mem_flags::mem_threadgroup);
+    else threadgroup_barrier(mem_flags::mem_threadgroup);
+  };
+  const sgmatrix::Lane l = acc.lane;
+  const auto multiply = [&](uint step, threadgroup const half *weights) __attribute__((always_inline)) {
+    half2 b[Inputs][Columns];
+#pragma unroll
+    for (ushort k = 0; k < Inputs; ++k)
+#pragma unroll
+      for (ushort c = 0; c < Columns; ++c) {
+        threadgroup const half *at = weights + (c * 8 + l.fn) * GGUF_STAGED_STEP + k * 8 + l.fm;
+        b[k][c] = half2(at[0], at[GGUF_STAGED_STEP]);
+      }
+    staged_opened<Rows / 8>([&](ushort r) __attribute__((always_inline)) {
+      if (r >= acc.live) return;
+      device const bfloat2 *a = reinterpret_cast<device const bfloat2 *>(input + (r * 8 + l.fm) * input_size +
+                                                                         step * GGUF_STAGED_STEP + l.fn);
+#pragma unroll
+      for (ushort c = 0; c < Columns; ++c)
+#pragma unroll
+        for (ushort k = 0; k < Inputs; ++k) sgmatrix::mma_acc(acc.at[r][c], a[k * 4], b[k][c]);
+    });
+  };
+  StagedColumn<F> weights;
+  weights.begin(w0, w1, meta, input_size, origin, lane, min(step_begin + simdgroup, step_end - 1), true);
+  for (uint round = step_begin; round < step_end; round += Simdgroups) {
+    const uint own = round + simdgroup;
+    if (own < step_end)
+      dequant32<F, true>(weights.packed, weights.hdr, own % F::MetaGroups, tl,
+                         stage + simdgroup * Stage + lane * GGUF_STAGED_STEP);
+    barrier();
+    if (own + Simdgroups < step_end) weights.load(own, own + Simdgroups);
+    // The condition holds the second step's loads back: beside the first's operands they spill.
+    staged_opened<Simdgroups>([&](ushort s) __attribute__((always_inline)) {
+      if (round + s < step_end) multiply(round + s, stage + s * Stage);
+    });
+    barrier();
+  }
+}
 
 // A gate/up pair's decode tile in one simdgroup, one stage per tensor; bitwise the separate gate and up passes.
 template <class F, ushort Rows, class Acc>

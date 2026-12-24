@@ -1071,8 +1071,10 @@ void Engine::completeAdmission(Request &active, CacheLookup &lookup,
   active.latestCheckpoint = {};
   active.unprovenState.reset();
   // A resume passes through its own reply, so only a start shows this.
-  if (!resuming)
+  if (!resuming) {
     active.rendersReplies = lookup.rendersReply;
+    cache_.retireSpare(active.request.id);
+  }
   if (lookup.state) {
     active.unprovenState = lookup.state->kvBlock();
     active.latestCheckpoint = cache_.checkpointState(lookup.state->kvBlock());
@@ -1417,7 +1419,12 @@ bool Engine::publishStateBoundary(Request &active, Request::StateBoundary object
       return false;
     }
   }
-  if (!keeps)
+  // The last state before the reply's first call stays: a next prompt may write the call otherwise.
+  const StateCheckpoint passed = active.latestCheckpoint;
+  if (passed && active.callAt && active.callAt < objective.tokens && !checkpointShared(active) &&
+      cache_.checkpointState(passed.kvBlock) == passed && cache_.stateDepth(passed.kvBlock) <= active.callAt)
+    cache_.markReply(passed, StateCache::Reply::Opportunistic, true);
+  else if (!keeps)
     static_cast<void>(retireCheckpoint(active));
   active.latestCheckpoint = checkpoint ? cache_.checkpointState(block)
                                        : StateCheckpoint{};
@@ -1663,6 +1670,21 @@ uint32_t Engine::generatedTokens(const Request &active) noexcept {
          (active.sentFirstToken ? 1 : 0);
 }
 
+void Engine::followCall(Request &active) {
+  if (active.callOpened)
+    return;
+  const std::vector<uint32_t> &tokens = active.exactTokens;
+  const auto &[tag, mark] = active.request.callOpening;
+  if (tokens.back() == tag) {
+    // The message before opened no call.
+    cache_.retireSpare(active.request.id);
+    active.callAt = static_cast<uint32_t>(tokens.size() - 1);
+  }
+  const auto fits = [](uint32_t wanted, uint32_t token) { return wanted == kAnyToken || token == wanted; };
+  active.callOpened = tokens.back() == mark.back() && tokens.size() >= mark.size() &&
+                      std::equal(mark.begin(), mark.end(), tokens.end() - mark.size(), fits);
+}
+
 void Engine::apply(const Pending &command, std::span<const ModelStepResult> results,
                    double cycleMilliseconds, double now) {
   const BatchPlan &plan = command.plan;
@@ -1747,9 +1769,10 @@ void Engine::apply(const Pending &command, std::span<const ModelStepResult> resu
       }
     }
     if (!result.outputTokens.empty()) {
-      active.exactTokens.insert(active.exactTokens.end(),
-                                result.outputTokens.begin(),
-                                result.outputTokens.end());
+      for (const uint32_t token : result.outputTokens) {
+        active.exactTokens.push_back(token);
+        followCall(active);
+      }
       outputTokens += static_cast<uint32_t>(result.outputTokens.size());
       std::span<const uint32_t> unsent = result.outputTokens;
       if (active.sentFirstToken) {
@@ -2145,6 +2168,8 @@ void Engine::vacateLane(Request &active, bool keepContinuation) {
   if (keepContinuation &&
       active.exactTokens.size() >= promptReplayBoundary(active) + WriteBehind::kMinimumTokens)
     cache_.markReply(active.latestCheckpoint, StateCache::Reply::Kept);
+  if (!keepContinuation && active.callAt && !active.callOpened)
+    cache_.retireSpare(id);
   if (passCommand_.holds(id))
     settleEnded(passCommand_.yield());
   discardPendingStateBoundaries(active);

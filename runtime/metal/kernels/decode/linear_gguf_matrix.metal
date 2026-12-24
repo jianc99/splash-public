@@ -112,9 +112,9 @@ inline void project(device const bfloat *input, Planes planes, device const bflo
   device atomic_uint *counter =
       counters + rows_group * (p.out_stride / GGUF_COLUMN_COLUMNS) + destination0 / GGUF_COLUMN_COLUMNS;
   if (!split_arrive_last(counter, p.splits, tid, &shared.arrival)) return;
-  each_element(live, tid, own, [&](uint row, uint column, float total) {
-    store(row, column, split_sum(total, split, p.splits, [&](uint s) { return partials[partial(s, row, column)]; }));
-  });
+  split_add<GGUF_COLUMN_COLUMNS>(p.splits, live, GGUF_COLUMN_THREADS, tid, [&](uint s, uint row, uint column) {
+    return *reinterpret_cast<device coherent(device) const float4 *>(partials + partial(s, row, column));
+  }, store);
   split_release(counter, tid);
 }
 
@@ -324,15 +324,10 @@ inline void project_trellis(device const bfloat *input, device const uint *tiles
   device atomic_uint *counter = counters + block0 / TRELLIS_OUTPUT_BLOCK;
   if (!split_arrive_last(counter, p.splits, tid, &shared.arrival)) return;
   for (uint row = sg; row < live; row += kSimdgroups) {
-    float4 v;
-#pragma unroll
-    for (uint j = 0; j < 4; ++j) {
-      float total = 0.0f;
-      for (uint s = 0; s < p.splits; ++s) total += partials[partial(s, row, block0 + j * 32 + lane)];
-      v[j] = total;
-    }
-    trellis_store_row<Out, Residual>(v, correction(row), scales, output_signs, local0, residual, output,
-                                     ulong(row) * p.out_stride + block0, lane);
+    float v[4];
+    split_sums(v, p.splits, 4, [&](uint s, uint j) { return partials[partial(s, row, block0 + j * 32 + lane)]; });
+    trellis_store_row<Out, Residual>(float4(v[0], v[1], v[2], v[3]), correction(row), scales, output_signs, local0,
+                                     residual, output, ulong(row) * p.out_stride + block0, lane);
   }
   split_release(counter, tid);
 }

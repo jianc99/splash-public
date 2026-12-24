@@ -34,17 +34,19 @@ class OpenTurn:
 
 
 class GeneratedTurns:
-    """The turns generated here, by the prompt text before each and their own text, which
-    may differ only in whitespace beside a tag and in a close that the template adds."""
+    """The turns generated here, each cut after every tag that may open a call, so that one
+    changed call leaves the parts before it. A part is found by the prompt text before it and
+    its own, which may differ only in whitespace beside a tag and in a close that the
+    template adds."""
 
     # Tokens for as much KV as a full SSD cache holds: a turn that goes before its KV
     # costs the conversation the KV past it.
     BUDGET_BYTES = 32 << 20
 
-    def __init__(self, tokenizer, added, quote, opening, stops, closes):
+    def __init__(self, tokenizer, added, quote, opening, stops, closes, call):
         self.backend = tokenizer.backend_tokenizer
         self.names = {token_id: text for text, token_id in added.items()}
-        self.quote = _bytes(quote)
+        self.quote = quote
         self.opening = opening
         self.tag = max(filter(opening.startswith, added), key=len, default="")
         self.enabled = bool(self.tag) and all(stop in added for stop in stops)
@@ -52,6 +54,7 @@ class GeneratedTurns:
         self.stop_ids = frozenset(map(added.get, stops))
         self.stops = re.compile("|".join(map(re.escape, stops)))
         self.closes = closes
+        self.call, self.call_id = call, added.get(call)
         self.kept = LRUCache(self.BUDGET_BYTES)
         self.place = lambda: None
         # The last use of the file failed, so it lacks turns that it should hold.
@@ -90,16 +93,23 @@ class GeneratedTurns:
             return
         if tokens and tokens[-1] in self.stop_ids:
             tokens.pop()
-        if not tokens:
+        digest, parts, begin = turn.before.copy(), [], 0
+        calls = [end for end, token in enumerate(tokens, 1) if token == self.call_id]
+        for end in (*calls, len(tokens)):
+            if part := tokens[begin:end]:
+                parts.append((_key(digest, self._written(part)), part))
+            begin = end
+        if not parts:
             return
-        key, path = _key(turn.before, self._written(tokens)), self.place()
+        path = self.place()
         with self.lock:
-            self._put(key, tokens)
+            for part in parts:
+                self._put(*part)
             if path is not None:
-                self._append(path, key, tokens)
+                self._append(path, parts)
 
     def find(self, text, begin, salt, split, known=None):
-        """Yield the start, end and tokens of each generated turn past `begin`. `split`
+        """Yield the start, end and tokens of each generated part past `begin`. `split`
         cuts a text at the template's tags, each between the texts beside it."""
         if not self.kept:
             return
@@ -111,12 +121,24 @@ class GeneratedTurns:
                 return
             at = stop.end()
             known = self.digest(text, start, salt, known)
-            written = [part.strip() for part in split(text[start : stop.start()])]
-            with self.lock:
-                tokens = self.kept.get(_key(known[0], written))
-            # The file's tokens may be damaged, or come from another tokenizer.
-            if tokens is not None and self._written(tokens) == written:
-                yield start, stop.start(), tokens
+            texts = split(text[start : stop.start()])
+            digest, first = known[0].copy(), 0
+            calls = (i for i in range(1, len(texts), 2) if texts[i] == self.call)
+            for last in (*calls, len(texts)):
+                written = [
+                    each.replace(self.quote, "").strip()
+                    for each in texts[first : last + 1]
+                ]
+                if last < len(texts):
+                    written.append("")
+                end = start + sum(map(len, texts[first : last + 1]))
+                key = _key(digest, written)
+                with self.lock:
+                    tokens = self.kept.get(key)
+                # The file's tokens may be damaged, or come from another tokenizer.
+                if tokens is not None and self._written(tokens) == written:
+                    yield start, end, tokens
+                first, start = last + 1, end
 
     def persist(self, place):
         """Take back the turns in the file that place() names, and keep later ones there
@@ -145,8 +167,8 @@ class GeneratedTurns:
         size = sys.getsizeof(key) + sys.getsizeof(tokens) + _ENTRY_BYTES
         self.kept.put(key, tokens, size)
 
-    def _append(self, path, key, tokens):
-        written = _record(key, tokens)
+    def _append(self, path, parts):
+        written = b"".join(_record(*part) for part in parts)
         try:
             with _opened(path) as file:
                 size = file.seek(0, os.SEEK_END)
@@ -175,7 +197,7 @@ class GeneratedTurns:
 
     def _before(self, text):
         """Prompt text as keys hold it: a byte of no UTF-8 for this process's own quote."""
-        return _bytes(text).replace(self.quote, b"\xff")
+        return _bytes(text).replace(_bytes(self.quote), b"\xff")
 
     def _written(self, tokens):
         """`tokens` as the template writes them: their texts, stripped, and the tags."""
@@ -228,9 +250,9 @@ def _digest(salt):
     return blake2b(digest_size=16, salt=salt.to_bytes(16, "little"))
 
 
-def _key(before, written):
-    # Each part's length keeps two from reading as one.
-    digest = before.copy()
+def _key(digest, written):
+    """The key of the part that `written` adds to `digest`."""
+    # Each text's length keeps two from reading as one.
     for part in map(_bytes, written):
         digest.update(len(part).to_bytes(4, "little") + part)
     return digest.digest()

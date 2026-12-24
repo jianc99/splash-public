@@ -515,7 +515,7 @@ bool sameRows(const std::vector<uint16_t> &a, uint64_t aRow, const std::vector<u
 
 LinearConfig config(const Linear &linear, LinearTile tile, uint32_t splits, bool spread = false) {
   return {.tile = tile, .splits = splits, .spread = spread,
-          .fineRows = tile == LinearTile::GgufStaged && linear.calibration().projection.fineStagedRows};
+          .fragments = tile == LinearTile::GgufStaged && linear.calibration().projection.stagedFragments};
 }
 // The formats whose weights `tile` takes and testedFormat names, in id order, each with its partners in the whole list.
 std::vector<Fmt> tileFormats(LinearTile tile) {
@@ -1220,7 +1220,7 @@ void prefill(MetalBackend &backend, const Linear &linear, uint32_t K, const std:
                       within(dots, true), covered, name);
       }
     }
-    const bool fine = linear.calibration().projection.fineStagedRows;
+    const bool fine = linear.calibration().projection.stagedFragments;
     for (const uint32_t rows : {8u, 16u, 24u, 32u, 33u, 40u, 48u, 56u, 57u, 64u, 65u, 72u, 80u, 96u, 97u, 112u, 120u,
                                 128u, 129u, 144u, 160u, 168u, 192u})
       for (const uint32_t splits : {1u, splitChunk, 8u}) {
@@ -1238,12 +1238,10 @@ void prefill(MetalBackend &backend, const Linear &linear, uint32_t K, const std:
         lastRows(plan, out, name);
         if (splits == 1 && !sameRows(out.output, 0, tileOutput, 0, rows, columns))
           fail(name + ": differs from the prefill tile");
-        // One dispatch up to one tile's rows, one a segment past them, each segment's columns its own chunk's bits.
+        // One dispatch, each segment's columns its own chunk's bits.
         if (parts.size() > 1) {
-          const size_t dispatches = plan.rowGroups() == 1 ? 1 : parts.size();
-          if (out.pipelines.size() != dispatches)
-            fail(name + ": ran " + std::to_string(out.pipelines.size()) + " dispatches, not " +
-                 std::to_string(dispatches));
+          if (out.pipelines.size() != 1)
+            fail(name + ": ran " + std::to_string(out.pipelines.size()) + " dispatches, not one");
           uint32_t offset = 0;
           for (const Tensor *t : parts) {
             const LinearWorkload alone{{t->N, K}, rows, epilogue};
@@ -1294,7 +1292,7 @@ void prefill(MetalBackend &backend, const Linear &linear, uint32_t K, const std:
   section("prefill: " + coveredCount(formats) + " formats, K " + std::to_string(K) +
           ", plain/residual/gate-up/up-with-gate and fused segments, the prefill tile over 200-, 168- and 136-row chunks and "
           "chunks of 8-" +
-          std::to_string(linear.calibration().projection.fineStagedRows ? kMaximumFineStagedRows : kMaximumStagedRows) +
+          std::to_string(linear.calibration().projection.stagedFragments ? kMaximumFineStagedRows : kMaximumStagedRows) +
           " rows (S 1 and " + std::to_string(splitChunk) + (stagedTakesSplits(K, 8) ? ", and 8 past 32 rows" : "") +
           ") within fp64, equal to the prefill tile unsplit, whose rows no row group changes; a fused chunk in one "
           "dispatch up to one row group, bitwise its segments' own; a chunk's last rows alone bitwise the chunk's");

@@ -325,6 +325,19 @@ def selected(link: Path) -> Path:
     return link.parent.parent / ".resolved" / link.resolve().name
 
 
+def relink(models_root: Path):
+    """Link again, by a path from its own folder, each selection linked by the root's
+    path, as up to 1.9.1, which a rename breaks."""
+    links = models.selection_links(models_root)
+    # A root that cannot be written, or a link removed meanwhile, stays as it is.
+    with suppress(OSError):
+        if any(link.readlink().is_absolute() for link in links):
+            with models.installation_lock(models_root):
+                for link in links:
+                    if link.readlink().is_absolute() and selected(link).is_dir():
+                        models.link_selection(link, selected(link))
+
+
 def component_link(models_root: Path, base: Path) -> Path:
     """The selection of what a start made of base's assembly with a LoRA adapter or
     a local draft (local.py); its name tells whether that assembly is still linked."""
@@ -350,6 +363,18 @@ def recorded(link: Path):
         return _read(link)
     except models.ModelError:
         return None
+
+
+def reused(record, *, language_only=False, local_draft=False):
+    """The files a start takes of an installation beside its own LoRA adapter or local
+    draft, by assembly path."""
+    return {
+        name: entry
+        for name, entry in record["files"].items()
+        if not (language_only and name.startswith("vision/"))
+        and not (local_draft and name.startswith("draft/"))
+        and not name.startswith("lora/")
+    }
 
 
 def matches_hub_model(record, model):
@@ -501,11 +526,6 @@ def collect_garbage(models_root: Path, *, removed=()) -> int:
     return the bytes freed in the Hub cache; removed: assemblies whose files go outright."""
     resolved, derived = models_root / ".resolved", models_root / ".metadata"
     links = models.selection_links(models_root)
-    for link in links:
-        # Up to 1.9.1 a link held the root's path, which a rename breaks.
-        if link.readlink().is_absolute() and selected(link).is_dir():
-            with suppress(OSError):
-                models.link_selection(link, selected(link))
     # By their whole path: the name alone may be a repository's.
     components = {component_link(models_root, link) for link in links}
     for link in (models_root / ".selections").glob(COMPONENTS + "*"):

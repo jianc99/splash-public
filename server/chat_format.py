@@ -360,6 +360,14 @@ class ChatFormat:
             )
 
     @property
+    def call_mark(self):
+        """What follows only a call's tag, or the tag itself where it opens nothing else."""
+        call = self.call_syntax
+        if self.think_open.startswith(call.call_tag):
+            return call.name_close + call.block_open
+        return call.call_tag
+
+    @property
     def frames(self):
         return self.text_frames + ((self.think_open,) if self.text_frames else ())
 

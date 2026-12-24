@@ -1468,10 +1468,12 @@ class LauncherTests(unittest.TestCase):
             )
 
     def test_offline_local_draft_reuses_the_exact_installed_revision(self):
-        root = launcher.paths.MODELS
-        base = launcher.model_artifacts.selection_link(root, MODEL_ID, revision="v2")
+        base = launcher.model_artifacts.Selection.of(
+            launcher.paths.MODELS, MODEL_ID, revision="v2"
+        ).link
         base.mkdir(parents=True)
         (base / "model.json").touch()
+        self.enterContext(mock.patch.object(launcher.cached, "present"))
         with tempfile.TemporaryDirectory() as draft:
             for flag, value in [(["--offline"], "0"), ([], "1")]:
                 with (

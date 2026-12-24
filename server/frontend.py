@@ -242,7 +242,12 @@ class Frontend:
                 chat_format.turn_openings[1],
                 chat_format.stop_tokens,
                 chat_format.implied_closes,
+                chat_format.call_syntax.call_tag,
             ),
+        )
+        self.call_opening = wire.call_opening(
+            self.prompt_tokenizer.turns.call_id,
+            self.prompt_tokenizer.tokens(chat_format.call_mark),
         )
         # As tokens; a prompt's head ends at the first of them.
         self.turn_openings = tuple(
@@ -1272,6 +1277,9 @@ class Frontend:
             ),
             generation_prompt_tokens=rendered.generation_prompt_tokens,
             head_tokens=rendered.head_tokens,
+            call_opening=self.call_opening
+            if offers_calls(tool_policy)
+            else wire.call_opening(),
             requested_max_new_tokens=requested,
         )
 

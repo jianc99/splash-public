@@ -137,13 +137,18 @@ spelling. A selection link names its assembly by a path from its own folder,
 and garbage collection tells an assembly and a metadata entry by their names,
 the digests of what they hold, not by their paths. An MLX model is installed
 under the new name as it was. A GGUF model's assembly links its metadata by
-path: its next start assembles it anew with the metadata entry it finds in the
-new place, without a download, under another record and so another namespace of
-the persistent cache. A link by path, as releases up to 1.9.1 made them, is
-made again from its folder by the next publish or `remove` in that models root.
-The removals and updates of another models root know the renamed one only once
-a model starts there: until then its recorded links are gone from their volume,
-as a deleted directory's are.
+path: its next start, also one with a LoRA adapter or a local draft, assembles
+it anew with the metadata entry it finds in the new place, without a download,
+under another record and so another namespace of the persistent cache. Links by
+path, as releases up to 1.9.1 made them, are made again from their folders by
+the next start of a Hub model or `remove` in that models root
+(`assembly.relink`).
+The removals and updates of another models root find one on a disk mounted under
+another name in `/Volumes` by the recorded UUID, and keep its pins. A model's pins
+by each name its disk had are its own (`hub.pin_owners`): its next start or update
+pins by the present name in their stead, and `remove` takes them too. One renamed
+on its volume another root knows only once a model starts there: until then its
+recorded links are gone, as a deleted directory's are.
 
 A start with a LoRA adapter or a local draft makes an assembly of the installed
 one, which a component selection links, `.selections/components-<assembly>`,
@@ -164,13 +169,13 @@ went, and a repository folder left empty of all but the Hub's own. A snapshot
 pinned by an installation of another models root, which this root's records
 don't describe, keeps all its files, unless that installation went: its
 recorded selection link is not there, on a volume that is (the nearest folder
-of its path that is there lies on the volume of the recorded UUID), as when a
-source checkout or a data directory is deleted. Its pins of the snapshot then
-go too, as they would keep it from `hf cache prune`. A pin of no record, as an
-earlier release wrote, an installation being published writes before its link
-or a held assembly has in its own name, one of a volume not mounted and one
-whose link cannot be looked at, as in a folder the user has not let the app
-read (Documents, Desktop, Downloads), keep their snapshots. To tell, a removal
+of its path that is there, or else a disk in `/Volumes`, is of the recorded
+UUID), as when a source checkout or a data directory is deleted. Its pins of
+the snapshot then go too, as they would keep it from `hf cache prune`. A pin of
+no record, as an earlier release wrote, an installation being published writes
+before its link or a held assembly has in its own name, one of a volume not
+mounted and one whose link cannot be looked at, as in a folder the user has not
+let the app read (Documents, Desktop, Downloads), keep their snapshots. To tell, a removal
 or an update looks at those links, and in the app macOS may first ask the user
 to let it read such a folder. The files an installation of another models
 root of the account links stay as well, with or without a pin: a removal or
@@ -180,12 +185,13 @@ installations may have left no record, and in the models root of each link
 `pin-owners` records, but for a root gone from its recorded volume and for a
 standalone LoRA's or draft's record, which names its own folder in a Hub
 snapshot and no models root. While one of those roots or records cannot be
-read, as on a volume not mounted at its place, in a folder the app may not
-read or where a record is damaged, no Hub cache file goes, as while a record
-of this root cannot be read, and a removal reports 0 bytes, which the app
-words as "Its files stayed: other models or tools use them." `remove` reports
-`{"event": "removed", "bytes": FREED}` on stdout; it fails as `prepare` does
-until a link is gone, and a failure to free files after that is a warning.
+read, as on a volume mounted neither at its place nor in `/Volumes`, in a
+folder the app may not read or where a record is damaged, no Hub cache file
+goes, as while a record of this root cannot be read, and a removal reports 0
+bytes, which the app words as "Its files stayed: other models or tools use
+them." `remove` reports `{"event": "removed", "bytes": FREED}` on stdout; it
+fails as `prepare` does until a link is gone, and a failure to free files after
+that is a warning.
 `prepare --json-progress` reports what it did last as
 `{"event": "prepared", "outcome": OUTCOME}`, `updated`, `up_to_date`,
 `unreachable` or `kept`.
@@ -248,9 +254,9 @@ runtime pins. The agents the agent commands start do not inherit it.
   starts, with one line naming the Hub's reason or, on stderr, the
   installation attempt that failed.
 - A 40-hex `--revision`, or `--offline`: a verified installation starts
-  without a request, but for one that lacks its family's tower and has not
-  recorded why: under a 40-hex `--revision` its start asks for that commit's
-  listing (`upstream._start_installed`).
+  without a request, but for one to assemble again for its family's tower, as
+  above: under a 40-hex `--revision` its start asks for that commit's listing
+  (`upstream._start_installed`).
 
 A missing assembly, or one that no longer verifies, is built again. Without the
 Hub it is built from a cached snapshot, of the commit the `--revision` names,
@@ -988,10 +994,7 @@ The rules:
    tile's row groups, split along K where their grid leaves cores short: on a
    10-core M4 they took 0.78 to 1.02 of the prefill tile's time at 57 to 192 rows
    on projections of 8 column tiles a core or more, 0.72 to 0.99 at 3.2 and 0.33
-   to 0.96 at fewer than one (`kApple9PrefillDecodeTileRows`). A projection of
-   several tensors takes the prefill tile from 57 rows, a dispatch a format, where
-   the row groups would take one a tensor (the 35B's GDN input at four widths took
-   1 to 51% more time on them at 64 and 80 to 192 rows, 2 to 9% less at 72). A row's
+   to 0.96 at fewer than one (`kApple9PrefillDecodeTileRows`). A row's
    outputs change there against the prefill tile's as a decode step's do (the
    order of accumulation), and Apple9's prefill arena holds those plans' split
    partials.
@@ -1031,19 +1034,19 @@ The rules:
    one dispatch (`ops::stagedRowGroups`: two of 48 rows at 65-96, two of 64 at
    97-128), each group with its own split partials, so a row is the bits of its
    row on any staged height at the plan's split and, unsplit, of the prefill tile.
-   Apple9's matmul computes 8 rows as fast a row as 16, so there the tile holds
-   whole 8 rows up to 56, and a plan of more the row groups of 24 to 56 rows that
-   compute the fewest: two of 32 at 57-64 rows, three of 24 at 65-72, two of 40 to
-   56 up to 112, three of 40 and four of 32 up to 128, and three or four of 40 to
-   56 up to 192 (`ProjectionCalibration::fineStagedRows`). On a 10-core M4 five
-   projections of the 27B and the 35B take 14 to 24% less time so than padded to
-   whole 16 at 40, 56, 72, 80, 112 and 168 rows, 8 to 15% at 120, up to 15% at 64
-   and 128 and up to 13% at 144, 160 and 192, and at most 0.4% more at 48 and 96.
-   A projection of several segments runs them in one dispatch on one tile and in
-   one each in row groups, and on Apple9 a decode step's vocabulary head, and the
-   draft's over its blocks, runs passes of 64 rows at 65-128 rows
-   (`ops::headPassRows`). On Apple10
-   and Apple11 the matrix tile takes its plans in row groups of 32 rows, of 16 up
+   Apple9 computes 8 rows as fast a row as 16, so there the tile holds whole 8
+   rows, and a plan of more than 64 the row groups of 24 to 64 rows that compute
+   the fewest: three of 24 at 65-72, two of 40 to 56 up to 112, three of 40 up to
+   120, two of 64 up to 128, and three of 48 to 64 or four of 40 up to 192
+   (`ProjectionCalibration::stagedFragments`). Past 32 rows by 32 columns a
+   simdgroup's sums and inputs begin to spill, which at 40 rows costs less than
+   parting them 24 + 16; two simdgroups share those of a higher tile
+   (`gguf_fragment_simdgroups`), each staging every other step for both.
+   Its threadgroups hold 32 columns, as those of more only wait for each other.
+   A projection of several segments runs them in one dispatch, and on Apple9 a
+   decode step's vocabulary head, and the draft's over its blocks, runs passes of
+   64 rows at 65-128 rows (`ops::headPassRows`). On Apple10 and Apple11 the matrix
+   tile takes its plans in row groups of 32 rows, of 16 up
    to 16 rows (`ops::matrixRowGroups`), which walk beside each column tile and
    read its weights from memory once for all of them, or past half as many groups
    as the GPU has cores once for every four, and on Apple11 from 8192 inputs, at
@@ -1459,7 +1462,9 @@ The staged tile (`LinearTile::GgufStaged`) runs the kernels of
 threadgroup memory (`kernels/common/gguf_staged.h`) for MPP `matmul2d`, on bf16 activations. A
 step's weights, and its meta unit when it enters a new one, load while the previous step's matmul
 runs (`gguf_staged_steps`): their DRAM round trips overlap a matmul. Apple9 runs it where the
-register tile does not take a plan, in heights of whole 8 rows up to 56 and in row groups past them.
+register tile does not take a plan, in heights of whole 8 rows up to 64 and in row groups past them.
+It has no unit for `matmul2d`, so its tile multiplies 8 x 8 `simdgroup_matrix` fragments
+(`gguf_fragment_steps`), of whatever rows its pipeline's constant names, to the same bits.
 On Apple10 and Apple11 the two kinds of unit above run it but on a narrow grid, fewer than one and a
 half threadgroups a core (half that in formats of fewer than four bits a weight), where the register
 tile's 128 threads per column tile keep more of the cores' loads in flight than the staged tile's 64
@@ -1504,14 +1509,16 @@ measured: they stand in for what the law leaves out.
 A split tile's partials are added by the last partition to arrive at the tile's counter
 (`kernels/common/split_reduce.h`, which every split kernel shares): every thread fences its stores
 at device scope before its threadgroup arrives, and every thread of the last one fences again before
-it reads, since a barrier orders memory for its own threadgroup alone.
+it reads, since a barrier orders memory for its own threadgroup alone. The threads then share the
+tile's sums evenly and load all of theirs of a partition at once (`split_add`), not one after another.
 
 The register tile and Apple9's staged tile, whose matrix operations share the FP32 pipe or run exact
 in registers without a residency step in their time, split by tiers (`TierLaw`: threadgroups per
 core, inputs per partition and partitions, measured on a 40-core M3 Max, Apple9's staged tile taking
 the register tile's of eight partitions, each of whole pairs of its 32-input steps,
 `ops::stagedTakesSplits`); past 56 rows Apple9's staged tile splits as a grid of as many times its
-columns as it has row groups. Apple10 and Apple11 split the register tile below one wave only to two
+columns as it has row groups, one of 64 rows counting as two of 32. Apple10 and
+Apple11 split the register tile below one wave only to two
 threadgroups per core, not four. Partitions stop at eight, but the register tile splits a grid that
 eight leave below three threadgroups per core into sixteen while partitions keep 512 inputs
 (Qwen3.8-Flash-Next's hyper-connection down projection, 320 columns over 10240 inputs; by width on
@@ -1677,13 +1684,14 @@ with the silu gate, `l` a hyper-connection mix's low step and `u` its up project
 average, with `_f32` where it writes fp32 rows. The column tile's are `gguf_column_<e>`, the matrix
 tile's `gguf_matrix_<e>_<m16|m32|w32>` and `gguf_matrix_a_m48`, and the prefill tile's
 `gguf_prefill_<format>_<e>`, on the shared stage `gguf_prefill_shared_<format>_<e>`. The staged decode ones are
-`gguf_decode_<format>_m<rows>` and the register ones `gguf_decode_sg_<format>_l<lanes>`, whose
+`gguf_decode_<format>_m<rows>`, on Apple9 `gguf_decode_<format>_s<simdgroups>` with the rows as a
+constant (`GGUF_CONSTANT_FRAGMENT_ROWS`), and the register ones `gguf_decode_sg_<format>_l<lanes>`, whose
 pipelines take their epilogue, or the logits' fp32 rows, as a function constant
 (`GGUF_CONSTANT_DECODE_EPILOGUE`), so that the library holds each tile once. Gate and up run in one pass as
 `gguf_column_gate_up` and, PQ2_0's, `gguf_decode_pq20_m<rows>_gate_up`, the experts' as
 `moe_expert_gguf_m<rows>_gate_up`, with their down pass `moe_expert_gguf_m<rows>_down`, and on the
 matrix tile as `moe_expert_gguf_matrix_*`. The fused projections run `gguf_column_fused`,
-`gguf_matrix_fused_<m16|m32|m48|w32>`, `gguf_decode_fused_m<rows>` or `gguf_decode_sg_fused_l<lanes>`
+`gguf_matrix_fused_<m16|m32|m48|w32>`, `gguf_decode_fused_<m<rows>|s<simdgroups>>` or `gguf_decode_sg_fused_l<lanes>`
 by their tile, and on the prefill tile one `gguf_prefill_fused` for several formats, or one
 `gguf_prefill_<format>_a` a format on Apple9 and where one of them shares its stage (on the
 int8-activation tile, `gguf_prefill_int8_quantize` and one `gguf_prefill_int8_<format>_a` a format).
@@ -4134,8 +4142,8 @@ scratch; its fold is the commit's own dispatches over the path's first rows
 (`ops::NgramEmbedding::addFold`, `ops::BlockIndexer::addFold`), bit for bit
 what the commit writes where the lane retained exactly those rows, and leaves
 the indexer's blocks to the lane's commit; a page ends an indexer block, so a
-state's pending keys are zeros. Each published state is a rolling
-checkpoint of the reply that retires the one before it, which a preempted lane
+state's pending keys are zeros. Each published state is a rolling checkpoint of
+the reply that retires the one before it or spares it, which a preempted lane
 resumes from once its KV holds a token past it, and the last, once the request
 ends, is the reply's state: the point a next request whose prompt renders the
 reply back token for token resumes from, that of a reply cancelled or ended by a
@@ -4187,6 +4195,25 @@ and write-behind treat the promoted state like the replay point, so a
 later turn may restore it from the SSD. A turn that leaves out the earlier
 reply leaves its own state opportunistic again. Each conversation is
 judged by its own chain, so clients of both kinds share a server.
+
+A chat template can write a call otherwise than the model did, and the client
+can change it: the next prompt then parts from the reply there, pages before its
+end, and would read a long reasoning again. So the reply's last state before its
+first call stays beside its later ones as a spare. The request names the token
+of a call's tag and the tokens that then only a call holds
+(`EngineRequest::callOpening`, from `ChatFormat.call_mark`): where the tag may
+open another message too, as Muse's and Inkling 2's, `Engine::followCall` holds
+the state before the newest such message until the next one opens or the reply
+ends, unless these tokens follow. The state becomes the spare when the next one
+is published, instead of retiring (`Engine::publishStateBoundary`), which takes
+no capture: one state more a reply that calls, 19.6 MiB on Qwen3.6-35B-A3B and
+46.9 MiB on Qwen3.8-27B, and on a windowed layout the units of its tail. A
+refused claim drops the spares one by one before anything else is freed
+(`Engine::allocate`), and a reclaim for the host takes them before any other
+state, unwritten, so a spare costs no conversation a state. It goes once a later
+prompt went on past it (`Cache::retireSpare`). The server gives the prompt the
+model's own tokens up to the call (`GeneratedTurns`, which cuts a reply after
+each of these tags).
 
 When the host refuses a capture short of critical pressure, a lone Resident
 lane with no pass command may borrow two slots in the prefill arena

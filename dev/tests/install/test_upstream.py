@@ -56,6 +56,7 @@ from dev.tests.installer_fixtures import (
     gguf_config,
     http_error,
     ista_qwen4,
+    link_by_path,
     linked_table,
     listing,
     missing_repository,
@@ -3110,6 +3111,55 @@ class UpstreamTest(unittest.TestCase):
         self.assertEqual(pins(self.cache), [])
         self.assertEqual(list(self.cache.iterdir()), [])
 
+    def disks(self):
+        """The folder of disks, where every folder is one disk by the name it has now."""
+        disks = self.root.resolve() / "Volumes"
+
+        def volume(path):
+            there = path.is_relative_to(disks) and path.relative_to(disks).parts[:1]
+            return "disk" if there and (disks / there[0]).exists() else "boot"
+
+        for name, value in (("VOLUMES", disks), ("_volume", volume)):
+            self.enterContext(mock.patch.object(hub, name, value))
+        return disks
+
+    def test_a_disk_mounted_under_another_name_keeps_and_frees_its_models(self):
+        fake, disks = fake_hub(self, self.cache), self.disks()
+        app = selection(self.root / "app")
+        self.prepare(selection(disks / "SSD/data"))
+        self.prepare(app)
+        renamed = selection((disks / "SSD").rename(disks / "SSD 1") / "data")
+        # No model started there yet: its pins stay too.
+        self.assertEqual(self.remove(app), 0)
+        self.assertEqual(pins(self.cache), sorted(["a" * 40, DRAFT_COMMIT]))
+        assembly.verify(renamed.link, full=True)
+        # A start there pins in their stead.
+        self.prepare(renamed)
+        self.assertEqual(pins(self.cache), sorted(["a" * 40, DRAFT_COMMIT]))
+        fake.publish(MODEL, "b" * 40, lambda p: mlx_target(p, DENSE))
+        self.prepare(renamed)
+        self.assertFalse(fake.snapshot(MODEL, "a" * 40).exists())
+        # Back under its first name, where none started since.
+        self.prepare(app)
+        back = selection((disks / "SSD 1").rename(disks / "SSD") / "data")
+        self.assertEqual(self.remove(app), 0)
+        self.assertEqual(pins(self.cache), sorted(["b" * 40, DRAFT_COMMIT]))
+        size = blob_bytes(self.cache)
+        self.assertEqual(self.remove(back), size)
+        self.assertEqual(list(self.cache.iterdir()), [])
+
+    def test_a_removal_on_a_renamed_disk_frees_what_it_alone_linked(self):
+        # Two variants at one commit, neither started since.
+        fake, disks = FakeHub(self, self.cache), self.disks()
+        fake.publish("owner/model", "a" * 40, gguf_variants)
+        fake.publish(MOE.draft_repo, DRAFT_COMMIT, lambda p: draft_dir(p, MOE))
+        for variant in ("Q4_K_M", "Q8_0"):
+            self.prepare(selection(disks / "SSD/data", f"owner/model:{variant}"))
+        (disks / "SSD").rename(disks / "SSD 1")
+        self.remove(selection(disks / "SSD 1/data", "owner/model:Q4_K_M"))
+        left = listing(fake.snapshot("owner/model", "a" * 40))
+        self.assertEqual(left, ["model-Q8_0.gguf"])
+
     def test_an_update_frees_a_commit_only_a_models_root_that_went_pins(self):
         fake = fake_hub(self, self.cache)
         checkout = selection(self.root / "checkout")
@@ -3302,9 +3352,7 @@ class UpstreamTest(unittest.TestCase):
                     self.prepare(selection(root / "data", model))
                 if by_path:
                     for link in models.selection_links(root / "data/models"):
-                        built = link.resolve()
-                        link.unlink()
-                        link.symlink_to(built)
+                        link_by_path(link)
                 data = OTHER_NAMES[name](root / "data")
                 if not data.is_dir():
                     self.skipTest("the file system tells these names apart")
@@ -3312,6 +3360,10 @@ class UpstreamTest(unittest.TestCase):
                 fake.publish(MODEL, "b" * 40, lambda p: mlx_target(p, DENSE))
                 self.prepare(updated)
                 self.assertFalse(fake.snapshot(MODEL, "a" * 40).exists())
+                # Before a start of theirs, which would repair either.
+                links = models.selection_links(data / "models")
+                self.assertTrue(all(link.exists() for link in links))
+                self.assertTrue(any((data / "models/.metadata").iterdir()))
                 fake.downloads.clear()
                 kept = [selection(data, model) for model in others]
                 for change in (lambda: None, lambda: self.remove(updated)):
@@ -3323,6 +3375,15 @@ class UpstreamTest(unittest.TestCase):
                 for each in kept:
                     self.remove(each)
                 self.assertEqual(blob_bytes(fake.cache), 0)
+
+    def test_a_model_linked_by_path_is_removed_from_a_renamed_folder(self):
+        fake_hub(self, self.cache)
+        chosen = selection(self.root / "data")
+        self.prepare(chosen)
+        link_by_path(chosen.link)
+        (self.root / "data").rename(self.root / "renamed")
+        self.remove(selection(self.root / "renamed"))
+        self.assertEqual(blob_bytes(self.cache), 0)
 
     def test_removing_a_model_takes_its_other_selections(self):
         # A start with Text only has one no list shows. A selection named with its

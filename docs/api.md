@@ -593,25 +593,28 @@ template writes before a call the model opened in its reasoning and never
 closed, and between them the same text but for spaces and line breaks at its
 ends, which the API and the templates trim: a prompt's token counts are those of
 the tokens read, which can be a few more or fewer than its text encodes to. A
-next prompt that renders the reply otherwise, as one that leaves out its
-reasoning, edits its text or writes a call's JSON arguments in another layout,
-or that follows a reply a `stop` sequence ended, encodes its text and resumes
-where the two part, at the latest state before that. A response cancelled,
-failed or ended by a `stop` sequence keeps the state at the last boundary its
-generation crossed, which a next prompt that renders back the text up to it
-resumes from.
+call that comes back otherwise, its JSON in another layout, its arguments in
+another order or changed, encodes as its text; what the reply holds before it
+still reads as the model's tokens, and the prompt resumes at the last boundary
+before the reply's first call, whose state is kept beside the reply's end. A
+next prompt that changes what comes before the call, as one that leaves out the
+reasoning or edits the text, or that follows a reply a `stop` sequence ended,
+encodes the reply's text and resumes where the two part, at the latest state
+before that. A response cancelled, failed or ended by a `stop` sequence keeps
+the state at the last boundary its generation crossed, which a next prompt that
+renders back the text up to it resumes from.
 
-Such a state is opportunistic: memory that runs short drops it first, and the
-SSD cache never writes it, so a client that never sends a reply back as it came
-costs the cache nothing. A request whose prompt renders an earlier reply back,
-as far as a page of that reply, whether a state was kept there or not, shows
-that its conversation renders replies back: its own reply's state is kept as an
-ordinary state where it lies past the page the reply shares with its prompt, and
-memory that runs short writes it to the SSD cache as any, so the next turn
-resumes after the reply under memory pressure too, and so is the state of each
-later such turn. A reply that ends within that shared page, a short tool call,
-keeps the opportunistic state: its next turn computes under 32 tokens again
-where memory ran short.
+Such a state is opportunistic: memory that runs short drops it first, the one
+before a call before any other, and the SSD cache never writes it, so a client
+that never sends a reply back as it came costs the cache nothing. A request
+whose prompt renders an earlier reply back, as far as a page of that reply,
+whether a state was kept there or not, shows that its conversation renders
+replies back: its own reply's state is kept as an ordinary state where it lies
+past the page the reply shares with its prompt, and memory that runs short
+writes it to the SSD cache as any, so the next turn resumes after the reply
+under memory pressure too, and so is the state of each later such turn. A reply
+that ends within that shared page, a short tool call, keeps the opportunistic
+state: its next turn computes under 32 tokens again where memory ran short.
 
 Chat and text completions include a llama-server-style `timings` object, both in
 non-streaming responses and in the final finish-reason chunk of a stream,

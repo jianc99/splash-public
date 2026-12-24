@@ -58,13 +58,15 @@ def candidates(name, files, suggested_models):
     return ids or [name]
 
 
-def present(link):
-    """Whether the installation at link has all its files on this Mac."""
+def present(link, **options):
+    """Whether the files a start with options (assembly.reused) takes of the installation
+    at link are on this Mac."""
     from . import assembly
 
     record = assembly.recorded(link)
     return record is not None and all(
-        Path(entry["path"]).exists() for entry in record["files"].values()
+        Path(entry["path"]).exists()
+        for entry in assembly.reused(record, **options).values()
     )
 
 

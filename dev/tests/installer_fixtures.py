@@ -431,6 +431,13 @@ def selection(root, model=MODEL, **options):
     )
 
 
+def link_by_path(link):
+    """Link a selection by its assembly's path, as releases up to 1.9.1 did."""
+    built = link.resolve()
+    link.unlink()
+    link.symlink_to(built)
+
+
 # How a folder of models is named otherwise than when they were installed.
 OTHER_NAMES = {
     "letter case": lambda folder: folder.with_name(folder.name.swapcase()),
@@ -558,6 +565,9 @@ class FakeHub:
         tqdm_class=None,
     ):
         cache = Path(cache_dir) if cache_dir is not None else None
+        trees = (cache or self.cache) / hub.folder_name(repo_id) / "trees"
+        trees.mkdir(parents=True, exist_ok=True)
+        (trees / f"{revision}.json").write_text("{}")
         for name in allow_patterns:
             self.fetch(repo_id, name, revision, cache)
         return str(self.snapshot(repo_id, revision, cache))

@@ -25,6 +25,7 @@ def run_brew(config_home, *args, capture=False, **kwargs):
         check=True,
         text=True,
         stdout=subprocess.PIPE if capture else None,
+        umask=0o022,  # The bottle keeps the modes brew unpacks, for every account.
         env={
             **os.environ,
             "XDG_CONFIG_HOME": config_home,

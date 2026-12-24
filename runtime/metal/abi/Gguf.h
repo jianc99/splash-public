@@ -16,6 +16,11 @@
 #define GGUF_STAGED_COLUMNS 32u
 #define GGUF_STAGED_STEP 32u
 #define GGUF_STAGED_THREADS (GGUF_TILE_COLUMNS / GGUF_STAGED_COLUMNS * 32u)
+// Past 32 rows a simdgroup's sums and inputs begin to spill, which at 40 still costs less than parting them 24 + 16.
+#define GGUF_FRAGMENT_SIMDGROUP_ROWS 40u
+inline constexpr uint32_t gguf_fragment_simdgroups(uint32_t rows) {
+  return (rows + GGUF_FRAGMENT_SIMDGROUP_ROWS - 1u) / GGUF_FRAGMENT_SIMDGROUP_ROWS;
+}
 // Function constants of the GGUF projection pipelines, by index.
 // The formats, or oQh codes, a pipeline decodes: ascending, each once, the last repeated.
 #define GGUF_CONSTANT_FORMAT0 0
@@ -37,6 +42,8 @@
 #define GGUF_CONSTANT_PREFILL_INT8_PARTS 6
 #define GGUF_CONSTANT_PREFILL_INT8_PAIR 7
 #define GGUF_CONSTANT_PREFILL_INT8_HALVES 8
+// The rows of a staged decode tile of fragments, whole 8 up to GGUF_ROW_GROUP_ROWS.
+#define GGUF_CONSTANT_FRAGMENT_ROWS 9
 // One simdgroup staging the same GGUF_STAGED_COLUMNS columns of both tensors of a gate/up pair.
 #define GGUF_GATE_UP_THREADS 32u
 // Rows of a bf16 prefill row group: the first `whole_groups` groups have GGUF_PREFILL_GROUP_ROWS, the rest are short.

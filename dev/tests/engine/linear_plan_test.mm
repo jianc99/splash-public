@@ -153,14 +153,14 @@ void matrixTileFamilies() {
                                                " matrix plans of " + std::to_string(plans));
 }
 
-// The register tile to 32 rows, the staged tile to 192, then the prefill tile; several tensors take it from 57 rows.
+// The register tile to 32 rows, the staged tile to 192, then the prefill tile, several tensors like one.
 void apple9StagesPastTheRegisterTile() {
   struct Step final {
     uint32_t rows, height, groups;   // of every count of rows from the step before's to `rows`
   };
-  static constexpr Step kSteps[] = {{40, 40, 1},  {48, 48, 1},  {56, 56, 1},  {64, 32, 2},  {72, 24, 3},
-                                    {80, 40, 2},  {96, 48, 2},  {112, 56, 2}, {120, 40, 3}, {128, 32, 4},
-                                    {144, 48, 3}, {160, 40, 4}, {168, 56, 3}, {192, 48, 4}};
+  static constexpr Step kSteps[] = {{40, 40, 1},  {48, 48, 1},  {56, 56, 1},  {64, 64, 1},  {72, 24, 3},
+                                    {80, 40, 2},  {96, 48, 2},  {112, 56, 2}, {120, 40, 3}, {128, 64, 2},
+                                    {144, 48, 3}, {160, 40, 4}, {168, 56, 3}, {192, 64, 3}};
   static_assert(std::end(kSteps)[-1].rows == kMaximumFineStagedRows, "the steps end at the staged tile's most rows");
   const Projection down = blockProjection(5120, 17408, 1),
                    fused = blockProjection(12288, 2048, std::array<uint32_t, 3>{GGUF_FMT_Q4K, GGUF_FMT_Q4K, GGUF_FMT_Q80});
@@ -177,7 +177,7 @@ void apple9StagesPastTheRegisterTile() {
                            several = linear.plan({{12288, 2048}, rows}, fused);
           if (plan.configuration().tile != LinearTile::GgufStaged || plan.rowGroups() != last.groups ||
               plan.storageRows() != last.height * last.groups ||
-              several.configuration().tile != (rows <= 56 ? LinearTile::GgufStaged : LinearTile::GgufPrefill))
+              several.configuration().tile != LinearTile::GgufStaged || several.rowGroups() != last.groups)
             broke("Apple9 staged rows", 9, cores, plan.workload());
         }
       const LinearPlan past = linear.plan({{5120, 17408}, rows + 1, LinearEpilogue::Residual}, down);
@@ -447,9 +447,8 @@ void prefillInt8Rule() {
         const LinearPlan plan = linear.plan(*p, rows, epilogue), off = bf16.plan(*p, rows, epilogue);
         const LinearMatrix matrix = plan.workload().matrix;
         const uint32_t k = matrix.inputSize;
-        const bool fused = epilogue == LinearEpilogue::None && p->blocks().segments.size() > 1;
         const bool prefill = int8 ? prefillTakes(linear.calibration(), rows, matrix, unitFormats(std::array{p}))
-                                  : rows > (fused ? kMostFineGroupRows : decodeTileRows(law, StepKind::Prefill));
+                                  : rows > decodeTileRows(law, StepKind::Prefill);
         const LinearTile bf16Tile = prefill ? LinearTile::GgufPrefill : int8 ? LinearTile::GgufMatrix : LinearTile::GgufStaged;
         const bool wide = (p != &lookup && p != &half) || 12288 / 32 * ((rows + 31) / 32) >= 24 * cores,
                    takes = int8 && wide && !refused.contains(p) && (p != &half || family == 11);
@@ -647,18 +646,18 @@ void ggufPlans() {
   // The staged tile runs plans of at most 128 rows, in whole 8 of at most 192.
   for (const auto [rows, fine] : {std::pair{129U, false}, {193U, true}})
     rejects([&] { (void)Linear::plan({{5120, 17408}, rows, LinearEpilogue::None},
-                                     {.tile = LinearTile::GgufStaged, .fineRows = fine}, FloatOutput::BFloat16); },
+                                     {.tile = LinearTile::GgufStaged, .fragments = fine}, FloatOutput::BFloat16); },
             "the staged block tile runs plans of up to 128 rows, in whole 8 of up to 192",
             "the staged tile took " + std::to_string(rows) + " rows");
   require(Linear::plan({{5120, 17408}, 192, LinearEpilogue::None},
-                       {.tile = LinearTile::GgufStaged, .splits = 4, .fineRows = true}, FloatOutput::BFloat16)
+                       {.tile = LinearTile::GgufStaged, .splits = 4, .fragments = true}, FloatOutput::BFloat16)
                   .scratchSize()
-                  .counters == 4 * 5120 / GGUF_TILE_COLUMNS * sizeof(uint32_t),
-          "four row groups count their partitions apart");
-  for (const LinearConfig config : {LinearConfig{.tile = LinearTile::GgufPrefill, .fineRows = true},
-                                    {.tile = LinearTile::GgufRegister, .fineRows = true},
-                                    {.tile = LinearTile::GgufStaged, .oneGateUpPass = true, .fineRows = true},
-                                    {.tile = LinearTile::GgufStaged, .fineRows = true, .decodeInt8 = true}})
+                  .counters == 3 * 5120 / GGUF_STAGED_COLUMNS * sizeof(uint32_t),
+          "three row groups count their partitions apart");
+  for (const LinearConfig config : {LinearConfig{.tile = LinearTile::GgufPrefill, .fragments = true},
+                                    {.tile = LinearTile::GgufRegister, .fragments = true},
+                                    {.tile = LinearTile::GgufStaged, .oneGateUpPass = true, .fragments = true},
+                                    {.tile = LinearTile::GgufStaged, .fragments = true, .decodeInt8 = true}})
     rejects([&] { (void)Linear::plan({{5120, 16384}, 16, LinearEpilogue::GateUp}, config, FloatOutput::BFloat16); },
             "only a staged block plan in bf16 activations, a gate/up pair's in two passes, holds whole 8 rows",
             "another tile held whole 8 rows");
@@ -857,7 +856,7 @@ void ggufPlans() {
   for (const auto [n, k, splits] : {std::tuple{17408U, 5120U, 4U}, {5120U, 17408U, 8U}, {320U, 10240U, 8U}}) {
     const LinearPlan decode = m3.plan({{n, k}, 8, LinearEpilogue::None},
                                       blockProjection(n, k, 1, GGUF_FMT_IQ2XXS));
-    require(decode.configuration() == LinearConfig{.tile = LinearTile::GgufStaged, .splits = splits, .fineRows = true},
+    require(decode.configuration() == LinearConfig{.tile = LinearTile::GgufStaged, .splits = splits, .fragments = true},
             "Apple9 staged split tiers");
   }
   for (const LinearConfig config :
@@ -927,7 +926,7 @@ void ggufPlans() {
             const uint32_t splits = plan->configuration().splits;
             const bool matrixTile = plan->configuration().tile == LinearTile::GgufMatrix;
             const uint64_t partialRows = matrixTile ? rows : plan->storageRows();
-            const uint32_t counterColumns = matrixTile ? GGUF_COLUMN_COLUMNS : GGUF_TILE_COLUMNS;
+            const uint32_t counterColumns = matrixTile ? GGUF_COLUMN_COLUMNS : plan->stagedColumns();
             require(bound.partials >= need.partials && bound.counters >= need.counters &&
                         need.partials == (splits > 1 ? uint64_t{splits} * partialRows * n * 4 : 0) &&
                         need.counters == (splits > 1 ? n / counterColumns * 4 : 0),
@@ -1661,8 +1660,8 @@ void ggufProjectionMatrix(metal::MetalBackend &backend) {
   }
   // One plan on the matrix or prefill tile, on Apple9 passes of 64 rows, and its storage reaches the rows they store.
   for (const auto &[family, cores, headRows, kernels, storage] :
-       {std::tuple{9U, 16U, 66U, std::vector<std::string>{"gguf_decode_q4k_m32", "gguf_column_a_f32"}, 66U},
-        {9U, 16U, 100U, {"gguf_decode_q4k_m32", "gguf_decode_q4k_m40"}, 104U},
+       {std::tuple{9U, 16U, 66U, std::vector<std::string>{"gguf_decode_q4k_s2", "gguf_column_a_f32"}, 66U},
+        {9U, 16U, 100U, {"gguf_decode_q4k_s2", "gguf_decode_q4k_s1"}, 104U},
         {10U, 16U, 40U, {"gguf_matrix_a_f32_w32"}, 64U}, {10U, 16U, 66U, {"gguf_matrix_a_f32_w32"}, 96U},
         {10U, 4U, 66U, {"gguf_prefill_q4k_a_f32"}, 96U}, {10U, 4U, 128U, {"gguf_prefill_q4k_a_f32"}, 128U},
         {10U, 16U, 200U, {"gguf_prefill_q4k_a_f32"}, 224U}, {11U, 16U, 66U, {"gguf_matrix_a_f32_w32"}, 96U}}) {
@@ -1678,7 +1677,7 @@ void ggufProjectionMatrix(metal::MetalBackend &backend) {
     std::vector<std::string> ran;
     for (const metal::ComputeDispatch &dispatch : graph.dispatches()) {
       ran.emplace_back(dispatch.pipelineName);
-      require(!ran.back().starts_with("gguf_decode_q4k_m") || decodeEpilogue(dispatch) == GGUF_DECODE_FLOAT32,
+      require(!ran.back().starts_with("gguf_decode_q4k_") || decodeEpilogue(dispatch) == GGUF_DECODE_FLOAT32,
               "a staged pass of a vocabulary head does not store fp32 rows");
     }
     const std::string what = "a vocabulary head of " + std::to_string(headRows) + " rows on Apple" + std::to_string(family);

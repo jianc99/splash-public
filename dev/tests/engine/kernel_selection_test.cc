@@ -1523,7 +1523,7 @@ void decodeClassesHold(const std::string &name, const ExecutionPlans &plans, std
   // count of rows the staged row groups store.
   std::vector<uint32_t> wide = staged;
   const bool accelerator = plans.calibration().matmulLanes == MatmulLanes::Quads,
-             fine = plans.calibration().projection.fineStagedRows;
+             fine = plans.calibration().projection.stagedFragments;
   for (uint32_t rows = kMaximumStagedRows + 1; rows <= most; ++rows)
     if (rows % 128 == 1 || (accelerator && rows % 64 == 1) || (fine && rows == kMaximumFineStagedRows + 1) ||
         (fine && rows <= kMaximumFineStagedRows && stagedTileRows(rows, true) != stagedTileRows(rows - 1, true)))

@@ -203,6 +203,8 @@ class Job:
     generation_prompt_tokens: int = 0
     # Where the system prompt and tools end; zero without them.
     head_tokens: int = 0
+    # How a tool call opens, where the reply may hold one.
+    call_opening: tuple = wire.call_opening()
     flags: wire.RequestFlag = wire.RequestFlag(0)
     # Called with the reply's tokens, for later prompts that contain it.
     keep_reply: Callable[[list], None] | None = None
@@ -1168,6 +1170,7 @@ class NativeBackend:
             cache_salt=job.cache_salt,
             thinking_budget=budget,
             head_tokens=job.head_tokens,
+            call_opening=job.call_opening,
         )
         return engine_runtime.GenerationRequest(
             frame,

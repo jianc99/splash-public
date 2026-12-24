@@ -334,6 +334,9 @@ private:
     std::optional<KeptCaptures> keptCaptures;
     // The prompt, then the committed output; request.prompt is empty.
     std::vector<uint32_t> exactTokens;
+    // Where its reply opens its first tool call: the newest tag that may open one, until callOpened.
+    uint32_t callAt = 0;
+    bool callOpened = false;
     // Sent once prefill selected it; the first decode cycle commits it and must not send it again.
     std::optional<uint32_t> sentFirstToken;
     // What has held back its first tokens, by cause, until they are sent.
@@ -602,7 +605,7 @@ private:
     // The ledger took memory for it before an attempt.
     bool freed = false;
   };
-  // Settled: the caller goes on without the memory. SettledOnce: the same after one attempt that frees nothing.
+  // Settled: the caller goes on without the memory. SettledOnce: the same after one attempt that frees only spares.
   enum class Refusal : uint8_t { Waits, Settled, SettledOnce };
   // False where the SSD cache cannot take it, or for a lane of the command between its passes.
   [[nodiscard]] bool convertToSpill(Request &request);
@@ -696,6 +699,8 @@ private:
   // Zero while no limit applies.
   [[nodiscard]] double resourceDeadline(const Request &request) const noexcept;
   void signalResourceProgress() noexcept;
+  // Judges the newest token of the reply.
+  void followCall(Request &request);
   void apply(const Pending &command, std::span<const ModelStepResult> results,
              double cycleMilliseconds, double nowMilliseconds);
   [[nodiscard]] bool inFlight(uint64_t requestId) const;
