@@ -422,11 +422,8 @@ class ReasoningAroundCallsTests(unittest.TestCase):
                     )
 
     def test_a_call_that_is_not_returned_ends_the_reasoning(self):
-        # A held call whose arguments are no JSON object is the text the
-        # model wrote: with it and all after it the answer begins, as after
-        # an opening that names no function. No format whose model calls in
-        # its reasoning writes its arguments as JSON, so the projector alone
-        # reads one here.
+        # Its arguments are no JSON object. No format that calls in its reasoning writes
+        # JSON, so the projector alone reads it.
         rejected = (
             "<|message_model|>weather<|content_invoke_tool_json|>[1]<|end_message|>"
         )
@@ -668,9 +665,7 @@ class PartialToolOutputTests(unittest.TestCase):
                 )
 
     def test_a_call_interrupts_the_reasoning_where_a_call_may_follow(self):
-        # The splitter hands a call in the reasoning, and all after it, to
-        # the projector as the answer's. Where no call may follow, the tag is
-        # reasoning text.
+        # Elsewhere the tag is reasoning text.
         text = "why<tool_call>\n<function=weather>\n</function>\n</tool_call>"
         for tool_calls, expected in ((True, ["why", text[3:]]), (False, [text, ""])):
             for size in range(1, len(text) + 1):
@@ -733,9 +728,8 @@ class PartialToolOutputTests(unittest.TestCase):
             self.assertEqual(streamed_text(projected), expected)
 
     def test_a_think_end_after_the_reasoning_is_dropped_in_any_protocol(self):
-        # Whether each output thinks, its text, and its reasoning and text
-        # as every protocol returns them, streamed or not, with tools offered
-        # or not.
+        # Whether each output thinks, its text, and its reasoning and text as every
+        # protocol returns them.
         outputs = (
             (
                 True,
@@ -855,9 +849,8 @@ class PartialToolOutputTests(unittest.TestCase):
                         self.assertEqual(actual["arguments"], arguments)
 
     def test_chat_cut_call_ends_as_each_mode_ends_one(self):
-        # A call the token limit cuts is no call in a complete response; a
-        # stream, which sent the call as the model wrote it, ends it with
-        # the arguments it sent. The finish reason is the limit in both.
+        # A complete response leaves it out; a stream ends it with the arguments it
+        # sent.
         harness = self.harness(
             Plan([[13]], reason="length"), Plan([[13]], reason="length")
         )
@@ -1010,9 +1003,7 @@ class PartialToolOutputTests(unittest.TestCase):
         )
 
     def test_text_held_for_a_tag_stays_short(self):
-        # Text that may still complete a tag is held back and read again by
-        # every put. Space in a tag and names are bounded, so degenerate
-        # output holds little and is read in linear time.
+        # Every put reads the held text again.
         close = "\n</parameter>\n</function>\n</tool_call>"
         cases = (
             # A "<" in a value and then space, which may still end the value.
@@ -1312,10 +1303,7 @@ class PartialToolOutputTests(unittest.TestCase):
             self.assertNotIn(b"<tool_call>", wire)
 
     def test_arguments_that_are_not_an_object_stay_history_text(self):
-        # A tool call the client's output limit cut, or that the model wrote
-        # wrong, comes back as history. The model must see the text it
-        # produced; refusing the request would leave the agent unable to
-        # continue at all.
+        # The model must see the text it produced; a refusal would stop the agent.
         def history_arguments(arguments):
             messages = chat_messages.normalize_messages(
                 [
@@ -1383,9 +1371,8 @@ class PartialToolOutputTests(unittest.TestCase):
 
 
 class TextAfterToolCallTests(unittest.TestCase):
-    # Text around calls: the output in #231, text between calls, a preface
-    # to parallel calls, a tool-only turn, text with whitespace at its
-    # edges, and markup-like text after a call.
+    # Text between calls, a preface to parallel calls, a tool-only turn, whitespace at
+    # the edges, and markup after a call.
     OUTPUTS = [
         "First message. "
         + weather_call("Paris")
@@ -1400,11 +1387,8 @@ class TextAfterToolCallTests(unittest.TestCase):
         " \nalpha \t" + weather_call("Paris") + "\n beta \t\n",
         "answer <" + weather_call("Paris") + "<b> & </tool_ok>",
     ]
-    # Outputs with their content and their runs of text and calls. The
-    # template's whitespace around calls, before the first text or after the
-    # last, is neither streamed nor reported, at a normal finish or a cut.
-    # Between two texts it is their separator and streams with the later
-    # one, and text keeps its own whitespace.
+    # Outputs with their content and runs. The template's whitespace around calls is
+    # dropped, except between two texts, which it separates.
     WHITESPACE = [
         (
             "Text. " + PARIS + "\nMore text.\n" + ROME + "\n",
@@ -1557,10 +1541,8 @@ class TextAfterToolCallTests(unittest.TestCase):
         self.assertEqual(message["tool_calls"][0]["function"]["arguments"], "{}")
 
     def test_whitespace_around_parallel_calls_in_every_protocol(self):
-        # After a preface and parallel calls, the newlines between and after
-        # the calls are not text. With text after the calls as well, the
-        # newline between them separates the two texts. Only a complete chat
-        # message joins its text ahead of its calls.
+        # With text after the calls too, the newline between them separates the two
+        # texts.
         paris, rome = weather_call("Paris"), weather_call("Rome")
         calls = [("call", '{"city":"Paris"}'), ("call", '{"city":"Rome"}')]
         for text, joined, ordered in (
@@ -1589,9 +1571,7 @@ class TextAfterToolCallTests(unittest.TestCase):
                         self.assertEqual(items, joined if chat else ordered)
 
     def check_cut_after_text_following_a_call(self, path, output, complete, finish):
-        # The model writes text, a call and more text, and the token limit
-        # cuts a second call inside its argument: a stream ends it with the
-        # arguments it sent, a complete response leaves it out.
+        # A second call is cut inside its argument.
         text = (
             "First message. "
             + weather_call("Paris")
@@ -1653,9 +1633,8 @@ class TextAfterToolCallTests(unittest.TestCase):
         )
 
     def test_responses_stored_object_matches_what_each_mode_sent(self):
-        # Items closed before the cut are complete in both modes. The call
-        # the token limit cut is none in a complete response; a stream, which
-        # sent its start, stores it incomplete.
+        # Items closed before the cut are complete; a stream stores the cut call as
+        # incomplete.
         text = (
             "First message. "
             + PARIS

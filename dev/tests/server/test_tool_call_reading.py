@@ -1,9 +1,5 @@
-"""Tool calls as they read out of model output.
-
-Each expectation is the content and calls an output reads as, or a value as
-it converts by its declared types. The edge cases at the end say why they
-read as they do.
-"""
+"""Tool calls as they read out of model output, and values as they convert by their
+declared types."""
 
 import json
 import unittest
@@ -122,12 +118,8 @@ PARSES = {
     ),
 }
 
-# The value a parameter's text converts to by its declared types: the text
-# where the schema gives none, else the JSON the text spells, but a string
-# where one may be the value and the JSON is not of another declared type. A
-# type name reads in any case and a common alias names a JSON type; a type
-# that holds any other name, or anything but a name, constrains none, as one
-# that gives none.
+# The JSON a text spells if a declared type takes it, else the text. An unknown type
+# name constrains nothing.
 CONVERSIONS = (
     ({"type": "string"}, "123", "123"),
     ({"type": "string"}, "true", "true"),
@@ -208,9 +200,8 @@ def unique_keys(pairs):
 
 class ToolCallReadingTests(unittest.TestCase):
     def read(self, text, schemas=None):
-        """The content and calls read from `text`, the same however the text
-        arrives, and streamed as they are reported, each object's keys
-        once."""
+        """The content and calls read from `text`, the same in any pieces and as
+        streamed."""
         policy = tool_policy(SCHEMAS if schemas is None else schemas)
         results = set()
         for size in (None, 1, 5):
@@ -489,9 +480,7 @@ class ToolCallReadingTests(unittest.TestCase):
         )
 
     def test_a_call_that_names_no_function_reads_as_its_text(self):
-        # Nothing of a call has streamed by the time its name is read, so an
-        # opening without a name, or with one too long to be a name, is the
-        # text the model wrote (#626), and a call after it still reads.
+        # Nothing of a call has streamed by the time its name is read.
         for name in ("", "  ", "x" * (MAX_NAME_LENGTH + 1)):
             nameless = call(name, ("item", "x"))
             with self.subTest(name=name[:8]):
@@ -555,9 +544,7 @@ class ToolCallReadingTests(unittest.TestCase):
         ):
             with self.subTest(closed=closed):
                 self.assertEqual(self.read(closed + "\nDone.")[0].strip(), "Done.")
-        # A call the token limit cuts is no call, and has streamed nothing,
-        # whatever its values: one typed a string, and one its schema gives
-        # no type, as a parameter a tool does not declare, closed or not.
+        # Whatever its values: a string, or one its schema gives no type.
         for function, name in (
             ("roll_cut", "cut_at"),
             ("roll_cut", "count"),

@@ -341,9 +341,8 @@ class HttpBodyBudgetTests(unittest.TestCase):
         self.assertEqual(admission.active, 0)
 
     def test_image_sources_stay_charged_while_held(self):
-        # The sources of a request's images stay charged while what gives the
-        # pixels the engine asks for holds them, until the request ends;
-        # input its API retains holds them already, and is charged once.
+        # Until the request ends; input its API retains holds them already, and is
+        # charged once.
         admission = api.HttpAdmission(4096)
         job = SimpleJob()
         job.pixel_provider = functools.partial(len, "x" * 300)
@@ -404,13 +403,21 @@ class HttpBodyBudgetTests(unittest.TestCase):
             {"type": "input_image", "image_url": {"url": url}},
             {"type": "input_file", "file_data": "data:application/pdf;base64," + pdf},
         ]
-        for provider_first in (True, False):
-            with self.subTest(provider_first=provider_first):
+        rules = {"role": "developer", "content": "Be brief."}
+        # A compaction retains only the rules.
+        trigger = {"type": "compaction_trigger"}
+        for provider_first, last, shared in (
+            (True, [], len(url)),
+            (False, [], len(url)),
+            (True, [trigger], 0),
+            (False, [trigger], 0),
+        ):
+            with self.subTest(provider_first=provider_first, last=last):
                 admission = api.HttpAdmission(1 << 20)
                 reservation = api.RequestBodyReservation(admission, 4096)
                 job, conversation = responses_dialect.prepare(
                     app,
-                    {"input": [{"role": "user", "content": content}]},
+                    {"input": [rules, {"role": "user", "content": content}, *last]},
                     reserve_input=reservation.grow,
                     deadline=fixtures.FOREVER,
                 )
@@ -418,7 +425,7 @@ class HttpBodyBudgetTests(unittest.TestCase):
                 sources = job.image_source_bytes
                 retained = json_codec.encoded_size([job.retained_input])
                 self.assertGreater(sources, len(url))
-                self.assertEqual(admission.active, retained + sources - len(url))
+                self.assertEqual(admission.active, retained + sources - shared)
                 if provider_first:
                     job.pixel_provider = None
                     self.assertEqual(admission.active, retained)
@@ -466,7 +473,7 @@ class HttpBodyBudgetTests(unittest.TestCase):
         schema = {"type": "string", "description": "x" * 300}
         job.tool_policy = SimpleNamespace(
             schemas={"tool": schema},
-            responses_tools={"tool": ResponsesTool("ns", "tool", False)},
+            responses_tools={"tool": ResponsesTool("ns", "tool", "function")},
         )
         job.response_format = {"type": "json_schema", "json_schema": {"schema": schema}}
         reservation = api.RequestBodyReservation(admission, 2048)
@@ -695,10 +702,8 @@ class HttpBodyBudgetTests(unittest.TestCase):
             len(request.pixel_provider(4)), request.frame.image_spans[4].pixel_bytes
         )
         del request
-        # What gives the pixels the engine asks for holds the images' sources
-        # until the request ends; this fixture archives its requests and
-        # calls, which hold it, where the real transport drops it at their
-        # end.
+        # This fixture archives its requests and calls, which hold the sources; the real
+        # transport drops them.
         self.assertGreater(
             harness.server.request_bodies.stats()["active"], 16 * 1024**2
         )

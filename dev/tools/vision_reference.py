@@ -77,9 +77,8 @@ ROPE_THETA = 10000.0
 INKLING_PATCH = 20
 INKLING_NORM_EPS = 1e-5
 INKLING_PAD = -1.0
-# Muse Glimmer 1.5's tower: its projector type, the temporal slots of a
-# patch, and the epsilon of its LayerNorms and of the text model's
-# weightless RMS norm of every input row, an image's too.
+# The epsilon is its LayerNorms' and the text model's weightless RMS norm's of every
+# input row.
 MUSE_PROJECTOR = "muse-glimmer-1.5"
 MUSE_TEMPORAL = 2
 # The side of the average pool of a video group's patch grid after ln_post:
@@ -276,21 +275,26 @@ def read_tensors(directory: Path, names, *, codes=False) -> dict:
 
 
 def fixture_family(root: Path) -> str:
-    """Select the pinned reference by the vision weights, independently
-    of the text model's quantization. An installation may serve text alone.
-    """
+    """The pinned reference of the vision weights; empty without a tower, or for one
+    MLX quantized, which has none."""
     model = json.loads((root / "model.json").read_text())
     if model["vision_format"] == "none":
+        return ""
+    vision = root / "vision"
+    names = safetensors_names(vision)
+    if any(
+        name.removeprefix("model.").startswith("vis") and name.endswith(".scales")
+        for name in names
+    ):
         return ""
     family = model["family"].lower()
     if family != "muse-glimmer-1.5-30b":
         return family
-    vision = root / "vision"
     if model["vision_format"] == "safetensors":
         packed = any(
             name.removeprefix("model.")
             == "vision_tower.layers.0.attn.q_proj.weight_packed"
-            for name in safetensors_names(vision)
+            for name in names
         )
     else:
         types = gguf.Metadata(vision / "mmproj.gguf", tensors=True).tensors
