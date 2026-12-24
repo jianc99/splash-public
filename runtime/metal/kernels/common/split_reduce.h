@@ -2,25 +2,11 @@
 #include <metal_stdlib>
 using namespace metal;
 
-// Cross-threadgroup reduction of a K split, shared by the split decode
-// kernels. Each of the `splits` threadgroups of one output tile stores its
-// fp32 partials, in its kernel's own layout, through a device
-// coherent(device) pointer and then arrives at the tile's counter. The last
-// one to arrive adds the splits in split order, its own from registers, and
-// returns the counter to zero for the next dispatch. The result does not
-// depend on scheduling, and no threadgroup waits for another.
+// The last threadgroup of an output tile to arrive adds the partials, which each stored through a device
+// coherent(device) pointer, in split order, and resets the counter.
 
-// True in every thread of the threadgroup that arrives last. A store reaches
-// another threadgroup's load only between two device-scope fences, the
-// storing thread's after it and the loading thread's before it: a fence
-// orders the accesses of the thread that runs it, and a barrier's memory
-// flags those of its own threadgroup alone. So every thread fences its
-// partials, the first barrier holds thread zero's arrival until all have,
-// and every thread of the threadgroup whose arrival counted all the others
-// fences again before it reads theirs. With no fence, half of 8e10 reads of
-// another split's partials were of an earlier dispatch's (32-core M5 Max,
-// tiles of 32 to 128 threads in 2 and 8 splits); with these, none, as with
-// thread zero's alone, which Metal does not promise the other threads.
+// True in every thread of the threadgroup that arrives last. Another threadgroup's store is visible only between two
+// device-scope fences, the storing thread's after it and the loading thread's before it, so every thread fences.
 inline bool split_arrive_last(device atomic_uint *counter, uint splits,
                               uint thread_index, threadgroup uint *arrival) {
   atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst,
@@ -36,9 +22,7 @@ inline bool split_arrive_last(device atomic_uint *counter, uint splits,
   return true;
 }
 
-// split_arrive_last for a threadgroup of which one simdgroup alone stores the partials and arrives, the others having
-// returned (the column tile, kernels/decode/linear_gguf_column.metal): the same fences around the arrival, the
-// simdgroup's barrier for the threadgroup's, and lane 0's arrival broadcast to the simdgroup.
+// split_arrive_last where one simdgroup alone stores the partials and arrives.
 inline bool split_arrive_last_simdgroup(device atomic_uint *counter, uint splits, uint lane) {
   atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst,
                       thread_scope_device);
@@ -53,18 +37,40 @@ inline bool split_arrive_last_simdgroup(device atomic_uint *counter, uint splits
   return true;
 }
 
-// The splits' partials added in split order: `own` for split `self`,
-// `partial(s)` for every other split s.
-template <typename T, typename Partial>
-inline T split_sum(T own, uint self, uint splits, Partial partial) {
+// The first `count` sums of load(split, i) over the splits, a split at a time, so that its loads are in flight together.
+template <ushort N, class T, class Load>
+__attribute__((always_inline)) inline void split_sums(thread T (&sums)[N], uint splits, uint count, Load load) {
 #pragma clang fp reassociate(off)
-  T total = T(0);
+#pragma unroll
+  for (ushort i = 0; i < N; ++i) sums[i] = T(0.0f);
   for (uint s = 0; s < splits; ++s)
-    total += s == self ? own : partial(s);
-  return total;
+#pragma unroll
+    for (ushort i = 0; i < N; ++i)
+      if (i < count) sums[i] += load(s, i);
+}
+// `threads` share a tile's sums: load(split, row, column) gives four columns of partials, and store(row, column, sum)
+// takes one or, of a float2x4, two sums. Each thread loads as many rows, as a condition of its own would part the loads.
+template <uint Columns, class T = float4, class Load, class Store>
+__attribute__((always_inline)) inline void split_add(uint splits, uint rows, uint threads, uint thread_index, Load load,
+                                                     Store store) {
+  constexpr ushort Pass = 128 / sizeof(T);   // 32 registers of sums and as many of loads
+  const uint step = threads * 4 / Columns, count = (rows + step - 1) / step, column = thread_index % (Columns / 4) * 4;
+  const auto row = [&](uint i) { return thread_index / (Columns / 4) + i * step; };
+  if (row(0) >= rows) return;
+  for (uint first = 0; first < count; first += Pass) {
+    T sums[Pass];
+    split_sums(sums, splits, count - first, [&](uint s, uint i) { return load(s, min(row(first + i), rows - 1), column); });
+#pragma unroll
+    for (ushort i = 0; i < Pass; ++i)
+      if (first + i < count && row(first + i) < rows)
+#pragma unroll
+        for (ushort c = 0; c < 4; ++c) {
+          if constexpr (is_same_v<T, float4>) store(row(first + i), column + c, sums[i][c]);
+          else store(row(first + i), column + c, sums[i][0][c], sums[i][1][c]);
+        }
+  }
 }
 
-// Returns the tile's counter to zero; called by the reducing threadgroup.
 inline void split_release(device atomic_uint *counter, uint thread_index) {
   if (thread_index == 0)
     atomic_store_explicit(counter, 0u, memory_order_relaxed);

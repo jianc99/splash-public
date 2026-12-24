@@ -11,9 +11,8 @@ from dev.tests.server_fixtures import RELEASED_WEIGHTS, FakeRuntime, HarnessTest
 from server import runtime as engine_runtime
 from server import server as api
 
-# The weights section the engine answers a release request with when it keeps
-# the weights, in each case native_loop_weights_test.cpp checks it reports, and
-# the code and the words of the 409 that says why.
+# The section of each case native_loop_weights_test.cpp checks, with the code and words
+# of the 409.
 KEPT = {
     # A restore leaves the weights released until its last image is back, and
     # the Neural Engine split's program comes back a tick later.
