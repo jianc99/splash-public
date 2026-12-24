@@ -197,10 +197,13 @@ $(METAL_BUILD)/%.air: runtime/metal/kernels/%.metal $(KERNEL_HEADERS) \
 	@mkdir -p $(dir $@)
 	$(RUN_CONFIGURED) $(METAL) $(PROD_METALFLAGS) -c $< -o $@
 
+# A new file each time: a running server has the old one mapped.
 $(LIB): $(PRODUCTION_AIRS)
+	$(RM) $@
 	$(RUN_CONFIGURED) $(METALLIB) $(BUILD_INPUTS) -o $@
 
 $(HOST_STEP_LIB): $(HOST_STEP_SOURCE) | $(BUILD)
+	$(RM) $@
 	$(RUN_CONFIGURED) $(METAL) $(PROD_METALFLAGS) $< -o $@ || { rm -f $@; \
 		echo "warning: Metal did not build $@; awake host steps will run as plain ones" >&2; }
 

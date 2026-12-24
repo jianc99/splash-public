@@ -64,9 +64,7 @@ class ReleaseAppTests(unittest.TestCase):
         )
 
     def test_invalid_arguments_stop_before_the_build(self):
-        # A release is a tag, x.y.z or x.y.z-rc.N, signed with a Developer ID
-        # whose team it names, by its name or its SHA-1, and notarized with
-        # one kind of credentials; each refusal names the make variable.
+        # Each refusal names the make variable.
         api_key = ["--notary-key", str(self.key), "--notary-key-id", "KEYID"]
         api_key += ["--notary-issuer", "ISSUER"]
         for arguments, refusal in (
@@ -281,10 +279,8 @@ class ReleaseAppTests(unittest.TestCase):
         return git("rev-parse", "HEAD")
 
     def command_line(self, formula=True, built=None):
-        """Leave the command line's files of release 1.5.0 in self.root/dist,
-        the archive's release.json recording built, by default a clean
-        checkout of self.root's HEAD, and the formula naming the archive and
-        the bottle unless formula is false; return them."""
+        """Leave the command line's files of release 1.5.0 in dist: release.json records
+        `built`, and the formula names them unless false."""
         dist = self.root / "dist"
         dist.mkdir(exist_ok=True)
         files = [dist / ARCHIVE, dist / f"{ARCHIVE}.sha256", dist / BOTTLE]
@@ -324,9 +320,8 @@ class ReleaseAppTests(unittest.TestCase):
                 release_app.command_line("1.5.0", "26.4")[2],
                 f"^dist/splash.rb is not the formula of {re.escape(ARCHIVE)}",
             )
-            # An archive built from another commit, as one made before the
-            # release's last commit was, from HEAD with a change since
-            # stashed, or by a package.py that recorded neither.
+            # Another commit's archive, one with a change since stashed, or one that
+            # records neither.
             for built in (
                 {"commit": "0" * 40, "clean": True},
                 {"commit": self.head(), "clean": False},
@@ -341,9 +336,7 @@ class ReleaseAppTests(unittest.TestCase):
                         "make package-bottle",
                     )
 
-            # Nor is one that records no checkout: an archive whose
-            # release.json is missing, a folder, not JSON or no object, or no
-            # archive at all, as one copied in by hand or damaged.
+            # Nor one whose release.json is missing, a folder, not JSON or no object.
             def entry(name, content=b"", kind=tarfile.REGTYPE):
                 member = tarfile.TarInfo(name)
                 member.type, member.size = kind, len(content)
@@ -557,10 +550,8 @@ class ReleaseAppTests(unittest.TestCase):
         self.assertFalse(log.parent.exists())
 
     def verify(self, dry_run, info=None, team="ABCDE12345", assessed=None):
-        """Verify a disk image whose app has info (the right one by default),
-        is signed by team and, for spctl, has the assessment assessed; return
-        the commands run, the image and its app by name, and what was
-        printed."""
+        """Verify a disk image whose app has info, is signed by team and assessed so by
+        spctl: the commands run, their paths by name, and the output."""
         volume = self.root / "volume"
         app = volume / "Splash.app"
         (app / "Contents").mkdir(parents=True, exist_ok=True)
@@ -738,9 +729,8 @@ end
         )
 
     def test_the_casks_zap_keeps_what_the_command_line_shares(self):
-        # Its models, locks and runtime in Application Support/Splash, which
-        # the app's chats share, and the Hugging Face cache; zap lists each
-        # path in the order brew style keeps.
+        # Application Support/Splash and the Hugging Face cache; brew style orders the
+        # paths.
         zapped = re.findall(
             r'^    "(.+)",$', release_app.cask("1.5.0", "0", "26.4"), re.M
         )
@@ -810,11 +800,8 @@ end
         release_key=True,
         checked=None,
     ):
-        """Run main for version, everything but its own steps mocked, in a
-        checkout at self.root whose keychains hold keychain, or nothing for
-        None, and the release key unless release_key is false, the appcast's
-        check raising checked; return the release folder, what was printed
-        and the steps taken, in order."""
+        """Run main for version with every step but its own mocked: the release folder,
+        the output and the steps in order."""
         steps = []
         (self.root / "dist").mkdir(exist_ok=True)
 
@@ -1020,10 +1007,8 @@ end
         self.assertIn("appcast.xml", self.files(folder))
 
     def test_a_release_staples_the_app_before_its_disk_image_is_built(self):
-        # And the appcast signs the disk image as stapled, which is what the
-        # checksums and the cask describe too. A release carries the command
-        # line's files and puts its formula beside the cask; a release
-        # candidate carries the app alone.
+        # The appcast signs the disk image as stapled, as the checksums and the cask
+        # describe it.
         arguments = ["--sign", IDENTITY, "--notary-profile", "splash-notary"]
         self.command_line()
         for version in ("1.5.0", "1.5.0-rc.1"):

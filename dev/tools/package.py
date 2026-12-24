@@ -56,6 +56,7 @@ SERVER_FILES = (
     "chat_format.py",
     "tool_schema.py",
     "tokenization.py",
+    "replies.py",
     "json_codec.py",
     "lru.py",
     "latency.py",
@@ -109,10 +110,8 @@ SOURCE_FOLDERS = (
 LICENSE_FILES = ("LICENSE", "THIRD_PARTY_NOTICES")
 # The GitHub repository releases are published from.
 REPOSITORY = "incoai/splash"
-# The engine's files in build/, and the host-step spin's library beside them
-# when the build has one: a Metal compiler that refuses its kernel leaves none
-# (Makefile, HOST_STEP_LIB), and the engine then runs awake host steps without
-# the spin.
+# A Metal compiler that refuses the host-step spin's kernel leaves no library beside
+# them: the engine runs without the spin.
 ENGINE_FILES = ("splash", "splash.metallib")
 OPTIONAL_ENGINE_FILES = ("host-step.metallib",)
 # Imports that exercise the staged runtime's native libraries and Splash's own
@@ -157,8 +156,7 @@ def python_distribution():
 
 def stage_runtime(destination, version, checkout=None):
     """Copy the allowlisted files Splash ships into destination and write its
-    release.json: version and, for the command line's archive, checkout, the
-    commit and state of the checkout it is built from (main)."""
+    release.json, with checkout for the command line's archive."""
     for folder, names in (*SOURCE_FOLDERS, ("engine", ENGINE_FILES)):
         (destination / folder).mkdir()
         source = ROOT / ("build" if folder == "engine" else folder)
@@ -175,20 +173,14 @@ def stage_runtime(destination, version, checkout=None):
 
 
 def build_runtime(destination, version, checkout=None):
-    """Build the complete runtime in destination, an empty directory: the
-    files stage_runtime copies, with checkout, and the standalone Python with
-    install/requirements.txt, smoke-tested in place, and its bytecode. The
-    release archive and Splash.app (package_app.py) ship this tree as it is:
-    it holds no console script, and the runtime, which runs with
-    PYTHONDONTWRITEBYTECODE=1, writes nothing into it."""
+    """Build the complete runtime in destination, an empty directory, smoke-tested in
+    place. It ships as it is: the runtime writes nothing into it."""
     distribution = python_distribution()
     stage_runtime(destination, version, checkout)
     with tarfile.open(distribution) as python:
         python.extractall(destination, filter="data")
     python = destination / "python/bin/python3"
-    # Without the build Mac's user site-packages, which the standalone Python
-    # reads: pip would take a pinned version it found there for installed and
-    # leave it out of the stage.
+    # Without the user's site-packages: pip would leave out a pin it found there.
     subprocess.run(
         [
             str(python),
@@ -204,17 +196,11 @@ def build_runtime(destination, version, checkout=None):
         ],
         check=True,
     )
-    # Exercise imports and the public entry point from the actual staged
-    # runtime, not the developer's virtualenv or source PYTHONPATH, and, as
-    # the runtime runs, without writing bytecode.
+    # From the staged runtime, not the developer's environment, writing no bytecode.
     subprocess.run(
         [str(python), "-I", "-B", "-c", SMOKE_IMPORTS], cwd=destination, check=True
     )
-    # The server's entry point as the launcher starts it, which the import
-    # above does not run, and the launcher as the commands start it. -s
-    # keeps the build Mac's user site-packages from standing in for the
-    # stage's pins, as PYTHONNOUSERSITE=1 and -s do when Splash runs them.
-    # Not isolated: -I would ignore PYTHONPATH.
+    # As the launcher starts it. -s and not -I, which would ignore PYTHONPATH.
     subprocess.run(
         [str(python), "-B", "-s", "-P", "-m", "server.server", "--help"],
         cwd=destination,
@@ -227,26 +213,12 @@ def build_runtime(destination, version, checkout=None):
         cwd=destination,
         check=True,
     )
-    # Only the interpreter stays in python/bin. The other entries are scripts
-    # Splash never runs: the distribution's (pip, pydoc, ...) and the console
-    # scripts pip installs (hf, tqdm, ...), whose shebangs name this stage.
+    # The other entries are scripts Splash never runs, whose shebangs name this stage.
     for entry in (destination / "python/bin").iterdir():
         if not re.fullmatch(r"python3(\.\d+)?", entry.name):
             entry.unlink()
-    # The bytecode the distribution ships and pip's run writes goes, and all
-    # of it is compiled anew: the runtime writes none, so without it every
-    # process the app starts compiled what it imported (the 1.7.0 runtime on
-    # the M5 Max Studio: `launcher.py --version` 170 ms, 47 ms with it; the
-    # server's imports at each start 1.14 s, 0.53 s). The runtime is signed
-    # and its sources never change, so a check of them at each import buys
-    # nothing: the bytecode is checked by no time stamp or hash
-    # (unchecked-hash), which an installer's copy, changing the times, would
-    # otherwise make stale. It is named by its path in the runtime, its sets
-    # in a fixed hash order, and -B keeps the compiler's own imports from
-    # writing theirs first, stamped with times: each build writes the same
-    # bytes. Transformers' 2,300 model modules stay source: 45 MB of
-    # bytecode, of which the server's start imports three. The archive grows
-    # from 80 to 103 MB.
+    # The signed runtime writes no bytecode: all but Transformers' 45 MB of models is
+    # compiled here, in a fixed hash order, unchecked as an installer's copy is retimed.
     for cache in list(destination.rglob("__pycache__")):
         shutil.rmtree(cache)
     subprocess.run(
@@ -269,15 +241,13 @@ def build_runtime(destination, version, checkout=None):
 
 
 def formula(version, url, checksum, macos_min):
-    # Inputs are encoded as Ruby double-quoted literals with the backslash,
-    # the quote and the interpolation opener escaped, so no path or URL can
-    # become executable Ruby; double quotes are what `brew audit` expects.
+    # Inputs are escaped as Ruby double-quoted literals, so that none becomes executable
+    # Ruby.
     def quote(text):
         escaped = text.replace("\\", "\\\\").replace('"', '\\"').replace("#{", "\\#{")
         return '"' + escaped + '"'
 
-    # The command runs the launcher as install.sh's does, with -s: the
-    # bundled Python reads the user's site-packages ahead of its own
+    # -s, as the bundled Python reads the user's site-packages ahead of its own
     # (launcher.serve).
     return f"""class SplashMacOSRequirement < Requirement
   fatal true
@@ -327,6 +297,19 @@ end
 """
 
 
+def file_mode(mode):
+    return 0o755 if mode & 0o100 else 0o644
+
+
+def archive_permissions(member):
+    # A shared Homebrew installation can be run by someone other than its owner.
+    if member.isdir():
+        member.mode = 0o755
+    elif member.isfile() or member.islnk():
+        member.mode = file_mode(member.mode)
+    return member
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--version", required=True)
@@ -349,11 +332,8 @@ def main(argv=None):
             ["git", *arguments], cwd=ROOT, check=True, capture_output=True, text=True
         ).stdout.strip()
 
-    # The commit the archive is built from and whether its checkout was clean,
-    # untracked files included, which the Makefile's wildcards build, whatever
-    # status.showUntrackedFiles says: make release-app carries only an archive
-    # built from a clean checkout of the commit it makes the app of
-    # (release_app.command_line).
+    # make release-app carries only an archive of a clean checkout, untracked files
+    # included, which the Makefile's wildcards build.
     checkout = {
         "commit": git("rev-parse", "HEAD"),
         "clean": not git("status", "--porcelain", "--untracked-files=normal"),
@@ -364,7 +344,7 @@ def main(argv=None):
         build_runtime(stage, args.version, checkout)
         temporary_archive = Path(temporary) / archive.name
         with tarfile.open(temporary_archive, "w:gz") as release:
-            release.add(stage, arcname=name)
+            release.add(stage, arcname=name, filter=archive_permissions)
         # An earlier release may still have a hard link to the checksum.
         # Replace both files by name so that its copies keep their bytes.
         checksum = digest(temporary_archive)

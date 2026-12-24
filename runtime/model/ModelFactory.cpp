@@ -8,9 +8,11 @@
 #include "model/SafetensorsTarget.hpp"
 #include "model/SparseRowStore.hpp"
 #include "model/VisionLoader.hpp"
+#include "StderrLine.hpp"
 
 #include <sys/sysctl.h>
 
+#include <algorithm>
 #include <array>
 #include <functional>
 #include <stdexcept>
@@ -41,8 +43,8 @@ std::unique_ptr<VisionLoader> planVisionLoader(const std::filesystem::path &root
 }
 
 VisionTowerWeights loadVisionWeights(metal::MetalBackend &backend, WeightImages &images,
-                                     const VisionLoader *loader) {
-  return loader ? loadVisionTowerWeights(backend, images, *loader) : VisionTowerWeights{};
+                                     const VisionLoader *loader, bool deferred) {
+  return loader ? loadVisionTowerWeights(backend, images, *loader, deferred) : VisionTowerWeights{};
 }
 
 namespace {
@@ -71,7 +73,6 @@ TargetWeights readTarget(metal::MetalBackend &backend, const MuseGlimmerLayout &
   return loadMuseGlimmerWeights(backend, layout, files);
 }
 
-// A family's target, and a looped Qwen4's with its adapter.
 template <class Layout>
 TargetWeights readTarget(metal::MetalBackend &backend, WeightImages &, const ModelDescriptor &, const Layout &layout,
                          const QwenTargetFiles &files) {
@@ -99,21 +100,22 @@ StreamedParts StreamedParts::loaded(const LoadedModel &model, bool kv) noexcept 
 
 namespace {
 
-// The target of `descriptor` in `root`, its images loaded into `images` as
-// `options` says.
 TargetWeights loadTarget(metal::MetalBackend &backend, WeightImages &images, const std::filesystem::path &root,
-                         const ModelDescriptor &descriptor, const ModelLoadOptions &options) {
-  // The weights that stream from their files read on the engine's readers.
-  const ExpertStoreOptions experts{.memoryBytes = options.expertMemoryBytes,
-                                   .floorBytes = options.expertFloorBytes,
-                                   .floorShare = options.expertFloorShare,
-                                   .readers = options.readers,
-                                   .fileCache = options.expertFileCache};
+                         const ModelDescriptor &descriptor, const ModelLoadOptions &options, uint64_t loanBytes = 0) {
+  ExpertStoreOptions experts{.memoryBytes = options.expertMemoryBytes,
+                             .floorBytes = options.expertFloorBytes,
+                             .readers = options.readers,
+                             .loanBytes = loanBytes,
+                             .fileCache = options.expertFileCache};
+  // Lent memory comes and goes in eighths: a claim takes little more than it needs.
+  if (const uint64_t lent = experts.memoryBytes - experts.floorBytes; experts.floorBytes && lent)
+    experts.elasticChunkBytes = std::min(kExpertElasticChunkBytes, lent / 8);
+  // Two row groups take longer from split planes. A step of many lanes holds about four rows of each, or its block.
+  const uint32_t laneRows = options.verifyRows == VerifyRows::All ? ExecutionLimits::draftQueryRows : 4;
+  const bool splitHead = options.lanes * laneRows <= ops::kMatrixGroupRows;
   TargetWeights target = std::visit(
       [&](const auto &layout) -> TargetWeights {
         const std::filesystem::path directory = root / "target";
-        // A streamed table's store: its memory and readers here, the rows a
-        // step stages and prefetches from the family.
         SparseRowStoreOptions table = streamedTableRows(layout);
         table.cacheBytes = options.streamedTableBytes;
         table.readers = options.readers;
@@ -123,18 +125,19 @@ TargetWeights loadTarget(metal::MetalBackend &backend, WeightImages &images, con
           const auto plan = safetensorsTargetPlan(layout, descriptor.integerSchemes);
           SafetensorsTargetLoader loader(backend, images, directory, plan, table, experts, options.weights,
                                          descriptor.oqh);
+          if (splitHead) loader.splitHead();
           return readTarget(backend, images, descriptor, layout, std::ref(loader));
         }
         case TargetSource::Gguf: {
           GgufTargetLoader loader(backend, images, findTargetGgufs(directory), ggufTargetPlan(layout), table,
                                   experts, options.weights);
+          if (splitHead) loader.splitHead();
           return readTarget(backend, images, descriptor, layout, std::ref(loader));
         }
         }
         throw std::invalid_argument("unknown target source");
       },
       descriptor.target);
-  // The root's LoRA adapter updates the projections it names (model/LoraAdapter.hpp).
   if (descriptor.lora)
     std::visit([&](auto &weights) { attachLoraAdapter(backend, weights, root / "lora", *descriptor.lora); }, target);
   return target;
@@ -143,41 +146,40 @@ TargetWeights loadTarget(metal::MetalBackend &backend, WeightImages &images, con
 } // namespace
 
 QwenTargetGeometry plannedTargetGeometry(metal::MetalBackend &backend, const std::filesystem::path &root,
-                                         const ModelDescriptor &descriptor, uint64_t streamedTableBytes,
-                                         std::shared_ptr<SsdReaders> readers, gguf::Float16Weights weights) {
+                                         const ModelDescriptor &descriptor, const ModelLoadOptions &options) {
   if (!descriptor.valid()) throw std::invalid_argument("model descriptor is invalid");
-  // Released before the first image, the images load reserved.
+  // Released before the first image, which only reserves the images' load.
   WeightImages images(backend, descriptor.sourceIdentity);
   images.release();
-  const TargetWeights target =
-      loadTarget(backend, images, root, descriptor,
-                 {.streamedTableBytes = streamedTableBytes, .readers = std::move(readers), .weights = weights});
+  const TargetWeights target = loadTarget(backend, images, root, descriptor, options);
   return std::visit(
       [&](const auto &weights) { return qwenTargetGeometry(weights, descriptor.draft.targetLayerIds()); }, target);
 }
 
-LoadedModel loadModel(metal::MetalBackend &backend,
-                              const std::filesystem::path &root,
-                              const ModelDescriptor &descriptor,
-                              const ModelLoadOptions &options) {
+static LoadedModel loadPlannedModel(metal::MetalBackend &backend,
+                                    const std::filesystem::path &root,
+                                    const ModelDescriptor &descriptor,
+                                    const ModelLoadOptions &options) {
   LoadedModel result;
   result.descriptor = descriptor;
   if (!result.descriptor.valid())
     throw std::invalid_argument("model descriptor is invalid");
   result.images = std::make_shared<WeightImages>(backend, result.descriptor.sourceIdentity);
   WeightImages &images = *result.images;
-  // Every source's metadata is checked before the first image is written:
-  // the vision tower's, the draft's and the LoRA adapter's here, the target's
-  // by its loader.
+  // Every source's metadata is checked before the first image is written; the target's loader checks its own.
   const auto vision = planVisionLoader(root, result.descriptor);
   DraftCheckpointLoader draft(backend, images, root / "draft", result.descriptor.draft);
   if (result.descriptor.lora)
     static_cast<void>(loraAdapterBytes(root / "lora", *result.descriptor.lora,
                                        std::visit([](const auto &layout) { return loraTargetShapes(layout); },
                                                   result.descriptor.target)));
-  result.target = loadTarget(backend, images, root, result.descriptor, options);
+  result.target =
+      loadTarget(backend, images, root, result.descriptor, options, vision ? vision->imagePlan().bytes : 0);
+  const ExpertStore *experts = result.expertStore();
+  if (experts)
+    std::visit([&](auto &weights) { weights.actualAllocatedBytes -= experts->stats().loanBytes; }, result.target);
   result.draft = loadDFlashDraftWeights(backend, draft, result.descriptor.draft);
-  result.vision = loadVisionWeights(backend, images, vision.get());
+  result.vision = loadVisionWeights(backend, images, vision.get(), experts != nullptr);
 
   std::vector<WeightFileRecord> records(result.targetFiles().begin(),
                                         result.targetFiles().end());
@@ -193,6 +195,16 @@ LoadedModel loadModel(metal::MetalBackend &backend,
   return result;
 }
 
+LoadedModel loadModel(metal::MetalBackend &backend, const std::filesystem::path &root,
+                      const ModelDescriptor &descriptor, const ModelLoadOptions &options) {
+  for (;;)
+    try {
+      return loadPlannedModel(backend, root, descriptor, options);
+    } catch (const MixedQ4K &error) {
+      logLine("Loading the weights again: ", error.what(), ".");
+    }
+}
+
 std::string stepCostsKey(const LoadedModel &model, const kv::PageStorage &kvPages,
                          const QwenStateStorage &stateStorage, const ops::ExecutionPlans &operators,
                          const metal::MetalBackend &backend, std::string_view buildId) {
@@ -204,10 +216,13 @@ std::string stepCostsKey(const LoadedModel &model, const kv::PageStorage &kvPage
   };
   const ExpertStoreStats experts = model.expertStore() ? model.expertStore()->stats() : ExpertStoreStats{};
   const SparseRowStore *table = model.streamedTable();
+  const bool splitHead =
+      std::visit([](const auto &target) { return target.logitsProjection.shape().formats.split; }, model.target);
   return "verify budget step costs models " + model.manifestFingerprintSha256 + " kv " +
          std::string(kv::formatName(kvPages.layout().format)) + " state " +
          std::string(ops::formatName(stateStorage.layout().target.format)) + " int8 activations " +
-         std::to_string(operators.linear().int8Activations() == ops::Int8Activations::On) + " experts " +
+         std::to_string(static_cast<int>(operators.linear().int8Activations())) + " split head " +
+         std::to_string(splitHead) + " experts " +
          std::to_string(experts.capBytes) + " floor " + std::to_string(experts.floorBytes) + " table " +
          std::to_string(table ? table->committedBytes() : 0) + " device " + backend.capabilities().deviceName +
          " macos " + kernel("kern.osproductversion") + " " + kernel("kern.osversion") + " build " +

@@ -34,9 +34,7 @@ def tool_xml(value, name="value"):
 
 class ToolUnicodeTests(unittest.TestCase):
     def test_json_that_decodes_to_lone_surrogates_keeps_its_text(self):
-        # Arguments are written back as JSON that the next turn reads; a value
-        # that would decode to a lone surrogate keeps its text instead, which
-        # writes back as valid JSON.
+        # The next turn reads the arguments written back as JSON.
         for schema in ({"type": "object"}, {"type": "array"}, {"type": "integer"}):
             for raw in (
                 r'"\ud800"',
