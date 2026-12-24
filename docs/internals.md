@@ -988,7 +988,9 @@ The rules:
    tile's row groups, split along K where their grid leaves cores short: on a
    10-core M4 they took 0.78 to 1.02 of the prefill tile's time at 57 to 192 rows
    on projections of 8 column tiles a core or more, 0.72 to 0.99 at 3.2 and 0.33
-   to 0.96 at fewer than one (`kApple9PrefillDecodeTileRows`). A row's
+   to 0.96 at fewer than one (`kApple9PrefillDecodeTileRows`). Unsplit row groups
+   past 168 rows would compute as many as the prefill tile's or more, so that tile
+   takes the plan (`ops::kMostUnsplitStagedRows`). A row's
    outputs change there against the prefill tile's as a decode step's do (the
    order of accumulation), and Apple9's prefill arena holds those plans' split
    partials.
@@ -1507,7 +1509,7 @@ tile's sums evenly, up to four columns a load (`split_add`), and the loads of tw
 flight at once (`split_sums`).
 
 The register tile and Apple9's staged tile, whose matrix operations share the FP32 pipe or run exact
-in registers without a residency step in their time, split by tiers (`TierLaw`: threadgroups per
+in registers without a residency step in their time, split by tiers (`TierLaw`: column tiles per
 core, inputs per partition and partitions, measured on a 40-core M3 Max, Apple9's staged tile taking
 the register tile's of eight partitions, each of whole pairs of its 32-input steps,
 `ops::stagedTakesSplits`); past 56 rows Apple9's staged tile splits as a grid of as many times its

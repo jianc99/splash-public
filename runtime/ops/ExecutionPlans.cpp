@@ -81,7 +81,6 @@ std::vector<uint32_t> ExecutionPlans::prefillRowClasses(std::optional<std::pair<
   for (uint32_t rows = 1; rows <= SPLASH_PREFILL_TOKEN_BUDGET; ++rows) {
     const LinearPlan plan = linear_.plan({{GGUF_TILE_COLUMNS, GGUF_TILE_COLUMNS}, rows});
     const LinearTile tile = plan.configuration().tile;
-    // Only these tiles' kernels are named by their height.
     const bool named =
         tile == LinearTile::GgufStaged || tile == LinearTile::GgufRegister || tile == LinearTile::GgufMatrix;
     const bool height = heights.emplace(tile, named ? plan.storageRows() / plan.rowGroups() : 0).second;

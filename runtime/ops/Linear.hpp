@@ -153,6 +153,8 @@ struct StagedRowGroups final {
       fewest = {height, groups, counted};
   }
 }
+// Past them unsplit row groups compute as many rows as the prefill tile's whole ones, or more.
+inline constexpr uint32_t kMostUnsplitStagedRows = 168;
 // The most rows of a hyper-connection's up projection on Apple9's row groups; past them the prefill tile fuses the mix.
 inline constexpr uint32_t kMostStagedMixRows = 160;
 [[nodiscard]] constexpr uint32_t stagedTileRows(uint32_t rows, bool fragments = false) noexcept {
@@ -301,9 +303,7 @@ public:
   [[nodiscard]] LinearConfig configuration() const noexcept { return config_; }
   [[nodiscard]] FloatOutput destination() const noexcept { return destination_; }
   [[nodiscard]] uint32_t storageRows() const noexcept;
-  // Kernels are named by the rows of one group.
   [[nodiscard]] uint32_t rowGroups() const noexcept;
-  // The columns of one threadgroup of the staged tile.
   [[nodiscard]] uint32_t stagedColumns() const noexcept;
   // The layout this plan's producer must write: plain for a rotated projection, which prepares its own table.
   [[nodiscard]] LinearInput input() const noexcept;

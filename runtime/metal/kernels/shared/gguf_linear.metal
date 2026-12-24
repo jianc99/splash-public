@@ -112,8 +112,7 @@ template <class F> struct one_quant_format {
 };
 constant uint kDecodeEpilogue [[function_constant(GGUF_CONSTANT_DECODE_EPILOGUE)]];
 constant uint kStagedRows [[function_constant(GGUF_CONSTANT_STAGED_ROWS)]];
-// The two forms of a decode tile: its columns, its most rows, the simdgroups that share those of 32 columns and the steps
-// whose weights they stage. A matmul2d of `Rows` a simdgroup.
+// The two forms of a decode tile. `Team` simdgroups share the rows of 32 columns and stage `Stages` steps at a time.
 template <ushort Rows> struct MatmulTile {
   static constexpr constant ushort Columns = GGUF_TILE_COLUMNS, Most = Rows, Team = 1, Stages = 2;
   static uint rows() { return Rows; }
@@ -128,7 +127,6 @@ template <ushort Rows> struct MatmulTile {
                                                                       lane, begin, end, first, acc);
   }
 };
-// Apple9's fragments of kStagedRows, shared by `Simdgroups`, each of up to `Rows`.
 template <ushort Rows, ushort Simdgroups> struct FragmentTile {
   static constexpr constant ushort Columns = GGUF_STAGED_COLUMNS, Most = Rows * Simdgroups, Team = Simdgroups,
                                    Stages = 2 * Simdgroups;

@@ -42,7 +42,6 @@ inline constexpr uint32_t gguf_fragment_simdgroups(uint32_t rows) {
 #define GGUF_CONSTANT_PREFILL_INT8_PARTS 6
 #define GGUF_CONSTANT_PREFILL_INT8_PAIR 7
 #define GGUF_CONSTANT_PREFILL_INT8_HALVES 8
-// The rows of a staged decode tile of fragments, whole 8 up to GGUF_ROW_GROUP_ROWS.
 #define GGUF_CONSTANT_STAGED_ROWS 9
 // One simdgroup staging the same GGUF_STAGED_COLUMNS columns of both tensors of a gate/up pair.
 #define GGUF_GATE_UP_THREADS 32u

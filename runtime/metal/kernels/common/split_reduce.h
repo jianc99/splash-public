@@ -53,8 +53,7 @@ __attribute__((always_inline)) inline void split_sums(thread T (&sums)[N], uint 
       if (i < count) sums[i] = sums[i] + even[i] + odd[i];
   }
 }
-// `Threads` share the sums of a tile of up to `Rows`, each up to four columns a load and as many rows as the others: a
-// condition of its own would part a thread's loads. at(split, row, column, tensor) is a partial's address.
+// `Threads` share a tile's sums evenly: a thread's own count would part its loads. at() is a partial's address.
 template <uint Columns, uint Rows, uint Threads, uint Tensors = 1, class At, class Store>
 __attribute__((always_inline)) inline void split_add(uint splits, uint rows, uint thread_index, At at, Store store) {
   constexpr uint Share = (Rows * Columns + Threads - 1) / Threads, Width = Share > 2 ? 4 : Share, Across = Columns / Width,

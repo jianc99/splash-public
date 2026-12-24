@@ -25,10 +25,10 @@ enum class MatmulLanes : uint8_t { Pairs, Quads };
 
 // ---- K-split laws ---------------------------------------------------------
 
-// The split count doubles, up to `splits`, while the grid holds fewer threadgroups a core than some tier names and each
+// The split count doubles, up to `splits`, while the grid holds fewer column tiles a core than some tier names and each
 // partition would keep its `inputs`.
 struct SplitTier final {
-  uint32_t threadgroupsPerCore;
+  uint32_t tilesPerCore;
   uint32_t inputs;
   uint32_t splits = 8;
 };

@@ -448,7 +448,6 @@ void Linear::addGgufStaged(metal::CommandGraph &graph, const LinearBuffers &b,
   const std::vector<QuantizedSegment> &segments = p.blocks().segments;
   const uint32_t rows = plan.storageRows(), splits = config.splits;
   const auto [partials, counters] = splitScratch(b, splits);
-  // Row groups are the grid's z. One group's rows name a kernel, or on Apple9 the simdgroups that share them.
   const uint32_t groups = plan.rowGroups(), height = rows / groups,
                  simdgroups = config.fragments ? gguf_fragment_simdgroups(height) : 1;
   const std::string tile = config.fragments ? "s" + std::to_string(simdgroups) : "m" + std::to_string(height);
@@ -502,7 +501,6 @@ void Linear::addGgufStaged(metal::CommandGraph &graph, const LinearBuffers &b,
               tileGrid(u.outputSize), threads);
     return;
   }
-  // The fused kernels write bf16 only.
   if (segments.size() > 1 && w.epilogue == LinearEpilogue::None && plan.destination() == FloatOutput::BFloat16) {
     fused();
     return;

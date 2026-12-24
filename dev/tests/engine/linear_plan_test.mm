@@ -153,7 +153,8 @@ void matrixTileFamilies() {
                                                " matrix plans of " + std::to_string(plans));
 }
 
-// The register tile to 32 rows, the staged tile to 192, then the prefill tile, several tensors like one.
+// The register tile to 32 rows, the staged tile to 192, then the prefill tile, several tensors like one. Unsplit, the
+// prefill tile takes them from 169 rows where its whole groups fill the cores.
 void apple9StagesPastTheRegisterTile() {
   struct Step final {
     uint32_t rows, height, groups;   // of every count of rows from the step before's to `rows`
@@ -175,9 +176,13 @@ void apple9StagesPastTheRegisterTile() {
         while (rows < last.rows) {
           const LinearPlan plan = linear.plan({{5120, 17408}, ++rows, LinearEpilogue::Residual}, down),
                            several = linear.plan({{12288, 2048}, rows}, fused);
-          if (plan.configuration().tile != LinearTile::GgufStaged || plan.rowGroups() != last.groups ||
-              plan.storageRows() != last.height * last.groups ||
-              several.configuration().tile != LinearTile::GgufStaged || several.rowGroups() != last.groups)
+          const auto holds = [&](const LinearPlan &p) {
+            const LinearConfig c = p.configuration();
+            return p.storageRows() == last.height * last.groups &&
+                   (c.tile == LinearTile::GgufStaged ? p.rowGroups() == last.groups
+                                                     : c.tile == LinearTile::GgufPrefill && rows > kMostUnsplitStagedRows);
+          };
+          if (!holds(plan) || !holds(several))
             broke("Apple9 staged rows", 9, cores, plan.workload());
         }
       const LinearPlan past = linear.plan({{5120, 17408}, rows + 1, LinearEpilogue::Residual}, down);
@@ -197,7 +202,7 @@ void decodeStepsRunRowGroups() {
                                   448U, 449U}) {
         const LinearWorkload w{{p->outputSize, p->inputSize}, rows, LinearEpilogue::Residual};
         const LinearPlan step = gpu(9, cores, StepKind::Decode).plan(w, *p), chunk = gpu(9, cores).plan(w, *p);
-        const bool groups = rows <= kMaximumFragmentStagedRows;
+        const bool groups = rows <= (step.configuration().splits > 1 ? kMaximumFragmentStagedRows : kMostUnsplitStagedRows);
         if (step.configuration().tile != (groups ? LinearTile::GgufStaged : LinearTile::GgufPrefill) ||
             (groups && step.storageRows() != stagedTileRows(rows, true)) ||
             chunk.configuration() != step.configuration() || chunk.storageRows() != step.storageRows())

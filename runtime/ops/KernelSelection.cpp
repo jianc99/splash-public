@@ -62,7 +62,7 @@ constexpr uint32_t kLeastWeightBits16 = [] {
 uint32_t tierSplits(uint64_t grid, uint32_t k, uint32_t cores, const TierLaw &law) {
   uint32_t splits = 1;
   const auto asks = [&](const SplitTier &t) {
-    return splits < t.splits && grid * splits < uint64_t{t.threadgroupsPerCore} * cores &&
+    return splits < t.splits && grid * splits < uint64_t{t.tilesPerCore} * cores &&
            k / (2 * splits) >= t.inputs;
   };
   while ((k / 32) % (2 * splits * law.partitionSteps) == 0 && std::ranges::any_of(law.tiers, asks)) splits *= 2;
@@ -227,7 +227,10 @@ LinearConfig bf16Projection(const KernelCalibration &calibration, StepKind step,
     return {.tile = LinearTile::GgufMatrix,
             .splits = matrixSplits(p.matrixSplits, w, unit.segments.weightBits16, cores,
                                    calibration.memoryBytesPerSecond)};
-  return stagedProjection(calibration, w, unit, pairTensors);
+  const LinearConfig config = stagedProjection(calibration, w, unit, pairTensors);
+  return config.splits == 1 && w.rows > kMostUnsplitStagedRows && prefillWholeGroups(calibration, w.rows, n)
+             ? LinearConfig{.tile = LinearTile::GgufPrefill}
+             : config;
 }
 
 bool int8PrefillHolds(const KernelCalibration &calibration, LinearMatrix m, const SegmentFormats &formats) noexcept {
