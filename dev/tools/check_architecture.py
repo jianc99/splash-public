@@ -49,6 +49,8 @@ HUGGING_FACE_TOKEN = re.compile(
 )
 # Engine files that build concrete models or parse their options.
 ENGINE_ASSEMBLY = (
+    "runtime/engine/AneFfnModel.hpp",
+    "runtime/engine/AneFfnModel.mm",
     "runtime/engine/Bootstrap.hpp",
     "runtime/engine/Bootstrap.mm",
     "runtime/engine/DiskTier.hpp",
