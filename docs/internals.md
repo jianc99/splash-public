@@ -846,6 +846,16 @@ same blocks in fp32 (`delta_product_alu.metal`). A decode step writes its rows' 
 to a tape; a row takes those of its path in the tree, and the next step folds the
 accepted rows into the state.
 
+## Streams
+
+`ops::StreamMix` runs a residual of several streams with constant weights: a sublayer
+reads their weighted sum, and its output joins each stream, which keeps a part of
+itself. Writes wait for the next layer's pass, so a layer stores the streams once. Where
+a prompt's projection takes int8 rows (`LinearPlan::int8Input`), the pass codes them as it
+norms them, and leaves out the bf16 ones if nothing else reads those. A prompt's streams
+are stored in bf16, as Mistral keeps its own; a decode step keeps fp32, with which it is
+no slower. Over 52,000 positions of IQ3_XXS the bf16 did not move the loss by 0.001.
+
 ## Neural Engine prefill
 
 For a dense target, a prompt's FFN can run on the GPU and the Neural Engine

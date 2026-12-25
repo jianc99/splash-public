@@ -51,7 +51,8 @@ OWN: tuple[tuple[str, str, str], ...] = (
         "each thread adds to its own elements",
     ),
     (
-        "hyper_connection_combine hyper_connection_combine_f32 loop_adapter_* ngram_embedding_conv*",
+        "hyper_connection_combine hyper_connection_combine_f32 loop_adapter_* ngram_embedding_conv*"
+        " stream_mix stream_mix_f32",
         "streams",
         "each thread rewrites its own elements",
     ),
