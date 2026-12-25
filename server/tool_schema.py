@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import json
+import math
 import re
 import unicodedata
 from dataclasses import dataclass, field
@@ -229,11 +230,45 @@ SCHEMA_ANNOTATIONS = {
 }
 
 
-# A model that prefers whitespace to every token allowed next would write it until
-# max_tokens. The bound still takes deep pretty printing; strings are not bounded.
+# A model that prefers whitespace, or the zeros of a number past 0, to every token allowed
+# next would write it until max_tokens. 64 still take deep pretty printing.
 MAX_WHITESPACE = 64
+LEAST_NUMBER = 1e-64
 WHITESPACE = rf"[ \t\n\r]{{0,{MAX_WHITESPACE}}}"
 WHITESPACE_RULE = f"WS: /{WHITESPACE}/"
+
+
+def _restate_bounds(node):
+    """State the bounds of `node` so that a number within them may end in 0: LLGuidance
+    1.11.0 lets none past an exclusive bound, nor one below zero in a range across it."""
+    if node.get("type") == "integer":
+        return
+    step = _keyword(node, "multipleOf", float, None)
+    limits = []
+    for sign, name in ((1, "Minimum"), (-1, "Maximum")):
+        inclusive, exclusive = name.lower(), f"exclusive{name}"
+        if isinstance(draft4 := node.get(exclusive), bool):
+            del node[exclusive]
+            if draft4 and inclusive in node:
+                node[exclusive] = node.pop(inclusive)
+        least, past = (
+            sign * _keyword(node, keyword, (int, float), -sign * math.inf)
+            for keyword in (inclusive, exclusive)
+        )
+        if 0 <= past < 1e15:
+            del node[exclusive]
+            # Two doubles on, as LLGuidance may read a bound one off: below 1e15 no integer.
+            past = math.nextafter(past, math.inf, steps=2)
+            least = max(least, past, LEAST_NUMBER)
+        elif step and least % 1 and (least / step).is_integer():
+            # By steps of 0.25 it writes 2.5 as 2.50 alone, which a bound of 2.5 refuses.
+            least -= step / 2
+        if least > -math.inf:
+            node[inclusive] = sign * least
+        limits.append(max(least, past))
+    if max(limits) > -math.inf and limits[0] < 0 and limits[1] <= 0:
+        sides = [{"type": "number", "maximum": -LEAST_NUMBER}, {"minimum": 0}]
+        node["allOf"] = [*_keyword(node, "allOf", list, []), {"anyOf": sides}]
 
 
 def _grammar_compatible_schema(schema):
@@ -245,6 +280,7 @@ def _grammar_compatible_schema(schema):
         pattern = node.pop("pattern", None)
         if isinstance(pattern, str) and grammar_enforces("pattern", pattern):
             node["pattern"] = pattern
+        _restate_bounds(node)
     # A local reference can point anywhere, so any object may be compiled as a schema.
     for node in json_objects(output):
         for keyword in GRAMMAR_BOUND_KEYWORDS:

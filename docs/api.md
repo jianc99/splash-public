@@ -922,6 +922,8 @@ clients should describe their output requirements in their own messages.
 Matching one of an answer's strings to a pattern stops after 50 ms, and all of
 its matches after ten seconds of processor time: the answer then fails with
 `output_validation_failed`, a 500, or an error event in a stream.
+Within `minimum`, `maximum` or an exclusive bound a number is written without an
+exponent, and one that may not be zero is at least 1e-64 away from it.
 
 Some keywords the output grammar does not enforce: `not`, `if`/`then`/`else`,
 `dependentSchemas`, `dependentRequired`, `dependencies`, `propertyNames`,
