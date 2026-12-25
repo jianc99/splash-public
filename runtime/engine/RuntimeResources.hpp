@@ -166,7 +166,7 @@ struct ModelFiles final {
 
 class RuntimeResourcesError final : public std::runtime_error {
 public:
-  // Of the kind the stage fails with.
+  // Of the kind the stage fails with, or ContextBudget with a shortfall that names a context.
   RuntimeResourcesError(RuntimeResourceStage stage, std::string message, std::string budgetDescription = {},
                         std::optional<protocol::StartShortfall> shortfall = std::nullopt);
   // Of the error's startFailureKind if it is Metal's, else of the stage's.
@@ -177,7 +177,7 @@ public:
   [[nodiscard]] const std::string &budgetDescription() const noexcept {
     return budgetDescription_;
   }
-  // Set only when the budget cannot hold the plan's minimum.
+  // Set only when the budget cannot hold the plan's minimum or the context asked for.
   [[nodiscard]] const std::optional<protocol::StartShortfall> &
   shortfall() const noexcept {
     return shortfall_;
@@ -201,7 +201,7 @@ memoryBound(uint64_t configuredLimitBytes, uint64_t hardBudgetBytes) noexcept {
 // Destroyed in reverse: readers of spilled KV before cache and tier, the tier before its pages, the lock last.
 class RuntimeResources final {
 public:
-  // requestedContextTokens: zero for the automatic context. Returns only after a persistent tier has been read back.
+  // requestedContextTokens: zero for the automatic context; refused past what the plan holds, except in a relaunch.
   [[nodiscard]] static std::unique_ptr<RuntimeResources>
   create(const RuntimeResourcesConfig &config, uint32_t requestedContextTokens);
 

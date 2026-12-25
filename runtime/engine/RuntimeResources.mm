@@ -266,6 +266,24 @@ RuntimeResourcesError planRefusal(const StreamedMemoryResult &result, uint64_t c
                                                         .budgetBytes = hardBudgetBytes});
 }
 
+// --max-memory only ever lowers this Mac's own budget; the room of the SSD cache bounds a context whose KV spills.
+RuntimeResourcesError contextRefusal(uint32_t requestedContextTokens, const EngineMemoryPlan &plan) {
+  const EngineMemoryBreakdown &budget = plan.breakdown();
+  const std::string held = std::to_string(plan.maximumContextTokens());
+  const protocol::ShortfallBound bound = budget.contextBounds.bound() == "disk"
+                                             ? protocol::ShortfallBound::Disk
+                                             : memoryBound(budget.configuredMemoryLimitBytes, budget.hardBudgetBytes);
+  return RuntimeResourcesError(
+      RuntimeResourceStage::MemoryPlanning,
+      "--max-context " + std::to_string(requestedContextTokens) + " exceeds the " + held + " tokens the model and " +
+          (bound == protocol::ShortfallBound::Disk        ? "the SSD cache's room for its KV"
+           : bound == protocol::ShortfallBound::MaxMemory ? "--max-memory"
+                                                          : "this Mac's memory") +
+          " allow; omit it or pass at most " + held,
+      budget.describe(),
+      protocol::StartShortfall{.bound = bound, .planContextTokens = plan.maximumContextTokens()});
+}
+
 // Logs an explicit size that changes nothing: there is nothing to stream, or the size holds all of it.
 void reportIgnoredSetting(std::string_view option, const StreamedSetting &setting, uint64_t allBytes,
                           std::string_view modelName, std::string_view what, std::string_view loads) {
@@ -629,7 +647,9 @@ protocol::StartFailureKind startFailureKind(const std::exception &error) noexcep
 RuntimeResourcesError::RuntimeResourcesError(RuntimeResourceStage stage, std::string message,
                                              std::string budgetDescription,
                                              std::optional<protocol::StartShortfall> shortfall)
-    : std::runtime_error(std::move(message)), stage_(stage), kind_(stageFailureKind(stage)),
+    : std::runtime_error(std::move(message)), stage_(stage),
+      kind_(shortfall && shortfall->planContextTokens ? protocol::StartFailureKind::ContextBudget
+                                                      : stageFailureKind(stage)),
       budgetDescription_(std::move(budgetDescription)), shortfall_(std::move(shortfall)) {}
 
 RuntimeResourcesError::RuntimeResourcesError(RuntimeResourceStage stage, const std::exception &error,
@@ -920,6 +940,25 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
   const auto planMemory = [&](uint64_t aneFfnBytes) {
     return planWith(stores, weights, inputs, stateStagingBytes, aneFfnBytes);
   };
+  const auto requirePlan = [&] {
+    EngineMemoryPlanResult planResult = planMemory(0);
+    if (!planResult.plan) {
+      const BudgetValidationStatus &status = planResult.status;
+      const EngineMemoryBreakdown &budget = status.breakdown;
+      std::optional<protocol::StartShortfall> shortfall;
+      if (status.code == BudgetErrorCode::KvPoolDoesNotFit)
+        shortfall = protocol::StartShortfall{
+            .bound = memoryBound(budget.configuredMemoryLimitBytes, budget.hardBudgetBytes),
+            .requiredBytes = budget.minimumRequiredBytes,
+            .budgetBytes = budget.hardBudgetBytes};
+      throw RuntimeResourcesError(RuntimeResourceStage::MemoryPlanning, status.message, status.describe(), shortfall);
+    }
+    return std::move(*planResult.plan);
+  };
+  const auto requireContext = [&](const EngineMemoryPlan &plan) {
+    if (!config.relaunchContext && requestedContextTokens > plan.maximumContextTokens())
+      throw contextRefusal(requestedContextTokens, plan);
+  };
   try {
     files = readModelFiles(*backend, config, readers);
     if (!files.weights.tableRefusal.empty()) {
@@ -974,6 +1013,10 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
                         config.lanes);
     stores = *planned.plan;
     weights = weightsBeside(stores, files.weights);
+    // Before the load only where the plan is final: stores round to whole slots, and spilled KV waits for its files.
+    if (!stores.expertBytes && !stores.tableBytes)
+      if (const EngineMemoryPlan plan = requirePlan(); !plan.breakdown().kvSpill.enabled)
+        requireContext(plan);
     if (config.lanes > model::ExecutionLimits::defaultLanes)
       fewerStores =
           streamedPlan(inputsOf(model::ExecutionLimits::defaultLanes), stateStagingBytes, 0).plan.value_or(stores);
@@ -1035,25 +1078,6 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
   const AneFfnModel splitModel =
       aneFfnModel(*backend, loaded, operators, config.kvFormat, config.buildId, {config.cancelled, {}});
   reportVerifyRows(config.verifyRows, loaded.expertStore() != nullptr);
-
-  const auto requirePlan = [&] {
-    EngineMemoryPlanResult planResult = planMemory(0);
-    if (!planResult.plan) {
-      const EngineMemoryBreakdown &breakdown = planResult.status.breakdown;
-      if (planResult.status.code != BudgetErrorCode::KvPoolDoesNotFit)
-        throw RuntimeResourcesError(RuntimeResourceStage::MemoryPlanning,
-                                    planResult.status.message,
-                                    planResult.status.describe());
-      throw RuntimeResourcesError(
-          RuntimeResourceStage::MemoryPlanning, planResult.status.message,
-          planResult.status.describe(),
-          protocol::StartShortfall{
-              .bound = memoryBound(breakdown.configuredMemoryLimitBytes, breakdown.hardBudgetBytes),
-              .requiredBytes = breakdown.minimumRequiredBytes,
-              .budgetBytes = breakdown.hardBudgetBytes});
-    }
-    return std::move(*planResult.plan);
-  };
   EngineMemoryPlan memoryPlan = requirePlan();
 
   RuntimeCacheIdentity cacheIdentity;
@@ -1086,6 +1110,7 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
         activeLimitBytes = std::min(activeLimitBytes, disk.budget->activeLimitBytes());
       memoryPlan = requirePlan();
     }
+    requireContext(memoryPlan);
     reportStreamedStores(loaded, files.weights, config.expertMemory, config.pleMemory);
 
     // The streamed table took its memory after the load's last check of the pressure.

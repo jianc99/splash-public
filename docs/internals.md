@@ -490,7 +490,10 @@ Runtime admission counts the images exactly once (`streamableWeights`, which
 the runtime oracle and `weight-digests` use too). Before loading, startup
 refuses a model whose images, with the pipeline and runtime reserves, one
 lane's state, the KV runway and any disk tier state staging, exceed the hard
-budget, so a model that can never fit is not loaded.
+budget, so a model that can never fit is not loaded. A `--max-context` past what
+the plan holds is refused there too where the model loads whole and keeps its KV
+in memory, elsewhere after the load, once its stores hold whole slots and the
+files of its KV are open.
 
 When the idle release passes without a request, the memory control between
 commands has the engine release the images' memory (`Engine::releaseIdleWeights`,
