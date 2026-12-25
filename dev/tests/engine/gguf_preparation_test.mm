@@ -76,7 +76,7 @@ std::vector<uint8_t> slice(const std::vector<uint8_t> &bytes, uint64_t offset, u
 void loadImages(MetalBackend &backend, model::WeightImages &images, const std::filesystem::path &path,
                 const model::QwenTargetDimensions &geometry,
                 model::gguf::Float16Weights weights = model::gguf::Float16Weights::Q8_0) {
-  const model::GgufTargetPlan plan{geometry.layers, geometry.leadingDenseLayers,
+  const model::GgufTargetPlan plan{geometry.layers,
                                    [&](const model::GgufFile &file, model::gguf::PlanOptions options) {
                                      return model::gguf::planImages(file, architecture(geometry), geometry, options);
                                    }};
@@ -99,6 +99,17 @@ preparedImages(MetalBackend &backend, const std::filesystem::path &path, const m
   model::WeightImages images(backend, "fixture");
   loadImages(backend, images, path, geometry, weights);
   return bytesOf(images);
+}
+
+// Each image of a plan, as written, by its digest.
+std::vector<std::string> digestsOf(MetalBackend &backend, const std::vector<model::gguf::Image> &plans) {
+  std::vector<std::string> digests;
+  for (const model::gguf::Image &plan : plans) {
+    const auto image = backend.allocateBuffer(plan.bytes, splash::metal::BufferStorage::Shared, "image");
+    model::writeGgufImage(backend, image, plan);
+    digests.push_back(model::weightDigest(model::contentsOf(image)));
+  }
+  return digests;
 }
 
 std::vector<model::gguf::Image> planned(const std::filesystem::path &path,
@@ -1013,16 +1024,7 @@ void checkMuseGlimmerTarget(MetalBackend &backend, const std::filesystem::path &
 void checkMuseGlimmerCheckpoints(MetalBackend &backend, const std::filesystem::path &directory) {
   using model::gguf::Float16Weights;
   const model::MuseGlimmerLayout g = museGlimmerLayout(256, 256, 256);
-  // Each image of a plan, as written, by its digest.
-  const auto written = [&](const std::vector<model::gguf::Image> &plans) {
-    std::vector<std::string> digests;
-    for (const model::gguf::Image &plan : plans) {
-      const auto image = backend.allocateBuffer(plan.bytes, splash::metal::BufferStorage::Shared, "muse-image");
-      model::writeGgufImage(backend, image, plan);
-      digests.push_back(model::weightDigest(model::contentsOf(image)));
-    }
-    return digests;
-  };
+  const auto written = [&](const std::vector<model::gguf::Image> &plans) { return digestsOf(backend, plans); };
   for (const MuseGlimmerForm form : kMuseGlimmerForms) {
     const std::string kind = weightsName(form);
     const bool bf16 = form == MuseGlimmerForm::Bf16;
@@ -2569,16 +2571,7 @@ void checkInkling2Checkpoints(MetalBackend &backend, const std::filesystem::path
   gguf.push_back({"output.weight", {hidden, vocabulary}, model::ggml::kBF16, headBytes});
   gguf.push_back({"token_embd.weight", {hidden, vocabulary}, model::ggml::kBF16, tableBytes});
 
-  // Each image of a plan, as written, by its digest.
-  const auto written = [&](const std::vector<model::gguf::Image> &plans) {
-    std::vector<std::string> digests;
-    for (const model::gguf::Image &plan : plans) {
-      const auto image = backend.allocateBuffer(plan.bytes, splash::metal::BufferStorage::Shared, "inkling2-image");
-      model::writeGgufImage(backend, image, plan);
-      digests.push_back(model::weightDigest(model::contentsOf(image)));
-    }
-    return digests;
-  };
+  const auto written = [&](const std::vector<model::gguf::Image> &plans) { return digestsOf(backend, plans); };
   // The release's and its GGUF's images as published, which the checks after
   // the two passes compare with: the Q8_0 pass writes other images.
   std::vector<std::string> publishedRelease, publishedGguf;

@@ -925,7 +925,7 @@ void checkGdnWidths() {
   model::forEachFamily([](const auto &family) {
     model::requireQwenLayout(family);
     const model::GdnStateLayout state = family.gdnStateLayout();
-    require(family.gdnLayerCount() ? state.tapeLayerBytes() == ops::gdnTapeLayerBytes(test::gdnShape(family))
+    require(family.gdnLayerCount() ? state.tapeLayerBytes == ops::gdnTapeLayerBytes(test::gdnShape(family))
                                    : !state.tapeBytes(),
             "a family's state layout does not size its decode tape as the GDN decode reads it");
   });

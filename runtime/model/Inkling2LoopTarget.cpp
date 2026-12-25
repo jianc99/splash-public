@@ -42,7 +42,7 @@ Inkling2LoopTarget::Inkling2LoopTarget(const Inkling2LoopWeights &weights, const
   if (weights_.layers.size() != schedule_.weightLayers || !ops::RelativeAttention::stores(geometry_.kvLayout))
     throw std::invalid_argument("Inkling-2-Mini weights do not match its loop and attention");
   // The draft was trained on the rows passed into its applications and its normed token rows.
-  requireDraftRows(true, true);
+  requireDraftRows(DraftReads::LayerInputs, true);
   // Messages mix the pass before's block states and its output, the last of the previous planes.
   static_assert(MESSAGE_GATE_MESSAGE_STATES == 2);
   if (schedule_.previousPlanes() != MESSAGE_GATE_MESSAGE_STATES)

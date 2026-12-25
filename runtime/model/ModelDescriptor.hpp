@@ -122,7 +122,7 @@ struct FamilyFacts final {
   std::string_view family;
   bool experts = false;
   bool recurrentState = false;
-  bool pleTable = false;
+  bool streamedTable = false;
   bool sparseKv = false;
   bool denseFfn = false;
   uint32_t contextTokens = 0;

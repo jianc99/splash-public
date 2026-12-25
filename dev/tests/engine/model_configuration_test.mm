@@ -344,7 +344,7 @@ void testFamilies(const std::filesystem::path &fixtures) {
            {R"("num_hidden_layers": 64)", R"("num_hidden_layers": 32)",
             "text config num_hidden_layers: safetensors 32, Qwen3.8-27B 64"},
            {R"("model_type": "qwen3_5_text")", R"("model_type": "gemma3_text")", "text model type gemma3_text"},
-           {R"("text_config")", R"("unused")", "its config has no text_config"},
+           {R"("text_config")", R"("unused")", "its config has no text_config and is of model type qwen3_5"},
        })
     refuses(dense.with(&SourceModel::config, refused.from, refused.to),
             "no supported model has this architecture (" + std::string(refused.difference) + ")" +
@@ -442,7 +442,7 @@ void testOneRulePerValue(const std::filesystem::path &fixtures) {
             "a DFlash2 draft's attention has 16 query heads over 8 KV heads; the draft kernels are built for 32 "
             "over 8 and 16 over 2"},
            {&SourceModel::draft, R"("selector_top_k": 16)", R"("selector_top_k": 8)",
-            "draft config dflash_config selector_top_k mismatch"},
+            "draft config dflash_config selector_top_k is less than the 16 candidates the selector keeps"},
            {&SourceModel::draft, R"("selector_top_k": 16)",
             R"("selector_top_k": 16, "target_hidden_reduction": "stream_mean")",
             "draft config dflash_config target_hidden_reduction mismatch: checkpoint stream_mean, runtime none"},
@@ -2098,8 +2098,8 @@ void testMuseGlimmer(const std::filesystem::path &fixtures) {
           "under --weights auto");
   // Either config beside the released draft's is the family's descriptor,
   // and so is one that states the header's F32 values widened: its layout's
-  // and its draft's epsilons are the family's constants, which its norms'
-  // kernels are compiled for, not the values a config states.
+  // epsilons are the family's constants, which its norms' kernels are
+  // compiled for, not the values a config states.
   const model::ModelDescriptor descriptor = inspect(release);
   for (const SourceModel *source : {&release, &installed, &widened}) {
     const model::ModelDescriptor described = inspect(*source);
@@ -2147,8 +2147,8 @@ void testMuseGlimmer(const std::filesystem::path &fixtures) {
     refuses(seeing.with(&SourceModel::config, refused.from, refused.to), refused.error,
             "a Muse Glimmer vision config with " + std::string(refused.to) + " was accepted");
   for (const Refused &refused : std::initializer_list<Refused>{
-           {R"("rms_norm_eps": 1e-05)", R"("rms_norm_eps": 1e-06)",
-            "draft config rms_norm_eps mismatch: checkpoint 1e-06, runtime 1e-05"},
+           {R"("rms_norm_eps": 1e-05)", R"("rms_norm_eps": 1e-08)",
+            "draft config rms_norm_eps mismatch: checkpoint 1e-08, runtime 1e-05"},
            {R"("block_size": 16,)", R"("block_size": 16, "final_logit_softcapping": 20.0,)",
             "draft config dflash_config final_logit_softcapping mismatch: checkpoint 20, runtime 0"},
            {R"("block_size": 16,)", R"("block_size": 16, "selector_softcap_mode": "after_correction",)",
@@ -2230,7 +2230,7 @@ void testDraftHeads(const std::filesystem::path &fixtures) {
 }
 
 // Qwen4-35B-A3B's drafts read at each id the mix the next layer's mixer
-// reads (QwenTargetDimensions::draftReadsNextMix), as RadixArk's was trained:
+// reads (DraftReads::NextMix), as RadixArk's was trained:
 // its config leaves target_hidden_reduction to the target, may state
 // next_layer_mix and is refused stating stream_mean; it reads no id of the
 // target's last layer, which no mixer follows.
@@ -2241,7 +2241,7 @@ void testNextLayerMix(const std::filesystem::path &fixtures) {
       text(family / "mlx-config.json"), text(family / "draft" / "config.json")};
   const model::ModelDescriptor radix = inspect(source);
   require(std::visit([](const auto &layout) { return layout.family; }, radix.target) == "Qwen4-35B-A3B" &&
-              std::visit([](const auto &layout) { return layout.draftReadsNextMix; }, radix.target) &&
+              std::visit([](const auto &layout) { return layout.draftReads == model::DraftReads::NextMix; }, radix.target) &&
               radix.draft == test::qwen4_35bDraft(),
           "RadixArk's draft of Qwen4-35B-A3B's checkpoint did not read the next layer's mix");
   constexpr std::string_view selector = R"("selector_top_k": 16,)";
