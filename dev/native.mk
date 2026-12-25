@@ -101,6 +101,7 @@ $(METAL_TEST_ENV) $T/q8-page-storage $T/metal-backend.metallib
 $(METAL_TEST_ENV) $T/q8-flash-attention $T/production-and-test.metallib
 $(METAL_TEST_ENV) $T/q8-chunked-prefill $T/production-and-test.metallib
 $(METAL_TEST_ENV) $T/gdn-metal $(LIB)
+$(METAL_TEST_ENV) $T/delta-product $(LIB)
 $(METAL_TEST_ENV) $T/state-codec-metal $T/production-and-test.metallib
 $(METAL_TEST_ENV) $T/dflash-batch-control $(LIB)
 $(METAL_TEST_ENV) $T/draft-attention $(LIB)
@@ -274,6 +275,7 @@ $T/q8-page-storage: dev/tests/engine/q8_page_storage_test.mm
 $T/q8-flash-attention: dev/tests/engine/q8_flash_attention_metal_test.mm $T/production-and-test.metallib
 $T/q8-chunked-prefill: dev/tests/engine/q8_chunked_prefill_metal_test.mm $T/production-and-test.metallib
 $T/gdn-metal: dev/tests/engine/gdn_metal_test.mm $(LIB)
+$T/delta-product: dev/tests/engine/delta_product_metal_test.mm $(LIB)
 $T/state-codec-metal: dev/tests/engine/state_codec_metal_test.mm $T/production-and-test.metallib
 $T/dflash-batch-control: dev/tests/engine/dflash_batch_control_metal_test.mm $(LIB)
 $T/draft-attention: dev/tests/engine/draft_attention_metal_test.mm $(LIB)

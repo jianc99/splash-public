@@ -149,6 +149,17 @@ OWN: tuple[tuple[str, str, str], ...] = (
         "a threadgroup reads back the rows it wrote",
     ),
     (
+        "delta_product_blocks*",
+        "blocks",
+        "a threadgroup reads back the block it wrote, or blocks of the run before,"
+        " which the last dispatch left in the other half",
+    ),
+    (
+        "delta_product_decode*",
+        "*(lanes + 3)",
+        "a threadgroup reads back the rows of its own head that it left on the tape",
+    ),
+    (
         "hyper_connection_combine*_norm_loaded_* hyper_connection_combine*_norm_codes_*",
         "streams",
         "a threadgroup has its row to itself",

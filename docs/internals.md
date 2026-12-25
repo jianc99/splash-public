@@ -818,6 +818,20 @@ page encodes as if spilling did not exist. A family declares its block size and
 row counts in `model::SparseKvShape`, from which the memory plan sizes the
 cache.
 
+## Delta product
+
+`ops::DeltaProduct` (Mistral 5) is a linear attention whose state S, 64 x 128 a head,
+takes three updates a token: S = d S once, then S += b (v - S k) k' for each; the token
+reads S q after the last. A prompt runs in blocks of 16 tokens, three products and a
+triangular solve of their 48 updates (`kernels/common/delta_blocks.h`). Blocks form a
+chain, so four simdgroups share sixteen state rows and pass each other sums, and a
+dispatch scans the run of tokens that the one before it solved while it solves the next
+(`kernels/prefill/delta_product.metal`). The accelerators sum in fp32 and read each fp32
+operand as the sum of two halves, as GDN's scan does; GPUs without accelerators run the
+same blocks in fp32 (`delta_product_alu.metal`). A decode step writes its rows' updates
+to a tape; a row takes those of its path in the tree, and the next step folds the
+accepted rows into the state.
+
 ## Neural Engine prefill
 
 For a dense target, a prompt's FFN can run on the GPU and the Neural Engine
