@@ -359,7 +359,7 @@ struct ModelFamily: Decodable, Equatable, Sendable {
     /// Its models' default `--activations`; nil for a family not known, whose is the engine's, Auto.
     var activations: String?
     /// The sampling a request of its models gets where it names none, by setting (`temperature`,
-    /// `top_p`, `top_k`): its publisher's; nil for a family not known.
+    /// `top_p`, `top_k`, `min_p`): its publisher's; nil for a family not known.
     var sampling: [String: Double]?
     /// The `--kv-format` values its models take: int8 and bf16, and a format the family was trained
     /// with; nil for a family not known, whose models take int8 and bf16.
@@ -828,8 +828,9 @@ enum Sampling {
 
     /// What `setting`'s empty field shows: the value `family` gives it, or that the model's default applies.
     static func placeholder(_ setting: Setting, _ family: ModelFamily) -> String {
-        guard main.contains(where: { $0.name == setting.name }) else { return setting.neutral }
-        guard let value = family.sampling?[setting.name] else { return "Model’s Default" }
+        guard let value = family.sampling?[setting.name] else {
+            return main.contains { $0.name == setting.name } ? "Model’s Default" : setting.neutral
+        }
         if setting.name == "top_k", value <= 0 { return "Off" }
         return Int(exactly: value).map(String.init) ?? String(value)
     }

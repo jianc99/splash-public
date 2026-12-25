@@ -19,8 +19,13 @@ from . import protocol as wire
 from . import request_fields
 from . import videos as video_input
 from .backend import Job, ReasoningRequest
-from .chat_format import REASONING_EFFORTS, named_effort
-from .chat_messages import media_urls, normalize_messages, template_messages
+from .chat_format import REASONING_EFFORTS, known_effort, named_effort
+from .chat_messages import (
+    media_urls,
+    normalize_messages,
+    results_by_call,
+    template_messages,
+)
 from .chat_templates import (
     LATER_SYSTEM_UNSUPPORTED,
     NO_REASONING,
@@ -238,13 +243,7 @@ class Frontend:
             served.max_context_tokens,
             served.max_concurrent_requests,
             quote_literals=chat_format.quote_literals,
-            turn=(
-                chat_format.turn_openings[1],
-                chat_format.stop_tokens,
-                chat_format.implied_closes,
-                chat_format.call_syntax.call_tag,
-                chat_format.call_syntax.value_open,
-            ),
+            chat_format=chat_format,
         )
         self.call_opening = wire.call_opening(
             self.prompt_tokenizer.turns.call_id,
@@ -505,7 +504,10 @@ class Frontend:
         if token_count >= self.max_context:
             raise ContextLengthError(token_count, self.max_context - 1)
         expanded, spans, sources, cursor = array("I"), [], [], 0
-        pad_id = self.tokenizer.convert_tokens_to_ids(self.chat_format.image_pad)
+        ids = self.tokenizer.convert_tokens_to_ids
+        pad_id = ids(self.chat_format.image_pad)
+        separator = self.chat_format.image_break
+        break_id = ids(separator) if separator else None
         opening, closing = self._image_tags()
         placeholders = sorted(
             [(position, index, None) for index, position in enumerate(positions)]
@@ -520,7 +522,7 @@ class Frontend:
                 expanded.extend(opening)
                 spans.append(self._span(len(expanded), prepared[image]))
                 sources.append((image,))
-                expanded.extend([pad_id] * prepared[image].tokens)
+                expanded.extend(prepared[image].placeholders(pad_id, break_id))
                 expanded.extend(closing)
             else:
                 tokens, starts = widened[video]
@@ -838,9 +840,9 @@ class Frontend:
             body.get("response_format")
         )
         # Render PDFs only after every check: a render can hold the only PDF worker for a long time.
-        messages = template_messages(
-            render_files(messages, deadline=deadline, without_slot=without_slot)
-        )
+        messages = render_files(messages, deadline=deadline, without_slot=without_slot)
+        if self.chat_format.call_syntax.arguments != "object":
+            messages = template_messages(messages)
         return Prompt(
             messages=messages,
             tools=tools,
@@ -885,7 +887,7 @@ class Frontend:
         return tokens
 
     def _apply_chat_template(self, messages, source, options):
-        """Render the prompt, the request's text quoted, and return the alias rendered for a rejected effort."""
+        """Render the prompt, the request's text quoted, and return the alias rendered for the effort, if any."""
         with self.latencies.measure("template"):
             quote = self.prompt_tokenizer.quote
             quoted = quote(messages)
@@ -898,6 +900,7 @@ class Frontend:
                     "chat_template": source,
                     **{name: quote(value) for name, value in options.items()},
                 },
+                self.chat_format.efforts,
             )
             # A template's context and macros hold each other, and these, until a collection.
             for message in quoted:
@@ -905,14 +908,17 @@ class Frontend:
             return rendered
 
     def _report_effort_alias(self, effort, alias, reasoning_off=None):
-        """Log once that the template rejects `effort` and what is rendered instead."""
+        """Log once that the model or its template takes no `effort` and what is rendered instead."""
+        reason = (
+            f"{self.model} knows no {effort}"
+            if known_effort(effort, self.chat_format.efforts) != effort
+            else f"the chat template of {self.model} rejects {effort}"
+        )
         line = (
-            f"Reasoning effort · {effort} is served as {alias}: "
-            f"the chat template of {self.model} rejects {effort}"
+            f"Reasoning effort · {effort} is served as {alias}: {reason}"
             if reasoning_off is None
-            else f"Reasoning effort · {effort} renders as {alias}, as the chat "
-            f"template of {self.model} rejects {effort}: a request at {effort} "
-            f"{reasoning_off.value}"
+            else f"Reasoning effort · {effort} renders as {alias}, as {reason}: "
+            f"a request at {effort} {reasoning_off.value}"
         )
         with self.preparation_lock:
             self.effort_aliases.setdefault(effort, alias)
@@ -949,6 +955,8 @@ class Frontend:
             else:
                 tools = prompt.head_tools
                 source = chat_template.declaring_source
+        if self.chat_format.results_by_call:
+            messages = results_by_call(messages)
         options = template_options(
             reasoning_effort=prompt.reasoning_effort,
             preserve_thinking=prompt.preserve_thinking,

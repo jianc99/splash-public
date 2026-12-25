@@ -476,6 +476,8 @@ struct ServeSettingsTests {
         oversized.sampling = ["top_k": 1e100]
         #expect(Sampling.placeholder(topK, oversized) == String(1e100))
         #expect(Sampling.more.map { Sampling.placeholder($0, qwen) } == ["0", "0", "1", "0"])
+        qwen.sampling?["min_p"] = 0.005
+        #expect(Sampling.placeholder(minP, qwen) == "0.005")
         let family = try JSONDecoder().decode(ModelFamily.self, from: Data(#"{"unusable": [], "sampling": {"temperature": 1.0, "top_p": 0.95, "top_k": 20}}"#.utf8))
         #expect(family.sampling?["top_k"] == 20)
         // Qwen3.5-122B-A10B's temperature of 0.6, as its family's record writes it, shows as written.

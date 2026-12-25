@@ -74,7 +74,8 @@ Besides the shared fields and [sampling](#sampling): `messages`, `tools`,
 The reply's reasoning comes in `reasoning_content`, beside `content`. **Send it
 back with the assistant's message** (as `reasoning_content` or `reasoning`): over a
 history without it, Qwen3.8 and Qwen4 often stop reasoning. A history tool call
-whose `arguments` are not a JSON object is kept as text. Message content may also
+whose `arguments` are not a JSON object is kept as text, or with Mistral 5 as a
+call. Message content may also
 hold Responses' `input_text`, `output_text` and `input_image` parts and a
 `refusal`, which is text. `n` other than 1, `logprobs: true`, `top_logprobs` and
 `continue_final_message: true` return 400.
@@ -439,10 +440,10 @@ When a call does not end as a call:
 | cut by a stop sequence | as above; `stop` | call left out; `stop` | as above; `stop_sequence` | block left out; `stop_sequence` | `function_call` item `incomplete`; response `completed` | item left out; `completed` |
 | arguments not JSON at the close (model-written JSON) | call as sent; `tool_calls` | text; `stop` | `tool_use` as sent; `tool_use` | text block; `end_turn` | item as sent; `completed` | message item; `completed` |
 
-A call cut before its arguments begin is left out of a stream too. Text and calls
-before it stay. `/status` counts these calls in `tool_calls.rejected`
-(`invalid_arguments`, `cut`), and the log has a line for each request. No model
-output answers with a 500.
+A call cut before its arguments begin is left out of a stream too, as is one of
+Mistral 5's cut anywhere. Text and calls before it stay. `/status` counts these calls
+in `tool_calls.rejected` (`invalid_arguments`, `cut`), and the log has a line for each
+request. No model output answers with a 500.
 
 What a call looks like in each model's own format is under [chat
 formats](models.md#chat-formats). Besides:
@@ -537,12 +538,12 @@ a GGUF without a projector, or a source whose tower Splash does not load
 **Memory.** Images take host memory that `--max-memory` does not count: up to 256
 MiB of pixels for `foreground` requests and as much for all others, about 1.7 GB
 each with Muse Glimmer, which takes video. Decoding an image of the most pixels
-takes up to 1 GB more, a WebP 1.8 GB. A request whose new images need more
-returns 400 `limit_exceeded` (22 uncached images of 2048 × 2048 pixels on a Qwen
-model do); one that finds the room taken gets 503 `image_staging_busy`. Images in
-the cached part of a conversation need none. The frames of all requests' videos
-may take 16 GiB of disk (`http.video_frame_bytes` in `/status`); beyond, 503
-`frontend_overloaded`.
+takes up to 1 GB more, a WebP 1.8 GB; for Mistral 5, 1.6 and 2.4 GB. A request
+whose new images need more returns 400 `limit_exceeded` (22 uncached images of
+2048 × 2048 pixels on a Qwen model do); one that finds the room taken gets 503
+`image_staging_busy`. Images in the cached part of a conversation need none. The
+frames of all requests' videos may take 16 GiB of disk (`http.video_frame_bytes` in
+`/status`); beyond, 503 `frontend_overloaded`.
 
 An A0 page rendered at 300 DPI is larger than an image may be. Poppler can limit
 its longest side, which keeps every shape within the limit:
@@ -761,7 +762,7 @@ started.
 | `identity.kv.target_model_sha256`, `identity.cache.loaded_model_layout_sha256` | Digests of the weights as they loaded, which differ between the two `--weights` of a [16-bit model](models.md#16-bit-weights). |
 | `identity.cache.rope_scaling` | YaRN of a `--max-context` past 256K: `type`, `factor`, `original_context_tokens`; else `null`. |
 | `vision`, `input_modalities` | Whether images and PDFs are taken, and `video`. |
-| `reasoning_switch` | Whether an effort of `none` turns the model's reasoning off ([reasoning effort](server.md#default-reasoning-effort)); `false` for Flint, Inkling 2 and Muse Glimmer, and under `--reasoning-effort`. |
+| `reasoning_switch` | Whether an effort of `none` turns the model's reasoning off ([reasoning effort](server.md#default-reasoning-effort)); `false` for Flint, Inkling 2, Mistral 5 and Muse Glimmer, and under `--reasoning-effort`. |
 | `reasoning_effort`, `reasoning_effort_aliases` | `--reasoning-effort`, or `null`; and the efforts served as another, such as `{"medium": "high"}`. |
 | `strict_thinking` | The [mode](server.md#strict-thinking), the `requests` it held and those the output limit ended while they thought (`thinking_open_at_length`). |
 | `chat_template.later_system` | Whether system messages after the first render in place: `native`, `patched` or `unsupported`. |
