@@ -1681,11 +1681,11 @@ or why long requests keep their KV in memory.
 
 ## Model storage
 
-`splash list` prints each installed model ID (including its GGUF variant)
-and target commit or `local` once, sorted by ID and revision. It checks
-the recorded files in this installation's models directory without starting
-a server or contacting the Hub. It skips broken installations and does not
-scan the Hugging Face cache for other downloads.
+`splash list` prints each installed model with the size of its files, its draft
+included, and its commit; model files of your own (`--model-dir`) are not
+installed. `splash remove MODEL` asks, then deletes a model as the app does:
+every installation of it and the files that no other model uses. It refuses
+while the model is served.
 
 Allow space for the target and BF16 draft downloads: up to about 21 GB for the
 Qwen3.8-27B 4-bit examples, 24 GB for Qwen3.6-35B-A3B, and 37 GB for
