@@ -458,39 +458,81 @@ RuntimeResourcesError::RuntimeResourcesError(RuntimeResourceStage stage, const s
     kind_ = startFailureKind(error);
 }
 
-RuntimeResources::RuntimeResources(
-    PersistentCacheFiles persistentCache,
-    std::unique_ptr<metal::MetalBackend> backend, std::shared_ptr<model::SsdReaders> readers,
-    model::LoadedModel model, ops::ExecutionPlans operators, EngineMemoryPlan memoryPlan,
-    RuntimeCacheIdentity cacheIdentity,
-    std::unique_ptr<MemoryGovernor> memoryGovernor, ClaimId startClaim,
-    std::unique_ptr<MemoryGovernor::Scope> startScope,
-    std::unique_ptr<kv::PageStorage> kvPages,
-    std::unique_ptr<model::QwenStateStorage> stateStorage,
-    std::unique_ptr<KvPageTier> kvTier, std::unique_ptr<DiskSpace> diskSpace,
-    std::unique_ptr<KvPool> kvPool, std::unique_ptr<engine::Cache> cache,
-    AneFfnStart aneFfn, kv::Format kvFormat, std::string buildId, std::function<bool()> cancelled,
-    std::unique_ptr<model::KvBlockCache> blockCache,
-    std::unique_ptr<model::KvHistoryStream> historyStream, bool spillAlways,
-    model::VerifyRows verifyRows)
-    : persistentCache_(std::move(persistentCache)),
-      backend_(std::move(backend)), readers_(std::move(readers)), model_(std::move(model)),
-      operators_(std::move(operators)),
-      memoryPlan_(std::move(memoryPlan)),
-      cacheIdentity_(std::move(cacheIdentity)),
-      memoryGovernor_(std::move(memoryGovernor)), startClaim_(startClaim), startScope_(std::move(startScope)),
-      kvPages_(std::move(kvPages)),
-      stateStorage_(std::move(stateStorage)), kvTier_(std::move(kvTier)),
-      diskSpace_(std::move(diskSpace)), kvPool_(std::move(kvPool)),
-      cache_(std::move(cache)), aneFfn_(std::move(aneFfn.split)),
-      blockCache_(std::move(blockCache)), historyStream_(std::move(historyStream)),
+RuntimeResources::RuntimeResources(const RuntimeResourcesConfig &config, std::unique_ptr<metal::MetalBackend> backend,
+                                   std::shared_ptr<model::SsdReaders> readers, model::LoadedModel model,
+                                   ops::ExecutionPlans operators, const EngineMemoryPlan &memoryPlan,
+                                   RuntimeCacheIdentity cacheIdentity, const model::CompositeStateLayout &states,
+                                   DiskTier disk, std::unique_ptr<MemoryGovernor> memoryGovernor, ClaimId startClaim,
+                                   std::unique_ptr<MemoryGovernor::Scope> startScope, AneFfnStart aneFfn)
+    : persistentCache_(std::move(disk.persistent)), backend_(std::move(backend)), readers_(std::move(readers)),
+      model_(std::move(model)), operators_(std::move(operators)), memoryPlan_(memoryPlan),
+      cacheIdentity_(std::move(cacheIdentity)), memoryGovernor_(std::move(memoryGovernor)), startClaim_(startClaim),
+      startScope_(std::move(startScope)), diskSpace_(std::move(disk.space)), aneFfn_(std::move(aneFfn.split)),
       releasableMemory_(model_.images.get(), model_.expertStore(),
                         ReleasableMemory::Split{[this] { return aneFfn_ && aneFfn_->release(); },
                                                 [this] {
                                                   if (aneFfn_) aneFfn_->restore();
                                                 }}),
-      aneFfnOutcome_(aneFfn.outcome), kvFormat_(kvFormat), buildId_(std::move(buildId)),
-      cancelled_(std::move(cancelled)), spillAlways_(spillAlways), verifyRows_(verifyRows) {
+      aneFfnOutcome_(aneFfn.outcome), kvFormat_(config.kvFormat), buildId_(config.buildId),
+      cancelled_(config.cancelled), spillAlways_(config.kvSpillAlways), verifyRows_(config.verifyRows) {
+  const EngineMemoryBreakdown &budget = memoryPlan_.breakdown();
+  const KvSpillPlan &spill = budget.kvSpill;
+  const kv::Layout &kvLayout = cacheIdentity_.kvLayout;
+  const kv::SlotFormat kvFormat(kvLayout);
+  const metal::AllocationAdmission admission = memoryGovernor_->allocationAdmission();
+  // For every extent the hard budget could hold, of the smallest pages: the governor limits the pool, not the ids.
+  const uint64_t idExtentBytes =
+      spill.enabled ? uint64_t{budget.kvExtentPages} * budget.kvIndexPageBytes : budget.kvExtentBytes;
+  const uint64_t poolExtents = std::min<uint64_t>((budget.hardBudgetBytes + idExtentBytes - 1) / idExtentBytes,
+                                                  std::numeric_limits<uint32_t>::max() / budget.kvExtentPages);
+  kvPages_ = std::make_unique<kv::PageStorage>(*backend_, admission, kvLayout,
+                                               static_cast<uint32_t>(poolExtents * budget.kvExtentPages),
+                                               budget.kvExtentPages);
+  kvPool_ = std::make_unique<KvPool>(
+      *kvPages_,
+      model::ExecutionLimits::runwayPages(budget.kvExtentPages, budget.maximumBatchWidth, kvLayout.blockPages()));
+  stateStorage_ = std::make_unique<model::QwenStateStorage>(*backend_, admission, states, disk.states);
+  if (!disk.kv.empty())
+    kvTier_ = std::make_unique<KvPageTier>(*kvPages_, kvFormat, disk.kv, readers_);
+  std::optional<CacheSpillPolicy> spillPolicy;
+  if (spill.enabled)
+    spillPolicy = CacheSpillPolicy{
+        .densePages = spill.densePages, .windowPages = spill.windowPages, .always = config.kvSpillAlways};
+  std::optional<CacheWindowPolicy> windowPolicy;
+  if (kvLayout.windowedLayers)
+    windowPolicy = CacheWindowPolicy{.windowPages = kvLayout.windowPages(), .unitPages = kvLayout.windowUnitPages()};
+  cache_ = std::make_unique<engine::Cache>(*kvPool_, kvTier_.get(), disk.budget, spillPolicy, windowPolicy);
+  cache_->sparseHistory(config.cacheHistorySpacingTokens);
+  if (DiskSpace *space = diskSpace_.get())
+    cache_->setDiskMeasure([space] { space->measure(); }, [space] { return space->fullReportWaits(); });
+  cache_->setDiskOff(std::move(disk.offReason));
+  // A lane's first conversion at the memory wall lands there. No claim and no idle release takes it.
+  if (spill.enabled)
+    if (const metal::AllocationResult runway = kvPool_->fillRunway(kv::PageForm::Index); !runway)
+      throw metal::MetalAllocationError("the KV pool's Index runway was refused", runway.failure);
+  MemoryLedger &ledger = memoryGovernor_->ledger();
+  ledger.addAccount("kv", [pages = kvPages_.get()] { return pages->actualAllocatedBytes(); });
+  ledger.addAccount("states", [states = stateStorage_.get()] { return states->actualAllocatedBytes(); });
+  if (spill.enabled) {
+    blockCache_ = std::make_unique<model::KvBlockCache>(
+        *backend_, admission, kvLayout, budget.kvExtentPages,
+        model::KvBlockCacheOptions{.shape = *config.model.capabilities.sparseKv,
+                                   .targetBytes = spill.hotTargetBytes,
+                                   .readers = readers_,
+                                   .format = kvFormat,
+                                   .lanes = budget.maximumBatchWidth});
+    historyStream_ = std::make_unique<model::KvHistoryStream>(*backend_, admission, kvLayout, budget.kvExtentPages,
+                                                              readers_, kvFormat, spill.stagingBuffers);
+  }
+
+  if (stateStorage_->actualAllocatedBytes() != 0)
+    throw std::runtime_error("lane state was allocated eagerly");
+  const metal::MetalMemoryStats memory = backend_->memoryStats();
+  if (!backend_->healthy())
+    throw std::runtime_error("Metal backend became unhealthy during resource allocation: " +
+                             backend_->unhealthyReason());
+  if (memory.allocatedBytes > budget.hardBudgetBytes || memory.deviceCurrentAllocatedBytes > budget.hardBudgetBytes)
+    throw std::runtime_error("base Metal allocation exceeds immutable hard budget");
   memoryGovernor_->setUnheld([this] { return model_.unheldVisionBytes(); });
   if (aneFfn.outcome.kind == AneFfnOutcome::Kind::Pending) aneFfnPending_ = std::move(aneFfn);
 }
@@ -645,7 +687,6 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
 
   kv::Layout kvLayout = config.model.targetKvLayout;
   kvLayout.format = config.kvFormat;
-  const kv::SlotFormat kvFormat(kvLayout);
   const bool kvMaySpill = config.model.capabilities.sparseKv && kvLayout.spillable();
   // Once the files open the room can only be lower, so the floors the stores were sized beside only shrink.
   uint64_t activeLimitBytes = kvMaySpill ? activeRoomBytes(config, cacheDiskBytes) : cacheDiskBytes;
@@ -933,81 +974,12 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
         logLine("--sparse-kv-memory ignored: ", config.model.name, " keeps its KV in memory, ", spillOff, ".");
     }
 
-    // For every extent the hard budget could hold, of the smallest pages: the governor limits the pool, not the ids.
-    const uint64_t idExtentBytes =
-        spill.enabled ? uint64_t{budget.kvExtentPages} * budget.kvIndexPageBytes : budget.kvExtentBytes;
-    const uint64_t poolExtents = std::min<uint64_t>(
-        (budget.hardBudgetBytes + idExtentBytes - 1) / idExtentBytes,
-        std::numeric_limits<uint32_t>::max() / budget.kvExtentPages);
-    auto kvPages = std::make_unique<kv::PageStorage>(
-        *backend, memoryGovernor->allocationAdmission(), kvLayout,
-        static_cast<uint32_t>(poolExtents * budget.kvExtentPages), budget.kvExtentPages);
-    auto kvPool = std::make_unique<KvPool>(
-        *kvPages,
-        model::ExecutionLimits::runwayPages(budget.kvExtentPages, budget.maximumBatchWidth, kvLayout.blockPages()));
-    auto stateStorage = std::make_unique<model::QwenStateStorage>(
-        *backend, memoryGovernor->allocationAdmission(),
-        stateLayout, disk.states);
-    std::unique_ptr<KvPageTier> kvTier;
-    if (!disk.kv.empty())
-      kvTier = std::make_unique<KvPageTier>(*kvPages, kvFormat, disk.kv, readers);
-    std::optional<CacheSpillPolicy> spillPolicy;
-    if (spill.enabled)
-      spillPolicy = CacheSpillPolicy{
-          .densePages = spill.densePages, .windowPages = spill.windowPages, .always = config.kvSpillAlways};
-    std::optional<CacheWindowPolicy> windowPolicy;
-    if (kvLayout.windowedLayers)
-      windowPolicy = CacheWindowPolicy{.windowPages = kvLayout.windowPages(), .unitPages = kvLayout.windowUnitPages()};
-    auto cache = std::make_unique<engine::Cache>(*kvPool, kvTier.get(), disk.budget, spillPolicy, windowPolicy);
-    cache->sparseHistory(config.cacheHistorySpacingTokens);
-    if (DiskSpace *space = disk.space.get())
-      cache->setDiskMeasure([space] { space->measure(); }, [space] { return space->fullReportWaits(); });
-    if (!disk.budget && diskQuotaBytes)
-      cache->setDiskOff(disk.offReason.empty() ? diskOffReason : disk.offReason);
-    // A lane's first conversion at the memory wall lands there. No claim and no idle release takes it.
-    if (spill.enabled)
-      if (const metal::AllocationResult runway = kvPool->fillRunway(kv::PageForm::Index); !runway)
-        throw metal::MetalAllocationError("the KV pool's Index runway was refused", runway.failure);
-    MemoryLedger &ledger = memoryGovernor->ledger();
-    ledger.addAccount("kv", [pages = kvPages.get()] { return pages->actualAllocatedBytes(); });
-    ledger.addAccount("states", [states = stateStorage.get()] { return states->actualAllocatedBytes(); });
-    std::unique_ptr<model::KvBlockCache> blockCache;
-    std::unique_ptr<model::KvHistoryStream> historyStream;
-    if (spill.enabled) {
-      blockCache = std::make_unique<model::KvBlockCache>(
-          *backend, memoryGovernor->allocationAdmission(), kvLayout, budget.kvExtentPages,
-          model::KvBlockCacheOptions{.shape = *config.model.capabilities.sparseKv,
-                                     .targetBytes = spill.hotTargetBytes,
-                                     .readers = readers,
-                                     .format = kvFormat,
-                                     .lanes = budget.maximumBatchWidth});
-      historyStream = std::make_unique<model::KvHistoryStream>(
-          *backend, memoryGovernor->allocationAdmission(), kvLayout, budget.kvExtentPages, readers, kvFormat,
-          spill.stagingBuffers);
-    }
-
-    if (stateStorage->actualAllocatedBytes() != 0) {
-      throw std::runtime_error("lane state was allocated eagerly");
-    }
-    metal::MetalMemoryStats memory = backend->memoryStats();
-    if (!backend->healthy()) {
-      throw std::runtime_error(
-          "Metal backend became unhealthy during resource allocation: " +
-          backend->unhealthyReason());
-    }
-    if (memory.allocatedBytes > budget.hardBudgetBytes ||
-        memory.deviceCurrentAllocatedBytes > budget.hardBudgetBytes) {
-      throw std::runtime_error(
-          "base Metal allocation exceeds immutable hard budget");
-    }
-
+    if (disk.offReason.empty())
+      disk.offReason = diskOffReason;
     auto result = std::unique_ptr<RuntimeResources>(new RuntimeResources(
-        std::move(disk.persistent), std::move(backend), std::move(readers), std::move(loaded),
-        std::move(operators), std::move(memoryPlan), std::move(cacheIdentity),
-        std::move(memoryGovernor), startClaim, std::move(startScope), std::move(kvPages), std::move(stateStorage),
-        std::move(kvTier), std::move(disk.space), std::move(kvPool), std::move(cache),
-        std::move(aneFfn), config.kvFormat, config.buildId, config.cancelled, std::move(blockCache),
-        std::move(historyStream), config.kvSpillAlways, config.verifyRows));
+        config, std::move(backend), std::move(readers), std::move(loaded), std::move(operators), memoryPlan,
+        std::move(cacheIdentity), stateLayout, std::move(disk), std::move(memoryGovernor), startClaim,
+        std::move(startScope), std::move(aneFfn)));
     result->adoptPersistentCache();
     return result;
   } catch (const RuntimeResourcesError &) {

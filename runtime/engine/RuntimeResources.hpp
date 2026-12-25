@@ -249,25 +249,12 @@ public:
   actualMemoryReport(const model::ModelMemoryActual &modelMemory) const;
 
 private:
-
-  RuntimeResources(PersistentCacheFiles persistentCache,
-                   std::unique_ptr<metal::MetalBackend> backend,
-                   std::shared_ptr<model::SsdReaders> readers,
-                   model::LoadedModel model, ops::ExecutionPlans operators,
-                   EngineMemoryPlan memoryPlan,
-                   RuntimeCacheIdentity cacheIdentity,
+  RuntimeResources(const RuntimeResourcesConfig &config, std::unique_ptr<metal::MetalBackend> backend,
+                   std::shared_ptr<model::SsdReaders> readers, model::LoadedModel model, ops::ExecutionPlans operators,
+                   const EngineMemoryPlan &memoryPlan, RuntimeCacheIdentity cacheIdentity,
+                   const model::CompositeStateLayout &states, DiskTier disk,
                    std::unique_ptr<MemoryGovernor> memoryGovernor, ClaimId startClaim,
-                   std::unique_ptr<MemoryGovernor::Scope> startScope,
-                   std::unique_ptr<kv::PageStorage> kvPages,
-                   std::unique_ptr<model::QwenStateStorage> stateStorage,
-                   std::unique_ptr<KvPageTier> kvTier,
-                   std::unique_ptr<DiskSpace> diskSpace,
-                   std::unique_ptr<KvPool> kvPool,
-                   std::unique_ptr<engine::Cache> cache,
-                   AneFfnStart aneFfn, kv::Format kvFormat, std::string buildId, std::function<bool()> cancelled,
-                   std::unique_ptr<model::KvBlockCache> blockCache,
-                   std::unique_ptr<model::KvHistoryStream> historyStream, bool spillAlways,
-                   model::VerifyRows verifyRows);
+                   std::unique_ptr<MemoryGovernor::Scope> startScope, AneFfnStart aneFfn);
   // Takes back what the last process left in a persistent tier, and opens its files for this one.
   void adoptPersistentCache();
   void stopProbation() noexcept;
