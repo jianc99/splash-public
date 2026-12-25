@@ -192,15 +192,18 @@ A last input item `{"type": "compaction_trigger"}`, as Codex sends to compact a
 conversation, asks for a summary to go on from. The model is shown the
 conversation with its tools as in any other turn, so the request finds what the
 turn before it left in the cache, and then a user message that asks for the
-summary; it can call no tool, and `tool_choice` and `text.format` do not apply.
-The answer is one `compaction` item, whose `encrypted_content` holds the summary
-in plain text behind the mark `splash-summary:`; an answer without a summary
-fails with `invalid_model_output`. Sent back as an input item, it is shown to the
-model as a user message with the summary, in the place it has in `input`; the
-client leaves out what it replaces. A stored response that compacted is continued
+summary; it can call no tool, and `tool_choice`, `text.format` and `stop` do not
+apply. The answer is one `compaction` item, whose `encrypted_content` holds the
+summary in plain text behind the mark `splash-summary:`; an answer without a
+summary fails with `invalid_model_output`, and a summary that the output limit
+cuts short is left out: the response is `incomplete`, its `output` empty. Sent
+back as an input item, it is shown to the model as a user message with the
+summary, in the place it has in `input`; the client leaves out what it replaces.
+A stored response that compacted is continued
 ([Responses state](#responses-state)) from its instructions, that is its system
-and developer messages and `additional_tools`, and the summary. A `compaction`
-item of another provider, which only that provider can read, returns 400.
+and developer messages and `additional_tools`, and the summary, or, without a
+summary, from the whole conversation. A `compaction` item of another provider,
+which only that provider can read, returns 400.
 
 A custom tool, such as Codex's `apply_patch`, reaches the model as a function
 of one string parameter, `input`, whose description carries the tool's
