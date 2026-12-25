@@ -370,7 +370,11 @@ class FrontendHandler(BaseHTTPRequestHandler):
         if len(encodings) > 1 or (
             encodings and encodings[0].strip().lower() != "identity"
         ):
-            raise APIError(415, "content encoding is not supported")
+            raise APIError(
+                415,
+                "compressed request bodies are not supported; turn compression off in "
+                "the client (in TypeSafe's SDKs, set compression to false)",
+            )
         content_types = self.headers.get_all("Content-Type", [])
         content_type = self.headers.get_content_type().lower()
         if len(content_types) != 1 or not (
