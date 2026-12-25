@@ -830,7 +830,8 @@ and every tool's arguments are framed through schema composition and local
 references, which give each parameter its types. A strict tool's framed
 arguments are closed, so that an object or an array takes nothing it does not
 declare. Its values are written in the family's tags: raw text where any string
-may be the value, whose pattern, format and length go unenforced; otherwise one
+may be the value, whose pattern, format and length go unenforced, or where
+another keyword narrows a union of listed strings and other types; otherwise one
 of the values each member of the value's union lists, as its text, or JSON of a
 member that lists none, without the keywords [the output grammar does not
 enforce](#structured-output). The framed schemas of a request's strict tools,

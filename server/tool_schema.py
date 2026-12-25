@@ -649,55 +649,58 @@ def _type_reader(root):
     return read
 
 
-def _literal_texts(schema, root):
-    """The values of `schema` as a call's value tags write them, a string as its text
-    and any other as JSON; None when the schema does not list them all."""
-    texts = {}
+def _value_text(value):
+    """A value as a call's value tags write it: a string as its text, any other as JSON."""
+    return value if isinstance(value, str) else json.dumps(value, separators=(",", ":"))
+
+
+def _value_choices(root):
+    """The values that `root` lists, by their texts, and the schemas within it that hold
+    its others. A value is among the choices of each keyword that gives some."""
+    choices = {}
 
     def read(node):
+        if id(node) in choices:
+            return choices[id(node)]
         # A node met again inside its own reading lists nothing.
-        if id(node) in texts:
-            return texts[id(node)]
-        texts[id(node)] = None
+        choices[id(node)] = {}, {} if node is False else {id(node): node}
         if not isinstance(node, dict):
-            return None
+            return choices[id(node)]
+        parts = []
         values = _enumeration(node)
         kind = node.get("type")
         kind = kind[0] if isinstance(kind, list) and len(kind) == 1 else kind
-        members = node.get("anyOf", node.get("oneOf"))
+        if values is None and kind in ("null", "boolean"):
+            values = [None] if kind == "null" else [True, False]
         if values is not None:
-            result = dict.fromkeys(
-                value
-                if isinstance(value, str)
-                else json.dumps(value, separators=(",", ":"))
-                for value in values
-            )
-        elif kind in ("null", "boolean"):
-            result = dict.fromkeys(["null"] if kind == "null" else ["true", "false"])
-        elif isinstance(members, list) and members:
-            result = {}
+            parts.append(({_value_text(value): value for value in values}, {}))
+        members = node.get("anyOf", node.get("oneOf"))
+        if isinstance(members, list) and members:
+            listed, others = {}, {}
             for member in members:
-                if (member_texts := read(member)) is None:
-                    result = None
-                    break
-                result.update(member_texts)
-        elif "$ref" in node and (target := _referenced(node, root)) is not None:
-            result = read(target)
-        else:
-            result = None
-        narrowing = node.get("allOf")
-        for member in narrowing if isinstance(narrowing, list) else ():
-            if (member_texts := read(member)) is not None:
-                result = (
-                    member_texts
-                    if result is None
-                    else {text: None for text in result if text in member_texts}
-                )
-        texts[id(node)] = result
-        return result
+                member_listed, member_others = read(member)
+                listed.update(member_listed)
+                others.update(member_others)
+            parts.append((listed, others))
+        if "$ref" in node:
+            parts.append(read(_referenced(node, root)))
+        parts += [read(member) for member in _keyword(node, "allOf", list, [])]
+        whole = [listed for listed, others in parts if not others]
+        asserted = node.keys() - SCHEMA_ANNOTATIONS - SCHEMA_IDENTIFIERS
+        if whole:
+            listed = whole[0]
+            for other in whole[1:]:
+                listed = {text: listed[text] for text in listed if text in other}
+            choices[id(node)] = listed, {}
+        elif len(parts) == 1 and asserted <= {"anyOf", "oneOf", "$ref", "allOf"}:
+            listed, others = parts[0]
+            # A reference to one schema stays, as it is short.
+            if listed or len(others) > 1 or "$ref" not in node:
+                choices[id(node)] = listed, others
+        return choices[id(node)]
 
-    result = read(schema)
-    return None if result is None else list(result)
+    listed, others = read(root)
+    return listed, list(others.values())
 
 
 def _definitions(schema):
@@ -1017,63 +1020,44 @@ def _free_arguments(syntax):
     return "\n".join(rules) + "\n"
 
 
-def _union_members(schema):
-    """The members of a schema that is only a union of them, else the schema itself."""
-    if isinstance(schema, dict):
-        members = schema.get("anyOf", schema.get("oneOf"))
-        others = set(schema) - SCHEMA_ANNOTATIONS - SCHEMA_IDENTIFIERS
-        if isinstance(members, list) and members and others <= {"anyOf", "oneOf"}:
-            return members
-    return [schema]
-
-
 def _parameter_rules(rule, prefix, value_schema, syntax):
     """The rules of a strict tool's parameter, None when no value is possible. Its
     schema must be self-contained, as framing makes it: it is its own reference root."""
-    closing = _tags(syntax, syntax.value_close)
-    if value_schema is False:
-        return None
-    rules, choices, structured = [], [], []
-    for member in _union_members(value_schema):
-        texts = _literal_texts(member, value_schema)
-        if texts is None:
-            types = schema_types(member, value_schema)
-            if types is None or "string" in types:
-                # Any text may be the value, the listed ones among it.
-                return [
-                    f"{rule}: {prefix} {rule}_value",
-                    *_raw_value(syntax, f"{rule}_value"),
-                ]
-            structured.append(member)
-            continue
-        for text in texts:
-            if syntax.value_close in text:
-                raise APIError(400, "tool parameter enum contains XML framing")
-            if text:
-                choices.append(json.dumps(text))
-            else:
-                rules.append(f"{rule}_empty_{len(rules)}:")
-                choices.append(f"{rule}_empty_{len(rules) - 1}")
-    if structured:
-        schema = (
-            value_schema
-            if structured[0] is value_schema
-            else {
-                **{
-                    key: value
-                    for key, value in value_schema.items()
-                    if key not in ("anyOf", "oneOf")
-                },
-                "anyOf": structured,
-            }
-        )
-        choices.append(_json(schema))
+    listed, others = _value_choices(value_schema)
+    for types in map(_type_reader(value_schema), others):
+        if types is None or "string" in types:
+            return [
+                f"{rule}: {prefix} {rule}_value",
+                *_raw_value(syntax, f"{rule}_value"),
+            ]
+    if any(syntax.value_close in text for text in listed):
+        raise APIError(400, "tool parameter enum contains XML framing")
+    # Lexing cannot back off from the text of a listed array into another's JSON.
+    nested = {
+        text: value
+        for text, value in listed.items()
+        if others and isinstance(value, (list, dict))
+    }
+    if nested:
+        others.append({"enum": list(nested.values())})
+    rules = [f"{rule}_empty:"] if "" in listed else []
+    choices = [
+        json.dumps(text) if text else f"{rule}_empty"
+        for text in listed
+        if text not in nested
+    ]
+    if others:
+        if others[0] is not value_schema:
+            value_schema = {
+                key: value
+                for key, value in value_schema.items()
+                if key in SCHEMA_IDENTIFIERS
+            } | {"anyOf": others}
+        choices.append(_json(value_schema))
     if not choices:
         return None
-    return [
-        *rules,
-        f"{rule}: {prefix} ({' | '.join(dict.fromkeys(choices))}) {closing}",
-    ]
+    closing = _tags(syntax, syntax.value_close)
+    return [*rules, f"{rule}: {prefix} ({' | '.join(choices)}) {closing}"]
 
 
 def _argument_grammar(schema, syntax):

@@ -187,8 +187,7 @@ class ToolSchemaCompositionTests(HarnessTestCase):
             self.check_arguments(schema, arguments)
 
     def test_shared_enumerations_are_read_once(self):
-        # Two references per level to an enumeration below: read along every
-        # path, deciding the values would take 2**40 steps.
+        # Read along every path, deciding the values would take 2**40 steps.
         depth = 40
         definitions = {
             f"d{i}": {
@@ -196,14 +195,16 @@ class ToolSchemaCompositionTests(HarnessTestCase):
             }
             for i in range(depth)
         }
-        definitions[f"d{depth}"] = {"enum": ["a", "b"]}
         schema = {"$defs": definitions, "properties": {"value": {"$ref": "#/$defs/d0"}}}
-        grammar = tool_schema.tool_grammar(
-            strict_policy(schema), False, chat_format=QWEN
-        )
-        arguments = json.loads(grammar)["grammars"][1]["lark_grammar"]
-        self.assertIn('("a" | "b")', arguments)
-        self.check_arguments(schema, {"value": "b"})
+        listed = {"enum": ["a", "b"]}
+        for last, rule in (
+            (listed, '("a" | "b")'),
+            ({"anyOf": [listed, {"type": "integer"}]}, '("a" | "b" | %json '),
+        ):
+            with self.subTest(last=last):
+                definitions[f"d{depth}"] = last
+                self.assertIn(rule, argument_grammar(schema))
+                self.check_arguments(schema, {"value": "b"})
 
     def test_framing_is_bounded_across_the_strict_tools_of_a_request(self):
         # Composition and root copies can make the framed schemas quadratic or
