@@ -29,8 +29,8 @@ code? Start with [the tour](docs/tour.md).
   installer and the app) reaches the engine through the wire protocol alone.
   The engine (`runtime/engine/`: requests, scheduling, memory, cache) uses the
   model through its interface headers alone, except engine assembly
-  (`Bootstrap`, `NativeArguments`, `RuntimeResources`, `StreamedMemoryPlan`),
-  the one part that builds the concrete model. The model (`runtime/model/`:
+  (`Bootstrap`, `DiskTier`, `NativeArguments`, `RuntimeResources`,
+  `StreamedMemoryPlan`), the one part that builds the concrete model. The model (`runtime/model/`:
   architectures, formats, weights and the runtime that encodes commands), ops
   (`runtime/ops/`: operators and their kernel selection), and kernels
   (`runtime/metal/`, `*.metal`: Metal shaders and their ABI) follow.

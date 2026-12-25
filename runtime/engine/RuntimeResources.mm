@@ -44,203 +44,7 @@ uint64_t mebibytes(uint64_t bytes) noexcept { return bytes / kMiB; }
 
 // Bump on a change to the files, copies, labels or block identities, or a kernel fix of wrong values, not of rounding.
 constexpr uint32_t kPersistentCacheFormat = 4;
-// Long enough for a process that is closing to finish its flush or be stopped.
-constexpr std::chrono::seconds kCacheLockWait{20};
-static_assert(kCacheLockWait > supervision::kStop);
-// Every start removes the caches left unused for this long, even one that keeps no cache itself.
-constexpr std::chrono::hours kStaleCache{24 * 14};
 constexpr auto kProbation = supervision::kProbation;
-
-// The cache changes with every write, so Time Machine would copy it again each time.
-void excludeFromBackups(const std::filesystem::path &root) {
-  NSURL *url = [NSURL fileURLWithPath:@(root.c_str()) isDirectory:YES];
-  NSError *error = nil;
-  if (![url setResourceValue:@YES forKey:NSURLIsExcludedFromBackupKey error:&error])
-    logLine("Persistent cache root ", root.string(), " stays in Time Machine backups (",
-            error.localizedDescription.UTF8String, ").");
-}
-
-struct KvFile final {
-  uint64_t slotBytes = 0;
-  model::SlotFile::Options options;
-};
-
-// Empty when another process holds the directory or it cannot be used: the tier then keeps temporary files.
-PersistentCacheFiles openPersistentCache(const std::filesystem::path &root,
-                                         const std::string &cacheNamespace,
-                                         const std::vector<KvFile> &kvFiles, uint32_t kvLabelBytes,
-                                         uint64_t stateSlotBytes, const model::SlotFile::Options &stateOptions,
-                                         const std::shared_ptr<model::DiskBudget> &budget,
-                                         const std::function<bool()> &cancelled) {
-  try {
-    if (root.empty())
-      throw std::runtime_error("no home directory to keep it in");
-    std::error_code ignored;
-    const bool made = !std::filesystem::exists(root, ignored);
-    PersistentCacheFiles files;
-    files.directory = CacheDirectory::open(root, cacheNamespace, kCacheLockWait, cancelled);
-    if (made && std::filesystem::exists(root, ignored))
-      excludeFromBackups(root);
-    if (!files.directory) {
-      if (!cancelled || !cancelled())
-        logLine("Persistent cache ", (root / cacheNamespace).string(),
-                " is in use by another process; this one keeps a temporary cache.");
-      return {};
-    }
-    const std::vector<std::byte> tag(reinterpret_cast<const std::byte *>(cacheNamespace.data()),
-                                     reinterpret_cast<const std::byte *>(cacheNamespace.data()) +
-                                         cacheNamespace.size());
-    for (size_t part = 0; part < kvFiles.size(); ++part)
-      files.kv.push_back(std::make_shared<model::SlotFile>(
-          kvFiles[part].slotBytes, budget,
-          model::SlotFile::Persistence{part ? files.directory->kvWindowSlots() : files.directory->kvSlots(),
-                                       part ? files.directory->kvWindowRecords() : files.directory->kvRecords(),
-                                       tag, kvLabelBytes},
-          kvFiles[part].options));
-    files.states = std::make_shared<model::SlotFile>(
-        stateSlotBytes, budget,
-        model::SlotFile::Persistence{files.directory->stateSlots(),
-                                     files.directory->stateRecords(), tag, sizeof(StateLabel)},
-        stateOptions);
-    return files;
-  } catch (const std::exception &error) {
-    logLine("Persistent cache disabled (", error.what(), "); this process keeps a temporary cache.");
-    return {};
-  }
-}
-
-void reportDiskTier(const DiskSpace &space, const model::DiskBudget &budget, uint64_t writesPerDay,
-                    std::string_view files, uint64_t kvSlotBytes, uint64_t stateBytes) {
-  std::ostringstream line;
-  line << "SSD cache: up to " << gibibytes(budget.limitBytes()) << " of " << files;
-  if (space.othersBytes())
-    line << " beside " << gibibytes(space.othersBytes()) << " of other caches there";
-  const std::optional<DiskVolume> &volume = space.volume();
-  line << " (";
-  if (!space.followed()) {
-    line << "its quota, on a volume whose free space it does not follow";
-  } else {
-    if (budget.limitBytes() < budget.capacityBytes())
-      line << (space.automatic() ? "a quarter of the " : "the ")
-           << gibibytes(diskRoomBytes(*volume, space.heldBytes()))
-           << " its volume has";
-    else
-      line << (space.automatic() ? "its automatic quota" : "its quota") << ", while its volume has room";
-    line << " beyond the " << gibibytes(diskFloorBytes(volume->sizeBytes)) << " it keeps free";
-  }
-  line << ")";
-  if (writesPerDay)
-    line << "; a write budget of " << gibibytes(writesPerDay)
-         << " a day, starting with a quarter of a day's; while it is spent the cache writes nothing and "
-            "keeps to memory until it refills";
-  line << "; ";
-  if (kvSlotBytes)
-    line << "KV pages of " << kvSlotBytes / 1024 << " KiB and ";
-  line << "states of " << mebibytes(stateBytes) << " MiB, a state's write staging through "
-       << mebibytes(stateBytes) << " MiB of the memory plan"
-       << (writesPerDay ? ", given back while the write budget is spent" : "") << "; --max-cache-disk 0 turns it off.";
-  logLine(line.str());
-}
-
-// All empty when the tier is off; only `kv` is empty when just the KV files could not be made.
-struct DiskTier final {
-  std::shared_ptr<model::DiskBudget> budget;
-  std::shared_ptr<model::SlotFile> states;
-  std::vector<std::shared_ptr<model::SlotFile>> kv;
-  PersistentCacheFiles persistent;
-  std::unique_ptr<DiskSpace> space;
-  // Set when the tier is off although it had a quota.
-  std::string offReason;
-};
-
-// The automatic tier needs room for two states and 1 GiB of KV, but not for a relaunch that spills.
-DiskTier openDiskTier(const RuntimeResourcesConfig &config, const std::string &cacheNamespace,
-                      uint64_t quotaBytes, const std::vector<KvFile> &kvFiles, uint32_t kvLabelBytes,
-                      uint64_t stateBytes, const model::SlotFile::Options &stateOptions, bool relaunchSpills,
-                      const std::shared_ptr<model::SsdReaders> &readers) {
-  DiskTier tier;
-  // Room an automatic persistent tier may take. Listed before this start holds its own cache.
-  const std::vector<CacheDirectory::Idle> rootCaches =
-      config.cacheRoot.empty() ? std::vector<CacheDirectory::Idle>{} : CacheDirectory::idle(config.cacheRoot);
-  const uint64_t stateSlotBytes = model::SlotFile::slotBytesFor(stateBytes);
-  if (quotaBytes) {
-    tier.budget = std::make_shared<model::DiskBudget>(quotaBytes);
-    if (config.cacheDiskWritesPerDay)
-      tier.budget->setWriteBudget(config.cacheDiskWritesPerDay);
-    std::optional<std::string> rootRefusal, temporaryRefusal;
-    if (config.cacheDisk.automatic) {
-      const uint64_t minimumBytes = 2 * stateSlotBytes + (uint64_t{1} << 30);
-      std::error_code ignored;
-      temporaryRefusal = automaticDiskRefusal(
-          config.diskVolume(std::filesystem::temp_directory_path(ignored)), 0, relaunchSpills ? 0 : minimumBytes);
-      if (config.persistentCache && !config.cacheRoot.empty()) {
-        uint64_t heldBytes = 0;
-        for (const CacheDirectory::Idle &cache : rootCaches)
-          heldBytes += cache.bytes;
-        rootRefusal = automaticDiskRefusal(config.diskVolume(config.cacheRoot), heldBytes, minimumBytes);
-      }
-    }
-    if (config.persistentCache && !rootRefusal) {
-      tier.persistent = openPersistentCache(config.cacheRoot, cacheNamespace, kvFiles, kvLabelBytes,
-                                            stateSlotBytes, stateOptions, tier.budget,
-                                            config.cancelled);
-      tier.states = tier.persistent.states;
-    }
-    if (!tier.states && temporaryRefusal) {
-      if (rootRefusal)
-        tier.offReason = "for its root, " + *rootRefusal + "; for temporary files, " + *temporaryRefusal;
-      else
-        tier.offReason = config.persistentCache ? "for temporary files, " + *temporaryRefusal : *temporaryRefusal;
-    } else if (!tier.states) {
-      if (rootRefusal)
-        logLine("Persistent cache off: ", *rootRefusal, "; the SSD cache keeps temporary files.");
-      try {
-        tier.states = std::make_shared<model::SlotFile>(stateSlotBytes, tier.budget, stateOptions);
-      } catch (const std::exception &error) {
-        tier.offReason = error.what();
-      }
-    }
-    if (!tier.offReason.empty()) {
-      logLine("SSD cache off: ", tier.offReason, "; the state staging the plan set aside stays unused.");
-      tier.budget.reset();
-    }
-  }
-  // After the open: this start's own cache is held by now, and a held one stays.
-  CacheDirectory::removeStale(rootCaches, kStaleCache);
-  if (!tier.budget)
-    return tier;
-  tier.kv = tier.persistent.kv;
-  try {
-    for (size_t part = tier.kv.size(); part < kvFiles.size(); ++part)
-      tier.kv.push_back(std::make_shared<model::SlotFile>(kvFiles[part].slotBytes, tier.budget, kvFiles[part].options));
-  } catch (const std::exception &error) {
-    tier.kv.clear();
-    logLine("SSD cache KV storage disabled; state storage remains enabled (", error.what(), ").");
-  }
-  // Links are resolved now, so that a measure after the folder went still reads the volume of the open files.
-  std::vector<std::shared_ptr<model::SlotFile>> files{tier.states};
-  files.insert(files.end(), tier.kv.begin(), tier.kv.end());
-  const std::filesystem::path directory =
-      tier.persistent.directory ? config.cacheRoot : std::filesystem::temp_directory_path();
-  std::error_code unresolved;
-  std::filesystem::path resolved = std::filesystem::canonical(directory, unresolved);
-  if (unresolved)
-    resolved = directory;
-  tier.space = std::make_unique<DiskSpace>(
-      tier.budget, config.cacheDisk.automatic, std::move(files),
-      [diskVolume = config.diskVolume, resolved] { return diskVolume(resolved); }, readers,
-      tier.persistent.directory ? resolved : std::filesystem::path{});
-  reportDiskTier(*tier.space, *tier.budget, config.cacheDiskWritesPerDay,
-                 tier.persistent.directory
-                     ? "persistent files in " + tier.persistent.directory->path().string()
-                     : "temporary files in " + directory.string(),
-                 tier.kv.empty() ? 0 : std::accumulate(kvFiles.begin(), kvFiles.end(), uint64_t{0},
-                                                       [](uint64_t bytes, const KvFile &file) {
-                                                         return bytes + file.slotBytes;
-                                                       }),
-                 stateBytes);
-  return tier;
-}
 
 RuntimeResourcesError planRefusal(const StreamedMemoryResult &result, uint64_t configuredLimitBytes,
                                   uint64_t hardBudgetBytes, const model::StreamableWeights &streamable,
@@ -849,18 +653,7 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
   const kv::SlotFormat kvFormat(kvLayout);
   const bool kvMaySpill = config.model.capabilities.sparseKv && kvLayout.spillable();
   // Once the files open the room can only be lower, so the floors the stores were sized beside only shrink.
-  uint64_t activeLimitBytes = cacheDiskBytes;
-  if (kvMaySpill) {
-    std::error_code ignored;
-    const bool root = config.persistentCache && !config.cacheRoot.empty();
-    uint64_t heldBytes = 0;
-    if (root)
-      for (const CacheDirectory::Idle &cache : CacheDirectory::idle(config.cacheRoot))
-        heldBytes += cache.bytes;
-    activeLimitBytes = volumeLimitBytes(
-        cacheDiskBytes,
-        config.diskVolume(root ? config.cacheRoot : std::filesystem::temp_directory_path(ignored)), heldBytes);
-  }
+  uint64_t activeLimitBytes = kvMaySpill ? activeRoomBytes(config, cacheDiskBytes) : cacheDiskBytes;
   bool kvFileOpen = true;
   ops::ExecutionPlans operators(device, config.model.activations(config.int8Activations));
 
@@ -1093,17 +886,9 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
 
   try {
     // Planned again with the room the files have: floors only shrink. A relaunch opens them whatever the room.
-    const std::string cacheNamespace = persistentCacheNamespace(cacheIdentity, stateLayout);
-    std::vector<KvFile> kvFiles;
-    for (const kv::Component part : kv::kAllComponents)
-      if (kvLayout.components() & kv::componentBit(part))
-        kvFiles.push_back({model::SlotFile::slotBytesFor(kvFormat.payloadBytes(part)),
-                           {.segments = kvFormat.segments(part), .deferWrites = readers->criticalBusyProbe()}});
-    const model::SlotFile::Options stateFileOptions{.deferWrites = readers->criticalBusyProbe()};
-    DiskTier disk = openDiskTier(config, cacheNamespace, stateStagingBytes ? cacheDiskBytes : 0, kvFiles,
-                                 kvSlotLabelBytes(kvFiles.size() > 1), stateBytes,
-                                 stateFileOptions, config.relaunchContext && memoryPlan.breakdown().kvSpill.enabled,
-                                 readers);
+    DiskTier disk = openDiskTier(config, persistentCacheNamespace(cacheIdentity, stateLayout),
+                                 stateStagingBytes ? cacheDiskBytes : 0, kvLayout, stateBytes,
+                                 config.relaunchContext && memoryPlan.breakdown().kvSpill.enabled, readers);
     if (memoryPlan.breakdown().kvSpill.enabled) {
       kvFileOpen = !disk.kv.empty();
       if (disk.budget)

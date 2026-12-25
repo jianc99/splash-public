@@ -360,6 +360,7 @@ ENGINE_MM_SOURCES := \
 	runtime/model/SafetensorsCheckpoint.mm \
 	runtime/model/ModelDescriptor.mm \
 	runtime/engine/ThermalState.mm \
+	runtime/engine/DiskTier.mm \
 	runtime/engine/RuntimeResources.mm \
 	runtime/engine/Bootstrap.mm \
 	runtime/VideoFrames.mm \

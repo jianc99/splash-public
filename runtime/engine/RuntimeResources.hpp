@@ -4,8 +4,7 @@
 #include "engine/AneFfnStartup.hpp"
 #include "engine/MemoryPlan.hpp"
 #include "engine/Cache.hpp"
-#include "engine/CacheDirectory.hpp"
-#include "engine/DiskSpace.hpp"
+#include "engine/DiskTier.hpp"
 #include "engine/Engine.hpp"
 #include "engine/MemoryGovernor.hpp"
 #include "engine/KvPageTier.hpp"
@@ -73,13 +72,6 @@ struct RuntimeCacheIdentity {
 // By all that its copies depend on, but not the build: a change to what a copy holds must bump the cache's format.
 [[nodiscard]] std::string persistentCacheNamespace(const RuntimeCacheIdentity &identity,
                                                    const model::CompositeStateLayout &states);
-
-// `kv` holds one file per kv::Component, base first.
-struct PersistentCacheFiles final {
-  std::unique_ptr<CacheDirectory> directory;
-  std::vector<std::shared_ptr<model::SlotFile>> kv;
-  std::shared_ptr<model::SlotFile> states;
-};
 
 [[nodiscard]] std::string startMemoryRefusal(std::string_view why);
 
