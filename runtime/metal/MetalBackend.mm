@@ -303,6 +303,18 @@ id<MTLLibrary> loadLibrary(id<MTLDevice> device, const std::string &metallibPath
     return library;
 }
 
+id<MTLCommandBuffer> newCommandBuffer(id<MTLCommandQueue> queue) {
+    id<MTLCommandBuffer> buffer = [queue commandBuffer];
+    if (!buffer) throw MetalBackendError("unable to create Metal command buffer");
+    return buffer;
+}
+
+id<MTLComputeCommandEncoder> newEncoder(id<MTLCommandBuffer> buffer) {
+    id<MTLComputeCommandEncoder> encoder = [buffer computeCommandEncoder];
+    if (!encoder) throw MetalBackendError("unable to create Metal compute encoder");
+    return encoder;
+}
+
 // Any thread may call this: it touches no backend state, and Metal's device and library are thread-safe.
 id<MTLComputePipelineState> createPipeline(id<MTLDevice> device, id<MTLLibrary> source,
                                            std::string_view name, std::span<const uint32_t> constants,
@@ -1590,35 +1602,29 @@ struct MetalBackend::Impl {
 
     // Ends `command` with host step `step` and returns the buffer for the dispatches after it. That is always a new
     // buffer: only a buffer's start makes what the CPU wrote visible to the GPU, a wait inside one does not.
-    template <class Fail>
     id<MTLCommandBuffer> encodeHostStep(id<MTLCommandBuffer> command, std::vector<id<MTLCommandBuffer>> &leading,
                                         std::shared_ptr<HostSteps> &steps, uint64_t sequence, const EventStep &step,
-                                        HostStepJoin &join, Fail &&failEncoding) {
+                                        HostStepJoin &join) {
         if (!steps) {
             steps = std::make_shared<HostSteps>();
             steps->backend = asyncState;
             steps->sequence = sequence;
             steps->readyEvent = [device newSharedEvent];
-            if (!steps->readyEvent) failEncoding("unable to create Metal shared event");
+            if (!steps->readyEvent) throw MetalBackendError("unable to create Metal shared event");
             if (hostStepSpin) steps->releases = hostStepSpin->releases;
         }
         const uint64_t ready = steps->steps.size() + 1;
         [command encodeSignalEvent:steps->readyEvent value:ready];
         HostStepJoin made;
-        if (step.beside) {
-            made.beside = [queue commandBuffer];
-            if (!made.beside) failEncoding("unable to create Metal command buffer");
-        }
+        if (step.beside) made.beside = newCommandBuffer(queue);
         std::optional<uint32_t> released;
         if (step.gpu == HostStepGpu::Awake && hostStepSpin) {
-            made.awake = [queue commandBuffer];
-            if (!made.awake) failEncoding("unable to create Metal command buffer");
+            made.awake = newCommandBuffer(queue);
             // Without this wait the spin could run ahead of the work before the step and hold it up.
             [made.awake encodeWaitForEvent:steps->readyEvent value:ready];
-            released = encodeSpin(*hostStepSpin, made.awake, kHostStepWaitLoads, failEncoding);
+            released = encodeSpin(*hostStepSpin, made.awake, kHostStepWaitLoads);
         }
-        made.next = [queue commandBuffer];
-        if (!made.next) failEncoding("unable to create Metal command buffer");
+        made.next = newCommandBuffer(queue);
         steps->steps.push_back(
             {ready, step.work, step.timed, step.then, command, made.next, 0.0, 0.0, released, steps->lastBeside});
         if (made.beside) steps->lastBeside = made.beside;
@@ -1649,10 +1655,8 @@ struct MetalBackend::Impl {
     }
 
     // Encodes one thread that spins until the release counter reaches the returned value, at most `loads` loads.
-    template <class Fail>
-    static uint32_t encodeSpin(HostStepSpin &spin, id<MTLCommandBuffer> buffer, uint32_t loads, Fail &&fail) {
-        id<MTLComputeCommandEncoder> encoder = [buffer computeCommandEncoder];
-        if (!encoder) fail("unable to create Metal compute encoder");
+    static uint32_t encodeSpin(HostStepSpin &spin, id<MTLCommandBuffer> buffer, uint32_t loads) {
+        id<MTLComputeCommandEncoder> encoder = newEncoder(buffer);
         const uint32_t release[2] = {++spin.sequence, loads};
         [encoder setComputePipelineState:spin.pipeline];
         [encoder setBuffer:spin.releases offset:0 atIndex:0];
@@ -1667,22 +1671,20 @@ struct MetalBackend::Impl {
     enum class SpinCheck : uint8_t { Seen, Unseen, Late };
 
     SpinCheck runSpinCheck(HostStepSpin &spin) {
-        const auto fail = [](std::string message) { throw MetalBackendError(std::move(message)); };
         id<MTLCommandQueue> checkQueue = [device newCommandQueue];
-        if (!checkQueue) fail("unable to create Metal command queue");
+        if (!checkQueue) throw MetalBackendError("unable to create Metal command queue");
         const auto *seen = reinterpret_cast<const uint32_t *>(
             static_cast<const uint8_t *>(spin.releases.contents) + kHostStepSeenOffset);
         for (const auto delay : kHostStepCheckDelays) {
-            id<MTLCommandBuffer> buffer = [checkQueue commandBuffer];
-            if (!buffer) fail("unable to create Metal command buffer");
-            const uint32_t value = encodeSpin(spin, buffer, hostStepCheckLoads(delay), fail);
+            id<MTLCommandBuffer> buffer = newCommandBuffer(checkQueue);
+            const uint32_t value = encodeSpin(spin, buffer, hostStepCheckLoads(delay));
             [buffer commit];
             std::this_thread::sleep_for(delay);
             const double released = awakeSeconds();
             release(spin.releases, value);
             [buffer waitUntilCompleted];
             if (buffer.status != MTLCommandBufferStatusCompleted)
-                fail("a GPU spin failed: " + errorDescription(buffer.error));
+                throw MetalBackendError("a GPU spin failed: " + errorDescription(buffer.error));
             // A spin that was not running at its release shows nothing: try again with a later release.
             if (buffer.GPUStartTime >= released || buffer.GPUEndTime <= released) continue;
             // Nor does one that saw it at its first load, as the release may have come before.
@@ -1780,7 +1782,6 @@ struct MetalBackend::Impl {
         ticketState->sequence = asyncState->beginSubmission();
         if (continuesTail) continued = std::move(tail);
 
-        auto failEncoding = [](std::string message) { throw MetalBackendError(std::move(message)); };
         // Why a second part or the tail was not built.
         std::exception_ptr unbuilt;
 
@@ -1794,10 +1795,7 @@ struct MetalBackend::Impl {
             // A failure here marks the backend unhealthy. The buffers handed on still run, so the backend keeps their
             // allocations, and their submission, which owners read as a command in flight before they free memory.
             try {
-                id<MTLCommandBuffer> command = [queue commandBuffer];
-                if (!command) {
-                    failEncoding("unable to create Metal command buffer");
-                }
+                id<MTLCommandBuffer> command = newCommandBuffer(queue);
                 ticketState->wallStart = wallStart;
                 const auto commitEncoded = [&](id<MTLCommandBuffer> buffer) {
                     if (const std::shared_ptr<HostSteps> &steps = ticketState->hostSteps)
@@ -1829,7 +1827,7 @@ struct MetalBackend::Impl {
                             }
                             if (step->kind == EventStep::Kind::Host || step->kind == EventStep::Kind::Hold) {
                                 command = encodeHostStep(command, leading, ticketState->hostSteps,
-                                                         ticketState->sequence, *step, join, failEncoding);
+                                                         ticketState->sequence, *step, join);
                                 if (step->beside) joinAt = encoded + step->beside;
                                 continue;
                             }
@@ -1850,10 +1848,7 @@ struct MetalBackend::Impl {
                             }];
                             leading.push_back(command);
                             commitEncoded(command);
-                            command = [queue commandBuffer];
-                            if (!command) {
-                                failEncoding("unable to create Metal command buffer");
-                            }
+                            command = newCommandBuffer(queue);
                         }
                     };
                     // By argument table entry. The ticket and the dispatches keep the buffers alive.
@@ -1865,10 +1860,7 @@ struct MetalBackend::Impl {
                         const PreparedDispatch &item = dispatches[index];
                         const ComputeDispatch &dispatch = *item.source;
                         if (!encoder) {
-                            encoder = [command computeCommandEncoder];
-                            if (!encoder) {
-                                failEncoding("unable to create Metal compute encoder");
-                            }
+                            encoder = newEncoder(command);
                             encoderResidency.begin(encoder);
                         }
                         [encoder setComputePipelineState:item.pipeline];
@@ -1953,12 +1945,7 @@ struct MetalBackend::Impl {
                         unbuilt = std::current_exception();
                         ticketState->completion = {};
                     }
-                    if (ahead) {
-                        command = [queue commandBuffer];
-                        if (!command) {
-                            failEncoding("unable to create Metal command buffer");
-                        }
-                    }
+                    if (ahead) command = newCommandBuffer(queue);
                     if (prepared) {
                         ticketState->retainedAllocations.insert(
                             ticketState->retainedAllocations.end(),
@@ -2002,8 +1989,7 @@ struct MetalBackend::Impl {
                 }
                 if (preparedTail) {
                     try {
-                        command = [queue commandBuffer];
-                        if (!command) failEncoding("unable to create Metal command buffer");
+                        command = newCommandBuffer(queue);
                         encode(preparedTail->dispatches, preparedTail->tables, {});
                         auto made = std::make_shared<CommandTail>();
                         made->buffer = command;
