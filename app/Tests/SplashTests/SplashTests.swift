@@ -2469,6 +2469,26 @@ struct ModelFamilyTests {
         #expect(!state.family(of: file.path).uses("--state-format"))
     }
 
+    @Test func theLastModelStartsWithTheAppWhereAsked() async throws {
+        let fake = try FakeRuntime("splash-start-last", launcher: "stepped_server")
+        defer { try? FileManager.default.removeItem(at: fake.root) }
+        let last = "a/Second-GGUF:Q4"
+        for model in ["a/First-GGUF:Q4", last] { try fake.install(model) }
+        /// The model that starts as the app opens.
+        func opened(_ change: (AppState) -> Void) async -> String? {
+            let state = fake.state()
+            defer { state.quit() }
+            await state.launch()
+            state.startLastModel()
+            change(state)
+            return state.server.running ? state.server.model : nil
+        }
+        #expect(await opened { $0.options["--port"] = String(fake.port); $0.selection = last } == nil)
+        #expect(await opened { $0.startsLastModel = true } == nil)
+        #expect(await opened { $0.selection = "a/Gone-GGUF:Q4" } == last)
+        #expect(await opened { _ in } == nil)
+    }
+
     /// The card offers a model the options its family can use, and a start passes only those; model
     /// files on this Mac, whose family is not known until a start prepares them, get them all. The
     /// models are listed once launched, a model added is picked once listed, and the model that runs
