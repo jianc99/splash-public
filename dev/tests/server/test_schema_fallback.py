@@ -514,7 +514,7 @@ class SchemaFallbackTests(HarnessTestCase):
             ({"multipleOf": 0.01}, cents, ("0.075",)),
             ({"multipleOf": 0.1}, ("0.3", "0.7", "2.3"), ("0.35",)),
             ({"multipleOf": 2}, ("4", "100"), ("3", "4.5")),
-            ({"multipleOf": 0.25, "maximum": 2.5}, ("2.50", "-0.25"), ("2.75",)),
+            ({"multipleOf": 0.15, "maximum": 2.1}, ("2.10", "-0.15"), ("2.25",)),
             ({"exclusiveMinimum": 0}, ("0.50", "10.0"), ("0", "0.0", "-0.5")),
             ({"exclusiveMaximum": -5}, ("-5.50", "-6"), ("-5", "-5.0", "5.5")),
             ({"minimum": -1, "maximum": 1}, ("-0.50", "0", "0.90"), ("-1.1",)),

@@ -260,9 +260,9 @@ def _restate_bounds(node):
             # Two doubles on, as LLGuidance may read a bound one off: below 1e15 no integer.
             past = math.nextafter(past, math.inf, steps=2)
             least = max(least, past, LEAST_NUMBER)
-        elif step and least % 1 and (least / step).is_integer():
+        elif step and least % 1:
             # By steps of 0.25 it writes 2.5 as 2.50 alone, which a bound of 2.5 refuses.
-            least -= step / 2
+            least = math.nextafter(least, -math.inf, steps=2)
         if least > -math.inf:
             node[inclusive] = sign * least
         limits.append(max(least, past))
