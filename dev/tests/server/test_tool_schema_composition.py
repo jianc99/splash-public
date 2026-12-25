@@ -187,7 +187,6 @@ class ToolSchemaCompositionTests(HarnessTestCase):
             self.check_arguments(schema, arguments)
 
     def test_shared_enumerations_are_read_once(self):
-        # Read along every path, deciding the values would take 2**40 steps.
         depth = 40
         definitions = {
             f"d{i}": {
