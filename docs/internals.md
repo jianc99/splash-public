@@ -337,7 +337,9 @@ In a prompt's last layer only the last row of each sequence is read, so only
 those rows go on past its attention (`QwenTarget::planOutputRows`). Every row
 still writes its K/V. A MoE target's read rows then share their experts with
 fewer rows than in a whole chunk, and so differ from a whole chunk's by rounding
-(a KL of about 1e-8, at most 7e-6 on Qwen4-35B-A3B).
+(a KL of about 1e-8, at most 7e-6 on Qwen4-35B-A3B). Mistral 5's draft reads the last
+layer, so there this holds in the chunks from which it captures no row, whose rows before
+the last only advance the state of the layer's delta product.
 
 ### Which bits may change
 
@@ -440,8 +442,9 @@ in full.
 | more than 64 of a prompt, with int8 activations | [int8 prefill tile](#int8-activation-prefill) for the formats it takes | never |
 
 A projection takes the int8 tile only if every segment's format does, except by segment
-(`Projection::int8BySegment`: Mistral 5), where past 128 rows the others run the bf16
-tile.
+(`Projection::int8BySegment`: Mistral 5's attention), where past 128 rows the others run the
+bf16 tile. One whose publisher keeps its inputs in bf16 never does (`Projection::bf16Inputs`:
+Mistral 5's delta products and the projections around its experts).
 
 Two groups of formats go their own way: rotated PQ2_0 ([rotated
 projections](#rotated-projections)) and [oQh](#oqh-tiles). A family trained with

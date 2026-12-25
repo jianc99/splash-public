@@ -440,14 +440,15 @@ public:
   // Call once the draft went to the GPU: waking the readers earlier on the engine thread delays the draft.
   virtual void startVerifyReads();
   [[nodiscard]] virtual PromptReads *promptReads() noexcept { return nullptr; }
-  // For the first tokens after prompts; a decode step's forward ends in a head of its own.
+  // For the first tokens after prompts; a decode step's forward ends in a head of its own. Reads the hidden rows as
+  // they are: a family whose layers do not end in the final norm norms them into finalHidden first.
   virtual void addHeadBatch(metal::CommandGraph &graph, metal::MetalBuffer hidden,
                             metal::MetalBuffer finalHidden, metal::MetalBuffer logits,
-                            uint32_t rows, ops::LinearScratch scratch) const = 0;
+                            uint32_t rows, ops::LinearScratch scratch) const;
   // The inputs a family makes itself of the verify rows the draft's selector writes.
   virtual void addVerifyInput(metal::CommandGraph &graph, const QwenVerifyInput &input) const;
   void addEmbedding(metal::CommandGraph &graph, metal::MetalBuffer tokens,
-                    metal::MetalBuffer hidden, uint32_t rows) const;
+                    metal::MetalBuffer hidden, uint32_t rows, ops::StepKind step) const;
   // The embeddings of the draft's own tokens, normed where the target's first layer reads them through a norm.
   virtual void addDraftEmbedding(metal::CommandGraph &graph, metal::MetalBuffer tokens,
                                  metal::MetalBuffer hidden, uint32_t rows) const;
@@ -474,7 +475,7 @@ protected:
   // The table that the rows' embeddings are gathered from, by what this leaves in `tokens`; `written`: the host has
   // written these, else the command's work before.
   [[nodiscard]] virtual ops::EmbeddingWeights tokenTable(metal::CommandGraph &graph, metal::MetalBuffer &tokens,
-                                                         uint32_t rows, bool written) const;
+                                                         uint32_t rows, ops::StepKind step, bool written) const;
   QwenTarget(const QwenTargetWeightsBase &weights, const QwenTargetGeometry &geometry, metal::MetalBackend &backend,
              const ops::ExecutionPlans &operators);
 
@@ -689,8 +690,12 @@ protected:
   }
   void addCapture(metal::CommandGraph &graph, uint32_t slot, metal::MetalBuffer output, uint32_t sourceRow,
                   metal::MetalBuffer captured, uint32_t destinationRow, uint32_t rows) const;
-  // The last layer outputs each sequence's last row alone when it is an attention layer the draft does not read.
-  void planOutputRows(PrefillStep &step, uint32_t index) const;
+  // The last layer outputs each sequence's last row alone, unless its output is to be `whole`.
+  void planOutputRows(PrefillStep &step, uint32_t index, bool whole) const;
+  // Where only an attention layer gathers its read rows, and the draft may read any of a layer it captures.
+  void planOutputRows(PrefillStep &step, uint32_t index) const {
+    planOutputRows(step, index, !geometry_.isFullAttentionLayer(index) || geometry_.captureSlot(index));
+  }
   // Gathers the read rows into `gathered`, by default the normalized rows, which the input projection has read.
   [[nodiscard]] metal::MetalBuffer addReadResidual(const PrefillStep &step, metal::MetalBuffer rows,
                                                    metal::MetalBuffer gathered = {}) const;

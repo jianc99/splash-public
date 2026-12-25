@@ -50,6 +50,8 @@ model::DFlashDraftLayout draftOf(std::string_view family) {
     return test::inkling2Draft();
   if (family == model::MuseGlimmerLayout{}.family)
     return test::museGlimmerDraft();
+  if (family == model::NemoChonkLayout{}.family)
+    return test::nemoChonkDraft();
   throw std::logic_error(std::string(family) + " has no draft to take its values with");
 }
 

@@ -340,6 +340,11 @@ ENGINE_CPP_SOURCES := \
 	runtime/model/MuseGlimmerGguf.cpp \
 	runtime/model/MuseGlimmerSafetensors.cpp \
 	runtime/model/MuseGlimmerTarget.cpp \
+	runtime/model/NemoChonk.cpp \
+	runtime/model/NemoChonkGguf.cpp \
+	runtime/model/NemoChonkSafetensors.cpp \
+	runtime/model/NemoChonkSteps.cpp \
+	runtime/model/NemoChonkTarget.cpp \
 	runtime/model/InklingVision.cpp \
 	runtime/model/MuseGlimmerVision.cpp \
 	runtime/model/PixtralVision.cpp \

@@ -2229,6 +2229,69 @@ void testDraftHeads(const std::filesystem::path &fixtures) {
             "RadixArk's draft config was accepted with " + std::string(refused.to));
 }
 
+// Mistral 5 Nano's config derived from a GGUF and in its MLX conversion. Its
+// draft names sublayers, has an epsilon of its own and ranked more candidates.
+void testNemoChonk(const std::filesystem::path &fixtures) {
+  const std::filesystem::path family = fixtures / "nemochonk-nano-95b-a7b";
+  SourceModel nested = mlxModel(fixtures, "nemochonk-nano-95b-a7b"),
+              gguf = nested.with(&SourceModel::record, R"("mlx-affine")", R"("gguf")");
+  nested.config = text(family / "mlx-config.json");
+  for (const SourceModel *source : {&gguf, &nested}) {
+    const model::ModelDescriptor described = inspect(*source);
+    const auto *target = std::get_if<model::NemoChonkLayout>(&described.target);
+    require(target && *target == model::NemoChonkLayout{} && described.draft == test::nemoChonkDraft() &&
+                described.valid() && described.targetKvLayout.attentionLayers == 8 &&
+                described.stateLayout.target.layers == 32,
+            "a config of Mistral 5 Nano made another descriptor: " + source->config.substr(0, 60));
+  }
+  struct Refused final {
+    const SourceModel &source;
+    std::string_view from, to, error;
+  };
+  for (const Refused &refused : std::initializer_list<Refused>{
+           {gguf, "M-M-M*", "M-MEM*", "text config hybrid_layer_pattern mismatch"},
+           {gguf, R"("router_bias_space": "score")", R"("router_bias_space": "logit")",
+            "text config router_bias_space mismatch: GGUF logit, runtime score"},
+           {gguf, R"("num_residual_streams": 3)", R"("num_residual_streams": 4)",
+            "text config num_residual_streams mismatch"},
+           {nested, R"("linear_decay_lower_bound": null)", R"("linear_decay_lower_bound": -20.0)",
+            "text config linear_decay_lower_bound is unsupported"},
+           {nested, R"("F")", R"("S")", "text config index_topk_pattern shares an indexer"},
+           {nested, R"("linear_num_householder": 3)", R"("linear_num_householder": 2)",
+            "text config linear_num_householder mismatch"}})
+    refuses(refused.source.with(&SourceModel::config, refused.from, refused.to), refused.error,
+            "a Mistral 5 Nano config with " + std::string(refused.to) + " was accepted");
+  // Conversions under Mistral's own names keep a flat config, which counts
+  // sublayers, and other tensors.
+  SourceModel flat = nested;
+  flat.config = R"({"model_type":"nemochonk","hidden_size":3072,"num_hidden_layers":72,"gdp":{"n_qk_heads":24}})";
+  refuses(flat,
+          "no supported model has this architecture (its config has no text_config and is of model type nemochonk)",
+          "a Mistral 5 Nano conversion under Mistral's own names was accepted");
+  // With its tower, whose projector's keys stand beside the vision config.
+  const SourceModel seeing =
+      nested.with(&SourceModel::record, R"("vision_format":"none")", R"("vision_format":"safetensors")");
+  const model::ModelDescriptor described = inspect(seeing);
+  require(described.hasVision() && described.vision == ops::visionLayout(ops::VisionTower::Pixtral, 3072) &&
+              described.capabilities.imageRowBreaks && described.capabilities.imagePatchPixels == 14,
+          "Mistral 5 Nano's config with a tower made another descriptor");
+  for (const auto &[from, to, error] : std::initializer_list<std::array<std::string_view, 3>>{
+           {R"("num_hidden_layers": 30)", R"("num_hidden_layers": 24)", "vision config num_hidden_layers mismatch"},
+           {R"("spatial_merge_size": 2)", R"("spatial_merge_size": 1)", "config spatial_merge_size mismatch"},
+           {R"("projector_gelu_tanh_approximate": true)", R"("projector_gelu_tanh_approximate": false)",
+            "config projector_gelu_tanh_approximate must be true"}})
+    refuses(seeing.with(&SourceModel::config, from, to), error,
+            "a Mistral 5 Nano tower with " + std::string(to) + " was accepted");
+  for (const auto &[from, to, error] : std::initializer_list<std::array<std::string_view, 3>>{
+           {R"("tap_mode": "readout")", R"("tap_mode": "block_readout")",
+            "draft config dflash_config tap_mode mismatch: checkpoint block_readout, runtime readout"},
+           {"\n      5,", "\n      6,", "draft config target_layer_ids 6 names no mixer of the target's"},
+           {R"("num_target_layers": 72)", R"("num_target_layers": 40)",
+            "draft config num_target_layers mismatch: checkpoint 40, runtime 72"}})
+    refuses(gguf.with(&SourceModel::draft, from, to), error,
+            "a Mistral 5 Nano draft with " + std::string(to) + " was accepted");
+}
+
 // Qwen4-35B-A3B's drafts read at each id the mix the next layer's mixer
 // reads (DraftReads::NextMix), as RadixArk's was trained:
 // its config leaves target_hidden_reduction to the target, may state
@@ -2241,7 +2304,8 @@ void testNextLayerMix(const std::filesystem::path &fixtures) {
       text(family / "mlx-config.json"), text(family / "draft" / "config.json")};
   const model::ModelDescriptor radix = inspect(source);
   require(std::visit([](const auto &layout) { return layout.family; }, radix.target) == "Qwen4-35B-A3B" &&
-              std::visit([](const auto &layout) { return layout.draftReads == model::DraftReads::NextMix; }, radix.target) &&
+              std::visit([](const auto &layout) { return layout.draftReads; }, radix.target) ==
+                  model::DraftReads::NextMix &&
               radix.draft == test::qwen4_35bDraft(),
           "RadixArk's draft of Qwen4-35B-A3B's checkpoint did not read the next layer's mix");
   constexpr std::string_view selector = R"("selector_top_k": 16,)";
@@ -2466,14 +2530,15 @@ int main(int argc, char **argv) {
     testFlint(argv[1]);
     testInkling2(argv[1]);
     testMuseGlimmer(argv[1]);
+    testNemoChonk(argv[1]);
     checkFractionalBlocks(argv[1]);
     testNextLayerMix(argv[1]);
     testLoopAdapter(argv[1]);
     testDraftHeads(argv[1]);
     std::cout << "model configuration: every family, LoRA adapters, sources, one rule per value, quantization, vision, "
                  "pruned experts, the installer's check, YaRN, every family's RoPE frequencies and angles to 1M, Flint, "
-                 "Inkling-2-Mini, Muse Glimmer and its INT4 GGUF's blocks, the next layer's mix, loop adapters, draft "
-                 "heads PASS\n";
+                 "Inkling-2-Mini, Muse Glimmer and its INT4 GGUF's blocks, Mistral 5 Nano's four forms, the next "
+                 "layer's mix, loop adapters, draft heads PASS\n";
   } catch (const std::exception &error) {
     std::cerr << error.what() << '\n';
     return 1;

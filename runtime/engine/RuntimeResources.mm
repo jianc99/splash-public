@@ -192,9 +192,9 @@ void reportVerifyRows(model::VerifyRows rows, bool streamed) {
 
 // What lanes past the default cost: larger or streamed stores, else a context shorter than that of `fewer` lanes.
 void reportLanesPastDefault(EngineMemoryPlan &plan, const std::optional<EngineMemoryPlan> &fewer,
-                            const StreamedMemoryPlan &stores, const StreamedMemoryPlan &fewerStores, uint32_t lanes,
-                            uint32_t served) {
-  const auto storeCosts = [&](const char *part, uint64_t StreamedMemoryPlan::*bytes) {
+                            const StreamedMemoryPlan &stores, const StreamedMemoryPlan &fewerStores,
+                            std::string_view tableName, uint32_t lanes, uint32_t served) {
+  const auto storeCosts = [&](std::string_view part, uint64_t StreamedMemoryPlan::*bytes) {
     const uint64_t these = stores.*bytes, those = fewerStores.*bytes;
     if (these != those)
       logLine("A concurrency limit of ", lanes, " (--max-concurrent-requests) streams the ", part, " through ",
@@ -203,7 +203,7 @@ void reportLanesPastDefault(EngineMemoryPlan &plan, const std::optional<EngineMe
     return these != those;
   };
   const bool expertsCost = storeCosts("routed experts", &StreamedMemoryPlan::expertBytes);
-  const bool tableCosts = storeCosts("PLE table", &StreamedMemoryPlan::tableBytes);
+  const bool tableCosts = storeCosts(tableName, &StreamedMemoryPlan::tableBytes);
   if (!expertsCost && !tableCosts && fewer)
     if (const uint32_t more = plan.compareDefaultLanes(*fewer, served))
       logLine("A concurrency limit of ", lanes, " (--max-concurrent-requests) leaves ", served,
@@ -967,7 +967,7 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
       reportLanesPastDefault(memoryPlan,
                              planWith(stores, weights, inputsOf(model::ExecutionLimits::defaultLanes),
                                       stateStagingBytes, memoryPlan.breakdown().aneFfnBytes).plan,
-                             stores, fewerStores, config.lanes, served);
+                             stores, fewerStores, files.weights.tableName, config.lanes, served);
     memoryPlan.noteConcurrentRequests(served);
     reportConcurrentRequests(memoryPlan.breakdown(), served, loaded.expertStore(), stateLayout);
     const EngineMemoryBreakdown &budget = memoryPlan.breakdown();

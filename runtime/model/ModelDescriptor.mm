@@ -247,6 +247,7 @@ std::string_view sourceName(TargetSource source) {
 // Families that the README lists under another model's name, which errors also give.
 constexpr std::pair<std::string_view, std::string_view> kListedModels[]{
     {"Qwen3.5-122B-A10B", "Ornith-1.5-122B"},
+    {"NemoChonk-Nano-95B-A7B", "Mistral 5 Nano"},
 };
 
 template <class Layout> bool readsModelType(const Layout &layout, std::string_view type) {
@@ -522,6 +523,57 @@ void validateTextConfig(NSDictionary *text, const MuseGlimmerLayout &target, Tar
     requireEqual(requireString(text, @"hidden_activation", "text config hidden_activation"), "silu", name,
                  "text config hidden_activation");
   requireStatedBooleans(text, "text config", {{"attention_bias", false}, {"tie_word_embeddings", false}});
+}
+
+// Keys that only some configs state are checked where present.
+void validateTextConfig(NSDictionary *text, const NemoChonkLayout &target, TargetSource source) {
+  const std::string_view name = sourceName(source);
+  const auto requireText = [&](NSString *key, std::string_view expected) {
+    const std::string label = std::string("text config ") + key.UTF8String;
+    requireEqual(requireString(text, key, label), expected, name, label);
+  };
+  std::string pattern;
+  for (uint32_t block = 0; block < target.layers; ++block)
+    pattern += std::string(target.isFullAttentionLayer(block) ? "*" : "M") +
+               (target.mixes(block) ? "E" : target.dense(block) ? "-" : "");
+  requireText(@"hybrid_layer_pattern", pattern);
+  requireNumbers(text, name, "text config",
+                 {{"intermediate_size", target.intermediateSize},
+                  {"num_residual_streams", target.residualStreams},
+                  {"linear_num_key_heads", target.deltaProduct.heads},
+                  {"linear_key_head_dim", DELTA_PRODUCT_KEY},
+                  {"linear_value_head_dim", DELTA_PRODUCT_VALUE},
+                  {"linear_conv_kernel_dim", kGdnConvolutionTaps},
+                  {"n_routed_experts", target.experts},
+                  {"num_experts_per_tok", target.expertsPerToken},
+                  {"moe_intermediate_size", target.expertIntermediateSize},
+                  {"moe_latent_size", target.expertInputSize},
+                  {"n_shared_experts", 1},
+                  {"index_topk", target.indexerTopBlocks},
+                  {"index_n_heads", target.indexerHeads},
+                  {"index_head_dim", target.indexerHeadDimension}});
+  for (const ExpectedNumber &number : {ExpectedNumber{"linear_num_value_heads", target.deltaProduct.heads},
+                                       ExpectedNumber{"linear_num_householder", DELTA_PRODUCT_UPDATES},
+                                       ExpectedNumber{"eos_token_id", target.stopTokens.ids[0]}})
+    if (text[@(number.key)]) requireNumbers(text, name, "text config", {number});
+  requireStatedFloats(text, name, "text config",
+                      {{"rms_norm_eps", static_cast<float>(target.rmsEpsilon)},
+                       {"indexer_norm_eps", TOKEN_INDEXER_EPSILON},
+                       {"routed_scaling_factor", target.expertRoutedScale},
+                       {"activation_tanh_clamp_scale", 16.0F},
+                       {"wide_residual_max_forget", 0.1F}});
+  // Which the selection adds the bias to: a score, not a logit.
+  requireText(@"router_bias_space", "score");
+  requireText(@"scoring_func", "sigmoid");
+  requireBooleans(text, "text config", {{"norm_topk_prob", true}});
+  requireStatedBooleans(text, "text config", {{"tie_word_embeddings", false}});
+  if (stated(text, @"linear_decay_lower_bound"))
+    throw std::invalid_argument("text config linear_decay_lower_bound is unsupported: the decay has no limit");
+  // Each attending block has an indexer of its own.
+  if (text[@"index_topk_pattern"])
+    for (id indexer in requireArray(text, @"index_topk_pattern", "text config index_topk_pattern"))
+      if (![@[ @"F", @"D" ] containsObject:indexer])
+        throw std::invalid_argument("text config index_topk_pattern shares an indexer, which is unsupported");
 }
 
 uint32_t draftMaskToken(NSDictionary *draft, const QwenTargetDimensions &target) {
@@ -1103,8 +1155,34 @@ void validateMuseGlimmerVisionConfig(NSDictionary *vision, const ops::VisionLayo
                    "vision config rope_parameters", {{"rope_theta", SPLASH_MUSE_GLIMMER_VISION_ROPE_THETA}});
 }
 
-void validateVisionConfig(NSDictionary *vision, const ops::VisionLayout &layout,
-                          TargetSource source) {
+// The projector's keys stand beside the vision config.
+void validatePixtralVisionConfig(NSDictionary *config, NSDictionary *vision, const ops::VisionLayout &layout,
+                                 TargetSource source) {
+  requireEqual(requireString(vision, @"model_type", "vision config model_type"), "pixtral", sourceName(source),
+               "vision config model_type");
+  requireNumbers(vision, sourceName(source), "vision config",
+                 {{"num_hidden_layers", layout.depth},
+                  {"hidden_size", layout.hiddenSize},
+                  {"num_attention_heads", layout.heads},
+                  {"intermediate_size", layout.intermediateSize},
+                  {"patch_size", layout.patchSize},
+                  {"rope_theta", SPLASH_PIXTRAL_VISION_ROPE_THETA}});
+  if (stated(vision, @"rms_norm_eps"))
+    requireNumbers(vision, sourceName(source), "vision config", {{"rms_norm_eps", SPLASH_RMS_EPSILON_E5}});
+  requireEqual(requireString(vision, @"hidden_act", "vision config hidden_act"), "silu", sourceName(source),
+               "vision config hidden_act");
+  requireNumbers(config, sourceName(source), "config", {{"spatial_merge_size", layout.spatialMerge}});
+  requireBooleans(config, "config",
+                  {{"projector_gelu_tanh_approximate", true}, {"add_pre_mm_projector_layer_norm", true},
+                   {"adapter_bias", false}});
+}
+
+void validateVisionConfig(NSDictionary *config, const ops::VisionLayout &layout, TargetSource source) {
+  NSDictionary *vision = requireObject(config, @"vision_config", "vision config");
+  if (layout.tower == ops::VisionTower::Pixtral) {
+    validatePixtralVisionConfig(config, vision, layout, source);
+    return;
+  }
   if (layout.tower == ops::VisionTower::MuseGlimmer) {
     validateMuseGlimmerVisionConfig(vision, layout, source);
     return;
@@ -1243,8 +1321,7 @@ ModelDescriptor describeSourceModel(std::string name, std::string_view targetFor
   result.integerSchemes = std::move(schemes);
   if (targetSource == TargetSource::Safetensors) result.oqh = readOqh(config, *target);
   if (result.hasVision())
-    validateVisionConfig(requireObject(config, @"vision_config", "vision config"), result.vision,
-                         result.targetSource);
+    validateVisionConfig(config, result.vision, result.targetSource);
   return result;
 }
 
@@ -1273,7 +1350,7 @@ ModelDescriptor makeModelDescriptor(std::string name, TargetLayout target,
   std::visit(
       [&](const auto &layout) {
         result.capabilities = {layout.vocabularySize, layout.nativeContextTokens, sparseKvShape(layout),
-                               vision.patchSize, vision.videoPool};
+                               vision.patchSize, vision.videoPool, vision.rowBreaks};
         result.targetKvLayout = layout.kvLayout();
         result.stateLayout = {layout.gdnStateLayout(), draft.stateLayout()};
       },
@@ -1304,6 +1381,7 @@ bool ModelDescriptor::valid() const noexcept {
                (!capabilities.sparseKv || capabilities.sparseKv->blockTokens == SPLASH_ATTENTION_BLOCK_TOKENS) &&
                vision.tower == layout.visionTower && vision.outputHiddenSize == layout.hiddenSize &&
                capabilities.imagePatchPixels == vision.patchSize && capabilities.videoPool == vision.videoPool &&
+               capabilities.imageRowBreaks == vision.rowBreaks &&
                layout.hiddenSize == draft.hiddenSize &&
                draft.targetLayerCount && draft.targetLayerCount <= ExecutionLimits::maximumDraftTargetLayers &&
                draft.targetLayers[draft.targetLayerCount - 1] < layout.draftReadableLayers() &&

@@ -386,14 +386,9 @@ metal::MetalBuffer Inkling2LoopTarget::addPrefillEnd(PrefillStep &step) const {
   return output;
 }
 
-void Inkling2LoopTarget::addHeadBatch(metal::CommandGraph &graph, metal::MetalBuffer hidden, metal::MetalBuffer,
-                                      metal::MetalBuffer logits, uint32_t rows, ops::LinearScratch scratch) const {
-  addHead(graph, operators_.linear(), std::move(hidden), std::move(logits), rows, scratch, {});
-}
-
 void Inkling2LoopTarget::addDraftEmbedding(metal::CommandGraph &graph, metal::MetalBuffer tokens,
                                            metal::MetalBuffer hidden, uint32_t rows) const {
-  addEmbedding(graph, std::move(tokens), hidden, rows);
+  addEmbedding(graph, std::move(tokens), hidden, rows, ops::StepKind::Decode);
   ops::Normalization::addRms(graph, hidden, weights_.embeddingNorm, hidden, geometry_.hiddenSize, rows);
 }
 

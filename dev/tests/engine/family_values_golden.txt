@@ -135,3 +135,16 @@ state bf16 cell 0 lane 49610752 cached 7667712
 namespace int8 bf16 62df1aa7262c09e4c316017c581ebf68
 namespace bf16 bf16 63c55754231ea8bf949fbb57a6886054
 namespace q4_gs32_zpf16 bf16 8f4ea3e53c0ef0955f89beee264fbfe8
+family NemoChonk-Nano-95B-A7B
+facts experts 1 recurrent-state 1 streamed-table 1 sparse-kv 0 dense-ffn 0 context 1048576..1048576 activations auto
+kv layers 8 heads 1 dimension 256 index 128 values-token-major
+kv int8 page 166912 index-page 33792 alignment 512 extents 512..1024
+kv int8 extent-pages 1:0 31:0 32:0 63:0 64:0 127:0 128:0 129:0 255:0 256:0 257:0 511:0 512:512 1000:512 4095:512 4096:512 10000:512 65535:512 65536:512 100000:512 262144:512 1000000:512
+kv bf16 page 295936 index-page 33792 alignment 512 extents 512..512
+kv bf16 extent-pages 1:0 31:0 32:0 63:0 64:0 127:0 128:0 129:0 255:0 256:0 257:0 511:0 512:512 1000:512 4095:512 4096:512 10000:512 65535:512 65536:512 100000:512 262144:512 1000000:512
+state fp32 cell 28835840 lane 135004160 cached 14024704
+namespace int8 fp32 d64689a2f9d49abfed4d70f61e62b49f
+namespace bf16 fp32 dbc5f4685aa0c42f35e36caf7bab5997
+state bf16 cell 16252928 lane 109838336 cached 14024704
+namespace int8 bf16 d64689a2f9d49abfed4d70f61e62b49f
+namespace bf16 bf16 dbc5f4685aa0c42f35e36caf7bab5997

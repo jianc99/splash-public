@@ -81,6 +81,8 @@ $(METAL_TEST_ENV) $T/inkling2-target $(LIB) dev/tests/fixtures/inkling2-target
 $T/inkling2-target $(LIB) dev/tests/fixtures/inkling2-target bitwise
 $(METAL_TEST_ENV) $T/muse-glimmer-target $(LIB) dev/tests/fixtures/muse-glimmer-target
 $T/muse-glimmer-target $(LIB) dev/tests/fixtures/muse-glimmer-target bitwise
+$(METAL_TEST_ENV) $T/nemochonk-target $(LIB) dev/tests/fixtures/nemochonk-target
+$T/nemochonk-target $(LIB) dev/tests/fixtures/nemochonk-target bitwise
 $(METAL_TEST_ENV) $T/stream-mix $(LIB)
 $(METAL_TEST_ENV) $T/convolution-mix-kernels $T/production-and-test.metallib
 $T/convolution-mix-kernels $T/production-and-test.metallib bitwise
@@ -262,6 +264,7 @@ $T/qwen4-kernels: dev/tests/engine/qwen4_kernels_test.mm $(LIB)
 $T/inkling2-target: dev/tests/engine/inkling2_target_test.mm $(ENGINE_INSTRUMENTED_RUNTIME_OBJECT) $(LIB)
 $T/muse-glimmer-target: dev/tests/engine/muse_glimmer_target_test.mm $(ENGINE_INSTRUMENTED_METAL_OBJECT) \
 	$(ENGINE_INSTRUMENTED_ANE_OBJECT) $(ENGINE_INSTRUMENTED_RUNTIME_OBJECT) $(LIB)
+$T/nemochonk-target: dev/tests/engine/nemochonk_target_test.mm $(ENGINE_INSTRUMENTED_RUNTIME_OBJECT) $(LIB)
 $T/stream-mix: dev/tests/engine/stream_mix_metal_test.mm $(LIB)
 $T/muse-glimmer-image-rows: dev/tests/engine/muse_glimmer_image_rows_test.mm $(ENGINE_INSTRUMENTED_RUNTIME_OBJECT) \
 	$(LIB)

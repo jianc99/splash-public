@@ -110,6 +110,11 @@ const ops::Projection &QwenTarget::vocabularyProjection() const noexcept {
 
 void QwenTarget::addInsideCapture(metal::CommandGraph &, metal::MetalBuffer, metal::MetalBuffer) const {}
 
+void QwenTarget::addHeadBatch(metal::CommandGraph &graph, metal::MetalBuffer hidden, metal::MetalBuffer,
+                              metal::MetalBuffer logits, uint32_t rows, ops::LinearScratch scratch) const {
+  addHead(graph, operators_.linear(), std::move(hidden), std::move(logits), rows, scratch, {});
+}
+
 void QwenTarget::prepareVerifyLane(uint32_t, uint64_t, const QwenTargetRequest &, std::span<const uint32_t>) {}
 
 void QwenTarget::startVerifyReads() {}
@@ -121,18 +126,19 @@ void QwenTarget::addVerifyInput(metal::CommandGraph &, const QwenVerifyInput &) 
 void QwenTarget::addEmbedding(metal::CommandGraph &graph,
                               metal::MetalBuffer tokens,
                               metal::MetalBuffer hidden,
-                              uint32_t rows) const {
-  const ops::EmbeddingWeights table = tokenTable(graph, tokens, rows, false);
+                              uint32_t rows, ops::StepKind step) const {
+  const ops::EmbeddingWeights table = tokenTable(graph, tokens, rows, step, false);
   ops::Embedding::add(graph, std::move(tokens), table, std::move(hidden), rows, geometry_.residualElement());
 }
 
 void QwenTarget::addDraftEmbedding(metal::CommandGraph &graph, metal::MetalBuffer tokens, metal::MetalBuffer hidden,
                                    uint32_t rows) const {
-  const ops::EmbeddingWeights table = tokenTable(graph, tokens, rows, true);
+  const ops::EmbeddingWeights table = tokenTable(graph, tokens, rows, ops::StepKind::Decode, true);
   ops::Embedding::add(graph, std::move(tokens), table, std::move(hidden), rows);
 }
 
-ops::EmbeddingWeights QwenTarget::tokenTable(metal::CommandGraph &, metal::MetalBuffer &, uint32_t, bool) const {
+ops::EmbeddingWeights QwenTarget::tokenTable(metal::CommandGraph &, metal::MetalBuffer &, uint32_t, ops::StepKind,
+                                             bool) const {
   return weightsBase_.tokenEmbedding;
 }
 
@@ -276,12 +282,10 @@ void QwenTarget::addKvPathCommit(metal::CommandGraph &graph, kv::Layout layout, 
   ops::PagedAttention::addPathCommit(graph, layout, regions, extentPages, pageTables, committed, laneRows, paths);
 }
 
-void QwenTarget::planOutputRows(PrefillStep &step, uint32_t index) const {
+void QwenTarget::planOutputRows(PrefillStep &step, uint32_t index, bool whole) const {
   step.readRows.clear();
   // A decode step reads every row's logits.
-  if (step.decode || index + 1 != geometry_.layers || !geometry_.isFullAttentionLayer(index) ||
-      geometry_.captureSlot(index) || step.sequences.size() == step.rows)
-    return;
+  if (step.decode || index + 1 != geometry_.layers || whole || step.sequences.size() == step.rows) return;
   for (const QwenTargetPrefillSequence &sequence : step.sequences)
     step.readRows.push_back(sequence.rowBegin + sequence.rows - 1);
   if (step.moe)
