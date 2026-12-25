@@ -439,6 +439,10 @@ in full.
 | more | the same | prefill tile |
 | more than 64 of a prompt, with int8 activations | [int8 prefill tile](#int8-activation-prefill) for the formats it takes | never |
 
+A projection takes the int8 tile only if every segment's format does, except by segment
+(`Projection::int8BySegment`: Mistral 5), where past 128 rows the others run the bf16
+tile.
+
 Two groups of formats go their own way: rotated PQ2_0 ([rotated
 projections](#rotated-projections)) and [oQh](#oqh-tiles). A family trained with
 int8 inputs (Muse Glimmer, `QwenTargetDimensions::int8EveryStep`) rounds in
@@ -557,6 +561,12 @@ rows, which took 75 MB of scratch for a chunk of 2,048 rows of the 35B instead
 of 2. On Apple9, and for oQh experts, the passes run on the staged tile, over
 rows gathered by expert, except that a small step reads them in place too.
 
+Beside the sums of 32 rows, a lane of the matrix tile is faster the fewer values
+it holds. So there it looks a group of the IQ1, IQ2 and IQ3_XXS formats up twice,
+once for each half of its inputs, and multiplies all rows at once. Up to 16 rows
+it looks the group up once: a second time made decode steps of 8 and 16 rows
+slower.
+
 In small steps both passes run in one dispatch, unless the experts stream: a
 down threadgroup waits on a counter for its tile's gate/up threadgroups, for a
 bounded time, and otherwise leaves its work to the last of them. The rows they
@@ -581,7 +591,8 @@ row's values evenly.
 
 All int8 activations are rounded by one rule,
 `kernels/common/int8_activations.h`: the largest magnitude of a block becomes
-127. The tests' references compute the same codes.
+127, or 255 between the passes of experts without a gate, whose rows are never
+negative. The tests' references compute the same codes.
 
 #### oQh tiles
 
@@ -663,10 +674,10 @@ teams of simdgroups, the shape of the grid) keep cores busy on short chunks;
 `KernelSelection.hpp` states them, and none changes a bit except the K splits of
 the teams.
 
-A row's result depends on whether its chunk, with the rows of the lanes beside
-it, has more than 64 rows, but not on its neighbours' values. A DFlash2 draft
-prefills on the bf16 tiles, since it gains nothing here and its context
-projection would set the size of the scratch.
+A row's result depends on how many rows its chunk has, those of the lanes beside
+it included, but not on their values. A DFlash2 draft prefills on the bf16
+tiles, since it gains nothing here and its context projection would set the size
+of the scratch.
 
 Muse Glimmer, which rounds in every step, runs up to 32 rows on the matrix
 tile's int8 form (`LinearTile::GgufMatrixInt8`).
@@ -694,6 +705,16 @@ as far from `bf16` as another cut of a bf16 prefill does, against 1.0 without (N
 A MoE target's experts take int8 rows too, in chunks that give each expert
 enough routes (`ops::moeInt8Routes`), pass by pass as the formats allow. The
 chunk's rows are rounded once for all experts (`kernels/shared/moe_int8.metal`).
+
+Experts without a gate (Mistral 5's) choose for each pass, by its format. In IQ1_S and
+IQ1_M a weight and its group's scale make a whole byte. A pass over them takes int8 rows,
+rounds no weight, and folds once in 256 inputs (`kernels/common/moe_int8_blocks.h`). In
+every other format a pass runs in bf16: in a byte, with their scales, those weights would
+be rounded again. The up pass, in int8 or bf16, codes its outputs where the down pass
+takes int8 rows; they are never negative and count from 0 to 255. IQ2_XXS up and IQ1_S
+down, the pair that UD-IQ2_XXS holds most, take 15% less time so than both in bf16, on a
+32-core M5 Max and a 12-core M6. The registers a tile holds limit its speed: tiles of
+more than 32 rows take longer.
 
 On Qwen4-35B-A3B UD-Q4_K_M the experts add no rounding that shows: `auto` moves the next token 1.20 times as far as another
 cut of a bf16 prefill does (KL), 1.21 times with the experts in bf16, and on Qwen3.6-35B-A3B UD-Q4_K_M about 1.4 times

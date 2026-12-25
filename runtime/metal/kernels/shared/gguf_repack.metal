@@ -357,16 +357,17 @@ kernel void moe_expert_load(device const uchar *staging [[buffer(0)]], device co
                             device const ulong *sources [[buffer(2)]], constant MoeExpertLoadParams &p [[buffer(3)]],
                             constant ulong *chunks [[buffer(4)]], uint3 group [[threadgroup_position_in_grid]],
                             uint index [[thread_index_in_threadgroup]]) {
-  constant MoeExpertLoadProjection &q = p.projections[group.z];
+  const uint z = p.first_projection + group.z;
+  constant MoeExpertLoadProjection &q = p.projections[z];
   const uint G = q.columns / 32, spans = (G + MOE_EXPERT_LOAD_SPAN - 1) / MOE_EXPERT_LOAD_SPAN;
   const uint n = group.x / spans * QUANT_TILE_ROWS + index % QUANT_TILE_ROWS;
   const uint first = group.x % spans * MOE_EXPERT_LOAD_SPAN, end = min(G, first + MOE_EXPERT_LOAD_SPAN);
   if (n >= q.rows) return;
-  const MoeExpertChunk c = moe_expert_chunk(chunks, p.floor_slots, p.chunk_slots, slots[group.y], group.z);
+  const MoeExpertChunk c = moe_expert_chunk(chunks, p.floor_slots, p.chunk_slots, slots[group.y], z);
   const ulong local = c.local;
   device uchar *w0 = c.w0 + local * q.slot_bytes[0], *w1 = c.w1 + local * q.slot_bytes[1],
                *meta = c.meta + local * q.slot_bytes[2];
-  device const ulong *at = sources + (ulong(group.y) * 3 + group.z) * p.source_planes;
+  device const ulong *at = sources + (ulong(group.y) * 3 + z) * p.source_planes;
   for (uint g = first + index / QUANT_TILE_ROWS; g < end; g += MOE_EXPERT_LOAD_THREADS / QUANT_TILE_ROWS) {
     if (q.stored_bytes[0])
       gguf_repack_stored_group(staging + at[0], staging + at[1], staging + at[2], q.stored_bytes, q.format, G, n, g,

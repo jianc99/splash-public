@@ -419,6 +419,8 @@ void prefillInt8Rule() {
   const Projection q80 = blockProjection(8192, 2048, 2, GGUF_FMT_Q80);
   const std::array<uint32_t, 3> mixedFormats{GGUF_FMT_AF4G64, GGUF_FMT_AF5G64, GGUF_FMT_Q6K};
   const Projection mixed = blockProjection(12288, 5120, mixedFormats);
+  Projection apart = mixed;
+  apart.int8BySegment = true;
   const std::array<uint32_t, 3> lookupFormats{GGUF_FMT_IQ3XXS, GGUF_FMT_Q80, GGUF_FMT_Q4K},
       halfFormats{GGUF_FMT_IQ3S, GGUF_FMT_Q80, GGUF_FMT_NVFP4};
   const Projection lookup = blockProjection(12288, 5120, lookupFormats),
@@ -442,6 +444,7 @@ void prefillInt8Rule() {
       for (const auto &[p, epilogue] : {std::pair{&af4, LinearEpilogue::Residual}, {&af5, LinearEpilogue::None},
                                         {&af4, LinearEpilogue::UpWithGate}, {&q80, LinearEpilogue::None},
                                         {&q80, LinearEpilogue::Residual}, {&mixed, LinearEpilogue::None},
+                                        {&apart, LinearEpilogue::None},
                                         {&lookup, LinearEpilogue::None}, {&half, LinearEpilogue::None},
                                         {&mixUp, LinearEpilogue::None}, {&mixDown, LinearEpilogue::None},
                                         {&ragged, LinearEpilogue::None}}) {
@@ -452,7 +455,8 @@ void prefillInt8Rule() {
                                   : rows > kMaximumStagedRows;
         const LinearTile bf16Tile = prefill ? LinearTile::GgufPrefill : int8 ? LinearTile::GgufMatrix : LinearTile::GgufStaged;
         const bool wide = (p != &lookup && p != &half) || 12288 / 32 * ((rows + 31) / 32) >= 24 * cores,
-                   takes = int8 && wide && !refused.contains(p) && (p != &half || family == 11);
+                   takes = int8 && wide && !refused.contains(p) && (p != &half || family == 11) &&
+                           (p != &apart || rows > kWholeProjectionRows);
         const LinearTile tile =
             takes && rows > kMaximumDecodeTileRows ? LinearTile::GgufPrefillInt8 : bf16Tile;
         if (plan.configuration().tile != tile ||
@@ -1237,7 +1241,8 @@ void prefillDispatches(metal::MetalBackend &backend) {
                        BlockWeights{{QuantizedSegment::planes(c.format, c.columns, c.k, any, any, any)}});
     const uint32_t columnTiles = c.columns / GGUF_TILE_COLUMNS;
     for (const auto &[epilogue, suffix] :
-         {std::pair{LinearEpilogue::None, "_a"}, {LinearEpilogue::Residual, "_r"}, {LinearEpilogue::UpWithGate, "_g"}}) {
+         {std::pair{LinearEpilogue::None, "_a"}, {LinearEpilogue::Residual, "_r"}, {LinearEpilogue::UpWithGate, "_g"},
+          {LinearEpilogue::ClampedSquare, "_c"}}) {
       const LinearPlan plan =
           Linear::plan({{c.columns, c.k}, c.rows, epilogue}, {.tile = LinearTile::GgufPrefill}, FloatOutput::BFloat16);
       metal::CommandGraph graph;
@@ -1528,6 +1533,7 @@ void ggufProjectionMatrix(metal::MetalBackend &backend) {
     for (const auto &[epilogue, stores] :
          {std::pair{LinearEpilogue::None, std::vector<uint32_t>{GGUF_DECODE_PLAIN}},
           {LinearEpilogue::Residual, {GGUF_DECODE_RESIDUAL}},
+          {LinearEpilogue::ClampedSquare, {GGUF_DECODE_CLAMPED_SQUARE}},
           {LinearEpilogue::GateUp, {GGUF_DECODE_PLAIN, GGUF_DECODE_UP_WITH_GATE}}}) {
       const LinearPlan each = Linear::plan({{5120, 17408}, 8, epilogue}, {.tile = tile}, FloatOutput::BFloat16);
       metal::CommandGraph graph;

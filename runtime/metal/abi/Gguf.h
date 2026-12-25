@@ -28,11 +28,13 @@ inline constexpr uint32_t gguf_fragment_simdgroups(uint32_t rows) {
 #define GGUF_CONSTANT_INT8_ROW_GROUPS 3
 // What a one-tensor decode dispatch stores of its sums, one of GGUF_DECODE_*.
 #define GGUF_CONSTANT_DECODE_EPILOGUE 4
-// bf16 of the sum, of the sum plus the residual, or of its bf16 value times silu(gate); or the sum in fp32.
+// bf16 of the sum, of the sum plus the residual, of its bf16 value times silu(gate); the sum in fp32; or bf16 of
+// relu(16 tanh(sum / 16))^2.
 #define GGUF_DECODE_PLAIN 0u
 #define GGUF_DECODE_RESIDUAL 1u
 #define GGUF_DECODE_UP_WITH_GATE 2u
 #define GGUF_DECODE_FLOAT32 3u
+#define GGUF_DECODE_CLAMPED_SQUARE 4u
 // Whether the int8 prefill tile of looked-up codes loads the next 32 inputs' activations beside its products.
 #define GGUF_CONSTANT_PREFILL_INT8_AHEAD 5
 // The simdgroups that share a tile, each a part of its inputs, or two its gate and its up, and whether a last tile of

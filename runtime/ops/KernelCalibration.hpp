@@ -167,6 +167,8 @@ struct MoeCalibration final {
   // of at most wideDownInputs.
   uint32_t wideDownFromThreadgroups = 256;
   uint32_t wideDownInputs = 1024;
+  // The fewest rows of a step from which an ungated block's down pass is parted (MoeConfig::partedDown).
+  uint32_t partedDownFromRows = kNever;
   // The rows from which oQh experts run strips of 32 columns on 32-row tiles.
   uint32_t trellisWideRows = kNever;
 };
@@ -224,6 +226,8 @@ inline constexpr uint32_t kPrefillWholeFromThreadgroups = 6;
 
 // The int8 prefill tile pays from this many inputs and outputs, looked-up codes from this many 32 x 32 tiles a core.
 inline constexpr uint32_t kPrefillInt8Side = 512, kPrefillLookupTiles = 24;
+// Up to this many rows a projection's segments do not part between the tiles, as each dispatch would leave cores idle.
+inline constexpr uint32_t kWholeProjectionRows = 128;
 // Up to this many inputs its column walks stay short and its row tiles unpaired.
 inline constexpr uint32_t kShortWalkInputs = 2048;
 // It stacks a chunk's row tiles in one threadgroup from this many threadgroups a core in a row of stacks, or from this
@@ -354,6 +358,8 @@ inline constexpr AttentionCalibration kApple9Attention = [] {
 // Rows. A chained pass costs its waits and a larger kernel, which grid lookups win back only at few rows, as their
 // decode bounds them rather than memory.
 inline constexpr uint32_t kMatrixMoeChainedRows = 256, kApple10GridChainedRows = 16, kApple11GridChainedRows = 8;
+// Rows. One row's pass runs at Apple11's memory rate whole.
+inline constexpr uint32_t kApple11PartedDownFromRows = 2;
 // Rows. Apple10 keeps the narrower strips.
 inline constexpr uint32_t kApple11TrellisWideRows = 128;
 
@@ -399,6 +405,7 @@ inline KernelCalibration KernelCalibration::of(const DeviceCapabilities &device)
   if (lanes == MatmulLanes::Quads) {
     moe.matrixChainedRows = kMatrixMoeChainedRows;
     moe.gridChainedRows = gpu == GpuClass::Apple11 ? kApple11GridChainedRows : kApple10GridChainedRows;
+    moe.partedDownFromRows = gpu == GpuClass::Apple11 ? kApple11PartedDownFromRows : 1;
     if (gpu == GpuClass::Apple11) moe.trellisWideRows = kApple11TrellisWideRows;
   }
   if (gpu != GpuClass::Apple9)

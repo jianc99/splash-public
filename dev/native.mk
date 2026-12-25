@@ -71,6 +71,7 @@ $(METAL_TEST_ENV) $T/gguf-moe $T/production-and-test.metallib chained-stress 1
 $(METAL_TEST_ENV) $T/gguf-moe-e512 $T/production-and-test.metallib chained-stress 1
 $(METAL_TEST_ENV) $T/gguf-moe-sigmoid $T/production-and-test.metallib
 $(METAL_TEST_ENV) $T/gguf-moe-biased $T/production-and-test.metallib
+$(METAL_TEST_ENV) $T/gguf-moe-ungated $T/production-and-test.metallib
 $(METAL_TEST_ENV) $T/expert-store $(LIB)
 $(METAL_TEST_ENV) $T/kv-block-cache $(LIB)
 $(METAL_TEST_ENV) $T/kv-history-stream $(LIB)
@@ -234,8 +235,8 @@ $T/lora-projection: dev/tests/engine/lora_projection_test.mm $(LIB)
 $T/lora-peft: dev/tests/engine/lora_peft_test.mm $(LIB)
 $T/ane-ffn: dev/tests/engine/ane_ffn_test.mm $(ENGINE_INSTRUMENTED_ANE_OBJECT) $(LIB)
 $T/ane-program-faults: dev/tests/engine/ane_program_faults_test.mm $(ENGINE_INSTRUMENTED_ANE_OBJECT) $(LIB)
-$T/gguf-moe $T/gguf-moe-e512 $T/gguf-moe-sigmoid $T/gguf-moe-biased: dev/tests/engine/gguf_moe_test.mm \
-	$(ENGINE_INSTRUMENTED_METAL_OBJECT) $T/production-and-test.metallib
+$T/gguf-moe $T/gguf-moe-e512 $T/gguf-moe-sigmoid $T/gguf-moe-biased $T/gguf-moe-ungated: \
+	dev/tests/engine/gguf_moe_test.mm $(ENGINE_INSTRUMENTED_METAL_OBJECT) $T/production-and-test.metallib
 # Qwen3.8-Flash-Next's 512 experts, 10 per token, of width 640.
 $T/gguf-moe-e512: ENGINE_TEST_CXXFLAGS += -DGGUF_MOE_HIDDEN=256 -DGGUF_MOE_INTERMEDIATE=640 -DGGUF_MOE_EXPERTS=512 \
 	-DGGUF_MOE_TOP_K=10
@@ -249,6 +250,10 @@ $T/gguf-moe-sigmoid: ENGINE_TEST_CXXFLAGS += -DGGUF_MOE_HIDDEN=256 -DGGUF_MOE_IN
 $T/gguf-moe-biased: ENGINE_TEST_CXXFLAGS += -DGGUF_MOE_HIDDEN=256 -DGGUF_MOE_INTERMEDIATE=320 -DGGUF_MOE_EXPERTS=16 \
 	-DGGUF_MOE_TOP_K=8 -DGGUF_MOE_ROUTER=SigmoidNormalized -DGGUF_MOE_SHARED_SLICES=0 -DGGUF_MOE_SHARED_GATE=false \
 	-DGGUF_MOE_SELECTION_BIAS=true -DGGUF_MOE_ROUTED_SCALE=8.0f -DGGUF_MOE_GATE_SOFTCAP=4 -DGGUF_MOE_UP_SOFTCAP=25
+# The same routing of 512 experts of two matrices, their activation a clamped square and their router's input apart.
+$T/gguf-moe-ungated: ENGINE_TEST_CXXFLAGS += -DGGUF_MOE_HIDDEN=256 -DGGUF_MOE_INTERMEDIATE=1024 -DGGUF_MOE_EXPERTS=512 \
+	-DGGUF_MOE_TOP_K=8 -DGGUF_MOE_ROUTER=SigmoidNormalized -DGGUF_MOE_SHARED_SLICES=0 -DGGUF_MOE_SHARED_GATE=false \
+	-DGGUF_MOE_SELECTION_BIAS=true -DGGUF_MOE_ROUTED_SCALE=3.16f -DGGUF_MOE_ACTIVATION=ClampedSquare
 $T/expert-store: dev/tests/engine/expert_store_test.mm $(LIB)
 $T/kv-block-cache: dev/tests/engine/kv_block_cache_test.mm $(LIB)
 $T/kv-history-stream: dev/tests/engine/kv_history_stream_test.mm $(LIB)

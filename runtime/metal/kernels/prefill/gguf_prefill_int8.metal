@@ -140,6 +140,7 @@ inline uint2 prefill_int8_walk(uint at, uint2 grid, uint down) {
 #define GGUF_PREFILL_INT8_KERNELS(Tile, F, f)                                                                          \
   GGUF_PREFILL_INT8_KERNEL(Tile, F, f, a, EpNone, bfloat) GGUF_PREFILL_INT8_KERNEL(Tile, F, f, a_f32, EpNone, float)   \
   GGUF_PREFILL_INT8_KERNEL(Tile, F, f, r, EpResidual, bfloat)                                                          \
+  GGUF_PREFILL_INT8_KERNEL(Tile, F, f, c, EpClampedSquare, bfloat)                                                     \
   GGUF_PREFILL_INT8_KERNEL(Tile, F, f, g, EpUpWithGate, bfloat)
 #define GGUF_PREFILL_INT8_PLANES(F, f, inputs) GGUF_PREFILL_INT8_KERNELS(prefill_int8_tile, F, f)
 #define GGUF_PREFILL_INT8_BYTES(F, f, inputs) GGUF_PREFILL_INT8_KERNELS(prefill_int8_byte_tile, F, f)
@@ -212,6 +213,7 @@ kernel void gguf_prefill_int8_q80_l(
 #define GGUF_PREFILL_INT8_STAGE_FORMAT(F, f, inputs)                                                                   \
   GGUF_PREFILL_INT8_STAGE_KERNEL(F, f, a, EpNone, bfloat) GGUF_PREFILL_INT8_STAGE_KERNEL(F, f, a_f32, EpNone, float)   \
   GGUF_PREFILL_INT8_STAGE_KERNEL(F, f, r, EpResidual, bfloat)                                                          \
+  GGUF_PREFILL_INT8_STAGE_KERNEL(F, f, c, EpClampedSquare, bfloat)                                                     \
   GGUF_PREFILL_INT8_STAGE_KERNEL(F, f, g, EpUpWithGate, bfloat)
 QUANT_PREFILL_INT8_STAGE_FORMATS(GGUF_PREFILL_INT8_STAGE_FORMAT)
 #undef GGUF_PREFILL_INT8_STAGE_FORMAT

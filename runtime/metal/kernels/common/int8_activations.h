@@ -3,17 +3,17 @@
 #include <metal_stdlib>
 using namespace metal;
 
-// An input x of a block whose largest magnitude is m codes as clamp(rint(x * (127 / m)), -127, 127), ties to even, and
-// stands for code * m / 127.
+// An input x of a block whose largest magnitude is m codes as clamp(rint(x * (most / m)), -most, most), ties to even,
+// and stands for code * m / most: most is 127, or 255 where no input is negative (MoeUnsignedRows).
 struct Int8Block {
-  float scale;    // m / 127
-  float inverse;  // 127 / m
+  float scale;    // m / most
+  float inverse;  // most / m
 };
 // precise::divide, as a host reference must compute the same codes and scales bit for bit. A block of 2^-100 or less
-// codes as zeros: 127 / largest would overflow below 2^-121.
-inline Int8Block int8_activation_block(float largest) {
+// codes as zeros: 255 / largest would overflow below 2^-120.
+inline Int8Block int8_activation_block(float largest, float most = 127.0f) {
   const bool coded = largest > 0x1p-100f;
-  return {coded ? precise::divide(largest, 127.0f) : 0.0f, coded ? precise::divide(127.0f, largest) : 0.0f};
+  return {coded ? precise::divide(largest, most) : 0.0f, coded ? precise::divide(most, largest) : 0.0f};
 }
 inline int int8_activation_code(float x, float inverse) { return int(clamp(rint(x * inverse), -127.0f, 127.0f)); }
 inline int4 int8_activation_code(float4 x, float inverse) { return int4(clamp(rint(x * inverse), -127.0f, 127.0f)); }
