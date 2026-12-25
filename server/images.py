@@ -459,10 +459,14 @@ def average_rows(values, size: int):
 def average(values, height: int, width: int):
     """values resampled to a size, the longer side first: the shorter one may grow, at
     the length that the longer one then has."""
+    import numpy as np
+
     if values.shape[1] > values.shape[0]:
         return average(values.swapaxes(0, 1), width, height).swapaxes(0, 1)
-    columns = average_rows(values, height).swapaxes(0, 1)
-    return average_rows(columns, width).swapaxes(0, 1)
+    # In strips, as numpy sums bytes from a copy of them all in floats.
+    strips = np.array_split(values, values.shape[1] // 256 + 1, axis=1)
+    columns = np.hstack([average_rows(strip, height) for strip in strips])
+    return average_rows(columns.swapaxes(0, 1), width).swapaxes(0, 1)
 
 
 def prepare_pixtral(payload: bytes, max_pixels: int = MAX_PIXELS) -> PreparedImage:

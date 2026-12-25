@@ -90,6 +90,13 @@ class PreparationTests(unittest.TestCase):
                 averaged = images.average_rows(rows, size)
                 np.testing.assert_allclose(averaged[:, 0], expected, atol=1e-4)
 
+    def test_a_large_image_takes_no_copy_of_it_in_floats(self):
+        payload = encoded(Image.new("RGB", (4096, 4096)))
+        self.addCleanup(tracemalloc.stop)
+        tracemalloc.start()
+        images.prepare_pixtral(payload)
+        self.assertLess(tracemalloc.get_traced_memory()[1], 6 * 4096 * 4096 * 3)
+
     def test_a_line_of_pixels_does_not_grow_at_its_whole_length(self):
         self.addCleanup(tracemalloc.stop)
         tracemalloc.start()

@@ -133,12 +133,12 @@ found.
 Thinking: `{"type": "enabled", "budget_tokens": N}` and `{"type": "adaptive"}`
 reason at `output_config.effort`, one of `low`, `medium`,
 `high` (the default), `xhigh` and `max`, while `{"type": "disabled"}` and an
-omitted `thinking` ask for none, under which the Qwen families do not reason
-and Muse Glimmer starts in its answer, or, offered a tool it may call, reasons
-at `low` in no `thinking` block; Flint, whose model decides each turn,
-and Inkling 2, which still reasons briefly at `none`, may ([default reasoning
-effort](server.md#default-reasoning-effort)). Enabled thinking requires `budget_tokens`, an integer
-of at least 1024, which caps it ([thinking token
+omitted `thinking` ask for none, under which the Qwen families do not reason and
+Muse Glimmer starts in its answer, or, offered a tool it may call, reasons at `low`
+in no `thinking` block; Flint, whose model decides each turn, and Inkling 2, which
+still reasons briefly, may, and Mistral 5 reasons at `low` ([default reasoning
+effort](server.md#default-reasoning-effort)). Enabled thinking requires `budget_tokens`,
+an integer of at least 1024, which caps it ([thinking token
 budget](server.md#thinking-token-budget)). `chat_template_kwargs`'
 `enable_thinking` outranks `thinking`.
 
@@ -190,14 +190,16 @@ seconds.
 
 Chat, text completions, Responses and Messages sample with `temperature`
 (in [0, 2]), `top_p` (in (0, 1]), `top_k` (a positive integer, 0 or
--1), `min_p` (0, in [0, 1]), `presence_penalty` and `frequency_penalty` (0, in
+-1), `min_p` (in [0, 1]), `presence_penalty` and `frequency_penalty` (0, in
 [-2, 2]) and `repetition_penalty` (1, positive). The defaults of `temperature`,
-`top_p` and `top_k` are the ones the served model's family publishes in its
+`top_p`, `top_k` and `min_p` are the ones the served model's family publishes in its
 `generation_config.json`, with thinking or without: 1.0, 0.95 and 20 for the
 Qwen families and Flint, but 0.6, 0.95 and 20 for Qwen3.5-122B-A10B, for
 Inkling-2-Mini `temperature` 1.0, `top_p` 1.0 and `top_k`
 0, so that it samples over every token, and 1.0, 0.95 and 64 for
-Muse-Glimmer-1.5-30B (its file's, and its GGUF's `general.sampling` keys). The
+Muse-Glimmer-1.5-30B (its file's, and its GGUF's `general.sampling` keys). `min_p` is
+0 for all of these. Mistral 5's are 1.0, 1.0 and 0 with a `min_p` of 0.005, without
+which it can write one call over and over. The
 publishers set no penalties: a
 model card's other settings, such as Qwen's for thinking off (`temperature` 0.7,
 `top_p` 0.8, `presence_penalty` 1.5), are yours to send or to set with
@@ -425,7 +427,8 @@ Which calls are returned, in every dialect:
 - streaming, a call streams as the model writes it, once its arguments begin;
   where the model writes them as
   JSON (Inkling) at their first non-space character, `{`: arguments that begin
-  otherwise make the call its text;
+  otherwise make the call its text; Mistral 5's, which nothing closes, comes whole once
+  the next one opens or the output ends, and what follows its JSON object is text;
 - not streaming, a call is returned once it closes, if its arguments read as a
   JSON object; otherwise it is the text the model wrote;
 - text after a call stays content, and a parameter written twice keeps its first
@@ -449,17 +452,17 @@ What a call looks like in each model's own format is under [chat
 formats](models.md#chat-formats). Besides:
 
 - where a family's format lets a call open inside the reasoning block, as
-  Qwen's does, a call the model opens there, before the block's `</think>`, is
-  a call where one may follow, and the block's own `</think>` ends the
+  Qwen's and Mistral 5's do, a call the model opens there, before the block's
+  close, is a call where one may follow, and that close ends the
   reasoning, not the call: the text after the call is reasoning again up to
-  that `</think>`, to the output's end where the model writes none. Chat sends
+  the close, to the output's end where the model writes none. Chat sends
   it in `reasoning_content`, Responses in a `reasoning` item and Messages in a
   `thinking` block after the call's. In the other formats a call inside the
   reasoning is reasoning.
 
 `dev/tests/server/test_tool_call_reading.py` holds model outputs with the calls
-and content they read as, and `dev/tests/server/test_chat_formats.py` Flint's,
-Inkling 2's and Muse Glimmer's.
+and content they read as, `dev/tests/server/test_chat_formats.py` Flint's,
+Inkling 2's and Muse Glimmer's, and `dev/tests/server/test_nemochonk.py` Mistral 5's.
 
 ## Structured output
 
@@ -471,7 +474,7 @@ Inkling 2's and Muse Glimmer's.
 
 The format holds the output while it is written, and the answer is checked at the
 end. **Describe the output you want in your messages too**: of the chat templates
-only Muse Glimmer's tells the model the schema.
+only Muse Glimmer's and Mistral 5's tell the model the schema.
 
 These keywords are not enforced while the answer is written: `not`,
 `if`/`then`/`else`, `dependentSchemas`, `dependentRequired`, `dependencies`,
@@ -497,6 +500,7 @@ Limits:
 - Matching a string to a pattern may take 50 ms, and all of an answer's 10
   seconds; past that the answer fails with 500 `output_validation_failed`, or an
   error event in a stream.
+- A number with a bound is written without an exponent: `0.0001`, not `1e-4`.
 - Up to 64 whitespace characters may stand between two tokens of the JSON, enough
   to indent 15 levels by four spaces.
 
@@ -518,7 +522,7 @@ a GGUF without a projector, or a source whose tower Splash does not load
 | Limit | Value |
 | --- | --- |
 | Images in a request, PDF pages and pairs of video frames included | 1,024 (`limits.images`) |
-| Image file | 32 MiB, 67,108,864 pixels (`limits.image_source_pixels`), aspect ratio 200:1 (`limits.image_aspect`) |
+| Image file | 32 MiB, 67,108,864 pixels (`limits.image_source_pixels`), with Qwen models an aspect ratio of 200:1 (`limits.image_aspect`) |
 | JPEG | 100 scans, 50 at the largest size (`limits.image_jpeg_source_pixels`) |
 | PDFs in a request | 64 pages (`limits.pdf_pages`), 64 MiB together; no citations |
 | Video | 64 MiB: about 1.8 to 4.5 minutes of 720p at 2 to 5 Mb/s; 60 s and 1 GiB to decode |
@@ -638,19 +642,16 @@ and `cache_salt`; other generation fields return errors. The prompt is SemIf's
 server, each with a fresh `cache_salt`: prompts read together move each other's
 logits slightly.
 
-The prompt ends where the answer starts. A model that opens its reasoning itself
-gets an empty one first. Flint's prompt ends with
-an empty think block, `<think></think>`, and the answer slots are read after it,
-where its answer starts. Muse Glimmer's, which opens its reasoning itself too,
-ends after its generation prompt's `<|start|>assistant` with an empty message
-to `self` and the opening of its answer,
-` to=self<|message|><|eom|><|start|>assistant to=user<|message|>`. Every answer
-must be one token there, which Splash checks before it scores: a label can change
-only
-the tokens after the prompt's last message boundary (`<|im_end|>`, Flint's
-`<|assistant|>`, Inkling 2's `<|end_message|>` or Muse Glimmer's `<|eot|>`),
-which the tokenizer encodes on its own, so each check encodes
-that end alone.
+The prompt ends where the answer starts. A model that opens its reasoning itself gets an
+empty one first. Flint's prompt ends with an empty think block, `<think></think>`, and
+the answer slots are read after it, where its answer starts; so does Mistral 5's, with
+`[THINK][/THINK]`. Muse Glimmer's, which opens its reasoning itself too, ends after its
+generation prompt's `<|start|>assistant` with an empty message to `self` and the opening
+of its answer, ` to=self<|message|><|eom|><|start|>assistant to=user<|message|>`. Every
+answer must be one token there, which Splash checks before it scores: a label can change
+only the tokens after the prompt's last message boundary (`<|im_end|>`, Flint's
+`<|assistant|>`, Inkling 2's `<|end_message|>`, Muse Glimmer's `<|eot|>` or Mistral 5's
+`</s>`), which the tokenizer encodes on its own, so each check encodes that end alone.
 
 ## Status, readiness and metrics
 
@@ -729,7 +730,7 @@ started.
 | `memory_audit.device_untracked_bytes` | Metal memory outside the engine's buffers. |
 | `kv.window` | For a model with sliding windows: `window_pages`, `pinned_blocks`, `window_units`, `upgrades`, `refused_states`. |
 | `streamed_experts` | The [streamed experts](server.md#streamed-experts), or `null`: `cap_bytes`, `floor_bytes`, `chunks` of `cap_chunks`, `shrinks`, `regrows`, `arena_bytes`, `staging_bytes`, `slots`, `slot_bytes`, `experts` in all and `resident` ones, `failure`; and for `prefill` and `decode` the `loads`, experts `routed`, `read`, `prefetched` and `read_ahead`, `hit_rate`, `read_bytes` and `host_steps`. |
-| `streamed_table` | The [PLE table](server.md#ple-table-streaming) while it streams, or `null`: `table`, `table_bytes`, `cache_bytes`, `cache_capacity_rows`, `cached_rows`, `evictions`; for `prefill` and `decode` the `stages`, `requested_rows`, `unique_rows`, `hit_rows`, `read_rows`, `hit_rate`, `read_stages`, `cached_stages`, `cached_read_rows` and `stage_ms`; `read_bytes`, `read_retries`, `read_errors`, `read_ms`; the `prefetch_…` rows; `file_cache`; `poisoned` and `failure`. |
+| `streamed_table` | The [PLE table](server.md#ple-table-streaming), or Mistral 5's token table, while it streams, or `null`: `table`, `table_bytes`, `cache_bytes`, `cache_capacity_rows`, `cached_rows`, `evictions`; for `prefill` and `decode` the `stages`, `requested_rows`, `unique_rows`, `hit_rows`, `read_rows`, `hit_rate`, `read_stages`, `cached_stages`, `cached_read_rows` and `stage_ms`; `read_bytes`, `read_retries`, `read_errors`, `read_ms`; the `prefetch_…` rows; `file_cache`; `poisoned` and `failure`. |
 
 **Cache and SSD**
 

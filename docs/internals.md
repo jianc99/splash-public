@@ -260,11 +260,11 @@ restores nothing, and answers with its status either way; from
 Every family's target is a `QwenTarget`: a class that holds the blocks the
 families share (the checks and plans of a step, the GDN and attention mixers,
 dense and MoE FFNs, the draft's captures, the head). `Qwen3_5Target`, which also
-runs Flint, `Qwen4ExpTarget`, `Inkling2LoopTarget` and `MuseGlimmerTarget`
-compose them into a layer loop. What a family changes in a shared block is a
-value of its layout (`QwenTargetDimensions`), which the block reads; blocks do
-not branch on the family. Sliding windows, layers without RoPE, attention sinks,
-the router and the shared expert's slices are such values.
+runs Flint, `Qwen4ExpTarget`, `NemoChonkTarget`, `Inkling2LoopTarget` and
+`MuseGlimmerTarget` compose them into a layer loop. What a family changes in a
+shared block is a value of its layout (`QwenTargetDimensions`), which the block
+reads; blocks do not branch on the family. Sliding windows, layers without RoPE,
+attention sinks, the router and the shared expert's slices are such values.
 
 A new size of an architecture is one more value in `model::kFamilies`, with its
 draft in `FAMILIES` (`install/families.py`). A GDN or attention shape that no
@@ -707,7 +707,8 @@ sums are read, for one fold. For the IQ2 formats that pays on Apple11 alone.
 NVFP4 on Apple10, and Q3_K and Q2_K everywhere, keep the bf16 tile, though int8 took 9%
 and 21-45% less time. With them in int8, `auto` moved Qwen3.8-27B's next tokens 1.8 times
 as far from `bf16` as another cut of a bf16 prefill does, against 1.0 without (NVFP4), and
-2.6 times against 2.0 (Q3_K and Q2_K, in UD-IQ3_XXS).
+2.6 times against 2.0 (Q3_K and Q2_K, in UD-IQ3_XXS). Apple11 takes NVFP4 in int8, where
+this was not measured.
 
 A MoE target's experts take int8 rows too, in chunks that give each expert
 enough routes (`ops::moeInt8Routes`), pass by pass as the formats allow. The
@@ -850,15 +851,16 @@ cache.
 
 Mistral 5's attention layers rank single tokens. `ops::TokenIndexer` gives each row a
 query a head, one key and a weight a head, and scores a past token by the weighted sum
-of its key's positive products with the queries. Among equal scores the lower position
-wins, so a row selects the same tokens alone and in a tree. Up to 2,048 tokens all are
-attended; up to 6,144 a row ranks all scores. Past that a token of every page gives a
-bound that some 3,600 tokens reach, and the row ranks only those; a row whose list comes
-out too short or too long ranks every score instead, so the bound decides nothing but
-time. `ops::TokenAttention` gathers the chosen tokens' K/V, one head that all query heads
+of its key's positive products with the queries. Queries and keys are INT8 under both
+values of `--activations`. Among equal scores the lower position wins, so a row selects
+the same tokens alone and in a tree. Up to 2,048 tokens all are attended; up to 6,144 a
+row ranks all scores. Past that a token of every page gives a bound that some 3,600
+tokens reach, and the row ranks only those; a row whose list comes out too short or too
+long ranks every score instead, so the bound decides nothing but time.
+`ops::TokenAttention` gathers the chosen tokens' K/V, one head that all query heads
 read, and cuts a decode row's sum into the same parts whatever the step holds. A token's
-slot, page and values are loads that wait for one another, so the products of a step share
-the values' addresses.
+slot, page and values are loads that wait for one another, so the products of a step
+share the values' addresses.
 
 ## Delta product
 
@@ -879,10 +881,10 @@ accepted rows into the state.
 `ops::StreamMix` runs a residual of several streams with constant weights: a sublayer
 reads their weighted sum, and its output joins each stream, which keeps a part of
 itself. Writes wait for the next layer's pass, so a layer stores the streams once. Where
-a prompt's projection takes int8 rows (`LinearPlan::int8Input`), the pass codes them as it
-norms them, and leaves out the bf16 ones if nothing else reads those. A prompt's streams
-are stored in bf16, as Mistral keeps its own; a decode step keeps fp32, with which it is
-no slower. Over 52,000 positions of IQ3_XXS the bf16 did not move the loss by 0.001.
+a prompt's FFN takes int8 rows (`LinearPlan::int8Input`), the pass before it codes them as
+it norms them and leaves out the bf16 ones. A prompt's streams are stored in bf16, as
+Mistral keeps its own; a decode step keeps fp32, with which it is no slower. Over 52,000
+positions of IQ3_XXS the bf16 did not move the loss by 0.001.
 
 ## Neural Engine prefill
 
@@ -1096,10 +1098,10 @@ only that plane, for pages whose K/V is on the SSD; on Qwen3.8-Flash-Next it is
 A reclaim releases extents, not pages. It first gathers the free pages: when
 those of a form cover the extent with the fewest pages in use, the pool copies
 these out and releases it (`KvPool::compactExtent`). A page that a disk transfer
-reads or writes stays where it is and pins its extent. Outside critical pressure
-one empty extent remains for the next request, and a pool that spills always
-keeps an extent's worth of free Index pages, because a page can only spill into
-one, also at the memory limit.
+reads or writes stays where it is and pins its extent. The host's pass short of
+critical pressure, a pool's growth and optional work leave one empty extent for the
+next request, and a pool that spills always keeps an extent's worth of free Index
+pages, because a page can only spill into one, also at the memory limit.
 
 `/status` reports extents under `kv`. `allocated_bytes` is the high-water mark
 of whole extents, not the bytes of the tokens held; the held pages times
@@ -1226,7 +1228,9 @@ Between commands the control pass looks at the Mac
 (`MemoryGovernor::controlPass`). If the 1 GiB margin is short, it reclaims up to
 the shortfall by the same order, once a second at most, as the counters need
 that long to settle. macOS's warning alone takes nothing; it holds back starts
-and growth. Under critical pressure the pass goes through the whole order.
+and growth. Under critical pressure the pass goes through the whole order but
+waits for no write: K/V that states still need stays where an SSD cache takes
+writes and has no copy of it yet.
 
 #### Starts
 
@@ -1272,9 +1276,11 @@ of `--max-context`), all floors and the PLE table's share; otherwise they stream
 through what these leave. A larger budget therefore never serves a shorter
 context.
 
-A store of four or more expert sizes may hold fewer slots of a size than a layer has
-experts: what a long chunk lacks passes through the staging as guests, slots that only
-that load names.
+A token table (`QwenTargetDimensions::streamsTokenTable`: Mistral 5) streams through
+4,096 rows, at a host step a decode cycle, and loads once the experts are whole and the
+KV of 256K tokens fits beside it. A store of four or more expert sizes may hold fewer
+slots of a size than a layer has experts: what a long chunk lacks passes through the
+staging as guests, slots that only that load names.
 
 The expert store's floor is 85% of its slots, or all of them where the KV can
 spill instead, as each chunk it gives up costs SSD reads for the rest of the
@@ -1365,8 +1371,8 @@ measured.
 
 ### What a state holds
 
-- The recurrent state of the GDN layers, as int8 codes with a scale for each 32
-  values of a row (`ops::StateCodec`): 38 MiB on Qwen3.8-27B instead of 144, at
+- The recurrent state of the GDN and delta product layers, as int8 codes with a scale
+  for each 32 values of a row (`ops::StateCodec`): 38 MiB on Qwen3.8-27B instead of 144, at
   an error of 0.8 to 0.9%. It is encoded once at capture and decoded once at
   restore. A scale for each column instead would span rows of very different
   size, with 2.4 times the error.
@@ -1406,7 +1412,8 @@ draft layers on the GPU, the tail, which run while the host takes the results
 and plans. The next cycle continues the tail only if the same requests decode
 from where it assumed; otherwise the command waits for it and drafts anew. The
 outputs are the same either way. Without the tail the GPU would stand idle for
-about 0.3 ms between two cycles.
+about 0.3 ms between two cycles. Where the target's token table streams there is none:
+the host stages the draft's rows once it has read the results.
 
 Greedy, sampled and constrained lanes share cycles. For constrained lanes the
 server computes token masks while the GPU runs the target, and only the token
@@ -1622,9 +1629,9 @@ the tier a quarter of what the volume has beyond its floor, its own files
 included, up to 32 GiB; a given size is taken as given, while the volume keeps
 the floor. KV of running requests may use all of the room above the floor. A
 limit that shrinks is met at the next pass by giving copies up. A persistent
-tier's limit covers every cache in its directory; those that no process holds go
-first. When a write finds the volume full although it seems to have room, for a
-second time, the tier keeps to what it holds from then on.
+tier's limit covers its own cache and those in its directory that no process holds;
+the latter go first. When a write finds the volume full although it seems to have
+room, for a second time, the tier keeps to what it holds from then on.
 
 `--max-cache-disk-writes` is a budget for each day, a bucket that refills over
 time. One gate reads it before the engine starts a write (`DiskBudget::admits`),
