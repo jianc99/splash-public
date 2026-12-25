@@ -88,6 +88,7 @@ $(METAL_TEST_ENV) $T/attention-variants $T/production-and-test.metallib
 $(METAL_TEST_ENV) $T/attention-variants-kv2 $T/production-and-test.metallib
 $(METAL_TEST_ENV) $T/relative-attention $(LIB)
 $T/relative-attention $(LIB)
+$(METAL_TEST_ENV) $T/token-attention $(LIB)
 $(METAL_TEST_ENV) $T/kernel-selection --library $(LIB) dev/tests/engine/kernel_selection_golden.txt
 $(METAL_TEST_ENV) $T/rope-tables $(LIB)
 $(METAL_TEST_ENV) $T/normalization $(LIB)
@@ -264,6 +265,7 @@ $T/attention-variants $T/attention-variants-kv2: dev/tests/engine/attention_vari
 # q/k norms of epsilon 1e-5.
 $T/attention-variants-kv2: ENGINE_TEST_CXXFLAGS += -DATTENTION_VARIANTS_FAMILY=1
 $T/relative-attention: dev/tests/engine/relative_attention_metal_test.mm $(LIB)
+$T/token-attention: dev/tests/engine/token_attention_metal_test.mm $(LIB)
 $T/rope-tables: dev/tests/engine/rope_tables_metal_test.mm $(LIB)
 $T/normalization: dev/tests/engine/normalization_metal_test.mm $(LIB)
 $T/runtime-resources: dev/tests/engine/runtime_resources_test.mm dev/tests/engine/ProtocolPeer.cpp $(LIB)

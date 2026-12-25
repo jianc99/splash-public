@@ -84,7 +84,7 @@ OWN: tuple[tuple[str, str, str], ...] = (
         "a thread rewrites the rows of its own lane",
     ),
     (
-        "attention_*_commit* relative_attention_*_commit",
+        "attention_*_commit* relative_attention_*_commit token_attention_commit_*",
         "**page_tables",
         "a thread moves its own column of the rows of a lane's path in a KV head",
     ),
@@ -104,6 +104,27 @@ OWN: tuple[tuple[str, str, str], ...] = (
         "block_indexer_select block_indexer_select_codes block_indexer_select_tree",
         "mask",
         "a threadgroup has its row's bitmap to itself",
+    ),
+    (
+        "token_index_bound",
+        "scores",
+        "a threadgroup has its row's scores to itself",
+    ),
+    (
+        "token_index_shortlist",
+        "scores",
+        "a threadgroup reads a row's bound, which the dispatch before left, and writes beside it at places that an"
+        " atomic count gives it",
+    ),
+    (
+        "token_index_project",
+        "projected",
+        "a threadgroup rewrites its own row",
+    ),
+    (
+        "token_index_commit",
+        "**tables",
+        "a thread moves its own column of the keys of a lane's path in a layer",
     ),
     (
         "block_indexer_select_thresh_tree block_indexer_select_gather_tree",

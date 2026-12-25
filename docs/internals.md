@@ -818,6 +818,20 @@ page encodes as if spilling did not exist. A family declares its block size and
 row counts in `model::SparseKvShape`, from which the memory plan sizes the
 cache.
 
+### Attention over selected tokens
+
+Mistral 5's attention layers rank single tokens. `ops::TokenIndexer` gives each row a
+query a head, one key and a weight a head, and scores a past token by the weighted sum
+of its key's positive products with the queries. Among equal scores the lower position
+wins, so a row selects the same tokens alone and in a tree. Up to 2,048 tokens all are
+attended; up to 6,144 a row ranks all scores. Past that a token of every page gives a
+bound that some 3,600 tokens reach, and the row ranks only those; a row whose list comes
+out too short or too long ranks every score instead, so the bound decides nothing but
+time. `ops::TokenAttention` gathers the chosen tokens' K/V, one head that all query heads
+read, and cuts a decode row's sum into the same parts whatever the step holds. A token's
+slot, page and values are loads that wait for one another, so the products of a step share
+the values' addresses.
+
 ## Delta product
 
 `ops::DeltaProduct` (Mistral 5) is a linear attention whose state S, 64 x 128 a head,
