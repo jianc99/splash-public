@@ -109,6 +109,20 @@ constexpr MoeShape kShapes[] = {{1024, 16, 4, 512},
 
 // Flash-Next's expert itself: its rows' 80 and 20 groups are not whole spans of the load (MOE_EXPERT_LOAD_SPAN).
 constexpr MoeShape kFlashNextExperts{2560, 16, 4, 640};
+// Experts without a gate, whose router reads rows of its own.
+constexpr MoeShape kUngatedExperts{.hiddenSize = 256,
+                                   .experts = 512,
+                                   .expertsPerToken = 8,
+                                   .expertIntermediateSize = 512,
+                                   .router = splash::ops::MoeRouter::SigmoidNormalized,
+                                   .sharedSlices = 0,
+                                   .sharedGate = false,
+                                   .selectionBias = true,
+                                   .routedScale = 3.16f,
+                                   .routerInputSize = 512,
+                                   .activation = splash::ops::ExpertActivation::ClampedSquare};
+// The projections of a shape's experts: gate, up, down, or up and down.
+size_t firstProjection(const MoeShape &shape) { return shape.gated() ? 0 : 1; }
 
 // Less than any slot takes, so a store takes exactly the slots a test asks for.
 constexpr uint64_t kSpareBytes = 4096;
@@ -201,7 +215,7 @@ struct ExpertFile {
     std::array<std::array<uint64_t, 3>, 3> planeOffsets{};
     std::array<std::array<std::vector<uint8_t>, 3>, 3> planes;
     const uint64_t count = m.shape.experts;
-    for (size_t p = 0; p < 3; ++p) {
+    for (size_t p = firstProjection(m.shape); p < 3; ++p) {
       offsets[p] = bytes.size();
       if (fused && p < 2) {
         offsets[p] = offsets[0];
@@ -228,7 +242,7 @@ struct ExpertFile {
     source = std::make_shared<splash::model::WeightSource>(path);
     source->setDataOffset(dataOffset);
     splash::model::gguf::StreamedExperts experts;
-    for (size_t p = 0; p < 3; ++p) {
+    for (size_t p = firstProjection(m.shape); p < 3; ++p) {
       const Tensor &t = m.routed[p];
       const Fmt f = m.formats[p];
       splash::model::gguf::Repack &repack = experts.projections[p];
@@ -272,7 +286,7 @@ struct ExpertFile {
 // Of `slots` experts in one chunk, each plane in a region of its own.
 uint64_t arenaBytes(const Model &m, uint64_t slots) {
   uint64_t bytes = 0;
-  for (size_t p = 0; p < 3; ++p) {
+  for (size_t p = firstProjection(m.shape); p < 3; ++p) {
     const splash::model::GgufPlaneBytes planes = splash::model::ggufPlaneBytes(
         kQuantFormats[m.formats[p]], m.routed[p].rows / m.shape.experts, m.routed[p].columns);
     for (const uint64_t plane : {planes.plane0, planes.plane1, planes.meta})
@@ -395,6 +409,9 @@ void freshRows(MetalBackend &backend, Buffers &b, const MoeShape &shape, std::mt
   b.moe.input = bfloatBuffer(backend, b.input, "moe-input");
   b.moe.residual = bfloatBuffer(backend, b.residual, "moe-residual");
   b.moe.output = zeros(backend, uint64_t{kMaximumRows} * shape.hiddenSize * 2, "moe-output");
+  if (shape.routerInputSize)
+    b.moe.routerInput = bfloatBuffer(backend, activations(uint64_t{kMaximumRows} * shape.routerInputSize, rng),
+                                     "moe-router-input");
 }
 
 // A step's buffers routing its decode lanes' rows, or none.
@@ -444,7 +461,7 @@ bool slotsHoldTheirExperts(const Model &m, const BlockMoeWeights &streamed, cons
     const uint32_t expert = selected[route];
     if (expert >= m.shape.experts || !routed(route / m.shape.routesPerToken())) continue;
     const auto [chunk, local] = chunkOf(streamed.chunks, table[expert]);
-    for (size_t p = 0; p < 3; ++p) {
+    for (size_t p = firstProjection(m.shape); p < 3; ++p) {
       const QuantizedSegment &experts = resident[p]->routed;
       const uint64_t rows = experts.outputSize / m.shape.experts;
       const splash::model::GgufPlaneBytes planes =
@@ -536,7 +553,8 @@ int streamedExperts(MetalBackend &backend, const MoeShape &shape, const std::fil
     // Every projection is read as stored; none is built on the CPU.
     for (const splash::model::gguf::StreamedExperts &experts : file.blocks.blocks)
       for (const splash::model::gguf::Repack &repack : experts.projections)
-        if (!splash::model::storedPlanes(repack) && !splash::model::storedRepackRows(repack, 0, repack.rows)) {
+        if (repack.rows && !splash::model::storedPlanes(repack) &&
+            !splash::model::storedRepackRows(repack, 0, repack.rows)) {
           printf("  %s: a projection's experts are not read as the file stores them FAIL\n", formats.c_str());
           ++failures;
         }
@@ -2261,6 +2279,9 @@ int main(int argc, const char *argv[]) {
       printf("%u experts, top %u, hidden %u, %u wide:\n", kFlashNextExperts.experts, kFlashNextExperts.expertsPerToken,
              kFlashNextExperts.hiddenSize, kFlashNextExperts.expertIntermediateSize);
       failures += streamedExperts(backend, kFlashNextExperts, directory.path(), {{Q20, false}});
+      failures += streamedExperts(backend, kUngatedExperts, directory.path(),
+                                  {{IQ3XXS, false}, {IQ2S, false}, {MXFP4, true}});
+      failures += streamedUnionLoads(backend, kUngatedExperts, directory.path());
       failures += integerExpertsReadOnce(backend, directory.path());
       for (const auto &[rows, decode] : {std::pair{32u, false}, {32u, true}, {33u, false}})
         failures += streamedLateReadAhead(backend, directory.path(), rows, decode);

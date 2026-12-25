@@ -99,7 +99,8 @@ ExpertLayout expertLayout(const gguf::StreamedExperts &experts, ops::MoeShape sh
     }
     return layout;
   }
-  for (size_t z = 0; z < layout.size(); ++z) {
+  // Without a gate its projection stays of no rows, planes or reads.
+  for (size_t z = shape.gated() ? 0 : 1; z < layout.size(); ++z) {
     const gguf::Repack &repack = experts.projections[z];
     if (repack.format >= GGUF_FMT_COUNT || repack.rows != shape.experts * rows[z] || repack.columns != columns[z])
       throw std::invalid_argument("streamed experts do not match the MoE shape");
@@ -339,6 +340,11 @@ struct ExpertStore::Impl {
     for (uint32_t z = 0; z < 3; ++z)
       for (uint32_t p = 0; p < geometry.sourcePlanes; ++p) at[z * geometry.sourcePlanes + p] = expertAt(group, k, z, p);
   }
+  // The threadgroups of a load of `experts` staged experts (MoE::addExpertLoad).
+  void writeGrid(const Size &size, uint32_t experts) const {
+    const std::array<uint32_t, 3> groups{size.loadGroups, experts, 3 - size.load.first_projection};
+    std::memcpy(grid.contents(), groups.data(), sizeof(groups));
+  }
   void readPiece(const Group &group, const Piece &piece, bool cached = false) const;
   void stage(uint32_t block, uint32_t capacity, ExpertStoreStats::Use &use, bool decode);
   std::span<const uint32_t> likelyExperts(uint32_t block, uint32_t rows, const RoutedRows &routed);
@@ -503,6 +509,7 @@ const ExpertStore::Impl::Group &ExpertStore::Impl::addGroup(Reads &reads, uint32
   Group &group = reads.groups.emplace_back(Group{index, expert, place, {}});
   for (uint32_t z = 0; z < 3; ++z) {
     const ProjectionLayout &projection = sizes[block.size].layout[z];
+    if (!projection.rows) continue;
     const gguf::Repack &repack = block.experts.projections[z];
     const uint64_t first = uint64_t{expert} * projection.rows;
     // Where the file stores each staged plane; none where the rows are built.
@@ -683,10 +690,7 @@ void ExpertStore::Impl::stage(uint32_t index, uint32_t capacity, ExpertStoreStat
   if (!staged.empty())
     for (const std::function<void()> &check : checks) check();
   std::erase_if(pending, [&](const auto &entry) { return !waiting[entry.first]; });
-  auto *threadgroups = static_cast<uint32_t *>(grid.contents());
-  threadgroups[0] = sizes[blocks[index].size].loadGroups;
-  threadgroups[1] = static_cast<uint32_t>(staged.size());
-  threadgroups[2] = 3;
+  writeGrid(sizes[blocks[index].size], static_cast<uint32_t>(staged.size()));
 }
 
 // The likeliest first: by summed routing weight where a cycle's rows predicted the block's routes, else by the prompts'
@@ -859,10 +863,7 @@ void ExpertStore::Impl::fill() {
         block.slot[slot] = slot;
         table[slot] = slot;
       }
-      auto *threadgroups = static_cast<uint32_t *>(grid.contents());
-      threadgroups[0] = size.loadGroups;
-      threadgroups[1] = experts;
-      threadgroups[2] = 3;
+      writeGrid(size, experts);
       metal::CommandGraph graph;
       ops::MoE::addExpertLoad(graph, staging, size.chunks, jobs, sources, size.load, experts,
                               metal::IndirectGrid{grid, 0});
@@ -1236,8 +1237,11 @@ ExpertStore::ExpertStore(metal::MetalBackend &backend, StreamedBlocks streamed, 
     Impl::Size &size = impl.sizes[index];
     const ExpertChunkLayout &chunks = size.withLoan = size.chunkLayout;
     size.slots = chunks.slots;
+    size.load.source_planes = geometry.sourcePlanes;
+    size.load.first_projection = shape.gated() ? 0 : 1;
     for (size_t z = 0; z < 3; ++z) {
       const ProjectionLayout &projection = size.layout[z];
+      if (!projection.rows) continue;
       size.load.projections[z] = {projection.format,
                                   static_cast<uint32_t>(projection.rows),
                                   static_cast<uint32_t>(projection.columns),
@@ -1247,7 +1251,6 @@ ExpertStore::ExpertStore(metal::MetalBackend &backend, StreamedBlocks streamed, 
                                    static_cast<uint32_t>(projection.stored[2])},
                                   projection.trellisCode,
                                   {projection.planes[0], projection.planes[1], projection.planes[2]}};
-      size.load.source_planes = geometry.sourcePlanes;
       const auto rows = static_cast<uint32_t>(size.slots * projection.rows);
       const auto columns = static_cast<uint32_t>(projection.columns);
       if (projection.trellisCode)
@@ -1274,6 +1277,10 @@ ExpertStore::ExpertStore(metal::MetalBackend &backend, StreamedBlocks streamed, 
                                      : backend.reserveBuffer(bytes, metal::BufferStorage::Shared, label));
       for (size_t z = 0; z < 3; ++z) {
         const std::array<uint64_t, 3> &regionBytes = size.layout[z].planes;
+        if (!size.layout[z].rows) {
+          planes.insert(planes.end(), 3, buffer);
+          continue;
+        }
         const metal::MetalBuffer meta = backend.view(buffer, regions[z][2], held * regionBytes[2]);
         planes.push_back(backend.view(buffer, regions[z][0], held * regionBytes[0]));
         planes.push_back(regionBytes[1] ? backend.view(buffer, regions[z][1], held * regionBytes[1]) : meta);
@@ -1381,8 +1388,9 @@ void ExpertStore::addLoad(metal::CommandGraph &graph, std::span<const ops::MoeLo
     const ops::MoeBuffers &step = *parts.front().buffers;
     routed = {step.lanes, step.laneRows};
     const Impl::Block &next = impl.blocks[block + 1];
-    ops::MoE::addRoutes(graph, step.input, next.router, next.scalarGate, next.selectionBias, impl.predictionScores,
-                        impl.predictionRoutes, impl.predictionWeights, rows, shape,
+    ops::MoE::addRoutes(graph, step.routerInput ? step.routerInput : step.input, next.router, next.scalarGate,
+                        next.selectionBias, impl.predictionScores, impl.predictionRoutes, impl.predictionWeights, rows,
+                        shape,
                         parts.front().plan->configuration().router);
   }
   // An idle GPU takes about as long to come back to full speed as a cycle's load lasts.
