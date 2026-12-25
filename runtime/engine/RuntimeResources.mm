@@ -278,6 +278,16 @@ void reportIgnoredSetting(std::string_view option, const StreamedSetting &settin
             allBytes / kMiB, " MiB), which ", loads);
 }
 
+ModelMemoryFootprint weightsBeside(const StreamedMemoryPlan &stores, const model::StreamableWeights &all) {
+  const auto expertFloorBytes = static_cast<uint64_t>(stores.expertFloorShare * double(stores.expertBytes));
+  return {.targetWeightsBytes = all.loadedBytes - all.draftBytes +
+                                (stores.expertBytes ? expertFloorBytes : all.expertBytes) +
+                                (stores.tableBytes ? 0 : all.tableBytes),
+          .draftWeightsBytes = all.draftBytes,
+          .streamedTableBytes = stores.tableBytes,
+          .hostHeldBackBytes = stores.expertBytes - expertFloorBytes};
+}
+
 uint64_t arenaBytesOf(const model::ModelMemoryPlan &runtime) noexcept {
   return runtime.sharedPrefillPlannedAllocatedBytes + runtime.sharedDecodePlannedAllocatedBytes;
 }
@@ -361,6 +371,26 @@ void reportVerifyRows(model::VerifyRows rows, bool streamed) {
     logLine("Decode cycles verify the rows ",
             streamed ? "their cost line's floor passes" : "of the step their measured costs choose",
             " (--verify-rows auto): greedy and seeded outputs can differ from run to run.");
+}
+
+// What lanes past the default cost: larger or streamed stores, else a context shorter than that of `fewer` lanes.
+void reportLanesPastDefault(EngineMemoryPlan &plan, const std::optional<EngineMemoryPlan> &fewer,
+                            const StreamedMemoryPlan &stores, const StreamedMemoryPlan &fewerStores, uint32_t lanes,
+                            uint32_t served) {
+  const auto storeCosts = [&](const char *part, uint64_t StreamedMemoryPlan::*bytes) {
+    const uint64_t these = stores.*bytes, those = fewerStores.*bytes;
+    if (these != those)
+      logLine("A concurrency limit of ", lanes, " (--max-concurrent-requests) streams the ", part, " through ",
+              gibibytes(these), "; ", model::ExecutionLimits::defaultLanes, " would ",
+              those ? "stream it through " + gibibytes(those) : std::string("load it whole"), ".");
+    return these != those;
+  };
+  const bool expertsCost = storeCosts("routed experts", &StreamedMemoryPlan::expertBytes);
+  const bool tableCosts = storeCosts("PLE table", &StreamedMemoryPlan::tableBytes);
+  if (!expertsCost && !tableCosts && fewer)
+    if (const uint32_t more = plan.compareDefaultLanes(*fewer, served))
+      logLine("A concurrency limit of ", lanes, " (--max-concurrent-requests) leaves ", served,
+              " tokens of context; ", model::ExecutionLimits::defaultLanes, " would leave ", more, ".");
 }
 
 // Only where memory runs fewer requests at once than there are lanes.
@@ -817,14 +847,10 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
   // The files give the weights and the arenas before anything loads: it loads once, with its stores.
   ModelFiles files;
   StreamedMemoryInputs inputs;
-  // This start's, and those of the default lanes where it runs more.
-  StreamedMemoryPlan stores, fewerStores;
-  // What the plan charges for the weights: as the files give them, then as they loaded.
-  ModelMemoryFootprint weights;
   const auto inputsOf = [&](uint32_t lanes) {
     return streamedMemoryInputs(config, files, device, operators, requestedContextTokens, lanes);
   };
-  const auto runtimeWith = [&](uint32_t lanes, bool kvSpills) {
+  const auto runtimeWith = [&](const StreamedMemoryPlan &stores, uint32_t lanes, bool kvSpills) {
     return plannedRuntime(config, files, operators, requestedContextTokens, lanes,
                           {.experts = stores.expertBytes != 0,
                            .tableRowBytes = stores.tableBytes ? files.weights.tableRowBytes : 0,
@@ -838,7 +864,8 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
   };
   const uint32_t asked = config.relaunchContext ? config.relaunchContext : requestedContextTokens;
   // The engine's plan beside the stores as they were sized: the context and KV never rest on what one may give back.
-  const auto planWith = [&](StreamedMemoryInputs in, uint64_t stagingBytes, uint64_t aneFfnBytes) {
+  const auto planWith = [&](const StreamedMemoryPlan &stores, const ModelMemoryFootprint &weights,
+                            StreamedMemoryInputs in, uint64_t stagingBytes, uint64_t aneFfnBytes) {
     const auto sized = [](uint64_t storeBytes) {
       return storeBytes ? StreamedSetting{StreamedSetting::Mode::Loaded, storeBytes}
                         : StreamedSetting{StreamedSetting::Mode::Off, 0};
@@ -847,7 +874,7 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
     in.table.setting = sized(stores.tableBytes);
     const StreamedMemoryResult streamed = streamedPlan(in, stagingBytes, aneFfnBytes);
     ModelMemoryFootprint footprint = weights;
-    footprint.runtime = runtimeWith(in.lanes, streamed.plan && streamed.plan->spill.enabled);
+    footprint.runtime = runtimeWith(stores, in.lanes, streamed.plan && streamed.plan->spill.enabled);
     footprint.stateStagingBytes = stagingBytes;
     footprint.aneFfnBytes = aneFfnBytes;
     footprint.cachedStatesBytes = stores.cachedStatesBytes;
@@ -879,22 +906,19 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
     }
     return EngineMemoryPlanResult{std::nullopt, std::move(status)};
   };
-  const auto planMemory = [&](uint64_t aneFfnBytes) { return planWith(inputs, stateStagingBytes, aneFfnBytes); };
-  // Sizes the stores beside `stagingBytes`. A setting that no budget holds is refused at once.
+  // The stores beside `stagingBytes`. A setting that no budget holds is refused at once.
   const auto planStores = [&](uint64_t stagingBytes) {
     StreamedMemoryResult planned = streamedPlan(inputs, stagingBytes, 0);
     if (!planned.plan && !planned.requiredBytes)
       throw RuntimeResourcesError(RuntimeResourceStage::Configuration, planned.error);
-    stores = planned.plan.value_or(StreamedMemoryPlan{});
-    const model::StreamableWeights &all = files.weights;
-    const auto expertFloorBytes = static_cast<uint64_t>(stores.expertFloorShare * double(stores.expertBytes));
-    weights = {.targetWeightsBytes = all.loadedBytes - all.draftBytes +
-                                     (stores.expertBytes ? expertFloorBytes : all.expertBytes) +
-                                     (stores.tableBytes ? 0 : all.tableBytes),
-               .draftWeightsBytes = all.draftBytes,
-               .streamedTableBytes = stores.tableBytes,
-               .hostHeldBackBytes = stores.expertBytes - expertFloorBytes};
     return planned;
+  };
+  // This start's, and those of the default lanes where it runs more.
+  StreamedMemoryPlan stores, fewerStores;
+  // What the plan charges for the weights: as the files give them, then as they loaded.
+  ModelMemoryFootprint weights;
+  const auto planMemory = [&](uint64_t aneFfnBytes) {
+    return planWith(stores, weights, inputs, stateStagingBytes, aneFfnBytes);
   };
   try {
     files = readModelFiles(*backend, config, readers);
@@ -922,17 +946,20 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
           "the model", "more of a " + std::to_string(requestedContextTokens) + "-token context",
           "every routed expert", "the whole PLE table", "the Neural Engine FFN split"};
       const auto held = [&](uint64_t stagingBytes) -> std::array<uint32_t, 5> {
-        const auto plan = [&](uint64_t aneFfnBytes) { return planWith(inputs, stagingBytes, aneFfnBytes); };
-        if (!planStores(stagingBytes).plan)
+        const std::optional<StreamedMemoryPlan> sized = planStores(stagingBytes).plan;
+        if (!sized)
           return {};
+        const auto plan = [&](uint64_t aneFfnBytes) {
+          return planWith(*sized, weightsBeside(*sized, files.weights), inputs, stagingBytes, aneFfnBytes);
+        };
         const EngineMemoryPlanResult planned = plan(0);
         const uint32_t context = planned.plan ? planned.plan->maximumContextTokens() : 0;
         if (!context)
           return {};
         // A plan that spills counts its parts as whole.
         const bool spills = planned.plan->breakdown().kvSpill.enabled;
-        return {1, std::min(requestedContextTokens, context), spills || !stores.expertBytes,
-                spills || !stores.tableBytes, !aneFfnRefused(split, config.aneFfn, requestedContextTokens, plan)};
+        return {1, std::min(requestedContextTokens, context), spills || !sized->expertBytes,
+                spills || !sized->tableBytes, !aneFfnRefused(split, config.aneFfn, requestedContextTokens, plan)};
       };
       const std::array<uint32_t, 5> with = held(stateStagingBytes), without = held(0);
       if (const auto [kept, whole] = std::ranges::mismatch(with, without); kept != with.end() && *kept < *whole)
@@ -941,9 +968,12 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
     // It holds an adapter's weights already.
     files.target = {};
     // Refuse a model that cannot fit before loading its weights.
-    if (const StreamedMemoryResult planned = planStores(stateStagingBytes); !planned.plan)
+    const StreamedMemoryResult planned = planStores(stateStagingBytes);
+    if (!planned.plan)
       throw planRefusal(planned, config.maximumMemoryBytes, inputs.hardBudgetBytes, files.weights, config.model,
                         config.lanes);
+    stores = *planned.plan;
+    weights = weightsBeside(stores, files.weights);
     if (config.lanes > model::ExecutionLimits::defaultLanes)
       fewerStores =
           streamedPlan(inputsOf(model::ExecutionLimits::defaultLanes), stateStagingBytes, 0).plan.value_or(stores);
@@ -984,9 +1014,9 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
     throw RuntimeResourcesError(RuntimeResourceStage::ModelLoading, error);
   }
   try {
-    requirePlannedArenas(runtimeWith(config.lanes, false), config, loaded, operators, false);
+    requirePlannedArenas(runtimeWith(stores, config.lanes, false), config, loaded, operators, false);
     if (kvMaySpill)
-      requirePlannedArenas(runtimeWith(config.lanes, true), config, loaded, operators, true);
+      requirePlannedArenas(runtimeWith(stores, config.lanes, true), config, loaded, operators, true);
   } catch (const std::exception &error) {
     throw RuntimeResourcesError(RuntimeResourceStage::MemoryPlanning, error.what());
   }
@@ -1080,26 +1110,11 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
     if (aneFfn.plan)
       memoryPlan = std::move(*aneFfn.plan);
     const uint32_t served = asked ? std::min(asked, memoryPlan.maximumContextTokens()) : aneFfn.outcome.context;
-    // Reports what lanes past the default cost: larger or streamed stores, else a shorter context.
-    if (config.lanes > model::ExecutionLimits::defaultLanes) {
-      const auto storeCosts = [&](const char *part, uint64_t StreamedMemoryPlan::*bytes) {
-        const uint64_t these = stores.*bytes, fewer = fewerStores.*bytes;
-        if (these != fewer)
-          logLine("A concurrency limit of ", config.lanes, " (--max-concurrent-requests) streams the ", part, " through ",
-                  gibibytes(these), "; ", model::ExecutionLimits::defaultLanes, " would ",
-                  fewer ? "stream it through " + gibibytes(fewer) : std::string("load it whole"), ".");
-        return these != fewer;
-      };
-      const bool expertsCost = storeCosts("routed experts", &StreamedMemoryPlan::expertBytes);
-      const bool tableCosts = storeCosts("PLE table", &StreamedMemoryPlan::tableBytes);
-      const uint64_t aneFfnBytes = memoryPlan.breakdown().aneFfnBytes;
-      const std::optional<EngineMemoryPlan> fewer =
-          planWith(inputsOf(model::ExecutionLimits::defaultLanes), stateStagingBytes, aneFfnBytes).plan;
-      if (!expertsCost && !tableCosts && fewer)
-        if (const uint32_t more = memoryPlan.compareDefaultLanes(*fewer, served))
-          logLine("A concurrency limit of ", config.lanes, " (--max-concurrent-requests) leaves ", served,
-                  " tokens of context; ", model::ExecutionLimits::defaultLanes, " would leave ", more, ".");
-    }
+    if (config.lanes > model::ExecutionLimits::defaultLanes)
+      reportLanesPastDefault(memoryPlan,
+                             planWith(stores, weights, inputsOf(model::ExecutionLimits::defaultLanes),
+                                      stateStagingBytes, memoryPlan.breakdown().aneFfnBytes).plan,
+                             stores, fewerStores, config.lanes, served);
     memoryPlan.noteConcurrentRequests(served);
     reportConcurrentRequests(memoryPlan.breakdown(), served, loaded.expertStore(), stateLayout);
     const EngineMemoryBreakdown &budget = memoryPlan.breakdown();
