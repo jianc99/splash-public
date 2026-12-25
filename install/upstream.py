@@ -10,10 +10,13 @@ import json
 import os
 import re
 import tempfile
+from array import array
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from dataclasses import dataclass, replace
 from pathlib import Path
+
+from server.images import PIXTRAL_MEAN, PIXTRAL_SIDE, PIXTRAL_STD
 
 from . import assembly, families, gguf, hub, models
 
@@ -495,12 +498,12 @@ def check_headers(target_format, config, headers):
 
 def weights_note(checked):
     """What a target's weights take under each --weights, where as stored they are past
-    this Mac's GPU budget and auto makes them less; else None."""
+    this Mac's GPU budget and auto makes them less, by a tenth of a GiB; else None."""
     sizes, budget = checked.get("weight_bytes"), checked.get("memory_budget_bytes")
     if not checked.get("quantizable_weights") or not sizes or not budget:
         return None
     stored, quantized = sizes["original"], sizes["auto"]
-    if stored <= budget:
+    if stored <= budget or stored - quantized < 2**30 / 10:
         return None
     # In GiB, as a Mac's memory is sold.
     taken = (
@@ -915,6 +918,14 @@ def safetensors_headers(repo, shards, scratch):
     return directory
 
 
+def _same_floats(stated, expected):
+    """Whether stated is a list of expected's values, as F32 holds them."""
+    try:
+        return array("f", stated) == array("f", expected)
+    except (OverflowError, TypeError):
+        return False
+
+
 def _validate_processor(config, family):
     """Refuse a processor configuration that asks for other image preparation than
     family's (server/images.py); nothing reads it later."""
@@ -933,6 +944,19 @@ def _validate_processor(config, family):
             "do_convert_rgb": True,
         }
         if any(config.get(key, value) != value for key, value in expected.items()):
+            raise models.ModelError("unsupported vision preprocessing configuration")
+        return
+    if family.image_format.name == "pixtral":
+        # A GGUF holds the normalization as F32.
+        side = family.image_format.patch
+        sizes = {
+            "patch_size": {"height": side, "width": side},
+            "size": {"longest_edge": PIXTRAL_SIDE},
+        }
+        normalization = {"image_mean": PIXTRAL_MEAN, "image_std": PIXTRAL_STD}
+        if any(config.get(key) != value for key, value in sizes.items()) or not all(
+            _same_floats(config.get(key), value) for key, value in normalization.items()
+        ):
             raise models.ModelError("unsupported vision preprocessing configuration")
         return
     expected = {
