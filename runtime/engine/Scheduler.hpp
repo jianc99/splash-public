@@ -294,7 +294,8 @@ private:
   [[nodiscard]] bool withinPairs(std::span<const model::PrefillLane> lanes) const;
   // One, or for a group the fewest that each fit in the decode gap; unmeasured, a pass a layer.
   [[nodiscard]] uint32_t passesFor(std::span<const model::PrefillLane> lanes, bool group, double reads) const;
-  // The fewest passes of `layers` layers that each fit in the decode gap beside `reads` milliseconds, at least one.
+  // The fewest passes of `layers` layers that each fit in the decode gap beside `reads` milliseconds and hold their
+  // experts' loads, at least one.
   [[nodiscard]] uint32_t passesOver(uint32_t layers, double layerMilliseconds, double reads = 0.0) const;
   // When the SSD will have read the table rows of each chunk of the lane's next `rows`; empty where no table streams.
   [[nodiscard]] std::vector<double> readTimes(const Lane &lane, uint32_t rows, const PlanInputs &in) const;

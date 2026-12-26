@@ -454,9 +454,10 @@ uint32_t Scheduler::passesFor(std::span<const model::PrefillLane> lanes, bool gr
 }
 
 uint32_t Scheduler::passesOver(uint32_t layers, double layerMilliseconds, double reads) const {
-  // The largest pass holds ceil(layers / passes) layers.
+  // The largest pass holds ceil(layers / passes) layers. A group's layer takes the command buffers of up to two loads.
+  const uint32_t most = limits_.expertLoads ? std::clamp(limits_.expertLoads / 2, 1U, layers) : layers;
   const double fits = std::floor((config_.decodeGapMilliseconds - reads) / layerMilliseconds);
-  const auto fit = static_cast<uint32_t>(std::clamp(fits, 1.0, double(layers)));
+  const auto fit = static_cast<uint32_t>(std::clamp(fits, 1.0, double(most)));
   return (layers + fit - 1) / fit;
 }
 

@@ -1263,6 +1263,10 @@ of `--max-context`), all floors and the PLE table's share; otherwise they stream
 through what these leave. A larger budget therefore never serves a shorter
 context.
 
+A store of four or more expert sizes may hold fewer slots of a size than a layer has
+experts: what a long chunk lacks passes through the staging as guests, slots that only
+that load names.
+
 The expert store's floor is 85% of its slots, or all of them where the KV can
 spill instead, as each chunk it gives up costs SSD reads for the rest of the
 run. Meanwhile the store borrows memory that waits for another use: the floors
@@ -1470,7 +1474,8 @@ While others decode, a prompt runs in units that each take at most G:
 - Where a command must read much from the SSD whatever its rows, as with
   streamed experts or a spilled history, up to four chunks run as a group, which
   reads everything once. The group runs in passes over the layers, each about G
-  long, and decode cycles run between them. Only the last pass commits rows.
+  long at most and of no more layers than have command buffers for their experts'
+  loads, and decode cycles run between them. Only the last pass commits rows.
   Where rows of a streamed PLE table are still on the SSD, the first passes
   leave room for their reads.
 

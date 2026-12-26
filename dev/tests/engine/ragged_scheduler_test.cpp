@@ -1592,6 +1592,26 @@ TEST(ALoneStreamedRequestRunsPassesWithinG) {
   }
 }
 
+// However long the decode gap, a pass holds no more layers than have command buffers for their experts' loads.
+TEST(APassHoldsItsLayersExpertLoads) {
+  model::CommandLimits loading = limits(8192, 48);
+  loading.expertLoads = 40;
+  Sim sim(test::kM6FlashNextQ2, loading, kDecodeShare, {}, kLongGap);
+  sim.lane(1, 0, 300);
+  sim.runCommand(sim.plan());
+  sim.leave(1);
+  sim.lane(2, 0, 8192);
+  uint32_t most = 0;
+  do {
+    const BatchPlan plan = sim.passes ? sim.passes->plan : sim.plan();
+    const model::LayerRange layers = model::passLayers(plan.layer, plan.passes - plan.pass, loading.layers);
+    most = std::max(most, layers.end - layers.first);
+    sim.run(plan);
+  } while (sim.passes);
+  require(most > 1 && 2 * most <= loading.expertLoads,
+          "a pass held the loads of " + std::to_string(most) + " layers' experts");
+}
+
 // One attention layer's pairs stay within the cap only by fewer rows or lanes; a block-sparse layer keeps its rows.
 TEST(ThePairBoundIsPerLayerAndOnlyRowsMeetIt) {
   {
