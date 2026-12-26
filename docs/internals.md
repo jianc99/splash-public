@@ -556,7 +556,8 @@ shared expert, which run as experts of the same width
 into tiles and writes the grid of the two expert passes, gate/up and down, which
 are dispatched indirectly. The passes find an expert through the block's slot
 table, in the weights' image or, where experts stream, in the chunks of the
-[expert store](server.md#streamed-experts).
+[expert store](server.md#streamed-experts). A streamed block's passes run over the
+experts in memory beside the load of the others, then over those it brought.
 
 On Apple10 and Apple11 the passes run on the matrix tile and read the step's
 rows in place, each row through its route. That needs no copy of the routed
