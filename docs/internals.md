@@ -1029,9 +1029,9 @@ it, at 120 s without progress. Where macOS never returns a read, the failure
 names the oldest read that is out (`runtime/ReadsInFlight.hpp`).
 
 The wait for the Neural Engine is such a Metal wait, and Metal counts its 5 s
-from when the queue reaches it. So the GPU work before it must be short. That is
-why a prompt's images are encoded in a command of their own, which completes
-before the prompt's is submitted ([vision](models.md#vision)).
+from when the queue reaches it. So the GPU work before it must be short. That is one
+reason why a prompt's images are encoded in [commands of their own](#units-and-passes),
+which complete before the prompt's is submitted.
 
 A buffer that waits for the CPU starts 100 to 170 us after it could. For short
 steps one GPU thread therefore spins until the CPU has finished, which keeps the
@@ -1478,6 +1478,16 @@ While others decode, a prompt runs in units that each take at most G:
   loads, and decode cycles run between them. Only the last pass commits rows.
   Where rows of a streamed PLE table are still on the SSD, the first passes
   leave room for their reads.
+
+The images whose rows a unit would read are encoded before it, in image units
+(`BatchPlan::images`, `Model::encodeImages`) of as many of a tower's blocks as fit in G.
+A unit consumes no rows and owes the decoding lanes their share as any other. The
+prefill is planned anew after each, first without the lanes that await images: a prompt
+that ends in one command or has fewer rows left runs then, also one that arrives meanwhile,
+unless its priority is lower. A longer one waits, as it does for the image prompt's rows. A
+prompt whose image is encoded in part leads its priority until the image ends, and others
+with images start after it, as another image would take its place in the encoder's scratch
+and it would begin anew. The blocks give the same bits in one unit or in several.
 
 A lone prompt whose PLE rows are on the SSD may also lead with its first rows:
 they run the next layers alone while the others' rows are read (`PrefillLead`).

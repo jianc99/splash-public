@@ -64,6 +64,8 @@ struct LaneShape final {
   uint32_t rowCap = std::numeric_limits<uint32_t>::max();
   // It reads spilled history.
   bool spill = false;
+  // An image of its prompt is encoded in part, which another lane's image would undo.
+  bool encodesImage = false;
   // Its request ended between its command's passes, so it runs to the last pass for no one.
   bool ended = false;
 };
@@ -155,7 +157,8 @@ private:
   Sums sums_;
 };
 
-// Within the most urgent priority the fewest remaining rows lead, unless a request is overdue.
+// Within the most urgent priority the fewest remaining rows lead, unless a request is overdue or an image is encoded in
+// part.
 class Scheduler final {
 public:
   // The most lanes whose turns a request waits out before it is overdue, and the most time those take from it.
@@ -204,9 +207,12 @@ public:
   [[nodiscard]] bool abandonsPasses(const BatchPlan &plan, const PlanInputs &in) const;
   // Whether the command between its passes yields to the request, of a higher priority than it was planned at.
   [[nodiscard]] bool yieldsTo(uint64_t requestId, const PlanInputs &in) const;
+  // Whether the prefill runs between two image units of `requestId`: it ends its leader's prompt, or the leader has
+  // fewer rows left. A longer prompt would only add a command's time to each unit.
+  [[nodiscard]] bool passesImage(const BatchPlan &plan, uint64_t requestId, const PlanInputs &in) const;
   // The excluded lanes were blocked, not passed over, so they lose nothing.
   void commit(const BatchPlan &plan, const PlanInputs &in);
-  // `now` is when the unit ended. A pass before the command's last consumes no rows and ends no lane.
+  // `now` is when the unit ended. A pass before the command's last and an image unit consume no rows and end no lane.
   void complete(const BatchPlan &plan, std::span<const StepResult> results,
                 const model::CommandSample &sample, double now);
   // The pass after `plan`, which may split the layers left anew by their time.
@@ -345,7 +351,7 @@ private:
   // The decode dispatch order at the last prefill unit's commit.
   uint64_t prefillDispatchOrder_ = 0;
   std::optional<WorkKind> lastCommittedKind_;
-  // A prefill command as it ran, image encodes left out.
+  // A prefill command as it ran.
   struct Measured final {
     uint32_t rows = 0;
     // Of its heaviest layer, and of all its layers.

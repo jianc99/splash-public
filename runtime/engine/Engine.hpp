@@ -743,6 +743,8 @@ private:
   [[nodiscard]] bool belowRunnable(const Request &request) const;
   std::function<void()> completionNotifier_;
   std::optional<Pending> pending_;
+  // Whether the last prefill unit encoded images: prompts that await none may then take a turn.
+  bool imageUnitRan_ = false;
   std::optional<Cache::IdleReply> idleReply_;
   // Since the last request ended, or Ready or the weights' last restore if later.
   double idleSinceMilliseconds_ = 0.0;

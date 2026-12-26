@@ -248,8 +248,14 @@ void completePrefill(Sim &sim, const BatchPlan &plan, const model::CommandSample
   std::vector<StepResult> results;
   for (const BatchItem &item : plan.items)
     results.push_back(
-        {item.requestId, plan.pass + 1 == plan.passes ? item.tokenCount : 0, false, DecodeStage::Regular});
+        {item.requestId, plan.commitsRows() ? item.tokenCount : 0, false, DecodeStage::Regular});
   sim.scheduler.complete(plan, results, sample, sim.now);
+}
+
+// An image unit in the place of the next prefill.
+void completeImages(Sim &sim, double milliseconds) {
+  completePrefill(sim, {.kind = WorkKind::Prefill, .items = sim.plan().items, .images = true},
+                  {.wallMilliseconds = milliseconds});
 }
 
 // Rounds that measure turns' commands: an 8K prefix, then a 300-row turn on
@@ -1531,16 +1537,17 @@ TEST(UntimedUnitsSizeNothing) {
   require(nextPasses([](model::CommandSample &sample, const BatchPlan &) { sample.representative = false; }) == 48,
           "a command whose completion added work sized the next group");
   require(nextPasses({}, true) == 48, "a command abandoned after its first pass sized the next group");
-  // The rows of a unit cut beside a decoder, whose own prompt took half a millisecond a row and an image's encode.
+  // The rows of a unit cut beside a decoder, whose own prompt took half a millisecond a row and an image unit.
   const auto cutRows = [](double image) {
     DenseSim sim;
     sim.lane(1, 0, kChunk);
-    completePrefill(sim, sim.plan(), {.wallMilliseconds = 0.5 * kChunk + image, .imageEncodeMilliseconds = image});
+    if (image > 0.0) completeImages(sim, image);
+    completePrefill(sim, sim.plan(), {.wallMilliseconds = 0.5 * kChunk});
     sim.lane(2, 0, 20'000);
     completeDecode(sim);
     return sim.plan().items.front().tokenCount;
   };
-  require(cutRows(5000.0) == cutRows(0.0), "an image encode ahead of a prompt cut the next unit finer");
+  require(cutRows(5000.0) == cutRows(0.0), "an image unit ahead of a prompt cut the next unit finer");
 }
 
 // One lane of a command may run past a chunk, and a command holds at most the model's command rows of its chunks.
@@ -1922,6 +1929,10 @@ TEST(FewestRemainingRowsLead) {
   sim.lane(2, 0, 13'000);
   sim.lane(3, 0, 11'000);
   require(sim.plan().items[0].requestId == 3, "the fewest remaining rows did not lead");
+  sim.shapes = {{.requestId = 1, .encodesImage = true}};
+  require(sim.plan().items[0].requestId == 1, "a shorter prompt took the place of an image encoded in part");
+  sim.lane(4, 0, 40'000, RequestPriority::Foreground);
+  require(sim.plan().items[0].requestId == 4, "an image encoded in part held back a higher priority");
 }
 
 // Of two near-equal long Spill prompts, the older prefills to its end before the younger starts, and the shorter starts
