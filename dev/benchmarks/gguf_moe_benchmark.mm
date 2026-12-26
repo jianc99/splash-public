@@ -341,10 +341,12 @@ int repackTiming(MetalBackend &backend, uint32_t rounds) {
     uint32_t hidden, intermediate;
   };
   std::vector<Case> cases;
-  for (const char *name : {"q4k", "q5k", "q6k", "q80", "q20", "iq2xxs", "af4g64"})
+  for (const char *name : {"q4k", "q5k", "q6k", "q80", "q20", "iq2xxs", "iq1s", "iq1m", "af4g64"})
     cases.push_back({"35b", fmtNamed(name), fmtNamed(name), 2048, 512});
   cases.push_back({"35b", Q4K, Q5K, 2048, 512});
   cases.push_back({"flash-next", Q20, Q20, 2560, 640});
+  cases.push_back({"ungated", IQ3S, IQ3XXS, 768, 4096});
+  cases.push_back({"ungated", IQ2S, IQ2XS, 768, 4096});
   constexpr uint32_t kNativeExperts = 8, kJobs[] = {1, 2, 4, 8, 32};
   constexpr uint64_t kPlace = 16384;
   const auto pad = [&](uint64_t bytes) { return (bytes + 2 * kPlace - 1) / kPlace * kPlace; };
