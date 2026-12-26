@@ -179,7 +179,7 @@ kernel void gguf_prefill_int8_q80_l(
         return float4(at[0], at[next], at[2 * next], at[3 * next]);
       },
       prefill_int8_byte_weights(w0, column0, stream * groups, inputs, coord),
-      prefill_int8_byte_meta<F>(meta, column0, stream * groups, inputs, coord), groups, coord,
+      prefill_int8_byte_meta<F>(meta, column0, stream * groups, inputs, coord), groups, false, coord,
       [&](uint row, uint column, float sum) __attribute__((always_inline)) { parts[stream][row][column] = sum; });
   threadgroup_barrier(mem_flags::mem_threadgroup);
   for (uint i = stream * 32 + lane; i < Rows * kInt8FragN; i += Streams * 32) {
