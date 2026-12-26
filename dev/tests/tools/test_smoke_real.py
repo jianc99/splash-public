@@ -269,7 +269,7 @@ class SmokeRealTests(unittest.TestCase):
         root = Path(self.enterContext(TemporaryDirectory()))
         directory = root / "0123abcd"
         directory.mkdir(mode=0o700)
-        for name in (*smoke_real.CACHE_FILES, "lock"):
+        for name in (*smoke_real.CACHE_FILES, "encrypted", "lock"):
             (directory / name).touch()
         return directory
 

@@ -1655,7 +1655,7 @@ def require_closed_cache(root: Path) -> None:
     require(mode == 0o700, f"the cache namespace has mode {mode:o}")
     names = {path.name for path in directory.iterdir()}
     require(
-        names - WINDOW_FILES == CACHE_FILES | {"lock"}
+        names - WINDOW_FILES == CACHE_FILES | {"encrypted", "lock"}
         and names & WINDOW_FILES in (set(), WINDOW_FILES),
         f"the closed cache holds {sorted(names)}",
     )

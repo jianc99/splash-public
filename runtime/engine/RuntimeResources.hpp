@@ -97,8 +97,11 @@ struct RuntimeResourcesConfig {
   // Zero for no write budget.
   uint64_t cacheDiskWritesPerDay = 0;
   uint32_t cacheHistorySpacingTokens = Cache::kSparseHistoryTokens;
-  // Holds the persistent caches; every start removes those unused for two weeks. Empty for none.
+  // Holds the persistent caches; empty for none.
   std::filesystem::path cacheRoot;
+  // Holds them where the user names no root. Every start removes the caches in plain text or unused for two weeks from
+  // both.
+  std::filesystem::path defaultCacheRoot;
   // The key file of a cache that outlives the process; empty for temporary files.
   std::filesystem::path persistentCacheKey;
   // Called for each place the tier may keep its files, and again at every reading of the volume.

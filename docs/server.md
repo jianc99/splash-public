@@ -615,7 +615,10 @@ where Splash created it. To delete the cache, stop the server and delete the fol
   results: `--weights`, `--kv-format`, `--cached-states`, `--activations bf16`, a
   `--max-context` past 256K, a LoRA or loop adapter. All share the one limit:
   caches no server uses go first, the least recently used first.
-- Every start deletes caches nobody used for 14 days.
+- Every start deletes caches nobody used for 14 days, and at once the unencrypted
+  ones of 1.9.2 and older, unless a server holds them; of these the log and the Mac
+  app say how much went. It looks in the default folder and in the one that
+  `--cache-dir` names.
 - Some upgrades start the cache empty once, as 1.9.3 does.
 - One server holds a cache at a time. Another waits 20 s and then uses temporary
   files, as `auto` does on a network volume or one with too little room.
@@ -973,19 +976,30 @@ The first start after an update takes longer: macOS compiles the GPU kernels
 again, and the Neural Engine's share of the work is measured again. Muse Glimmer
 1.5 took up to two minutes on an M6 and 22 s on an M5 Max.
 
+**To 1.9.3.**
+
+- Every [persistent cache](#persistent-cache) starts empty once, as it is now
+  encrypted. The first model you start deletes the old, unencrypted ones in the
+  default folder and in the one that `--cache-dir` names. If you kept one in another
+  folder, delete it yourself. Deleting does not erase a drive: a Time Machine
+  snapshot can keep the files for about a day, an unencrypted external drive the
+  blocks until it reuses them.
+- The log's lines start with the date, not the time alone.
+
+**Back to 1.9.2.** It starts with an empty cache, writes it unencrypted, and cannot
+read the encrypted one, which it deletes after 14 days.
+
 **To 1.9.2.**
 
 - The first start with a LoRA adapter or a local draft prepares the model again,
   without a download.
-- Every [persistent cache](#persistent-cache) starts empty once. The old files
-  count against the limit until the cache needs their room or nobody used them
-  for 14 days; 1.9.1 can read them until then.
+- Every [persistent cache](#persistent-cache) starts empty once.
 - A sampled request with a `seed` gives other text than under 1.9.1.
 - A start checks for free memory more strictly, so one that 1.9.1 let through can
   be refused.
 
-**Back to 1.9.1.** It neither reads nor removes the `splash-replies` files, which
-hold recent replies unencrypted. Stop the server and delete them, here in the
+**Back to 1.9.1.** It neither reads nor removes the `splash-replies` files, in which
+1.9.2 keeps recent replies unencrypted. Stop the server and delete them, here in the
 default folder:
 
 ```sh

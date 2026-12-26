@@ -1519,25 +1519,39 @@ void testWriteBudgetOnlyWhenSet(const char *metallibPath) {
           "a write budget that was set did not start with a quarter of a day's");
 }
 
-// Also one without --persistent-cache or without the SSD cache.
+// Under the user's root and under the default one, also at a start without --persistent-cache or the SSD cache.
 void testStaleCachesGoAtEveryStart(const char *metallibPath) {
   const test::TemporaryDirectory root("splash-stale-model"), caches("splash-stale");
   RuntimeResourcesConfig config = loadableConfig(metallibPath, root.path(), "stale-test");
-  config.cacheRoot = caches.path() / "prefix-cache";
+  config.cacheRoot = caches.path() / "named";
+  config.defaultCacheRoot = caches.path() / "prefix-cache";
   const std::string stale(CacheDirectory::kNamespaceDigits, 'a'),
-      fresh(CacheDirectory::kNamespaceDigits, 'b');
-  for (const std::string &name : {stale, fresh}) {
-    auto directory = CacheDirectory::open(config.cacheRoot, name, std::chrono::milliseconds(0));
-    std::ofstream(directory->kvSlots()) << "cache";
+      fresh(CacheDirectory::kNamespaceDigits, 'b'), plain(CacheDirectory::kNamespaceDigits, 'c');
+  for (const auto &root : {config.cacheRoot, config.defaultCacheRoot}) {
+    for (const std::string &name : {stale, fresh, plain}) {
+      auto directory = CacheDirectory::open(root, name, std::chrono::milliseconds(0));
+      std::ofstream(directory->kvSlots()) << "cache";
+    }
+    const timeval old[2] = {{0, 0}, {1000000000, 0}};
+    for (const char *file : {"lock", "kv.slots"})
+      require(::utimes((root / stale / file).c_str(), old) == 0, "a cache file could not be aged");
+    // As 1.9.2 leaves one.
+    std::filesystem::remove(root / plain / "encrypted");
   }
-  const timeval old[2] = {{0, 0}, {1000000000, 0}};
-  for (const char *file : {"lock", "kv.slots"})
-    require(::utimes((config.cacheRoot / stale / file).c_str(), old) == 0,
-            "a cache file could not be aged");
-  static_cast<void>(test::capturedStderr([&] { static_cast<void>(RuntimeResources::create(config, 0)); }));
-  require(!std::filesystem::exists(config.cacheRoot / stale) &&
-              std::filesystem::exists(config.cacheRoot / fresh / "kv.slots"),
-          "a start without a persistent cache kept a stale cache under its root, or removed another");
+  // What the log says a start deleted, and the status.
+  const auto told = [&] {
+    uint64_t bytes = 0;
+    const std::string log = test::capturedStderr(
+        [&] { bytes = RuntimeResources::create(config, 0)->cache().snapshot().kvTier.plainDeletedBytes; });
+    return std::pair(occurrences(log, "kept unencrypted"), bytes > 0);
+  };
+  require(told() == std::pair(size_t{1}, true), "a start did not say once that it deleted plain caches");
+  for (const auto &root : {config.cacheRoot, config.defaultCacheRoot})
+    require(!std::filesystem::exists(root / stale) && !std::filesystem::exists(root / plain) &&
+                std::filesystem::exists(root / fresh / "kv.slots"),
+            "a start without a persistent cache kept a stale or plain cache in " + root.string() +
+                ", or removed another");
+  require(told() == std::pair(size_t{0}, false), "a start told of plain caches where none were left");
 }
 
 // The key file of `directory`, 44 characters as the server makes it.

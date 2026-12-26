@@ -188,9 +188,10 @@ bootstrapConfig(const engine::NativeArguments &arguments) {
   config.resources.metallibPath =
       executablePath().parent_path() / "splash.metallib";
   config.resources.buildId = SPLASH_BUILD_ID;
-  if (const std::filesystem::path caches = splashCaches();
-      config.resources.cacheRoot.empty() && !caches.empty())
-    config.resources.cacheRoot = caches / "prefix-cache";
+  if (const std::filesystem::path caches = splashCaches(); !caches.empty())
+    config.resources.defaultCacheRoot = caches / "prefix-cache";
+  if (config.resources.cacheRoot.empty())
+    config.resources.cacheRoot = config.resources.defaultCacheRoot;
   config.nativeLoop.engine.maxContext = arguments.maxContext;
   config.nativeLoop.engine.scheduling = arguments.scheduling;
   config.nativeLoop.gpuSharePercent = arguments.gpuSharePercent;

@@ -506,6 +506,7 @@ RuntimeResources::RuntimeResources(const RuntimeResourcesConfig &config, std::un
   if (DiskSpace *space = diskSpace_.get())
     cache_->setDiskMeasure([space] { space->measure(); }, [space] { return space->fullReportWaits(); });
   cache_->setDiskOff(std::move(disk.offReason));
+  cache_->setPlainDeleted(disk.plainDeletedBytes);
   // A lane's first conversion at the memory wall lands there. No claim and no idle release takes it.
   if (spill.enabled)
     if (const metal::AllocationResult runway = kvPool_->fillRunway(kv::PageForm::Index); !runway)

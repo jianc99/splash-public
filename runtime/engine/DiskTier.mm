@@ -20,7 +20,7 @@ namespace {
 // Long enough for a process that is closing to finish its flush or be stopped.
 constexpr std::chrono::seconds kCacheLockWait{20};
 static_assert(kCacheLockWait > supervision::kStop);
-// Every start removes the caches left unused for this long, even one that keeps no cache itself.
+// Every start, even one that keeps no cache itself, removes the caches left unused for this long or in plain text.
 constexpr std::chrono::hours kStaleCache{24 * 14};
 
 // The cache changes with every write, so Time Machine would copy it again each time.
@@ -159,9 +159,6 @@ DiskTier openDiskTier(const RuntimeResourcesConfig &config, const std::string &c
       kvFiles.push_back({model::SlotFile::slotBytesFor(kvFormat.payloadBytes(part)),
                          {.segments = kvFormat.segments(part), .deferWrites = readers->criticalBusyProbe()}});
   const model::SlotFile::Options stateOptions{.deferWrites = readers->criticalBusyProbe()};
-  // Room an automatic persistent tier may take. Listed before this start holds its own cache.
-  const std::vector<CacheDirectory::Idle> rootCaches =
-      config.cacheRoot.empty() ? std::vector<CacheDirectory::Idle>{} : CacheDirectory::idle(config.cacheRoot);
   const uint64_t stateSlotBytes = model::SlotFile::slotBytesFor(stateBytes);
   if (quotaBytes) {
     tier.budget = std::make_shared<model::DiskBudget>(quotaBytes);
@@ -173,8 +170,10 @@ DiskTier openDiskTier(const RuntimeResourcesConfig &config, const std::string &c
       std::error_code ignored;
       temporaryRefusal = automaticDiskRefusal(
           config.diskVolume(std::filesystem::temp_directory_path(ignored)), 0, relaunchSpills ? 0 : minimumBytes);
+      // Idle caches make room for the tier, its own among them, which this start does not hold yet.
       if (persistent && !config.cacheRoot.empty())
-        rootRefusal = automaticDiskRefusal(config.diskVolume(config.cacheRoot), heldBytes(rootCaches), minimumBytes);
+        rootRefusal = automaticDiskRefusal(config.diskVolume(config.cacheRoot),
+                                           heldBytes(CacheDirectory::idle(config.cacheRoot)), minimumBytes);
     }
     if (persistent && !rootRefusal) {
       tier.persistent = openPersistentCache(config.cacheRoot, config.persistentCacheKey, cacheNamespace, kvFiles,
@@ -201,7 +200,11 @@ DiskTier openDiskTier(const RuntimeResourcesConfig &config, const std::string &c
     }
   }
   // After the open: this start's own cache is held by now, and a held one stays.
-  CacheDirectory::removeStale(rootCaches, kStaleCache);
+  for (const std::filesystem::path &root : {config.cacheRoot, config.defaultCacheRoot})
+    tier.plainDeletedBytes += CacheDirectory::removeStale(CacheDirectory::idle(root), kStaleCache);
+  if (tier.plainDeletedBytes)
+    logLine("Deleted ", gibibytes(tier.plainDeletedBytes),
+            " of SSD cache that Splash 1.9.2 or older kept unencrypted.");
   if (!tier.budget)
     return tier;
   tier.kv = tier.persistent.kv;
