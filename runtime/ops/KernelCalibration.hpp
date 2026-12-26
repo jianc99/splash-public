@@ -107,6 +107,11 @@ struct FloatTileCalibration final {
 struct DenseTileCalibration final {
   uint32_t eightBelowHalves;
   uint32_t wideInputs, wideFromHalves;
+  // The weights, in bytes, that the caches keep from one row tile to the next: a projection of more, from runRows rows
+  // on, runs in dispatches of as many of its columns.
+  uint32_t cachedWeights = kNever, runRows = 0;
+  // The same of an attention's keys and values, whose dispatches run as many of its heads.
+  uint32_t cachedHeads = kNever;
 };
 
 // By these the GPU picks the splits of a dense decode step whose lanes run in tiles. Fitted to forced splits.
@@ -290,7 +295,9 @@ inline constexpr FloatTileCalibration kApple9SmallFloatTile{16, 3, 4, 6, 5u << 1
 
 // ---- Dense projections ----------------------------------------------------
 
-inline constexpr DenseTileCalibration kApple10DenseTile{8, 4096, 12};
+inline constexpr DenseTileCalibration kApple10LargeDenseTile{8, 4096, 12};
+inline constexpr DenseTileCalibration kApple10DenseTile{8, 4096, 12, 12 << 20, 512, 8 << 20};
+inline constexpr DenseTileCalibration kApple11DenseTile{8, 4096, 12, 6 << 20, 256, 6 << 20};
 inline constexpr DenseTileCalibration kApple9DenseTile{0, kNever, 0};
 
 // ---- Attention ----------------------------------------------------------
@@ -399,7 +406,11 @@ inline KernelCalibration KernelCalibration::of(const DeviceCapabilities &device)
             gpu == GpuClass::Apple11            ? kApple11Projection
             : cores >= kApple10LargeGpuCores ? kApple10LargeProjection
                                               : kApple10Projection,
-            kFloatTile, kApple10DenseTile, attention, moe, kApple10Gdn, kApple10MessageGate, device.memoryBytesPerSecond};
+            kFloatTile,
+            gpu == GpuClass::Apple11         ? kApple11DenseTile
+            : cores >= kApple10LargeGpuCores ? kApple10LargeDenseTile
+                                             : kApple10DenseTile,
+            attention, moe, kApple10Gdn, kApple10MessageGate, device.memoryBytesPerSecond};
   return {cores, lanes, kApple9Projection, cores <= kApple9SmallGpuCores ? kApple9SmallFloatTile : kFloatTile,
           kApple9DenseTile, attention, moe, kApple9Gdn, kApple9MessageGate, device.memoryBytesPerSecond};
 }
