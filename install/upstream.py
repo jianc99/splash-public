@@ -663,6 +663,18 @@ def gguf_target(repo, names, scratch, *, projector=None):
     return Target("gguf", vision_format, config, target, family, files)
 
 
+def suggestions(name):
+    """What a refusal of the repository name adds: the suggested models named after it, as
+    the conversions of a release in its maker's own format are."""
+    release = name.rpartition("/")[2].lower() + "-"
+    named = [
+        f"{model} from {memory} GB of memory"
+        for model, _, memory, *_ in models.suggested()
+        if model.partition("/")[2].lower().startswith(release)
+    ]
+    return f". Suggested models of this name: {', '.join(named)}" if named else ""
+
+
 def mlx_target(repo, language_only, scratch):
     """The MLX target in repo, planned by the engine from its shards' headers before any
     download; without a tokenizer.json, its family's release serves the tokenizer."""
@@ -685,7 +697,7 @@ def mlx_target(repo, language_only, scratch):
         raise refusal(
             f"target repository {repo.name} is missing: {', '.join(missing)}. "
             "Configuration, tokenizer and processor must come from the target "
-            "repository"
+            "repository" + suggestions(repo.name)
         )
 
     if missing:

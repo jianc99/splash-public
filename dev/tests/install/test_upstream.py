@@ -1174,6 +1174,25 @@ class UpstreamTest(unittest.TestCase):
             selection(self.root, "user/custom", language_only=False),
         )
 
+    def test_a_release_in_its_maker_s_format_names_the_models_made_from_it(self):
+        fake = FakeHub(self, self.cache)
+
+        def release(root):
+            root.mkdir(parents=True)
+            for name in ("params.json", "tekken.json", "consolidated.safetensors"):
+                (root / name).write_text("{}")
+
+        named = "of this name: .*-GGUF:UD-IQ2_XXS from 36 GB of memory"
+        for name, refusal in (
+            ("mistralai/NemoChonk-Nano-95B-A7B-Preview", named),
+            ("user/custom", "must come from the target repository$"),
+        ):
+            with self.subTest(name=name):
+                fake.publish(name, "a" * 40, release)
+                with self.assertRaisesRegex(models.ModelError, refusal):
+                    self.prepare(selection(self.root, name))
+                self.assertEqual(fake.downloads, [])
+
     def test_a_draft_that_ships_its_mask_embedding_installs_it(self):
         # A release may ship its mask token's embedding beside its weights.
         fake = FakeHub(self, self.cache)

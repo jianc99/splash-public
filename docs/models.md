@@ -83,7 +83,8 @@ four layers read only the last 2,048 tokens, the fourth all of them.
 ### Mistral 5 Nano
 
 Mistral 5 Nano (family `NemoChonk-Nano-95B-A7B`) loads from GGUFs and from MLX
-checkpoints. Which file fits which Mac:
+checkpoints, not from Mistral's own repository, which has a format of its own. Which
+file fits which Mac:
 
 | File | Size | Suggested from | Experts in memory there |
 | --- | ---: | ---: | --- |
