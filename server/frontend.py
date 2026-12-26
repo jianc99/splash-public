@@ -746,6 +746,9 @@ class Frontend:
 
     def _prepare_prompt(self, body, responses_tools, *, deadline, without_slot):
         self.check_model(body)
+        # Refuse it rather than write the reply anew.
+        if body.get("continue_final_message"):
+            raise APIError(400, "continue_final_message is not supported")
         sent_effort = body.get("reasoning_effort")
         if sent_effort is not None:
             sent_effort = named_effort(sent_effort)

@@ -143,7 +143,8 @@ U+0000 in any of them reaches the model as U+FFFD, as a lone surrogate does: a
 template may delete the character, and with it what kept a tag apart. A
 history tool call whose `arguments` are not a JSON object,
 such as one the output limit cut, is kept as text, so the conversation
-continues. `n` other than 1, `logprobs: true` and a `top_logprobs` return 400.
+continues. `n` other than 1, `logprobs: true`, `top_logprobs` and
+`continue_final_message: true` return 400.
 
 `POST /v1/completions` serves OpenAI's legacy text completions. `prompt` is one
 string, which the loaded tokenizer encodes as a raw prompt, adding its own
