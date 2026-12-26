@@ -531,7 +531,8 @@ a GGUF without a projector, or a source whose tower Splash does not load
   request with too many images is told the path of its oldest one, such as
   `messages[2].content[1].image_url`.
 - PDFs and videos are decoded one at a time in sandboxed processes that reach no
-  network and write nothing.
+  network. While the request uses them, they, the rendered pages and the frames lie
+  in [temporary files](server.md#files-splash-writes) in plain text.
 
 **Memory.** Images take host memory that `--max-memory` does not count: up to 256
 MiB of pixels for `foreground` requests and as much for all others, about 1.7 GB
