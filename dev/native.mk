@@ -120,6 +120,7 @@ $(METAL_TEST_ENV) $T/dense-linear $(LIB)
 $T/dense-linear $(LIB) unjudged
 $(METAL_TEST_ENV) $T/inkling-vision-metal $(LIB)
 $(METAL_TEST_ENV) $T/muse-glimmer-vision-metal $(LIB)
+$(METAL_TEST_ENV) $T/pixtral-vision-metal $(LIB)
 $(METAL_TEST_ENV) $T/muse-glimmer-image-rows $(LIB)
 $(METAL_TEST_ENV) $T/metal-backend $T/metal-backend.metallib
 $(METAL_TEST_ENV) $T/handoff $T/metal-backend.metallib
@@ -300,6 +301,7 @@ $T/dense-attention: dev/tests/engine/dense_attention_metal_test.mm $(LIB)
 $T/dense-linear: dev/tests/engine/dense_linear_metal_test.mm $(LIB)
 $T/inkling-vision-metal: dev/tests/engine/inkling_vision_metal_test.mm $(LIB)
 $T/muse-glimmer-vision-metal: dev/tests/engine/muse_glimmer_vision_metal_test.mm $(LIB)
+$T/pixtral-vision-metal: dev/tests/engine/pixtral_vision_metal_test.mm $(LIB)
 $T/metal-backend: dev/tests/engine/metal_backend_test.mm $(ENGINE_INSTRUMENTED_METAL_OBJECT)
 $T/handoff: dev/tests/engine/handoff_test.mm
 $T/pressure-serving: dev/tests/engine/pressure_serving_test.mm dev/tests/engine/ProtocolPeer.cpp $(LIB)
