@@ -976,18 +976,16 @@ cut short or damaged, or a JPEG of more than 100 scans (libjpeg's default
 progressive scripts write at most 18) returns 400 `Could not process image`, the
 words of Anthropic's API, on which Claude Code takes the image out of the
 conversation and goes on.
-An image file may hold up to 32 MiB and 33,554,432 source pixels
+An image file may hold up to 32 MiB and 67,108,864 source pixels
 (`limits.image_source_pixels`, width times height before resizing), with an aspect ratio
 up to 200:1, and is resized to at most `--max-image-pixels` (4,194,304 by
-default). A JPEG may hold 67,108,864 (`limits.image_jpeg_source_pixels`):
-past 33,554,432 it decodes at a half, a quarter or an eighth of its size, the
-smallest still at least the size it is resized to, so its grid is the one its
-own sides give. Its scans may pass over no more blocks than 100 scans of
-33,554,432 pixels do (50 at its limit); past them, or past Pillow's own bound
-of 178,956,970 pixels, it returns 400 `Could not process image`. An image past
-its limit otherwise returns 400 `source image exceeds the pixel limit`, which
-gives its pixels and the limit. Inkling 2
-takes an image of any aspect ratio at its own size, padded to whole 40-pixel
+default). A JPEG past 33,554,432 pixels decodes at a half, a quarter or an
+eighth of its size, the smallest still at least the size it is resized to, so
+its grid is the one its own sides give. Its scans may pass over no more blocks
+than 100 scans of 33,554,432 pixels do (50 at its limit); past them, or past
+Pillow's own bound of 178,956,970 pixels, an image returns 400 `Could not
+process image`. An image past its limit otherwise returns 400 `source image
+exceeds the pixel limit`, which gives its pixels and the limit. Inkling 2 takes an image of any aspect ratio at its own size, padded to whole 40-pixel
 tokens, and resizes only an image of more patches than the cap gives
 (`--max-image-pixels` / 256: 16,384 patches at the default, which make 4,096
 tokens) ([Vision](models.md#vision)). Muse Glimmer resizes every image into
@@ -1005,15 +1003,10 @@ such as `messages[2].content[1].image_url` and
 `input[2].output[1].input_image`. For Responses, only the current input can
 supply a path. Stored history and rendered PDF pages have no image path.
 
-At 150 DPI an A0 page rendered to PNG exceeds the source pixel limit. If
-your pipeline can change the render resolution, Poppler can scale the longest
-side to 5,792 pixels while preserving the aspect ratio. Even a square page
-then fits under 33,554,432 pixels. Rerendering can change the pixels the
-model sees even when its patch grid has the same dimensions. The 32 MiB
-file limit still applies.
+Poppler can render a page of any size within the limit:
 
 ```sh
-pdftoppm -png -scale-to 5792 drawing.pdf page
+pdftoppm -png -scale-to 8192 drawing.pdf page
 ```
 
 A request reaches the engine with its images' sizes and content digests and

@@ -65,7 +65,6 @@ from .http_security import (
 from .images import (
     MAX_ASPECT,
     MAX_IMAGE_BYTES,
-    MAX_JPEG_SOURCE_PIXELS,
     MAX_SOURCE_PIXELS,
 )
 from .latency import RequestLatency
@@ -536,7 +535,7 @@ class FrontendHandler(BaseHTTPRequestHandler):
             "images": MAX_IMAGE_SPANS,
             "image_bytes": MAX_IMAGE_BYTES,
             "image_source_pixels": MAX_SOURCE_PIXELS,
-            "image_jpeg_source_pixels": MAX_JPEG_SOURCE_PIXELS,
+            "image_jpeg_source_pixels": MAX_SOURCE_PIXELS,
             "image_aspect": MAX_ASPECT,
             "pdf_bytes": MAX_PDF_BYTES,
             "pdf_pages": MAX_PAGES,
