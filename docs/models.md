@@ -93,9 +93,11 @@ checkpoints. Which file fits which Mac:
 
 The others [stream from the SSD](server.md#streamed-experts), as they do on smaller
 Macs: by their memory plans UD-IQ2_XXS runs from 24 GB and IQ3_XXS from 32 GB, each on
-the next smaller size with `--language-only`. UD-IQ2_XXS loses most in Chinese. LM
-Studio's and unsloth's larger files load too, but we have not run them. MLX conversions
-under Mistral's own names (`"model_type": "nemochonk"`) are refused.
+the next smaller size with `--language-only`. With less memory the start is refused,
+after the download. We have run the model on a 36 GB M5 Max, a 48 GB M5 Pro and a 24 GB
+M6; what the table says of 96 GB is the plan's too. UD-IQ2_XXS loses most in Chinese. LM Studio's and
+unsloth's larger files load too, but we have not run them. MLX conversions under
+Mistral's own names (`"model_type": "nemochonk"`) are refused.
 
 With images on 36 and 48 GB three short requests run at once by default, two of 16K
 tokens or one of 32K; [a set size for the experts](server.md#streamed-experts) makes it
@@ -107,8 +109,9 @@ holds little KV, 5.2 KB a token, but a state of 129 MiB.
 
 Prompts read through INT8 rows on M5 and later ([activation
 precision](server.md#activation-precision)) where Mistral serves 8-bit inputs too: in
-attention, the FFNs and the experts, of these only in the IQ1 formats. The delta products
-and the projections around the experts stay in BF16, as Mistral's.
+attention, the FFNs and the experts, of these in the IQ1 formats, IQ2_XXS, IQ3_XXS and
+IQ3_S. The delta products and the projections around the experts stay in BF16, as
+Mistral's.
 
 ### Starts and installations
 

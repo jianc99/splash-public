@@ -61,8 +61,8 @@ curl http://127.0.0.1:8000/v1/chat/completions \
 
 Reasoning follows the model’s default. In Chat, use `"reasoning_effort": "none"`
 to disable it on models with a thinking switch. Flint decides for itself,
-Inkling-2-Mini may still reason briefly, and Mistral 5 Nano always reasons. In
-Anthropic Messages, use `thinking`.
+Inkling-2-Mini may still reason briefly, and Muse Glimmer and Mistral 5 Nano always
+reason. In Anthropic Messages, use `thinking`.
 
 [Reasoning settings](docs/server.md#default-reasoning-effort) ·
 [Tool calls](docs/api.md#tool-calls) ·
@@ -77,6 +77,7 @@ Splash automatically selects a matching DFlash2 draft for each model below.
 | Qwen4-35B-A3B | [`unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M`](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/main) | [`mlx-community/Qwen4-35B-A3B-4bit`](https://huggingface.co/mlx-community/Qwen4-35B-A3B-4bit/tree/main) |
 | Qwen3.8-27B | [`unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_M`](https://huggingface.co/unsloth/Qwen3.8-27B-GGUF/tree/main) | [`mlx-community/Qwen3.8-27B-4bit`](https://huggingface.co/mlx-community/Qwen3.8-27B-4bit/tree/main) |
 | Muse-Glimmer-1.5-30B | [`meta-models/Muse-Glimmer-1.5-30B-GGUF:INT4-Q4_K`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF/tree/main) | [`mlx-community/Muse-Glimmer-1.5-30B-MLX-4bit`](https://huggingface.co/mlx-community/Muse-Glimmer-1.5-30B-MLX-4bit/tree/main) |
+| NemoChonk-Nano-95B-A7B (Mistral 5 Nano) | [`ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF:IQ3_XXS`](https://huggingface.co/ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF/tree/main) | [`mlx-community/NemoChonk-Nano-95B-A7B-Preview-oQ4e-mtp`](https://huggingface.co/mlx-community/NemoChonk-Nano-95B-A7B-Preview-oQ4e-mtp/tree/main) |
 | Qwen3.6-35B-A3B | [`unsloth/Qwen3.6-35B-A3B-GGUF:UD-Q4_K_M`](https://huggingface.co/unsloth/Qwen3.6-35B-A3B-GGUF/tree/main) | [`mlx-community/Qwen3.6-35B-A3B-4bit`](https://huggingface.co/mlx-community/Qwen3.6-35B-A3B-4bit/tree/main) |
 | Qwen3.5-122B-A10B (including Ornith-1.5-122B) | [`unsloth/Ornith-1.5-122B-GGUF:UD-Q4_K_XL`](https://huggingface.co/unsloth/Ornith-1.5-122B-GGUF/tree/main) | [`ornith-ai/Ornith-1.5-122B-MLX-4bit`](https://huggingface.co/ornith-ai/Ornith-1.5-122B-MLX-4bit/tree/main) |
 | Qwen3.8-Flash-Next | [`ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF:Q2_0`](https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF/tree/main) | [`mlx-community/Qwen3.8-Flash-Next-4bit`](https://huggingface.co/mlx-community/Qwen3.8-Flash-Next-4bit/tree/main) |
@@ -84,7 +85,9 @@ Splash automatically selects a matching DFlash2 draft for each model below.
 | Inkling-2-Mini | [`unsloth/Inkling-2-Mini-GGUF:UD-Q4_K_M`](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/tree/main) | [`mlx-community/Inkling-2-Mini-4bit`](https://huggingface.co/mlx-community/Inkling-2-Mini-4bit/tree/main) |
 
 Use `--model OWNER/REPO:VARIANT` to select a GGUF variant. `splash list` shows the
-installed models, and `splash remove MODEL` deletes one.
+installed models, and `splash remove MODEL` deletes one. We have run Mistral 5 Nano on 24, 36
+and 48 GB of memory; by the memory plan the GGUF above runs from 32 GB with images, and
+[a smaller one](docs/models.md#mistral-5-nano) from 24 GB.
 
 - **Weights** · Splash also supports compatible [AWQ, GPTQ, AutoRound and compressed-tensors](docs/models.md#integer-targets)
   checkpoints, [block-scaled FP8](docs/models.md#fine-grained-fp8-targets), MXFP4, MXFP8, NVFP4 and [BF16/F16](docs/models.md#16-bit-weights).
@@ -112,8 +115,8 @@ See [local model files](docs/models.md#local-model-files) for details.
 
 ## Settings
 
-Splash sizes memory and context automatically. Qwen4 and Muse Glimmer support
-up to 1,048,576 tokens when memory permits. To override a setting, pass it to
+Splash sizes memory and context automatically. Qwen4, Muse Glimmer and Mistral 5
+Nano support up to 1,048,576 tokens when memory permits. To override a setting, pass it to
 `splash serve`.
 
 | Option | Purpose |
@@ -200,7 +203,7 @@ ship precompiled, with no Xcode or local tuning required.
 
 ## More
 
-- [What’s new in Splash 1.9.2](docs/release-notes/1.9.2.md)
+- [What’s new in Splash 1.9.3](docs/release-notes/1.9.3.md)
 - [Documentation](docs/README.md): configuration, API, internals, building, and testing.
 - [Issues and feedback](https://github.com/incoai/splash/issues)
 - [Apache-2.0](LICENSE). GGUF kernels include MIT-licensed material from

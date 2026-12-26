@@ -44,7 +44,7 @@ Chat Completions, text completions, Responses and Messages share these fields:
 | `priority` | `foreground`, `normal` (the default) or `background`. Higher ones run first; one that waits moves up a level every 10 seconds, so a `normal` request makes progress about every 10 s beside steady `foreground` work and a `background` one every 20 s, as long as higher ones leave it one of the `--max-concurrent-requests` places. |
 | `timeout` | Seconds the request may take from its arrival, then 504 `request_timeout`. It can only shorten `--request-timeout`. |
 | `seed` | A 64-bit integer; random when left out or `-1` ([repeating an output](#repeating-an-output)). |
-| `stop` | A string or up to four, each at most 16,384 characters. Messages takes `stop_sequences`, up to four, none of whitespace alone. A stop ends the output wherever it occurs, inside a [tool call](#tool-calls) or structured output too, which is then cut. |
+| `stop` | A string or up to four, each at most 16,384 characters. Messages takes `stop_sequences`, up to four, none of whitespace alone. A stop ends the output wherever it occurs, inside the reasoning, a [tool call](#tool-calls) or structured output too, which is then cut. |
 | `return_progress` | With `stream`: report how far the prompt is read ([streaming](#output-limits-and-streaming)). |
 | `ignore_eos` | Generate up to the output limit, for benchmarks ([output limits](#output-limits-and-streaming)). |
 | `cache_salt` | A nonempty string. Only requests with the same salt share cached prompts; use one per user to keep them apart, or a fresh one to have a prompt computed anew. Encoded images are shared all the same. `"cache_prompt": false` does not turn caching off. |

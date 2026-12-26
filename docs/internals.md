@@ -594,7 +594,7 @@ once for each half of its inputs, and multiplies all rows at once. Up to 16 rows
 it looks the group up once: a second time made decode steps of 8 and 16 rows
 slower.
 
-In small steps both passes run in one dispatch, unless the experts stream: a
+In small steps both passes of gated experts run in one dispatch, unless they stream: a
 down threadgroup waits on a counter for its tile's gate/up threadgroups, for a
 bounded time, and otherwise leaves its work to the last of them. The rows they
 hand over go through `coherent(device)` pointers, because on a GPU of two dies a
