@@ -177,7 +177,7 @@ Completion suggests commands, installed and suggested models
 | `--max-cache-disk` | `auto` | Size of the SSD cache: `auto` takes a quarter of the free space, at most 32 GiB; a size such as `16G`; `0` turns it off. See [SSD cache](#ssd-cache). |
 | `--max-cache-disk-writes` | `0` (no limit) | The most the SSD cache writes a day, e.g. `200G`, to spare the drive. See [SSD cache](#ssd-cache). |
 | `--cache-history-spacing` | `8K` | Tokens between the points of older turns that the SSD cache keeps, from `4K`. Less makes a turn you edit or regenerate quicker, and writes more. |
-| `--persistent-cache` | Off | Keep the SSD cache across restarts. It holds conversations unencrypted. See [persistent cache](#persistent-cache). |
+| `--persistent-cache` | Off | Keep the SSD cache across restarts, encrypted. See [persistent cache](#persistent-cache). |
 | `--cache-dir` | `~/Library/Caches/Splash/prefix-cache` | The persistent cache's folder; needs `--persistent-cache`. |
 | `--served-model-name` | None | Another model name the API accepts; repeatable. See [API model aliases](#api-model-aliases). |
 | `--announce-served-name` | Off | Report the first `--served-model-name` in responses; needs `--served-model-name`. |
@@ -571,7 +571,8 @@ conversation last.
   size can use up the space it should leave.
 - On a network volume only the size limits it.
 - The files are deleted as they are created, so no folder lists them and macOS
-  counts them as System Data; the space returns when the engine exits.
+  counts them as System Data; the space returns when the engine exits. They are
+  encrypted under a key that only the engine's memory holds.
 
 **Writes.** While memory is not short, the cache writes only before `--idle-release`
 frees that memory, for a request whose [KV goes to the SSD](#kv-on-the-ssd), or
@@ -597,19 +598,25 @@ cache under [`disk`](api.md#status-readiness-and-metrics).
 that conversations go on without reading their prompts again. `--max-cache-disk`
 sizes it, and it cannot be combined with `--max-cache-disk 0`.
 
-**It holds your conversations unencrypted.** Whoever can read its files can read the
-prompts and replies in it: the KV, and `splash-replies`, up to 64 MiB of the newest
-replies. They lie in `~/Library/Caches/Splash/prefix-cache`, in folders only your
-user can open; set another place with `--cache-dir`. Time Machine leaves the folder
-out where Splash created it. To delete the cache, stop the server and delete the
-folder.
+**It is encrypted.** The KV, the states, their records and `splash-replies`, up to
+64 MiB of the newest replies, are written under keys made from `thinking.key` in the
+[data directory](#files-splash-writes), which only your user can read. A copy of the
+cache without that file cannot be read. Whoever has both can read it, and so can any
+program that runs as you; on a lost Mac, FileVault is what protects the two. Keep
+`SPLASH_DATA_DIR` off the drive that `--cache-dir` names. The encryption hides the
+cache; it does not prove that nobody changed it. Without its key, or with another,
+the cache starts empty, and what it held is deleted.
+
+The cache lies in `~/Library/Caches/Splash/prefix-cache`, in folders only your user
+can open; set another place with `--cache-dir`. Time Machine leaves the folder out
+where Splash created it. To delete the cache, stop the server and delete the folder.
 
 - Each model has a cache of its own, and so does each setting that changes its
   results: `--weights`, `--kv-format`, `--cached-states`, `--activations bf16`, a
   `--max-context` past 256K, a LoRA or loop adapter. All share the one limit:
   caches no server uses go first, the least recently used first.
 - Every start deletes caches nobody used for 14 days.
-- Some upgrades start the cache empty once, as 1.9.2 does.
+- Some upgrades start the cache empty once, as 1.9.3 does.
 - One server holds a cache at a time. Another waits 20 s and then uses temporary
   files, as `auto` does on a network volume or one with too little room.
 
@@ -704,11 +711,11 @@ already downloaded: installed models keep using their files where they are.
 
 | Path | Holds |
 | --- | --- |
-| `~/Library/Application Support/Splash` | The data directory: `models/` (links into the Hugging Face cache), `runtime/` (locks and [serve records](#serve-record)), `pin-owners/` (which installation uses which download) and `thinking.key`, which encrypts the reasoning that Messages hides. A source checkout keeps the first two in `install/models` and `build/runtime`. |
+| `~/Library/Application Support/Splash` | The data directory: `models/` (links into the Hugging Face cache), `runtime/` (locks and [serve records](#serve-record)), `pin-owners/` (which installation uses which download) and `thinking.key`, which encrypts the reasoning that Messages hides and the persistent cache. A source checkout keeps the first two in `install/models` and `build/runtime`. |
 | Hugging Face cache (`HF_HUB_CACHE`, by default `~/.cache/huggingface/hub`) | Models and drafts. |
-| `~/Library/Caches/Splash/prefix-cache` (`--cache-dir`) | The [persistent cache](#persistent-cache), with `--persistent-cache` only. |
-| `$TMPDIR/splash-cache-*` | The [SSD cache](#ssd-cache) without `--persistent-cache`, unlisted and gone when the engine exits. It follows `TMPDIR`, not `--cache-dir`. |
-| `~/Library/Logs/Splash/crash` | [Crash traces](internals.md#failures-and-crash-traces), with `SPLASH_CRASH_TRACE=1` only. |
+| `~/Library/Caches/Splash/prefix-cache` (`--cache-dir`) | The [persistent cache](#persistent-cache), encrypted, with `--persistent-cache` only. |
+| `$TMPDIR/splash-cache-*` | The [SSD cache](#ssd-cache) without `--persistent-cache`, encrypted, unlisted and gone when the engine exits. It follows `TMPDIR`, not `--cache-dir`. |
+| `~/Library/Logs/Splash/crash` | [Crash traces](internals.md#failures-and-crash-traces) in plain text, with `SPLASH_CRASH_TRACE=1` only. |
 | Pi's `models.json` (`~/.pi/agent`, or `PI_CODING_AGENT_DIR`) and the Hermes profile (`~/.hermes/profiles/splash`, or `splash-<port>`) | The settings `splash pi` and `splash hermes` write ([agent launchers](#agent-launchers)). Agents keep their sessions in their own folders. |
 
 `SPLASH_DATA_DIR` names another folder for `models/` and `thinking.key`, for every

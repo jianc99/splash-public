@@ -44,6 +44,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -535,10 +536,11 @@ void testPersistentCacheNamespace() {
             "bf16 activations shared auto's cache namespace, or the build changed theirs");
   }
   // Format 3's name was 0b4ff9eaa3b883eed2a98ac9a4fc5b93: 1.9.1 wrote copies computed from misread experts under it.
-  require(name == "615aee96cea4ae32683cf4f7085586e4" &&
+  // Format 4's was 615aee96cea4ae32683cf4f7085586e4: 1.9.2 writes plain text under it.
+  require(name == "1c32ead7c1ff8ac9b1106538aa035063" &&
               persistentCacheNamespace(identity('a', "build", kv::Format::Int8), model.stateLayout) == name &&
               persistentCacheNamespace(identity('a', "build", kv::Format::Int8), bfloatStates) == name,
-          "a dense layout's cache namespace is not the one its codes name in format 4");
+          "a dense layout's cache namespace is not the one its codes name in format 5");
   // A QSA layout's pages hold token-major values and the index's pooled
   // keys, and its states the PLE history and the index's pending keys.
   RuntimeCacheIdentity tokenMajor = identity('a', "build", kv::Format::Int8), indexed = tokenMajor;
@@ -1538,12 +1540,42 @@ void testStaleCachesGoAtEveryStart(const char *metallibPath) {
           "a start without a persistent cache kept a stale cache under its root, or removed another");
 }
 
+// The key file of `directory`, 44 characters as the server makes it.
+std::filesystem::path keyFile(const std::filesystem::path &directory, char character = 'a') {
+  const std::filesystem::path path = directory / "thinking.key";
+  test::writeFile(path, std::string(44, character));
+  return path;
+}
+
+// Without its key the cache is a temporary one, which the log says once, and the server keeps no replies.
+void testNothingPersistsWithoutItsKey(const char *metallibPath) {
+  const test::TemporaryDirectory root("splash-keyless-model"), caches("splash-keyless");
+  RuntimeResourcesConfig config = loadableConfig(metallibPath, root.path(), "keyless-test");
+  config.cacheDisk = {.bytes = kGiB};
+  config.persistentCacheKey = keyFile(caches.path());
+  config.cacheRoot = caches.path() / "prefix-cache";
+  config.diskVolume = reading(localVolume(500 * kGiB));
+  const std::string line = "Persistent cache disabled (no usable key in " + config.persistentCacheKey.string() +
+                           "); this process keeps a temporary cache.";
+  for (const int characters : {-1, 0, 43, 45}) {
+    std::filesystem::remove(config.persistentCacheKey);
+    if (characters >= 0)
+      test::writeFile(config.persistentCacheKey, std::string(characters, 'a'));
+    std::unique_ptr<RuntimeResources> resources;
+    const std::string log = test::capturedStderr([&] { resources = RuntimeResources::create(config, 0); });
+    const CacheSnapshot cache = resources->cache().snapshot();
+    require(occurrences(log, line) == 1 && !cache.persistent && cache.kvTier.capacityBytes &&
+                resources->repliesFile().empty() && !std::filesystem::exists(config.cacheRoot),
+            "a start with " + std::to_string(characters) + " characters of a key persisted something: " + log);
+  }
+}
+
 // Auto takes the namespace without an activations line.
 void testActivationsKeepCachesApart(const char *metallibPath) {
   const test::TemporaryDirectory root("splash-activations-model"), caches("splash-activations");
   RuntimeResourcesConfig config = loadableConfig(metallibPath, root.path(), "activations-test");
   config.cacheDisk = {.bytes = kGiB};
-  config.persistentCache = true;
+  config.persistentCacheKey = keyFile(caches.path());
   config.cacheRoot = caches.path() / "prefix-cache";
   config.diskVolume = reading(localVolume(500 * kGiB));
   const auto start = [&](ops::Int8Activations activations) {
@@ -1576,7 +1608,7 @@ void testMadeCacheRootStaysOutOfBackups(const char *metallibPath) {
   const test::TemporaryDirectory root("splash-backups-model"), caches("splash-backups");
   RuntimeResourcesConfig config = loadableConfig(metallibPath, root.path(), "backups-test");
   config.cacheDisk = {.bytes = kGiB};
-  config.persistentCache = true;
+  config.persistentCacheKey = keyFile(caches.path());
   const auto excluded = [](const std::filesystem::path &path) {
     NSURL *url = [NSURL fileURLWithPath:@(path.c_str()) isDirectory:YES];
     NSNumber *value = nil;
@@ -1706,7 +1738,7 @@ void testAutomaticContextIgnoresTheVolume(const char *metallibPath) {
   }
   // A persistent cache's root without room leaves the tier temporary files;
   // with no room for those either, it is off.
-  config.persistentCache = true;
+  config.persistentCacheKey = keyFile(caches.path());
   config.cacheRoot = caches.path() / "prefix-cache";
   config.diskVolume = [&](const std::filesystem::path &directory) {
     return std::optional(localVolume(directory == config.cacheRoot ? 11 * kGiB : 500 * kGiB));
@@ -1749,12 +1781,12 @@ void testTheCacheMeasuresItsFilesFolder(const char *metallibPath) {
     }));
     return result;
   };
-  config.persistentCache = true;
+  config.persistentCacheKey = keyFile(caches.path());
   require(measured() == std::pair{rootAvailable, true}, "a persistent SSD cache did not measure its root's volume");
-  config.persistentCache = false;
+  config.persistentCacheKey.clear();
   require(measured() == std::pair{kTemporary, false},
           "an SSD cache of temporary files did not measure their directory's volume");
-  config.persistentCache = true;
+  config.persistentCacheKey = keyFile(caches.path());
   rootAvailable = 11 * kGiB;
   require(measured() == std::pair{kTemporary, false},
           "a persistent cache whose root had no room did not measure its temporary files' volume");
@@ -2020,6 +2052,76 @@ std::unique_ptr<ServingRuntime> bootstrapOf(const RuntimeResourcesConfig &resour
     bootstrap->announceReady();
   });
   return bootstrap;
+}
+
+// A conversation over made-up weights: no file of its cache holds its tokens, a restart takes it back, and what is
+// damaged, swapped or without its key costs a recomputation and never the start.
+void testAKeptConversationIsEncrypted(const char *metallibPath) {
+  const test::TemporaryDirectory root("splash-kept-model"), caches("splash-kept");
+  RuntimeResourcesConfig config =
+      loadableConfig(metallibPath, root.path(), "kept-test", {}, test::SyntheticFill::Hashed);
+  config.cacheDisk = {.bytes = kGiB};
+  config.persistentCacheKey = keyFile(caches.path());
+  config.cacheRoot = caches.path() / "prefix-cache";
+  config.diskVolume = reading(localVolume(500 * kGiB));
+  protocol::RequestFrame frame;
+  frame.requestId = 1;
+  frame.priority = RequestPriority::Normal;
+  frame.absoluteDeadlineUnixMicros = systemUnixMicros() + 600'000'000ULL;
+  frame.remainingDeadlineMicros = 600'000'000ULL;
+  frame.logicalMaxOutputTokens = 1;
+  for (uint32_t index = 0; index < 5000; ++index) frame.promptTokens.push_back(1 + index * index % 997);
+  std::filesystem::path cache;
+  // Serves the prompt in a process's life, start to clean stop; returns the tokens taken from the disk.
+  const auto serve = [&] {
+    std::string log;
+    const std::unique_ptr<ServingRuntime> server = bootstrapOf(config, log);
+    NativeRuntime &loop = server->nativeLoop();
+    require(loop.receive(protocol::peer::serialize(frame)), "a request frame was refused");
+    static_cast<void>(test::capturedStderr([&] {
+      while (!loop.statusSnapshot().completed && loop.engineHealthy()) {
+        static_cast<void>(loop.tick());
+        if (!loop.commandInFlight()) static_cast<void>(server->controlPass(MemoryPressure::Normal));
+      }
+    }));
+    require(loop.engineHealthy(), "the engine failed over a kept cache: " + loop.engineFailure());
+    while (!loop.flushRestorePoints()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    require(server->resources().closePersistentCache(), "a kept cache did not close");
+    if (const std::string replies = server->resources().repliesFile(); !replies.empty())
+      cache = std::filesystem::path(replies).parent_path();
+    return loop.statusSnapshot().reusedDiskTokens;
+  };
+  require(!serve(), "a new cache held a conversation");
+  const auto tokens = std::as_bytes(std::span(frame.promptTokens));
+  size_t files = 0;
+  for (const auto &entry : std::filesystem::directory_iterator(cache)) {
+    const std::vector<uint8_t> bytes = test::readFile(entry.path());
+    files += bytes.size() > 4096;
+    for (size_t at = 0; at + 32 <= tokens.size(); at += 128)
+      require(std::ranges::search(std::as_bytes(std::span(bytes)), tokens.subspan(at, 32)).empty(),
+              entry.path().string() + " holds a prompt's tokens as they are");
+  }
+  require(files == 4, "the K/V, the states and their records were not all looked at");
+  const uint64_t whole = serve();
+  require(whole > 4000, "a restart did not take the conversation back");
+  const auto harmed = [&](const std::string &what, const std::function<void()> &harm) {
+    harm();
+    require(serve() < whole, what + " was taken back");
+    require(serve() == whole, "the conversation was not kept again after " + what);
+  };
+  harmed("a slot with a changed byte", [&] { test::flipByte(cache / "state.slots", 1000); });
+  harmed("a record with a changed byte", [&] { test::flipByte(cache / "state.records", 4096 + 40); });
+  harmed("a slot past the end of a cut file", [&] { std::filesystem::resize_file(cache / "state.slots", 4096); });
+  harmed("a slot in another's place", [&] {
+    std::vector<uint8_t> slots = test::readFile(cache / "kv.slots");
+    uint64_t slotBytes = 0;
+    std::memcpy(&slotBytes, test::readFile(cache / "kv.records").data() + 16, sizeof(slotBytes));
+    std::ranges::rotate(slots, slots.begin() + static_cast<ptrdiff_t>(slotBytes));
+    test::writeFile(cache / "kv.slots", slots);
+  });
+  harmed("a cache under another key", [&] { static_cast<void>(keyFile(caches.path(), 'b')); });
+  std::filesystem::remove(config.persistentCacheKey);
+  require(!serve(), "a cache without its key was taken back");
 }
 
 // The ledger's account named `name` in `memory`, or nullptr.
@@ -2747,6 +2849,8 @@ int main(int argc, char **argv) {
       testABorrowedReplyRestoresLikeAnOrdinaryCapture(argv[1]);
       testWriteBudgetOnlyWhenSet(argv[1]);
       testStaleCachesGoAtEveryStart(argv[1]);
+      testNothingPersistsWithoutItsKey(argv[1]);
+      testAKeptConversationIsEncrypted(argv[1]);
       testActivationsKeepCachesApart(argv[1]);
       testMadeCacheRootStaysOutOfBackups(argv[1]);
       testAutomaticTierYieldsToTheContext(argv[1]);

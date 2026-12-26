@@ -11,6 +11,7 @@ or `splash serve --api-key`; API requests then need it as a bearer token or
 `x-api-key`. `--allowed-origin '*'` lets every web page open in a browser that
 reaches the server use it, so set a key with it. Crash traces, which Splash
 records only with `SPLASH_CRASH_TRACE=1`, can contain private conversation
-data. So can a persistent cache (`--persistent-cache`): it keeps the tokens of
-prompts and replies unencrypted, in files only your account can read. Exposing
-the server without a key or a proxy is outside the threat model.
+data in plain text. The SSD cache is encrypted. The key of a persistent one
+(`--persistent-cache`) lies in a file only your account can read, so a program
+that runs as you can read that cache. Exposing the server without a key or a
+proxy is outside the threat model.

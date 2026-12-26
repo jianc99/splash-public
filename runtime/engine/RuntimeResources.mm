@@ -38,7 +38,7 @@ uint8_t hexNibble(char value) {
 uint64_t mebibytes(uint64_t bytes) noexcept { return bytes / kMiB; }
 
 // Bump on a change to the files, copies, labels or block identities, or a kernel fix of wrong values, not of rounding.
-constexpr uint32_t kPersistentCacheFormat = 4;
+constexpr uint32_t kPersistentCacheFormat = 5;
 constexpr auto kProbation = supervision::kProbation;
 
 RuntimeResourcesError planRefusal(const StreamedMemoryResult &result, uint64_t configuredLimitBytes,
@@ -668,7 +668,7 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
   const uint64_t stateBytes = stateLayout.cachedBytes();
   const uint64_t diskQuotaBytes = config.cacheDisk.automatic ? kAutomaticCacheDiskBytes : config.cacheDisk.bytes;
   const uint64_t cacheDiskBytes =
-      diskQuotaBytes - (config.persistentCache ? std::min(diskQuotaBytes, CacheDirectory::kRepliesBytes) : 0);
+      diskQuotaBytes - (config.persistentCacheKey.empty() ? 0 : std::min(diskQuotaBytes, CacheDirectory::kRepliesBytes));
   // One staging buffer for the tier's state writes, charged beside the weights and set aside before KV is sized.
   uint64_t stateStagingBytes = 0;
   std::string diskOffReason;

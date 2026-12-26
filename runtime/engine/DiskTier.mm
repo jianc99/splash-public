@@ -5,9 +5,12 @@
 #include "engine/RuntimeResources.hpp"
 #include "ops/KvSlotFormat.hpp"
 
+#include <CommonCrypto/CommonHMAC.h>
 #import <Foundation/Foundation.h>
 
+#include <array>
 #include <chrono>
+#include <fstream>
 #include <numeric>
 #include <sstream>
 
@@ -29,6 +32,21 @@ void excludeFromBackups(const std::filesystem::path &root) {
             error.localizedDescription.UTF8String, ").");
 }
 
+// The slot files' own key, made from the one in the server's key file.
+model::SlotKey cacheKey(const std::filesystem::path &path) {
+  constexpr std::streamsize kFileBytes = 44;
+  std::array<char, kFileBytes + 1> text;
+  std::ifstream file(path, std::ios::binary);
+  file.read(text.data(), text.size());
+  if (file.gcount() != kFileBytes)
+    throw std::runtime_error("no usable key in " + path.string());
+  constexpr std::string_view use = "splash slot files";
+  model::SlotKey key;
+  static_assert(sizeof(key) == CC_SHA256_DIGEST_LENGTH);
+  CCHmac(kCCHmacAlgSHA256, text.data(), kFileBytes, use.data(), use.size(), key.data());
+  return key;
+}
+
 struct KvFile final {
   uint64_t slotBytes = 0;
   model::SlotFile::Options options;
@@ -42,7 +60,7 @@ uint64_t heldBytes(const std::vector<CacheDirectory::Idle> &caches) {
 }
 
 // Empty when another process holds the directory or it cannot be used: the tier then keeps temporary files.
-PersistentCacheFiles openPersistentCache(const std::filesystem::path &root,
+PersistentCacheFiles openPersistentCache(const std::filesystem::path &root, const std::filesystem::path &keyFile,
                                          const std::string &cacheNamespace,
                                          const std::vector<KvFile> &kvFiles,
                                          uint64_t stateSlotBytes, const model::SlotFile::Options &stateOptions,
@@ -51,6 +69,7 @@ PersistentCacheFiles openPersistentCache(const std::filesystem::path &root,
   try {
     if (root.empty())
       throw std::runtime_error("no home directory to keep it in");
+    const model::SlotKey key = cacheKey(keyFile);
     std::error_code ignored;
     const bool made = !std::filesystem::exists(root, ignored);
     PersistentCacheFiles files;
@@ -71,12 +90,12 @@ PersistentCacheFiles openPersistentCache(const std::filesystem::path &root,
           kvFiles[part].slotBytes, budget,
           model::SlotFile::Persistence{part ? files.directory->kvWindowSlots() : files.directory->kvSlots(),
                                        part ? files.directory->kvWindowRecords() : files.directory->kvRecords(),
-                                       tag, kvSlotLabelBytes(kvFiles.size() > 1)},
+                                       key, tag, kvSlotLabelBytes(kvFiles.size() > 1)},
           kvFiles[part].options));
     files.states = std::make_shared<model::SlotFile>(
         stateSlotBytes, budget,
         model::SlotFile::Persistence{files.directory->stateSlots(),
-                                     files.directory->stateRecords(), tag, sizeof(StateLabel)},
+                                     files.directory->stateRecords(), key, tag, sizeof(StateLabel)},
         stateOptions);
     return files;
   } catch (const std::exception &error) {
@@ -122,7 +141,7 @@ void reportDiskTier(const DiskSpace &space, const model::DiskBudget &budget, uin
 
 uint64_t activeRoomBytes(const RuntimeResourcesConfig &config, uint64_t quotaBytes) {
   std::error_code ignored;
-  const bool root = config.persistentCache && !config.cacheRoot.empty();
+  const bool root = !config.persistentCacheKey.empty() && !config.cacheRoot.empty();
   return volumeLimitBytes(quotaBytes,
                           config.diskVolume(root ? config.cacheRoot : std::filesystem::temp_directory_path(ignored)),
                           root ? heldBytes(CacheDirectory::idle(config.cacheRoot)) : 0);
@@ -132,6 +151,7 @@ DiskTier openDiskTier(const RuntimeResourcesConfig &config, const std::string &c
                       uint64_t quotaBytes, const kv::Layout &kvLayout, uint64_t stateBytes,
                       bool relaunchSpills, const std::shared_ptr<model::SsdReaders> &readers) {
   DiskTier tier;
+  const bool persistent = !config.persistentCacheKey.empty();
   const kv::SlotFormat kvFormat(kvLayout);
   std::vector<KvFile> kvFiles;
   for (const kv::Component part : kv::kAllComponents)
@@ -153,19 +173,19 @@ DiskTier openDiskTier(const RuntimeResourcesConfig &config, const std::string &c
       std::error_code ignored;
       temporaryRefusal = automaticDiskRefusal(
           config.diskVolume(std::filesystem::temp_directory_path(ignored)), 0, relaunchSpills ? 0 : minimumBytes);
-      if (config.persistentCache && !config.cacheRoot.empty())
+      if (persistent && !config.cacheRoot.empty())
         rootRefusal = automaticDiskRefusal(config.diskVolume(config.cacheRoot), heldBytes(rootCaches), minimumBytes);
     }
-    if (config.persistentCache && !rootRefusal) {
-      tier.persistent = openPersistentCache(config.cacheRoot, cacheNamespace, kvFiles, stateSlotBytes, stateOptions,
-                                            tier.budget, config.cancelled);
+    if (persistent && !rootRefusal) {
+      tier.persistent = openPersistentCache(config.cacheRoot, config.persistentCacheKey, cacheNamespace, kvFiles,
+                                            stateSlotBytes, stateOptions, tier.budget, config.cancelled);
       tier.states = tier.persistent.states;
     }
     if (!tier.states && temporaryRefusal) {
       if (rootRefusal)
         tier.offReason = "for its root, " + *rootRefusal + "; for temporary files, " + *temporaryRefusal;
       else
-        tier.offReason = config.persistentCache ? "for temporary files, " + *temporaryRefusal : *temporaryRefusal;
+        tier.offReason = persistent ? "for temporary files, " + *temporaryRefusal : *temporaryRefusal;
     } else if (!tier.states) {
       if (rootRefusal)
         logLine("Persistent cache off: ", *rootRefusal, "; the SSD cache keeps temporary files.");

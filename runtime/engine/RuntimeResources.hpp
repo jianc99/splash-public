@@ -99,7 +99,8 @@ struct RuntimeResourcesConfig {
   uint32_t cacheHistorySpacingTokens = Cache::kSparseHistoryTokens;
   // Holds the persistent caches; every start removes those unused for two weeks. Empty for none.
   std::filesystem::path cacheRoot;
-  bool persistentCache = false;
+  // The key file of a cache that outlives the process; empty for temporary files.
+  std::filesystem::path persistentCacheKey;
   // Called for each place the tier may keep its files, and again at every reading of the volume.
   std::function<std::optional<DiskVolume>(const std::filesystem::path &directory)> diskVolume =
       volumeOf;
