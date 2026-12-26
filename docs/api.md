@@ -705,6 +705,7 @@ not give: `["integer", "any"]` constrains no type, and
 | --- | --- | --- |
 | `integer` | `42` | `42` |
 | `integer` | `4.5` | `4.5` |
+| `number` | `2.0` | `2` |
 | `boolean` | `True` | `true` |
 | `["string", "number"]` | `12` | `12` |
 | `["string", "number"]` | `12:00` | `"12:00"` |
