@@ -171,7 +171,9 @@ write is a warning in its log, and it serves on.
 The server writes its console lines, its engine's and Python's tracebacks
 from one thread, in the order they come, so that a log of both streams, as
 `2>&1` or the app's server log, keeps that order: status and request lines go
-to stdout, errors, warnings, tracebacks and the engine's lines to stderr. A
+to stdout, errors, warnings, tracebacks and the engine's lines to stderr.
+Status, request and warning lines start with the local date and time, as
+`2026-12-25 23:59:59`. A
 stdout that stops draining therefore holds up stderr too. Output that stops
 draining, as a log pipe whose reader stalls, holds up that thread alone, never
 a request, the engine or an HTTP answer. Once 1024 lines wait, each further

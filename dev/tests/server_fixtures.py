@@ -44,6 +44,8 @@ from server.thinking import ThinkingCodec
 
 # The deadline of a request prepared directly, which never expires.
 FOREVER = math.inf
+# What starts each line of the log.
+LOG_TIME = r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d"
 # The targets' native window, the context a start serves without --max-context
 # (QwenTargetDimensions::nativeContextTokens).
 NATIVE_CONTEXT = 262144

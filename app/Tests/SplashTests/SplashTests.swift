@@ -1440,7 +1440,7 @@ struct ServerTests {
     /// adds it, the status moves it on, its end ends it in its place, and a status from before its
     /// end leaves it ended; a line that names no request is a row of its own.
     @Test func keepsOneRowPerRequest() throws {
-        func line(_ text: String) throws -> RequestEntry { try #require(RequestEntry(text)) }
+        func line(_ text: String) throws -> RequestEntry { try #require(RequestEntry("2026-12-25 " + text)) }
         func live(_ id: Int, _ stage: LiveRequest.Stage, input: Int) -> LiveRequest {
             LiveRequest(id: id, time: "12:00:00", input: input, stage: stage)
         }
@@ -1477,7 +1477,7 @@ struct ServerTests {
     /// from a snapshot older than a row says nothing of it, as a status asked while a line starts
     /// a request; a row ended stays ended; one that lists no requests says nothing.
     @Test func aStatusSaysWhereEachRequestSeenBeforeItIs() throws {
-        func line(_ text: String) throws -> RequestEntry { try #require(RequestEntry(text)) }
+        func line(_ text: String) throws -> RequestEntry { try #require(RequestEntry("2026-12-25 " + text)) }
         func live(_ id: Int, _ stage: LiveRequest.Stage) -> LiveRequest { LiveRequest(id: id, time: "12:00:00", input: 900, stage: stage) }
         let start = Date(timeIntervalSince1970: 1_000)
         func at(_ seconds: Double) -> Date { start + seconds }
