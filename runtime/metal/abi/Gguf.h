@@ -181,7 +181,8 @@ static_assert(sizeof(GgufPrefillMixParams) == 32, "GGUF prefill mix parameters a
 #define GGUF_PREFILL_INT8_THREADS (GGUF_PREFILL_INT8_SIMDGROUPS * 32u)
 // The width of a dispatch grid of more than one row, which the threadgroups' indices fill row by row.
 #define GGUF_PREFILL_INT8_GRID 16u
-// The quantize kernel's threadgroup: this many simdgroups, each a pair of groups over this many rows.
+// The quantize kernels' threadgroup: this many simdgroups, each a pair of groups over this many rows, or by row tiles
+// 1,024 inputs of every eighth row of a tile.
 #define GGUF_PREFILL_INT8_QUANTIZE_SIMDGROUPS 8u
 #define GGUF_PREFILL_INT8_QUANTIZE_ROWS 4u
 // The most row tiles a threadgroup looks codes up for, and the inputs it looks up at a time.

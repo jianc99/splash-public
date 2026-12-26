@@ -628,9 +628,11 @@ history.
 
 Apple10 and Apple11 multiply int8 at twice their bf16 rate. With int8
 activations, a prompt chunk of more than 64 rows therefore runs
-`LinearTile::GgufPrefillInt8`. The weights enter exactly; only the activations
-round. A projection takes this tile if it has at least 512 inputs and outputs
-and all its formats are listed for the tile.
+`LinearTile::GgufPrefillInt8`. The activations round, and of the weights only
+the mins of Q4_K and Q5_K, with the sums of coded inputs that they multiply: to
+fp16 here, the sums to bf16 in an expert's pass. A projection takes this tile if
+it has at least 512 inputs and outputs and all its formats are listed for the
+tile.
 
 Three lists in `metal/abi/QuantFormat.h` compile the kernels and are the planner's rule
 (`quant_prefill_int8_inputs`): MLX affine 4- and 5-bit in groups of 64 (`af4g64`, `af5g64`) and Q4_K of

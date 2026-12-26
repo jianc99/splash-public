@@ -944,13 +944,16 @@ LinearInput int8PrefillInput(uint32_t kernelFormat) {
 void addGgufPrefillInt8Quantize(metal::CommandGraph &graph, const metal::MetalBuffer &input,
                                 const metal::MetalBuffer &codes, const metal::MetalBuffer &scales, uint32_t inputSize,
                                 uint32_t rows, uint32_t storageRows, LinearInput layout) {
-  constexpr uint32_t kInputs = 2 * GGUF_PREFILL_INT8_QUANTIZE_SIMDGROUPS * GGUF_PREFILL_INT8_GROUP;
-  graph.add(layout == LinearInput::Int8        ? "gguf_prefill_int8_quantize"
+  // By row tiles a threadgroup holds one tile's rows of a simdgroup's 32 groups.
+  const bool tiles = layout != LinearInput::Int8 && layout != LinearInput::Int8ByRow;
+  const uint32_t inputs = tiles ? 32 * GGUF_PREFILL_INT8_TILES_GROUP
+                                : 2 * GGUF_PREFILL_INT8_QUANTIZE_SIMDGROUPS * GGUF_PREFILL_INT8_GROUP,
+                 height = tiles ? GGUF_PREFILL_INT8_ROWS : GGUF_PREFILL_INT8_QUANTIZE_ROWS;
+  graph.add(tiles                              ? "gguf_prefill_int8_quantize_tiles"
             : layout == LinearInput::Int8ByRow ? "gguf_prefill_int8_quantize_by_row"
-                                               : "gguf_prefill_int8_quantize_tiles",
+                                               : "gguf_prefill_int8_quantize",
             {input, codes, scales}, GgufPrefillInt8QuantizeParams{inputSize, rows, storageRows, uint32_t(layout)},
-            {(inputSize + kInputs - 1) / kInputs,
-             (rows + GGUF_PREFILL_INT8_QUANTIZE_ROWS - 1) / GGUF_PREFILL_INT8_QUANTIZE_ROWS, 1},
+            {(inputSize + inputs - 1) / inputs, (rows + height - 1) / height, 1},
             {GGUF_PREFILL_INT8_QUANTIZE_SIMDGROUPS * 32, 1, 1});
 }
 
