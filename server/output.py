@@ -890,6 +890,14 @@ class OutputReader:
             self.in_call_message = self._names_something(self.pending)
             if not self.in_call_message:
                 self.pending = ""
+        elif (
+            cut
+            and self.state == "text"
+            and not (self.reasoning or self.message_tags)
+            and self.pending.startswith(self.syntax.call_tag)
+        ):
+            # Where no message opens with the call's tag, the tag alone opens the call.
+            self.pending = self.syntax.call_open
         elif self.state == "opened" and self.reasoning and cut:
             self._not_a_call(events)
         self._read(events)

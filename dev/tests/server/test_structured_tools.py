@@ -1011,7 +1011,7 @@ class StructuredToolProjectionTest(unittest.TestCase):
         partial_json = '{"answer":42,"marker":"<tool_call>'
         for text, content in (
             (partial_json, partial_json),
-            (" \n" + CALL[:20], " \n"),
+            (" \n" + CALL[:20], ""),
             (" ", " "),
         ):
             for size in (1, None):
