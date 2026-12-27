@@ -250,6 +250,9 @@ class ChatFormat:
     think_header_ids: tuple[int, ...] = ()
     # Whether the model may reason again after text; otherwise think_open after text is text.
     reasoning_returns: bool = False
+    # The least thinking budget. A model that never answers without a block of reasoning
+    # writes its reasoning as the answer where it may open none.
+    least_budget: int = 0
     # What opens each block of the answer's text, the answer's own first; none where the
     # answer is the text outside other blocks.
     text_frames: tuple[str, ...] = ()
@@ -513,6 +516,7 @@ NEMOCHONK = ChatFormat(
     think_close="[/THINK]",
     think_end_id=35,
     think_start_ids=(34,),
+    least_budget=1,
     call_open_id=9,
     call_syntax=TEKKEN_CALLS,
     short_call_ids=True,

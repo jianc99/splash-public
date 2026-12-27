@@ -1035,6 +1035,8 @@ class NativeBackend:
         if budget is not None and requested is not None:
             # Scale the budget to the output the context leaves, so that the answer keeps its share.
             budget = budget * max_new // min(requested, budget + max_new)
+        if budget is not None:
+            budget = max(budget, job.chat_format.least_budget)
         # A model that opens its reasoning itself spends the opening's tokens first, less those the prompt wrote.
         # A budget past the output limit closes nothing, but strict thinking still needs one.
         chat_format = job.chat_format

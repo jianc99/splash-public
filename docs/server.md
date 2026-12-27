@@ -795,7 +795,8 @@ as `reasoning_effort_aliases`.
 Muse Glimmer's and Mistral 5's publishers give no way to turn the reasoning off,
 so `none` and `enable_thinking: false` are served as `low`. A model that still
 reasons at `none` needs room for it in the output limit, or a
-[thinking budget](#thinking-token-budget), which can be 0.
+[thinking budget](#thinking-token-budget), which can be 0; Mistral 5 then still opens
+its reasoning for one token, as it does not answer without.
 
 To turn thinking off for every request:
 

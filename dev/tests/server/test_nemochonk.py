@@ -392,6 +392,24 @@ class ServingTests(fixtures.HarnessTestCase):
         self.assertEqual(message["content"], "Look.")
         self.assertEqual(len(message["tool_calls"]), 1)
 
+    def test_a_budget_of_0_leaves_the_block_it_always_opens(self):
+        # Kept from opening one, it wrote its reasoning as the answer.
+        tokens = family().tokenizer.encode(
+            "[THINK]H[/THINK]4", add_special_tokens=False
+        )
+        runtime = fixtures.FakeRuntime(*[fixtures.Plan([tokens])] * 2)
+        harness = self.harness(
+            runtime,
+            tokenizer=family().tokenizer,
+            chat_format=family().chat_format,
+            max_context=4096,
+        )
+        for sent, limit in ((0, 1), (5, 5)):
+            body = fixtures.chat_body(max_tokens=64, thinking_token_budget=sent)
+            status, _, payload = harness.request("POST", "/v1/chat/completions", body)
+            self.assertEqual(status, 200, payload)
+            self.assertEqual(runtime.requests[-1].frame.thinking_budget.tokens, limit)
+
 
 if __name__ == "__main__":
     unittest.main()
