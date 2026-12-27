@@ -837,7 +837,7 @@ SERVE_OPTIONS = (
             "the request asks: "
             + ", ".join(REASONING_EFFORTS[:-1])
             + f" or {REASONING_EFFORTS[-1]}; none (or off) turns thinking off "
-            "(default: SPLASH_REASONING_EFFORT, else each request's own)",
+            "where the model can (default: SPLASH_REASONING_EFFORT, else each request's own)",
         ),
         environment="SPLASH_REASONING_EFFORT",
         needs="reasoning_switch",
@@ -1084,7 +1084,7 @@ SERVE_OPTIONS = (
             "weights in groups of 64 and GGUF Q8_0, Q5_K, Q4_K and most IQ2 "
             "to IQ4 ones (int8-activation prefill), Muse Glimmer decode, on an "
             "M5 rotated PQ2_0 decode, and attention over the INT8 KV cache (but "
-            "Muse Glimmer's); there it "
+            "Muse Glimmer's and Mistral 5's); there it "
             "also holds the residual streams of Qwen4 and Qwen3.8-Flash-Next "
             "in bf16, not fp32; bf16 does neither, for evaluations and bf16 parity "
             "(default: bf16 for Inkling-2, auto for every other model)",
