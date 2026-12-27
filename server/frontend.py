@@ -819,11 +819,9 @@ class Frontend:
         for message, listed in zip(later, lists[len(head) :], strict=True):
             message["tools"] = listed
         tools = declared_tools(lists)
-        # The server's default stands aside for an effort the request's template kwargs name.
+        # An effort the request's template kwargs name outranks the others, and its thinking switch goes with it.
         if (
-            sent_effort is None
-            and self.default_reasoning_effort is not None
-            and self.chat_templates.select(tools).reads_effort
+            self.chat_templates.select(tools).reads_effort
             and (named := named_effort(template_effort)) is not None
         ):
             reasoning_effort = named

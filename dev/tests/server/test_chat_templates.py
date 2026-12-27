@@ -1377,8 +1377,9 @@ class ChatTemplateFrontendTests(unittest.TestCase):
         off, on = {"enable_thinking": False}, {"enable_thinking": True}
         unset = {"enable_thinking": None}
         effort_none = {"reasoning_effort": "none"}
+        effort_high = {"reasoning_effort": "high"}
         cases = (
-            # Template, server default, request fields, thinking (None: 400).
+            # Template, server default, request fields, thinking.
             (BY_EFFORT, None, {"reasoning_effort": "none"}, False),
             (BY_EFFORT, None, {"reasoning_effort": "low"}, True),
             (BY_EFFORT, "high", {"chat_template_kwargs": off}, False),
@@ -1390,16 +1391,20 @@ class ChatTemplateFrontendTests(unittest.TestCase):
             # Qwen3.8's rejects "none" only while thinking.
             (source("qwen38"), "none", {}, False),
             (source("qwen38"), "none", {"chat_template_kwargs": on}, True),
-            (source("qwen38"), None, {"chat_template_kwargs": effort_none}, None),
+            (source("qwen38"), None, {"chat_template_kwargs": effort_none}, False),
+            (source("qwen4"), None, {"chat_template_kwargs": effort_none}, False),
+            # An effort there outranks the request's own, and its switch with it.
+            (
+                source("qwen4"),
+                None,
+                {"reasoning_effort": "none", "chat_template_kwargs": effort_high},
+                True,
+            ),
         )
         body = {"model": "test-model", "messages": [{"role": "user", "content": "Hi"}]}
         for template, default, fields, thinking in cases:
             app = chat_frontend(template, default_reasoning_effort=default)
             with self.subTest(template=template[:40], default=default, fields=fields):
-                if thinking is None:
-                    with self.assertRaisesRegex(APIError, "could not be rendered"):
-                        app.prepare({**body, **fields}, deadline=fixtures.FOREVER)
-                    continue
                 job = app.prepare({**body, **fields}, deadline=fixtures.FOREVER)
                 self.assertEqual(job.thinking, thinking)
 
