@@ -243,10 +243,11 @@ private:
     DecodeStage decodeStage = DecodeStage::Regular;
     uint64_t order = 0;
     uint64_t lastDecodeDispatch = 0;
-    // What later arrivals' turns took, less its rows' share. A turn: a prefill command and the decode cycles before it.
+    // What later arrivals' turns took, less its rows' share. A turn: a prefill command, and the decode cycles and image
+    // units before it.
     double overtaken = 0.0;
-    // The decode cycles since the last turn of its priority, which the next turn adds.
-    double waitedDecode = 0.0;
+    // Those since the last turn of its priority, which the next turn adds.
+    double sinceTurn = 0.0;
     // The prompt position up to which prefillRows counts its rows.
     uint32_t rowsCounted = 0;
     [[nodiscard]] bool promoted() const noexcept { return spec.priority != own; }

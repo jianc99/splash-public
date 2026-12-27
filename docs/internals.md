@@ -1459,8 +1459,8 @@ keep long prompts from waiting forever, a request that later arrivals have
 overtaken for long enough becomes overdue and leads, the oldest first. "Long
 enough" is the larger of two times, for each of up to seven other lanes: a unit
 of G with the decode it owes, or the rest of the request's own prefill, and at
-most two minutes. The time of turns counts, with their decode cycles, not their
-number.
+most two minutes. The time of turns counts, with their decode cycles and image
+units, not their number.
 
 Overdue long prompts may take at most 35% of prefill time from prompts that
 would lead otherwise (`SchedulerConfig::longPromptShare`). With one lane,

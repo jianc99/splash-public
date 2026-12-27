@@ -15,6 +15,7 @@
 #include <initializer_list>
 #include <limits>
 #include <optional>
+#include <set>
 #include <span>
 #include <string>
 #include <tuple>
@@ -2108,6 +2109,50 @@ TEST(AgingBoundsALongLaneUnderArrivals) {
                              overdueAfter(model::ExecutionLimits::defaultLanes, 0.0, kGap, cost) + 7 * longest,
           "the long lane's prompt ended after " + std::to_string(sim.now) + " ms, past its " + std::to_string(cost) +
               " ms over the long-prompt share");
+}
+
+// Image units count as time later arrivals took: beside three clients that each send a 3 s image with 300 rows, one
+// request after another, a long prompt keeps the bound above.
+TEST(ImageUnitsAgeALongLane) {
+  constexpr double kImage = 3000.0;
+  DenseSim sim;
+  sim.lane(1, 0, 20'000);
+  double cost = 0.0;
+  for (uint32_t at = 0; at < 20'000; at += kChunk) {
+    const std::array item{BatchItem{1, std::min(kChunk, 20'000 - at), at}};
+    cost += sim.work.times(sim.lanes(item), 0, 1).wallMilliseconds;
+  }
+  uint64_t arrival = 100;
+  std::set<uint64_t> awaitImages;
+  const auto arrive = [&] {
+    sim.lane(++arrival, 0, 300);
+    awaitImages.insert(arrival);
+    return arrival;
+  };
+  std::array<uint64_t, 3> clients{arrive(), arrive(), arrive()};
+  double longest = 0.0;
+  while (sim.scheduler.phase(1) == Phase::Prefill && arrival < 1000) {
+    const BatchPlan plan = sim.plan();
+    const auto unseen = std::ranges::find_if(
+        plan.items, [&](const BatchItem &item) { return awaitImages.contains(item.requestId); });
+    if (unseen != plan.items.end()) {
+      awaitImages.erase(unseen->requestId);
+      sim.now += kImage;
+      completeImages(sim, kImage);
+      continue;
+    }
+    longest = std::max(longest, sim.step());
+    for (uint64_t &client : clients)
+      if (sim.scheduler.phase(client) != Phase::Prefill) {
+        sim.leave(client);
+        client = arrive();
+      }
+  }
+  const double bound = cost / SchedulerConfig{}.longPromptShare +
+                       overdueAfter(model::ExecutionLimits::defaultLanes, 0.0, kGap, cost) + 7 * (kImage + longest);
+  require(sim.scheduler.phase(1) != Phase::Prefill && sim.now <= bound,
+          "the long prompt beside images ended after " + std::to_string(sim.now) + " ms, not within " +
+              std::to_string(bound));
 }
 
 // A prompt waits for later arrivals by its own length and depth: it leads once they took from it what its own prefill

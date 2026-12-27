@@ -80,7 +80,7 @@ void Scheduler::promoteStarved(double now, const PassProgress *passes) {
       served = request.spec.priority;
   const auto promote = [](Request &request) {
     request.spec.priority = static_cast<RequestPriority>(static_cast<uint8_t>(request.spec.priority) - 1);
-    request.overtaken = request.waitedDecode = 0.0;
+    request.overtaken = request.sinceTurn = 0.0;
     request.starved = 0.0;
   };
   bool promoteCommand = false;
@@ -849,14 +849,17 @@ void Scheduler::complete(const BatchPlan &plan, std::span<const StepResult> resu
   }
   // A lane that waits for its mask is owed nothing, as it could not have decoded.
   if (timed) {
-    if (!prefill) {
-      decodeDebtMilliseconds_ = std::max(0.0, decodeDebtMilliseconds_ - wallMilliseconds);
+    // Decode cycles and image units count with the turn of the rows after them (overtake).
+    if (!prefill || plan.images)
       for (auto &[_, request] : requests_)
         if (request.spec.priority == priority && !request.suspended && waitsToPrefill(request))
-          request.waitedDecode += wallMilliseconds;
-    } else if (owesDecode) {
+          request.sinceTurn += wallMilliseconds;
+    if (plan.images)
+      longPromptCredit_ = std::min(0.0, longPromptCredit_ + config_.longPromptShare * wallMilliseconds);
+    if (!prefill)
+      decodeDebtMilliseconds_ = std::max(0.0, decodeDebtMilliseconds_ - wallMilliseconds);
+    else if (owesDecode)
       decodeDebtMilliseconds_ += config_.decodeShare * wallMilliseconds;
-    }
   }
   // A unit that owes nothing sets it too, as it still lies in the gap of a decoder left out of it.
   if (prefill)
@@ -889,7 +892,7 @@ void Scheduler::overtake(const BatchPlan &plan, RequestPriority priority) {
   for (auto &[id, request] : requests_) {
     if (request.spec.priority != priority)
       continue;
-    const double turn = milliseconds + std::exchange(request.waitedDecode, 0.0);
+    const double turn = milliseconds + std::exchange(request.sinceTurn, 0.0);
     if (request.suspended || !waitsToPrefill(request) || listed(excluded_, id))
       continue;
     if (const BatchItem *const item = itemOf(plan.items, id))
