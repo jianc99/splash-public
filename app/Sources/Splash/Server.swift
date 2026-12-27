@@ -498,6 +498,7 @@ final class Server {
     }
 
     private func follow(_ pid: pid_t) async {
+        var told = false
         while !Task.isCancelled, phase == .starting {
             if let record = runtime.serveRecord(port: settings.port), record.pid == pid {
                 // The ready record has none, so the last one stays.
@@ -506,12 +507,8 @@ final class Server {
                     step = next
                     stepSince = .now
                 } else if record.phase.started {
-                    let served = await servedModel()
+                    told = await askModel()
                     guard !Task.isCancelled, phase == .starting else { break }
-                    acceptsImages = served?.input_modalities?.contains("image") ?? false
-                    limits = served?.limits
-                    reasoning = served?.reasoning
-                    context = served?.context_length
                     // The engine may have failed as the start ended, which the record says before the first status.
                     recovering = record.phase == .recovering
                     phase = .ready
@@ -524,6 +521,7 @@ final class Server {
         while !Task.isCancelled, phase == .ready {
             if !unwatched || ContinuousClock.now - asked >= .seconds(10) {
                 asked = .now
+                if !told { told = await askModel() }
                 await askStatus()
             }
             try? await Task.sleep(for: .seconds(2))
@@ -706,12 +704,17 @@ final class Server {
         let context_length: Int?
     }
 
-    private func servedModel() async -> ServedModel? {
+    /// Whether the server said what its model can do; one whose connections are all in use refuses.
+    private func askModel() async -> Bool {
         struct Models: Decodable { let data: [ServedModel] }
-        guard let (data, _) = try? await URLSession.shared.data(for: settings.request("v1/models")),
-              let models = try? JSONDecoder().decode(Models.self, from: data)
-        else { return nil }
-        return models.data.first
+        guard let (data, _) = try? await URLSession.shared.data(for: settings.request("v1/models")), !Task.isCancelled,
+              let served = (try? JSONDecoder().decode(Models.self, from: data))?.data.first
+        else { return false }
+        acceptsImages = served.input_modalities?.contains("image") ?? false
+        limits = served.limits
+        reasoning = served.reasoning
+        context = served.context_length
+        return true
     }
 
     private func status() async -> Report? {
