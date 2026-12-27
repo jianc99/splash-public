@@ -4,7 +4,6 @@
 #include "metal/kernels/common/gdn_primitives.h"
 #include "metal/kernels/common/gguf_sgmatrix.h"
 #include "metal/kernels/common/lane_table.h"
-#include "metal/kernels/common/rms_inverse.h"
 #include "metal/kernels/common/sgmatrix.h"
 #include "metal/kernels/common/state_codec.h"
 

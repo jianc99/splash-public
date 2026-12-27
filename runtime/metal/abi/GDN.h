@@ -11,6 +11,8 @@
 
 // The taps of the short convolution. A state cell carries SPLASH_GDN_CONVOLUTION_TAPS - 1 rows of every channel.
 #define SPLASH_GDN_CONVOLUTION_TAPS 4u
+// Added to the sum of a query's or a key's squares, where an RMS norm adds its own to their mean.
+#define SPLASH_GDN_QK_EPSILON 1e-6f
 
 // The compiled head layouts as X(suffix, key heads, value heads), every head of 128 dimensions.
 #define SPLASH_GDN_HEAD_LAYOUTS(X) \

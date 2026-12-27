@@ -52,9 +52,9 @@ template <uint C> inline vec<float, C> delta_channels(device const bfloat *row, 
   return vec<float, C>(*reinterpret_cast<device const vec<bfloat, C> *>(row + channel));
 }
 
-// A query or a key over its length, four of its 128 values a lane; a query is also scaled by 1 / sqrt(128).
+// A query or a key over its length, four of its 128 values a lane.
 inline bfloat4 delta_normalize(float4 x, bool query) {
-  return bfloat4(x * (rsqrt(simd_sum(dot(x, x)) + DELTA_PRODUCT_KEY_EPSILON) * (query ? 0.08838834765f : 1.0f)));
+  return bfloat4(x * gdn_qk_scale(simd_sum(dot(x, x)), query));
 }
 
 inline float delta_beta(device const bfloat *packed_row, uint head, uint update) {

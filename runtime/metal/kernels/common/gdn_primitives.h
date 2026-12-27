@@ -92,9 +92,11 @@ inline vec<float, N> gdn_conv_tokens(GdnConvRows rows, float4 weights, uint chan
   return vec<float, N>(vec<bfloat, N>(splash_silu(value)));
 }
 
-// What a query or a key of 128 values is multiplied by: norm and scale in one factor, so that it is rounded once.
+// What gives a key of 128 values of these squares length one, and a query 1 / sqrt(128): one factor, so that each is
+// rounded once. The epsilon joins the whole sum, not one of its parts, so that every kernel makes the same keys.
 inline float gdn_qk_scale(float squares, bool query) {
-  return rsqrt(squares / 128 + kRmsEpsilon) * (query ? 0.0078125f : 0.08838834765f);
+#pragma clang fp reassociate(off)
+  return rsqrt(squares + SPLASH_GDN_QK_EPSILON) * (query ? 0.08838834765f : 1.0f);
 }
 
 // beta = sigmoid(b), decay = exp(a_scale * softplus(bf16(a + dt_bias))), the softplus rounded to bf16 as the

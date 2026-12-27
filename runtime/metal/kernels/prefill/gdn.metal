@@ -2,7 +2,6 @@
 #include "metal/abi/KernelABI.h"
 #include "metal/kernels/common/gdn_primitives.h"
 #include "metal/kernels/common/int8_activations.h"
-#include "metal/kernels/common/rms_inverse.h"
 
 constant constexpr uint GdnScanStage = 8;
 

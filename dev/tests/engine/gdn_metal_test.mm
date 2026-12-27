@@ -57,8 +57,9 @@ std::string planName(const GdnPrefillPlan &plan) {
          : plan.accelerators ? " accelerator blocks"
                              : " ALU blocks";
 }
-constexpr double kQueryScale = 0.0078125;
-constexpr double kKeyScale = 0.08838834765;
+constexpr double kQueryScale = 0.08838834765;
+// Of the first key head's convolution weights: its queries' and keys' squares sum to about the epsilon of their norm.
+constexpr double kQuiet = 0x1p-12;
 
 [[noreturn]] void fail(const std::string &message) {
   std::cerr << "FAIL: " << message << '\n';
@@ -201,8 +202,12 @@ GdnPrefillBuffers randomPrefill(MetalBackend &backend, const GdnShape &shape,
       if (column < packedWidth) packed[token * packedWidth + column] = value;
     }
   auto *convWeights = data<uint16_t>(buffers.convolutionWeights);
-  for (uint64_t i = 0; i < uint64_t{convDim} * kTaps; ++i)
-    convWeights[i] = toBf16(0.3 * random.gauss());
+  const uint32_t keyWidth = shape.keyHeads * kHeadDim;
+  for (uint64_t i = 0; i < uint64_t{convDim} * kTaps; ++i) {
+    const uint64_t channel = i / kTaps;
+    const bool quiet = gates == Gates::Mixed && channel < 2 * keyWidth && channel % keyWidth < kHeadDim;
+    convWeights[i] = toBf16((quiet ? kQuiet : 1.0) * 0.3 * random.gauss());
+  }
   auto *convIn = data<uint16_t>(buffers.convolutionIn);
   for (uint64_t i = 0; i < uint64_t{kCarried} * convDim; ++i)
     convIn[i] = toBf16(random.gauss());
@@ -264,7 +269,6 @@ GdnPrefillBuffers randomPrefill(MetalBackend &backend, const GdnShape &shape,
       stateIn[i] *= static_cast<float>(valueSize(i / (kHeadDim * kHeadDim), i / kHeadDim % kHeadDim));
   }
   if (gates == Gates::Overwritten) {
-    const uint32_t keyWidth = shape.keyHeads * kHeadDim;
     std::fill(aScale, aScale + valueHeads, 0.0F);
     for (uint64_t channel = 0; channel < convDim; ++channel) {
       // A query channel takes its key's weights and inputs, the same at every token.
@@ -385,9 +389,8 @@ void runCase(MetalBackend &backend, const GdnShape &shape, uint32_t tokens,
           row[dim] = convolved(token, which * keyWidth + head * kHeadDim + dim);
           squares += row[dim] * row[dim];
         }
-        const double inverse =
-            1.0 / std::sqrt(squares / kHeadDim + SPLASH_RMS_EPSILON);
-        const double scale = which == 0 ? kQueryScale : kKeyScale;
+        const double inverse = 1.0 / std::sqrt(squares + SPLASH_GDN_QK_EPSILON);
+        const double scale = which == 0 ? kQueryScale : 1.0;
         const uint16_t *out = (which == 0 ? queries : keys) +
                               uint64_t{token} * keyWidth + head * kHeadDim;
         for (uint32_t dim = 0; dim < kHeadDim; ++dim) {

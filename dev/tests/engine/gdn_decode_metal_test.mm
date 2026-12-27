@@ -47,7 +47,7 @@ constexpr uint32_t kMaxLanes = SPLASH_MAXIMUM_BATCH_WIDTH;
 constexpr uint32_t kHeadDim = 128;
 constexpr uint32_t kTaps = SPLASH_GDN_CONVOLUTION_TAPS, kCarried = kTaps - 1;
 constexpr uint32_t kLayers = 2;
-constexpr double kQueryScale = 0.0078125, kKeyScale = 0.08838834765;
+constexpr double kQueryScale = 0.08838834765, kKeyScale = 1.0;
 // Every family's shape.
 const std::vector<GdnShape> kShapes = splash::test::familyGdnShapes();
 
@@ -201,6 +201,11 @@ struct Fixture final {
     convWeights = alloc(uint64_t{shape.convolutionDimension} * kTaps * 2,
                         "gdn conv weights");
     fill(convWeights, 0.5F);
+    // The first key head's queries and keys are so quiet that their squares sum to about the epsilon of their norm.
+    for (const uint32_t first : {0U, shape.keyHeads * kHeadDim}) {
+      uint16_t *weights = static_cast<uint16_t *>(convWeights.contents()) + first * kTaps;
+      for (uint32_t i = 0; i < kHeadDim * kTaps; ++i) weights[i] = floatToBf16(bf16ToFloat(weights[i]) * 0x1p-11F);
+    }
     decayWeights = alloc(uint64_t{shape.valueHeads} * 4, "gdn decay weights");
     for (uint32_t head = 0; head < shape.valueHeads; ++head)
       static_cast<float *>(decayWeights.contents())[head] =
@@ -400,8 +405,7 @@ std::vector<double> normalizedHead(const Fixture &fixture, const StepInputs &ste
     conv[dim] = convolutionSilu(fixture, step, token, first + dim);
     squares += conv[dim] * conv[dim];
   }
-  const double inverse =
-      1.0 / std::sqrt(squares / kHeadDim + SPLASH_RMS_EPSILON);
+  const double inverse = 1.0 / std::sqrt(squares + SPLASH_GDN_QK_EPSILON);
   for (double &value : conv)
     value = roundBfloat(value * inverse * scale);
   return conv;
