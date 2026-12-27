@@ -662,6 +662,20 @@ struct ServeSettingsTests {
         }
     }
 
+    /// Earlier versions took any number.
+    @Test func aQueueSizeKeptAboveTheLargestBecomesTheLargest() {
+        let folder = FileManager.default.temporaryDirectory.appending(path: "splash-options-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let defaults = UserDefaults.kept(in: folder)
+        for (kept, read) in [("64", "64"), ("3000", "3000"), ("3001", "3000"), ("4096", "3000")] {
+            defaults.set(["--queue-size": kept, "--port": "8100"], forKey: Preference.launchOptions)
+            #expect(ServeSettings.current(defaults).values == ["--queue-size": read, "--port": "8100"])
+        }
+        #expect(ServeSettings.current(defaults).serveArguments(model: "a/b").suffix(2) == ["--queue-size", "3000"])
+        defaults.set(["--queue-size": "0"], forKey: Preference.launchOptions)
+        #expect(ServeSettings.current(defaults).values.isEmpty)
+    }
+
     @Test func typedValuesTakeServesForms() throws {
         func custom(_ flag: String) throws -> LaunchOption.Value {
             let option = try #require(LaunchOption.all.first { $0.flag == flag })

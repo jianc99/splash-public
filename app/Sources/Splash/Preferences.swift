@@ -59,10 +59,12 @@ struct ServeSettings: Equatable {
     var port: Int { values["--port"].flatMap(Int.init) ?? Self.defaultPort }
 
     /// The options UserDefaults keeps, of the flags the app offers and values they take; no key.
-    /// Finish thinking was a switch in earlier versions: one kept on is Always.
+    /// Finish thinking was a switch in earlier versions: one kept on is Always. They took any Max total requests: one too
+    /// large becomes the largest.
     static func current(_ defaults: UserDefaults) -> ServeSettings {
         var kept = defaults.dictionary(forKey: Preference.launchOptions) as? [String: String] ?? [:]
         if kept["--strict-thinking"] == "true" { kept["--strict-thinking"] = "on" }
+        if let size = kept["--queue-size"].flatMap(Int.init), size > mostQueueSize { kept["--queue-size"] = String(mostQueueSize) }
         return ServeSettings(values: kept.filter { flag, value in LaunchOption.all.contains { $0.flag == flag && $0.accepts(value) } })
     }
 
