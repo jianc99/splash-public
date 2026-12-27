@@ -171,7 +171,7 @@ take `cache_salt`.
 | Request body | 128 MiB, or `--max-request-size`; larger returns 413. A `Content-Length` is required |
 | Bodies of all requests together | 512 MiB, or twice `--max-request-size` if more; beyond, 503. Images count until their request ends |
 | JSON nesting | 128 levels |
-| Request line and headers | 30 seconds to arrive |
+| Request line and headers | 30 seconds to arrive; past 4 KiB, 30 seconds without data |
 | Upload | 30 seconds without data, and 30 seconds plus the body at 512 KiB/s in all (286 seconds for 128 MiB); then 408 |
 | Requests at once | `--queue-size`; beyond, 503 |
 | Connections at once | `--queue-size` + 64, 96 by default; beyond, a fixed 503 `frontend_overloaded` |
