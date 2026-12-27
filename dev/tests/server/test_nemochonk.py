@@ -162,7 +162,12 @@ class PromptTests(unittest.TestCase):
                         )
             self.assertEqual(
                 app.reasoning,
-                {"thinks": True, "efforts": ["low", "high", "max"], "default": "high"},
+                {
+                    "thinks": True,
+                    "efforts": ["low", "high", "max"],
+                    "default": "high",
+                    "off": False,
+                },
             )
             self.assertEqual(
                 app.effort_aliases,

@@ -349,7 +349,7 @@ class Frontend:
         template = self.chat_templates.select(None)
         reasoning = dict(template.reasoning)
         if (effort := self.default_reasoning_effort) is not None:
-            reasoning["thinks"] = effort != "none"
+            reasoning["thinks"] = effort != "none" or not reasoning["off"]
             reasoning["default"] = template.effort_names.get(effort)
         return reasoning
 

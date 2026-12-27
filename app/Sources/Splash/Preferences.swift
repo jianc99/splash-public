@@ -312,7 +312,8 @@ struct LaunchOption: Identifiable, Sendable {
     }
 }
 
-/// What a chat template makes of the efforts: whether a request naming none thinks, those it renders apart, and its default.
+/// What a chat template makes of the efforts: whether a request naming none thinks, those it renders apart, its default, and
+/// whether none turns the thinking off.
 struct ModelReasoning: Decodable, Hashable, Sendable {
     /// Nil where the model decides.
     var thinks: Bool?
@@ -320,22 +321,28 @@ struct ModelReasoning: Decodable, Hashable, Sendable {
     var efforts: [String] = []
     /// The one of `efforts` that a request naming none gets, nil for none of them; the menus read `initial`.
     var standard: String?
+    /// False where the model thinks at every effort; nil where its record doesn't say.
+    var off: Bool?
 
     enum CodingKeys: String, CodingKey {
-        case thinks, efforts, standard = "default"
+        case thinks, efforts, standard = "default", off
     }
 
-    /// The menus' choices, from the most effort to none; medium stands for all that render alike.
+    /// The menus' choices, from the most effort to none, where the model takes that; medium stands for all that render alike.
     var levels: [(value: String, title: String)] {
         (efforts.isEmpty ? [(value: "medium", title: "Thinking")] : efforts.reversed().map { (value: $0, title: Self.title($0)) })
-            + [(value: "none", title: Self.title("none"))]
+            + (off == false ? [] : [(value: "none", title: Self.title("none"))])
     }
 
     /// The effort of `levels` that a request naming none gets; nil where that is none of them.
     var initial: String? { thinks == false ? "none" : efforts.isEmpty ? "medium" : standard }
 
-    /// What `levels` lists `effort` as: any that turns on a thinking that is only on or off, as medium.
-    func level(_ effort: String) -> String { efforts.isEmpty && effort != "none" ? "medium" : effort }
+    /// What `levels` lists `effort` as: any that turns on a thinking that is only on or off, as medium, and none as the
+    /// least where the model always thinks.
+    func level(_ effort: String) -> String {
+        if effort == "none" { return off == false ? efforts.first ?? effort : effort }
+        return efforts.isEmpty ? "medium" : effort
+    }
 
     static func title(_ effort: String) -> String {
         switch effort {

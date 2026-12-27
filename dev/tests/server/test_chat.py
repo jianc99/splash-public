@@ -495,6 +495,8 @@ assert.equal(fresh.requests[0].headers.Authorization, undefined);
     // With --default-reasoning-effort none, a request that sends none does
     // not think.
     [{...QWEN38, thinks: false, default: null}, [['', 'Auto (Off)'], ...levels], 'low'],
+    // A model that always thinks has no Off.
+    [{...QWEN38, off: false}, [['', 'Auto (Extra High)'], ...levels.slice(0, 3)], 'low'],
     // The saved effort is not one of Qwen3.6's; storage keeps it for a model
     // that offers it.
     [QWEN36, [['', 'Auto'], ['none', 'Off']], ''],

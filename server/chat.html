@@ -369,7 +369,7 @@
 
   // The menu of the model's efforts, from its reasoning in /v1/models: Auto,
   // which sends none and names what the model then does, its levels from
-  // most to least, and Off. A model that decides itself whether to think
+  // most to least, and Off where it can be. A model that decides itself whether to think
   // takes no effort, and the menu hides. Until the server answers, the
   // markup's Auto and Off.
   function showEfforts(reasoning) {
@@ -378,7 +378,7 @@
     const choices = thinking.hidden ? [] : [
       ['', auto ? `Auto (${auto})` : 'Auto'],
       ...[...reasoning.efforts].reverse().map(value => [value, effortTitle(value)]),
-      ['none', 'Off'],
+      ...(reasoning.off === false ? [] : [['none', 'Off']]),
     ];
     effort.replaceChildren(...choices.map(([value, title]) => {
       const option = document.createElement('option');

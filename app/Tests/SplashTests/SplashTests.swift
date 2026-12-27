@@ -436,12 +436,17 @@ struct ServeSettingsTests {
         #expect(kept.usable(by: on).values.isEmpty)
         // An effort the Chat kept under another template turns it on.
         #expect(on.reasoning?.level("high") == "medium" && on.reasoning?.level("none") == "none")
+        // A model that always thinks offers no way out of it; one the Chat or the option kept is its least effort.
+        let always = Self.moe.thinking(ModelReasoning(thinks: true, efforts: ["low", "high", "max"], standard: "high", off: false))
+        #expect(menu(always) == ["Max", "High, default", "Low"])
+        #expect(always.reasoning?.level("none") == "low" && levels.reasoning?.level("none") == "none")
+        #expect(ServeSettings(values: ["--default-reasoning-effort": "none"], apiKey: nil).usable(by: always).values.isEmpty)
         let off = Self.moe.thinking(ModelReasoning(thinks: false, efforts: [], standard: nil))
         #expect(menu(off) == ["Thinking", "No Thinking, default"] && thinking.choices(for: off).first?.value == "medium")
         #expect(menu(Self.moe).first == "Model’s Default, default" && menu(Self.moe).count == 8)
         #expect(kept.usable(by: Self.moe).values.count == 1)
-        let record = try JSONDecoder().decode(ModelReasoning.self, from: Data(#"{"thinks": true, "efforts": ["low"], "default": "low"}"#.utf8))
-        #expect(record == ModelReasoning(thinks: true, efforts: ["low"], standard: "low"))
+        let record = try JSONDecoder().decode(ModelReasoning.self, from: Data(#"{"thinks": true, "efforts": ["low"], "default": "low", "off": false}"#.utf8))
+        #expect(record == ModelReasoning(thinks: true, efforts: ["low"], standard: "low", off: false))
     }
 
     /// What 1.7.3's one field kept reads into them, and an empty field passes nothing.

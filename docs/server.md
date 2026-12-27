@@ -820,9 +820,10 @@ the app offer as a menu: `thinks`, whether a request without an effort reasons;
 `efforts`, those besides `none` that make a difference (`low`, `medium` and
 `xhigh` for Qwen3.8; `low`, `high` and
 `xhigh` for Qwen4; none for Qwen3.6, whose template switches reasoning on and
-off alike at every effort); and `default`, the one of them a request without
+off alike at every effort); `default`, the one of them a request without
 an effort renders like, `--default-reasoning-effort` in place of the
-template's. Where a request's effort decides nothing, as for Flint or under
+template's; and `off`, whether `none` does anything but reason at one of them,
+as on Mistral 5. Where a request's effort decides nothing, as for Flint or under
 `--reasoning-effort`, `thinks` is `null` and `efforts` empty; `/status` then names
 the server's effort as `reasoning_effort`.
 

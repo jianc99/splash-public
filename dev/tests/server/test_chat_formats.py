@@ -210,7 +210,9 @@ class Family:
 
     def frontend(self, **options):
         templates = ChatTemplates(
-            self.tokenizer, opens_own_message=self.chat_format.opens_own_message
+            self.tokenizer,
+            opens_own_message=self.chat_format.opens_own_message,
+            answers_at_none=bool(self.chat_format.answer_opening),
         )
         return fixtures.make_frontend(
             self.tokenizer,
@@ -1898,7 +1900,12 @@ class PromptTests(unittest.TestCase):
                 frontend = family.frontend(**options)
                 self.assertEqual(
                     frontend.reasoning,
-                    {"thinks": thinks, "efforts": efforts, "default": default},
+                    {
+                        "thinks": thinks,
+                        "efforts": efforts,
+                        "default": default,
+                        "off": thinks is not None,
+                    },
                 )
                 self.assertFalse(frontend.reasoning_switch)
 

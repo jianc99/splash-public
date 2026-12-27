@@ -1450,6 +1450,7 @@ def main():
             override=custom or family.chat_format.template,
             opens_own_message=family.chat_format.opens_own_message,
             efforts=family.chat_format.efforts,
+            answers_at_none=bool(family.chat_format.answer_opening),
         )
         print_status(f"Chat template · {chat_templates.describe()}")
         # By default a budget ends thinking as the template closes it, so that the next
