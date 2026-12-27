@@ -89,6 +89,15 @@ def _no_proxy_entry(entry):
     return entry
 
 
+# What Splash reads of a snapshot without linking it, and what Finder leaves there
+# (_holds_others).
+UNLINKED_FILES = {
+    "manifest.json",
+    "model.safetensors.index.json",
+    "preprocessor_config.json",
+    "processor_config.json",
+    ".DS_Store",
+}
 # Seconds between two measurements of a download's progress.
 PROGRESS_INTERVAL = 0.25
 # Seconds after which a log gets a download's progress line even short of
@@ -573,12 +582,11 @@ def _pinned_elsewhere(snapshot, owners):
 
 def _holds_others(snapshot, entries, kept):
     """Whether another tool has downloaded into snapshot: it holds a file no assembly
-    links, beyond the JSON metadata Splash reads and .DS_Store."""
+    links, beyond those of UNLINKED_FILES."""
     files = (
         path
         for path in snapshot.rglob("*")
-        if path.suffix != ".json"
-        and path.name != ".DS_Store"
+        if path.name not in UNLINKED_FILES
         and not (path.is_dir() and not path.is_symlink())
     )
     return bool(_identities(files, os.lstat) - _identities(entries, os.lstat) - kept)

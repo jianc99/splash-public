@@ -2775,17 +2775,40 @@ class UpstreamTest(unittest.TestCase):
         self.prepare(chosen)
         self.assertFalse(earlier.exists())
 
+    def test_an_update_takes_no_file_it_read_for_another_tools(self):
+        # The manifest, the shard index and the processor, which no assembly links.
+        fake = fake_hub(self, self.cache)
+
+        def target(path):
+            vision_target(path)
+            (path / "manifest.json").write_text("{}")
+
+        fake.publish(MODEL, "a" * 40, target)
+        chosen = selection(self.root, language_only=False)
+        self.prepare(chosen)
+        earlier = fake.snapshot(MODEL, "a" * 40)
+        fake.publish(MODEL, "b" * 40, vision_target)
+        self.prepare(chosen)
+        self.assertEqual(
+            listing(earlier),
+            [
+                "manifest.json",
+                "model.safetensors.index.json",
+                "preprocessor_config.json",
+            ],
+        )
+
     def test_an_update_leaves_whole_a_snapshot_another_tool_added_to(self):
-        # A file no assembly links: another tool downloaded this commit too.
+        # A file Splash never fetches: another tool downloaded this commit too.
         fake = fake_hub(self, self.cache)
         fake.publish(
             MODEL,
             "a" * 40,
-            lambda p: (mlx_target(p, DENSE) / "README.md").write_text("notes"),
+            lambda p: (mlx_target(p, DENSE) / "generation_config.json").touch(),
         )
         chosen = selection(self.root)
         self.prepare(chosen)
-        fake.hf_hub_download(MODEL, "README.md", revision="a" * 40)
+        fake.hf_hub_download(MODEL, "generation_config.json", revision="a" * 40)
         earlier = fake.snapshot(MODEL, "a" * 40)
         files = sorted(p.name for p in earlier.iterdir())
         fake.publish(MODEL, "b" * 40, lambda p: mlx_target(p, DENSE))
