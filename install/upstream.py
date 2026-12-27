@@ -1471,18 +1471,24 @@ def _reasoning(family, files):
 OPTION_KEYS = {"quantizable_weights", "reasoning"}
 
 
+def _lacks_options(record):
+    """Whether record lacks OPTION_KEYS or, as 1.9.2's, its reasoning's `off`. Every
+    caller asks here: a record written again starts the persistent cache empty."""
+    reasoning = record.get("reasoning")
+    return not OPTION_KEYS <= record.keys() or bool(
+        reasoning and "off" not in reasoning
+    )
+
+
 def bring_records_current(models_root, first=None):
-    """Publish again, without the Hub, each installation whose record lacks OPTION_KEYS
-    or, as 1.9.2's, its reasoning's `off`, the model first's before the others."""
+    """Publish again, without the Hub, each installation whose record _lacks_options, the
+    model first's before the others."""
     models_root = Path(models_root).resolve()
     stale = []
     for link in models.selection_links(models_root):
         with suppress(models.ModelError, OSError):
             installed = assembly.verify(link)
-            reasoning = installed.get("reasoning")
-            if not OPTION_KEYS <= installed.keys() or (
-                reasoning and "off" not in reasoning
-            ):
+            if _lacks_options(installed):
                 stale.append((link, installed))
     stale.sort(key=lambda found: found[1]["model"] != first)
 
@@ -1595,7 +1601,7 @@ def _file_records(previous, paths):
 
 def _changes(installed, family, draft):
     """What a start changes in a verified assembly of the installed commit: its draft,
-    its GGUF metadata, or the OPTION_KEYS its record lacks."""
+    its GGUF metadata, or the options its record lacks."""
     if family is None:
         return [f"no supported family is named {installed['family']}"]
     changes = []
@@ -1614,9 +1620,9 @@ def _changes(installed, family, draft):
         "metadata"
     ] != assembly.metadata_key(installed["files"]):
         changes.append("the GGUF metadata adapter changed")
-    if not OPTION_KEYS <= installed.keys():
-        # An assembly made before 1.7.4: assembled again from its snapshots,
-        # its record says what the app offers of --weights and of Thinking.
+    if _lacks_options(installed):
+        # Assembled again from its snapshots, its record says what the app offers of
+        # --weights and of Thinking.
         changes.append("its record gains what the app offers its options by")
     return changes
 
