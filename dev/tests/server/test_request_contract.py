@@ -405,6 +405,17 @@ class RequestContractTests(HarnessTestCase):
         handler.connection = accepted
         self.assertTrue(handler.client_disconnected())
 
+    def test_a_client_out_of_reach_reads_as_disconnected(self):
+        # As a laptop that left the network during its answer.
+        local, peer = socket.socketpair()
+        self.addCleanup(local.close)
+        self.addCleanup(peer.close)
+        peer.sendall(b"x")
+        handler = object.__new__(api.FrontendHandler)
+        handler.connection = mock.Mock(fileno=local.fileno)
+        handler.connection.recv.side_effect = OSError(errno.EHOSTDOWN, "Host is down")
+        self.assertTrue(handler.client_disconnected())
+
     def test_connections_probe_a_silent_client(self):
         listener = socket.create_server(("127.0.0.1", 0))
         self.addCleanup(listener.close)

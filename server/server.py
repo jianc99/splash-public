@@ -737,8 +737,8 @@ class FrontendHandler(BaseHTTPRequestHandler):
             )
         except BlockingIOError:
             return False
-        except (ConnectionError, TimeoutError):
-            # ETIMEDOUT: keepalive dropped the connection.
+        except OSError:
+            # A reset, keepalive's ETIMEDOUT, or a host or network out of reach.
             return True
 
     def collect(
