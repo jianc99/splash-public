@@ -534,6 +534,14 @@ void testPersistentCacheNamespace() {
     require(persistentCacheNamespace(bf16, model.stateLayout) != persistentCacheNamespace(automatic, model.stateLayout) &&
                 persistentCacheNamespace(bf16, model.stateLayout) == persistentCacheNamespace(otherBuild, model.stateLayout),
             "bf16 activations shared auto's cache namespace, or the build changed theirs");
+    // As does a dense model whose prompts the GPU read alone, under either activations.
+    for (const RuntimeCacheIdentity &split : {automatic, bf16}) {
+      RuntimeCacheIdentity alone = split;
+      alone.aneOff = true;
+      require(persistentCacheNamespace(alone, model.stateLayout) != persistentCacheNamespace(automatic, model.stateLayout) &&
+                  persistentCacheNamespace(alone, model.stateLayout) != persistentCacheNamespace(bf16, model.stateLayout),
+              "--disable-ane shared the cache namespace of a start with the Neural Engine");
+    }
   }
   // Format 3's name was 0b4ff9eaa3b883eed2a98ac9a4fc5b93: 1.9.1 wrote copies computed from misread experts under it.
   // Format 4's was 615aee96cea4ae32683cf4f7085586e4: 1.9.2 writes plain text under it.
@@ -1584,7 +1592,7 @@ void testNothingPersistsWithoutItsKey(const char *metallibPath) {
   }
 }
 
-// Auto takes the namespace without an activations line.
+// Auto takes the namespace without an activations line, and a start that may use the Neural Engine one without its own.
 void testActivationsKeepCachesApart(const char *metallibPath) {
   const test::TemporaryDirectory root("splash-activations-model"), caches("splash-activations");
   RuntimeResourcesConfig config = loadableConfig(metallibPath, root.path(), "activations-test");
@@ -1592,8 +1600,9 @@ void testActivationsKeepCachesApart(const char *metallibPath) {
   config.persistentCacheKey = keyFile(caches.path());
   config.cacheRoot = caches.path() / "prefix-cache";
   config.diskVolume = reading(localVolume(500 * kGiB));
-  const auto start = [&](ops::Int8Activations activations) {
+  const auto start = [&](ops::Int8Activations activations, bool ane = false) {
     config.int8Activations = activations;
+    config.aneFfn.enabled = ane;
     std::unique_ptr<RuntimeResources> resources;
     static_cast<void>(test::capturedStderr([&] { resources = RuntimeResources::create(config, 0); }));
     RuntimeCacheIdentity automatic = resources->cacheIdentity();
@@ -1614,6 +1623,8 @@ void testActivationsKeepCachesApart(const char *metallibPath) {
   require(first == std::set<std::string>{automatic} && second.size() == 2 && second.contains(automatic) &&
               third == second,
           "an auto start did not open 1.7.3's namespace, or a bf16 start shared it or did not keep its own");
+  require(start(ops::Int8Activations::Off, true).first.size() == 3,
+          "a start with the Neural Engine shared the cache of one without");
 }
 
 // A cache root the engine makes for a persistent cache stays out of Time

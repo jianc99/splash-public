@@ -423,6 +423,8 @@ std::string persistentCacheNamespace(const RuntimeCacheIdentity &identity,
               << ' ' << rope.originalContextTokens << '\n';
   // Left out for auto, too. bf16 activations compute other pages and states.
   if (identity.activations == ops::Int8Activations::Off) canonical << "activations bf16\n";
+  // Left out while the Neural Engine may take its int8 share of a prompt.
+  if (identity.aneOff) canonical << "ane off\n";
   return model::weightDigest(canonical.str()).substr(0, CacheDirectory::kNamespaceDigits);
 }
 
@@ -917,6 +919,7 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
     const model::GdnStateLayout &gdn = stateLayout.target;
     cacheIdentity.cachedStates = !gdn.layers ? "none" : gdn.cachedCodes ? "int8" : "exact";
     cacheIdentity.activations = operators.linear().int8Activations();
+    cacheIdentity.aneOff = splitModel.dense && !config.aneFfn.enabled;
   } catch (const std::exception &error) {
     throw RuntimeResourcesError(RuntimeResourceStage::ModelLoading, error.what(), memoryPlan.breakdown().describe());
   }

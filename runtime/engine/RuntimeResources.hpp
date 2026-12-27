@@ -62,6 +62,8 @@ struct RuntimeCacheIdentity {
   // How every cached page and state was computed.
   std::string_view cachedStates = "int8";
   ops::Int8Activations activations = ops::Int8Activations::On;
+  // Whether --disable-ane kept the Neural Engine out of a dense model's prompts. It computes nothing of others'.
+  bool aneOff = false;
 };
 
 [[nodiscard]] RuntimeCacheIdentity makeRuntimeCacheIdentity(std::string_view combinedManifestSha256,
