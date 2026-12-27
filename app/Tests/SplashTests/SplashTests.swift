@@ -1546,6 +1546,38 @@ struct ServerTests {
         #expect(runtime.serveLockHolder(port: 8123) == 4242)
     }
 
+    @MainActor @Test func aStartAtATakenPortSaysWhoseItIs() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "splash-port-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let runtime = Runtime(root: root)
+        try FileManager.default.createDirectory(at: runtime.locks, withIntermediateDirectories: true)
+        let server = Server(runtime: runtime, log: root.appending(path: "server.log"), defaults: .kept(in: root))
+        /// The failure of a start while a program listens on the port, which holds the port's lock too where it is a `splash serve`.
+        func failure(splash: Bool) async throws -> Server.Phase {
+            let port = freePort()
+            let lock = runtime.locks.appending(path: "serve-\(port).lock")
+            let script = """
+                import fcntl, json, os, socket, sys, time
+                if len(sys.argv) > 2:
+                    lock = open(sys.argv[2], "w")
+                    fcntl.flock(lock, fcntl.LOCK_EX)
+                    json.dump({"pid": os.getpid()}, lock)
+                    lock.flush()
+                listener = socket.create_server(("127.0.0.1", int(sys.argv[1])))
+                time.sleep(60)
+                """
+            let other = try ChildProcess(command: ["/usr/bin/python3", "-c", script, String(port)] + (splash ? [lock.path] : []),
+                                         environment: [:], log: root.appending(path: "other.log")) { _ in }
+            defer { other.stop(SIGKILL, killAfter: .zero) }
+            try await waitFor(portInUse(port), "the listener")
+            server.start("a/b", settings: ServeSettings(values: ["--port": String(port)]))
+            return server.phase
+        }
+        #expect(try await failure(splash: true) == .failed(Server.portTaken(server.settings.port, bySplash: true)))
+        #expect(try await failure(splash: false) == .failed(Server.portTaken(server.settings.port)))
+        #expect(!server.running)
+    }
+
     /// The engine's stop budget twice, the longest the server's own stop takes, as the golden both sides read holds it.
     @Test func appStopBudgetIsTheEngines() throws {
         let golden = try String(contentsOf: Self.goldens.appending(path: "engine/protocol_golden.txt"), encoding: .utf8)

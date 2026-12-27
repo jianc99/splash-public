@@ -235,7 +235,7 @@ final class Server {
         remedy = nil
         let start = beginLog(log, heading: "── Starting \(model), \(Date.now.formatted(date: .abbreviated, time: .standard))")
         if portInUse(settings.port) {
-            return refuse(Self.portTaken(settings.port))
+            return refuse(Self.portTaken(settings.port, bySplash: runtime.serveLockHolder(port: settings.port) != nil))
         }
         since = .now
         step = .starting
@@ -417,9 +417,7 @@ final class Server {
         if let record, record.pid == pid, let failure = record.failure {
             return problem(failure, port: port, autoWeights: autoWeights)
         }
-        if let holder, holder != pid {
-            return "Another Splash server is using port \(port). Stop it, or choose another port in Launch Options › Advanced › Network and Access."
-        }
+        if let holder, holder != pid { return portTaken(port, bySplash: true) }
         return "It stopped unexpectedly. The log has the details."
     }
 
@@ -443,8 +441,9 @@ final class Server {
         }
     }
 
-    nonisolated static func portTaken(_ port: Int) -> String {
-        "Port \(port) is in use by another app. Quit that app, or choose another port in Launch Options › Advanced › Network and Access."
+    nonisolated static func portTaken(_ port: Int, bySplash: Bool = false) -> String {
+        (bySplash ? "Another Splash server is using port \(port). Stop it" : "Port \(port) is in use by another app. Quit that app")
+            + ", or choose another port in Launch Options › Advanced › Network and Access."
     }
 
     /// The failure in the words of the launch options; `autoWeights` where Weights: Auto is still an option.
