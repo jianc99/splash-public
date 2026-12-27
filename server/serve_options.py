@@ -745,9 +745,9 @@ SERVE_OPTIONS = (
             type=parse_max_cache_disk_writes,
             default=0,
             metavar="SIZE",
-            help="the most the SSD cache writes a day, e.g. 200G; once it is "
-            "spent the cache keeps to memory until it refills (default: 0, no "
-            "limit)",
+            help="the most the SSD cache writes a day on average, e.g. 200G; "
+            "once it is spent the cache keeps to memory until it refills "
+            "(default: 0, no limit)",
         ),
         engine=EngineArgument("--max-cache-disk-writes"),
     ),
@@ -979,7 +979,8 @@ SERVE_OPTIONS = (
             default=None,
             metavar="REQUESTS",
             help="requests admitted at once, running or waiting, at least "
-            "--max-concurrent-requests; more get 503 (default: auto, twice "
+            f"--max-concurrent-requests and at most {MAX_QUEUE_SIZE}; more get "
+            "503 (default: auto, twice "
             f"--max-concurrent-requests and at least {DEFAULT_QUEUE_SIZE})",
         ),
     ),

@@ -178,7 +178,8 @@ take `cache_salt`.
 | Client that stops reading | 30 seconds, then its request ends |
 
 Besides these, the JSON of a large body can take twice its size in memory while it
-is read, and images and the model's context have limits of their own.
+is read, outside `--max-memory`, and up to 40 times its size where it is all small
+lists or objects. Images and the model's context have limits of their own.
 
 A connection carries one request: every response says `Connection: close`. A
 request ends when its client disconnects, and also when the client closes its
