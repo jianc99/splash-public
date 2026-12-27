@@ -337,11 +337,6 @@ class ChatFormat:
         parts = {part for frame in self.frames for part in self.tag_parts(frame)}
         return None if parts <= set(self.visible_tags) else self.call_syntax.call_tag
 
-    @property
-    def reasoning_header(self):
-        """The header text of the reasoning's message, or None where its frame holds none."""
-        return None if self.header_tag is None else self.tag_parts(self.think_open)[1]
-
     def call_is_frame(self, name):
         """Whether a call of tool `name` would read as one of the format's frames, so
         that no request may offer such a tool."""
@@ -408,14 +403,6 @@ class ChatFormat:
     def budget_start_ids(self):
         """The tokens by which a thinking budget finds reasoning that the model opens itself."""
         return self.think_start_ids or self.think_header_ids
-
-    @property
-    def answer_opening(self):
-        """What the generation prompt writes after prompt_opens to start the model in its answer,
-        where a request turns its reasoning off; empty where the prompt begins no message."""
-        return (
-            self.text_frames[0][len(self.prompt_opens) :] if self.prompt_opens else ""
-        )
 
 
 # The Qwen families'. The generation prompt opens the think block when the request thinks.

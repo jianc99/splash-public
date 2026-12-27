@@ -7,7 +7,6 @@ import threading
 from array import array
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
-from enum import Enum
 from functools import cached_property, partial
 from itertools import count
 from pathlib import Path
@@ -119,18 +118,6 @@ class Prompt:
         )
 
 
-class ReasoningOff(Enum):
-    """How a request with reasoning off is served by a model that always opens its reasoning itself.
-    Each value completes a line of the log."""
-
-    # No call may start: the prompt opens the answer.
-    ANSWER = "writes no reasoning, as no call may start"
-    # A call may start and the thinking budget is 0: a grammar rules out reasoning.
-    CALL_OR_ANSWER = "calls or answers without reasoning, as its budget is 0"
-    # A call may start: the model reasons, and the client does not see it.
-    UNSEEN = "reasons unseen at that effort, as a call may start"
-
-
 def _declarations(messages):
     """Split tool declarations from the normalized messages: the messages without the leading ones, the tools those
     declare, and the later ones, which also keep their place among the messages."""
@@ -182,8 +169,6 @@ class RenderedPrompt:
     videos: list
     video_urls: list[str]
     video_positions: list[int]
-    # The generation prompt opened the model's answer.
-    answering: bool
     # None without a generation prompt.
     turn: OpenTurn | None
 
@@ -303,9 +288,8 @@ class Frontend:
         self.preparation_lock = threading.Lock()
         self.preparation_active = 0
         self.preparation_waiting = 0
-        # Efforts the chat template rejected, each with its alias, and the lines logged; under preparation_lock.
+        # Efforts the chat template rejected, each with its alias; under preparation_lock.
         self.effort_aliases = {}
-        self.effort_lines = set()
         self.response_store = response_store
         self.thinking_codec = thinking_codec
         # Calls the model wrote that were not returned as calls.
@@ -635,7 +619,6 @@ class Frontend:
                 cache_salt,
                 check_context=False,
                 without_slot=without_slot,
-                reasoning_off=self._reasoning_off(prompt, body),
             )
             return self._image_token_count(
                 rendered.tokens,
@@ -694,7 +677,6 @@ class Frontend:
                 check_context=False,
                 add_generation_prompt=add_generation_prompt,
                 without_slot=without_slot,
-                reasoning_off=self._reasoning_off(prompt, body),
                 decode_videos=False,
             ).text
 
@@ -907,25 +889,18 @@ class Frontend:
                 message.clear()
             return rendered
 
-    def _report_effort_alias(self, effort, alias, reasoning_off=None):
+    def _report_effort_alias(self, effort, alias):
         """Log once that the model or its template takes no `effort` and what is rendered instead."""
+        with self.preparation_lock:
+            if effort in self.effort_aliases:
+                return
+            self.effort_aliases[effort] = alias
         reason = (
             f"{self.model} knows no {effort}"
             if known_effort(effort, self.chat_format.efforts) != effort
             else f"the chat template of {self.model} rejects {effort}"
         )
-        line = (
-            f"Reasoning effort · {effort} is served as {alias}: {reason}"
-            if reasoning_off is None
-            else f"Reasoning effort · {effort} renders as {alias}, as {reason}: "
-            f"a request at {effort} {reasoning_off.value}"
-        )
-        with self.preparation_lock:
-            self.effort_aliases.setdefault(effort, alias)
-            if line in self.effort_lines:
-                return
-            self.effort_lines.add(line)
-        print_status(line)
+        print_status(f"Reasoning effort · {effort} is served as {alias}: {reason}")
 
     def _render_prompt(
         self,
@@ -936,7 +911,6 @@ class Frontend:
         check_context=True,
         add_generation_prompt=True,
         without_slot=nullcontext,
-        reasoning_off=None,
         decode_videos=True,
     ):
         """Render and tokenize the prompt and prepare its images and videos."""
@@ -1007,10 +981,7 @@ class Frontend:
             )
             raise APIError(400, f"messages could not be rendered{reason}") from error
         if alias is not None:
-            effort = options["reasoning_effort"]
-            self._report_effort_alias(
-                effort, alias, reasoning_off if effort == "none" else None
-            )
+            self._report_effort_alias(options["reasoning_effort"], alias)
         marked, rendered = rendered, unquoted(rendered)
         # Client text never encodes as an added token, so each pad here is one the template wrote.
         positions = []
@@ -1039,20 +1010,6 @@ class Frontend:
                 self.chat_format,
             )
         head_tokens = _head_tokens(messages, tools, tokens, self.turn_openings)
-        answering = (
-            add_generation_prompt
-            and not thinking
-            and reasoning_off is ReasoningOff.ANSWER
-            and not prompt.constrained
-        )
-        if answering:
-            # Continue the generation prompt with the answer's opening, so that the model writes no reasoning first.
-            opening = self.chat_format.answer_opening
-            rendered += opening
-            added = self._tokenize(opening)
-            tokens.extend(added)
-            if generation_prompt_tokens:
-                generation_prompt_tokens += len(added)
         turn = (
             self.prompt_tokenizer.open_turn(marked, tokens, cache_salt)
             if add_generation_prompt
@@ -1071,37 +1028,8 @@ class Frontend:
             # Must match `videos`, which is empty without decode_videos.
             video_urls=video_urls if decode_videos else [],
             video_positions=video_positions if decode_videos else [],
-            answering=answering,
             turn=turn,
         )
-
-    def _reasoning_off(self, prompt, body):
-        """How a request that turns reasoning off is served when the model opens its reasoning itself.
-        None when it is left on or the prompt itself can switch it."""
-        if not self.chat_format.answer_opening:
-            return None
-        thinking_token_budget = self._thinking_token_budget(body)
-        options = (
-            template_options(
-                reasoning_effort=prompt.reasoning_effort,
-                preserve_thinking=None,
-                tools=None,
-                add_generation_prompt=False,
-                enable_thinking=prompt.enable_thinking,
-            )
-            | prompt.template_kwargs
-        )
-        if not (
-            thinking_token_budget == 0
-            or options.get("enable_thinking") is False
-            or options.get("reasoning_effort") == "none"
-        ):
-            return None
-        if not offers_calls(prompt.tool_policy):
-            return ReasoningOff.ANSWER
-        if thinking_token_budget == 0:
-            return ReasoningOff.CALL_OR_ANSWER
-        return ReasoningOff.UNSEEN
 
     def chat_job(
         self,
@@ -1137,27 +1065,27 @@ class Frontend:
             prompt.response_schema,
             prompt.response_validator,
         )
-        # `implied`: a grammar the request did not ask for, which turns its reasoning off.
-        reasoning_off = self._reasoning_off(prompt, body)
-        implied = reasoning_off is ReasoningOff.CALL_OR_ANSWER
-        constrained = prompt.constrained or implied
+        # Of a spent budget the engine forbids one token of what opens the reasoning. A model that opens it with a
+        # header then writes a broken one where its turn would begin so: a grammar holds a turn whose budget is 0.
+        reasoning = not (
+            options.thinking_token_budget == 0 and self.chat_format.think_header_ids
+        )
+        constrained = prompt.constrained or not reasoning
         tool_constrained = tool_policy is not None and constrained
-        reasoning = reasoning_off in (None, ReasoningOff.UNSEEN)
         if options.ignore_eos and constrained:
             raise APIError(
                 400,
-                "ignore_eos cannot be combined with a thinking budget of 0 "
-                "beside tools a call may use, whose turn a grammar holds"
-                if implied and not prompt.constrained
-                else "ignore_eos cannot be combined with constrained tool calls, "
-                "tool_choice none or structured output",
+                "ignore_eos cannot be combined with constrained tool calls, "
+                "tool_choice none or structured output"
+                if reasoning
+                else "ignore_eos cannot be combined with a thinking budget of 0 "
+                "on this model, whose turn a grammar then holds",
             )
         rendered = self._render_prompt(
             prompt,
             deadline,
             options.cache_salt,
             without_slot=without_slot,
-            reasoning_off=reasoning_off,
         )
         prompt_tokens, prepared_images = rendered.tokens, rendered.images
         image_positions, thinking = rendered.image_positions, rendered.thinking
@@ -1235,8 +1163,6 @@ class Frontend:
             deadline,
             flags,
             thinking=thinking,
-            answering=rendered.answering,
-            reasoning_withheld=reasoning_off is not None,
             reasoning=ReasoningRequest(
                 prompt.sent_effort,
                 prompt.reasoning_effort,

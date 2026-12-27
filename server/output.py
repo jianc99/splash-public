@@ -224,7 +224,6 @@ class OutputReader:
         policy,
         request_id,
         thinking=False,
-        answering=False,
         structured=False,
         streaming=False,
     ):
@@ -239,9 +238,7 @@ class OutputReader:
         self.length = 0
         self.pending = ""
         if chat_format.text_frames and not thinking:
-            self.pending = (
-                chat_format.text_frames[0] if answering else chat_format.prompt_opens
-            )
+            self.pending = chat_format.prompt_opens
         # "opening" while the output may yet start with think_open, which opens its reasoning.
         self.state = (
             "opening"

@@ -1116,13 +1116,13 @@ def _argument_grammar(schema, syntax):
     )
 
 
-def _reasoning(thinking, chat_format, reasoning=True):
+def _reasoning(thinking, chat_format):
     """The reasoning that may come before an answer, as the first item of the start and its
     rule. The rule takes the whitespace after it: an answer alone starts at its first token."""
     close = f"<[{chat_format.think_end_id}]>"
     if thinking:
         return "think ", f"think: TEXT {close} WS"
-    if not (chat_format.think_start_ids and reasoning):
+    if not chat_format.think_start_ids:
         return "", None
     opening = " ".join(f"<[{token}]>" for token in chat_format.think_start_ids)
     return "think? ", f"think: {opening} TEXT {close} WS"
@@ -1153,13 +1153,13 @@ def _answer_text(chat_format):
     return "texts", f"texts: ({opening} TEXT {close})*"
 
 
-def _turn(chat_format, thinking, call, *, parallel, required, schema, reasoning=True):
+def _turn(chat_format, thinking, call, *, parallel, required, schema, reasoning):
     """The turn of a format whose messages close only where another follows: its messages
     with closes between them, the last with or without. `call` is None if none may start."""
     lead, lead_rule = "", None
     if thinking or not chat_format.reasoning_returns:
         # The reasoning the prompt opened, or one block before the turn.
-        lead, lead_rule = _reasoning(thinking, chat_format, reasoning)
+        lead, lead_rule = _reasoning(thinking, chat_format)
     # The rules the start names, each once, in order.
     rules = []
 
@@ -1226,7 +1226,8 @@ def _turn_text_rule(chat_format):
 
 
 def json_grammar(schema, thinking, *, chat_format, reasoning=True):
-    """The output grammar of a request with a response schema and no tools."""
+    """The output grammar of a request without tools: its answer is JSON of `schema`, or text
+    where that is None. A turn of messages holds no reasoning without `reasoning`."""
     if chat_format.stop_closes:
         body, rules = _turn(
             chat_format,
@@ -1240,7 +1241,7 @@ def json_grammar(schema, thinking, *, chat_format, reasoning=True):
         grammar = ["%llguidance {}", f"start: {body}", *rules]
         grammar += [WHITESPACE_RULE, _turn_text_rule(chat_format)]
         return "\n".join(grammar) + "\n"
-    think, think_rule = _reasoning(thinking, chat_format, reasoning)
+    think, think_rule = _reasoning(thinking, chat_format)
     grammar = [
         "%llguidance {}",
         f"start: {think}{_answer(schema, chat_format)}",
@@ -1515,7 +1516,7 @@ def tool_grammar(
         body = more if syntax.call_close else f"{text} {more}"
     else:
         body = f"{text} ({call} WS)?"
-    think, think_rule = _reasoning(thinking, chat_format, reasoning)
+    think, think_rule = _reasoning(thinking, chat_format)
     main = ["%llguidance {}", f"start: {think}{body}"]
     if response_schema is not None and not policy.required:
         main.append(f"answer: {_answer(response_schema, chat_format)} WS")

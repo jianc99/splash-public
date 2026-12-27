@@ -770,7 +770,7 @@ every request:
 
 - `--default-reasoning-effort` (`SPLASH_DEFAULT_REASONING_EFFORT`) sets the effort
   of Chat and Responses requests that name none. A request's own effort wins.
-  Messages requests do not reason unless their `thinking` asks for it.
+  Messages requests are at `none` unless their `thinking` asks for reasoning.
 - `--reasoning-effort` (`SPLASH_REASONING_EFFORT`) sets the effort of every Chat,
   Responses and Messages request, whatever it asks. Use it where a client asks for
   thinking itself, as coding agents do on every turn.
@@ -788,20 +788,15 @@ as `reasoning_effort_aliases`.
 | Qwen3.8 | `low`, `medium`, `xhigh` | `xhigh` | No reasoning |
 | Qwen4 | `low`, `high`, `xhigh` | `high` | No reasoning |
 | Qwen3.6 | On or off | On | No reasoning |
-| Muse Glimmer 1.5 | `low`, `medium`, `high`, `xhigh` | `xhigh` | No reasoning without tools (below) |
+| Muse Glimmer 1.5 | `low`, `medium`, `high`, `xhigh` | `xhigh` | Reasons at `low` |
 | Inkling 2 | All, told to the model as a level | 0.9 | Still reasons briefly |
 | Flint | None | The model decides each turn | The model decides |
 | Mistral 5 | `low`, `high`, `max` | `high` | Reasons at `low` |
 
-A model that still reasons at `none` needs room for it in the output limit, or a
-[thinking budget](#thinking-token-budget).
-
-Muse Glimmer's template tells the model the effort too, in the system message
-it always writes, and cannot turn its reasoning off; Splash does. At `none`, or
-with `enable_thinking: false` or a [thinking budget](#thinking-token-budget) of 0,
-the model answers at once where it has no tool to call. With tools, `none` still
-lets it reason for a few tokens, which the response leaves out but its usage
-counts; a budget of 0 lets it reason not at all, and refuses `ignore_eos`.
+Muse Glimmer's and Mistral 5's publishers give no way to turn the reasoning off,
+so `none` and `enable_thinking: false` are served as `low`. A model that still
+reasons at `none` needs room for it in the output limit, or a
+[thinking budget](#thinking-token-budget), which can be 0.
 
 To turn thinking off for every request:
 
@@ -822,10 +817,10 @@ the app offer as a menu: `thinks`, whether a request without an effort reasons;
 `xhigh` for Qwen4; none for Qwen3.6, whose template switches reasoning on and
 off alike at every effort); `default`, the one of them a request without
 an effort renders like, `--default-reasoning-effort` in place of the
-template's; and `off`, whether `none` does anything but reason at one of them,
-as on Mistral 5. Where a request's effort decides nothing, as for Flint or under
-`--reasoning-effort`, `thinks` is `null` and `efforts` empty; `/status` then names
-the server's effort as `reasoning_effort`.
+template's; and `off`, whether the model has a `none` of its own, which Mistral 5
+and Muse Glimmer have not. Where a request's effort decides nothing, as for Flint
+or under `--reasoning-effort`, `thinks` is `null` and `efforts` empty; `/status`
+then names the server's effort as `reasoning_effort`.
 
 A Chat or Messages request can also send `chat_template_kwargs`, which outrank the
 effort and Messages' `thinking`: `{"enable_thinking": false}` turns reasoning off,

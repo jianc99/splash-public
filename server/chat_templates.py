@@ -259,7 +259,6 @@ def tokenizer_reasoning(directory, chat_format):
         override=chat_format.template,
         opens_own_message=chat_format.opens_own_message,
         efforts=chat_format.efforts,
-        answers_at_none=bool(chat_format.answer_opening),
     )
     return dict(templates.select(None).reasoning)
 
@@ -268,18 +267,10 @@ class ChatTemplates:
     """The tokenizer's templates, or a custom one in place of them all."""
 
     def __init__(
-        self,
-        tokenizer,
-        *,
-        override=None,
-        opens_own_message=False,
-        efforts=(),
-        answers_at_none=False,
+        self, tokenizer, *, override=None, opens_own_message=False, efforts=()
     ):
         """override is a custom template's source; a model that opens_own_message
-        has an empty generation prompt; efforts are the model's own (ChatFormat);
-        one that answers_at_none is started in its answer there, whatever its
-        template says (ChatFormat.answer_opening)."""
+        has an empty generation prompt; efforts are the model's own (ChatFormat)."""
         if override is not None:
             named = {None: override}
         else:
@@ -296,7 +287,7 @@ class ChatTemplates:
         for source in named.values():
             if source not in prepared:
                 prepared[source] = _prepare(
-                    render, encode, source, opens_own_message, efforts, answers_at_none
+                    render, encode, source, opens_own_message, efforts
                 )
         self.templates = {name: prepared[source] for name, source in named.items()}
         if override is not None:
@@ -408,7 +399,7 @@ def _require_generation_prompt(render, template):
     raise ChatTemplateError(f"the custom chat template serves no request: {reason}")
 
 
-def _prepare(render, encode, source, opens_own_message, efforts, answers_at_none):
+def _prepare(render, encode, source, opens_own_message, efforts):
     original = _original(render, source)
     later_system = UNSUPPORTED
     if original == RENDERS:
@@ -437,7 +428,7 @@ def _prepare(render, encode, source, opens_own_message, efforts, answers_at_none
         original,
         _generation_prompts(render, encode, source, opens_own_message),
         probe,
-        *_reasoning(render, source, efforts, answers_at_none),
+        *_reasoning(render, source, efforts),
         _thinking_end(render, source),
         _template_reads(source, "reasoning_effort"),
         _declaring(render, source),
@@ -657,10 +648,10 @@ def _effort_options(effort):
     )
 
 
-def _reasoning(render, source, efforts, answers_at_none):
+def _reasoning(render, source, efforts):
     """Whether a request without an effort thinks, the efforts that render
-    differently and the default among them, whether none turns the thinking off,
-    and the one each effort renders as."""
+    differently and the default among them, whether none is a level or switch of
+    the template's own, and the one each effort renders as."""
 
     def rendered(effort):
         options = _effort_options(effort)
@@ -691,8 +682,8 @@ def _reasoning(render, source, efforts, answers_at_none):
             names |= dict.fromkeys(group, name)
     efforts = list(dict.fromkeys(names.values()))
     default, none = rendered(None), rendered("none")
-    # A model that cannot turn its thinking off is told an effort for none.
-    least = None if answers_at_none else names.get(groups.get(none, [None])[0])
+    # Where the template has no none, it is served as the least effort.
+    least = names.get(groups.get(none, [None])[0])
     if least is not None:
         names["none"] = least
     return {

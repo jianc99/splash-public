@@ -133,10 +133,9 @@ found.
 Thinking: `{"type": "enabled", "budget_tokens": N}` and `{"type": "adaptive"}`
 reason at `output_config.effort`, one of `low`, `medium`,
 `high` (the default), `xhigh` and `max`, while `{"type": "disabled"}` and an
-omitted `thinking` ask for none, under which the Qwen families do not reason and
-Muse Glimmer starts in its answer, or, offered a tool it may call, reasons at `low`
-in no `thinking` block; Flint, whose model decides each turn, and Inkling 2, which
-still reasons briefly, may, and Mistral 5 reasons at `low` ([default reasoning
+omitted `thinking` ask for none, under which the Qwen families do not reason;
+Flint, whose model decides each turn, and Inkling 2, which still reasons briefly,
+may, and Mistral 5 and Muse Glimmer reason at `low` ([default reasoning
 effort](server.md#default-reasoning-effort)). Enabled thinking requires `budget_tokens`,
 an integer of at least 1024, which caps it ([thinking token
 budget](server.md#thinking-token-budget)). `chat_template_kwargs`'
@@ -256,7 +255,8 @@ Messages refuses a final assistant message (prefill) with 400.
 
 `"ignore_eos": true` makes the model go on until its limit or a stop string, for
 benchmarks. It cannot be combined with a grammar: constrained tool calls,
-`tool_choice` `none` or structured output return 400.
+`tool_choice` `none`, structured output or, on Muse Glimmer, a
+`thinking_token_budget` of 0 return 400.
 
 **Keepalives.** A stream that waits sends a keepalive about every two seconds, some
 of them SSE comments. They show that the connection is open, not that the prompt

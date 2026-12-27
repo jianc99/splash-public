@@ -991,17 +991,12 @@ class CustomTemplateStartupTests(unittest.TestCase):
             override=data.decode(),
             opens_own_message=False,
             efforts=(),
-            answers_at_none=False,
         )
         self.assertEqual(self.file_lines(status), [f"Chat template file · {path}"])
         # Without one, the tokenizer's templates, and no line.
         templates, tokenizer, _, status = self.start(main_args())
         templates.assert_called_once_with(
-            tokenizer.return_value,
-            override=None,
-            opens_own_message=False,
-            efforts=(),
-            answers_at_none=False,
+            tokenizer.return_value, override=None, opens_own_message=False, efforts=()
         )
         self.assertEqual(self.file_lines(status), [])
 

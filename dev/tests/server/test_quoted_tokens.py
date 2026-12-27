@@ -645,8 +645,6 @@ class QuotedTokenTests(unittest.TestCase):
                             ).source,
                         },
                     )
-                    if effort == "none":
-                        expected += family.chat_format.answer_opening
                     self.assertEqual(family.text(body), expected)
                     tokens = family.tokenizer(expected, add_special_tokens=False)[
                         "input_ids"
