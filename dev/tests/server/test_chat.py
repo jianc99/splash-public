@@ -509,6 +509,11 @@ assert.equal(fresh.requests[0].headers.Authorization, undefined);
     assert.equal(chat.elements.effort.value, value);
     assert.equal(storage.get('splash-thinking-effort'), 'low');
   }
+  // An Off picked for another model is the least effort of one that always thinks.
+  const always = createChat(new Map([['splash-thinking-effort', 'none']]), true,
+    () => served(undefined, {...QWEN38, off: false}));
+  await flush();
+  assert.equal(always.elements.effort.value, 'low');
   // A model that decides itself whether to think hides the menu and gets no
   // effort, a saved one included.
   const flint = createChat(new Map([['splash-thinking-effort', 'low']]), true,

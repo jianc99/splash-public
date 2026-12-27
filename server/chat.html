@@ -389,9 +389,11 @@
     selectEffort();
   }
 
-  // The effort picked last where the menu offers it, else Auto.
+  // The effort picked last where the menu offers it, for an Off it leaves out the least effort, else Auto.
   function selectEffort() {
-    effort.value = [...effort.options].some(option => option.value === chosenEffort) ? chosenEffort : '';
+    const offered = [...effort.options].map(option => option.value);
+    const least = chosenEffort === 'none' && offered.length ? offered[offered.length - 1] : '';
+    effort.value = offered.includes(chosenEffort) ? chosenEffort : least;
   }
 
   function storageGet(key) {
