@@ -2366,7 +2366,12 @@ class TextPartTests(unittest.TestCase):
                                 "reasoning_content": "RS",
                                 "tool_calls": [call],
                             },
-                            {"role": "tool", "tool_call_id": "c", "content": result},
+                            {
+                                "role": "tool",
+                                "tool_call_id": "c",
+                                "name": "read",
+                                "content": result,
+                            },
                         ],
                     )
 

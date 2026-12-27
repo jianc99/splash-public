@@ -1535,7 +1535,12 @@ class ResponsesTests(HarnessTestCase):
         )
         self.assertEqual(
             rendered[-1],
-            {"role": "tool", "tool_call_id": call["call_id"], "content": "sunny"},
+            {
+                "role": "tool",
+                "tool_call_id": call["call_id"],
+                "name": "weather",
+                "content": "sunny",
+            },
         )
 
 
