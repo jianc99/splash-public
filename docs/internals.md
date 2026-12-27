@@ -519,7 +519,10 @@ These tiles of `LinearTile` run every quantized projection:
   rotated PQ2_0 on Apple10.
 - The prefill tile does the same for groups of 48 rows, so a weight is decoded
   once for all of them. Where a format of 8 bits or more asks for more than the
-  memory delivers, 128 rows share one stage.
+  memory delivers, 128 rows share one stage. Up to 128 rows, one dispatch runs
+  the segments of up to three formats, which leaves fewer cores idle. A longer
+  chunk runs one dispatch a format: macOS 27.3 compiles the kernel of several to
+  code that takes 12 to 28% longer on an M6.
 
 Except for the bf16 prefill tile, a tile may split the inputs of a projection
 among threadgroups when its grid would leave cores idle. The last partition to

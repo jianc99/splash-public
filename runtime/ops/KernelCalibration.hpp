@@ -78,7 +78,8 @@ struct ProjectionCalibration final {
   // The matrix tile needs MatmulLanes::Quads. The oQh projections' tile splits by this law on every GPU family.
   MatrixLaw matrixSplits;
   SharedStageLaw prefillSharedStage;
-  // One bf16 prefill dispatch may hold several weight formats.
+  // One bf16 prefill dispatch of up to kWholeProjectionRows rows may hold several weight formats. More rows run one a
+  // format, as macOS 27.3 compiles the kernel of several to slower code.
   bool prefillFused;
   // Where codes lie in the planes, the int8 prefill tile walks 32 row tiles down a column, not 8, two a threadgroup.
   bool int8PairsRowTiles = false;
@@ -226,7 +227,7 @@ inline constexpr uint32_t kPrefillWholeFromThreadgroups = 6;
 
 // The int8 prefill tile pays from this many inputs and outputs, looked-up codes from this many 32 x 32 tiles a core.
 inline constexpr uint32_t kPrefillInt8Side = 512, kPrefillLookupTiles = 24;
-// Up to this many rows a projection's segments do not part between the tiles, as each dispatch would leave cores idle.
+// Up to this many rows a projection's segments run together, as each dispatch would leave cores idle.
 inline constexpr uint32_t kWholeProjectionRows = 128;
 // Up to this many inputs its column walks stay short and its row tiles unpaired.
 inline constexpr uint32_t kShortWalkInputs = 2048;

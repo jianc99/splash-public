@@ -1209,8 +1209,8 @@ void prefill(MetalBackend &backend, const Linear &linear, uint32_t K, const std:
           ", plain/residual/gate-up/up-with-gate and fused segments, the prefill tile over 200-, 168- and 136-row chunks" +
           (matrixRuns(linear) ? "" : " and staged chunks of 8-192 rows (S 1 and " + std::to_string(splitChunk) +
                                          (stagedTakesSplits(K, 8) ? ", and 8 past 32 rows" : "") + ")") +
-          " within fp64, equal to the prefill tile unsplit, whose rows no row group changes; a fused chunk in one "
-          "dispatch, bitwise its segments' own; a chunk's last rows alone bitwise the chunk's");
+          " within fp64, equal to the prefill tile unsplit, whose rows no row group changes; a fused chunk bitwise its "
+          "segments' own; a chunk's last rows alone, fused segments in one dispatch, bitwise the chunk's");
 }
 
 // ---------------------------------------------------------------- int8 decode

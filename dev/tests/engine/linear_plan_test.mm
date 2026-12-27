@@ -1260,7 +1260,8 @@ void prefillDispatches(metal::MetalBackend &backend) {
         broke("a prefill dispatch does not run its plan's row groups", c.family, c.cores, plan.workload());
     }
   }
-  // One dispatch, the heaviest first; with an epilogue, into fp32 rows, on the shared stage or on Apple9 one a format.
+  // One dispatch, the heaviest first; with an epilogue, into fp32 rows, on the shared stage, on Apple9 or for more than
+  // kWholeProjectionRows rows one a format.
   const auto fused = [&](uint32_t family, uint32_t cores, uint32_t rows, std::array<uint32_t, 3> formats,
                          LinearEpilogue epilogue, FloatOutput destination, bool runs = true) {
     DeviceCapabilities device = simulatedDevice(family, cores);
@@ -1281,9 +1282,9 @@ void prefillDispatches(metal::MetalBackend &backend) {
     return graph;
   };
   for (const auto &[formats, rows, whole, groups, walk] :
-       {std::tuple{std::array<uint32_t, 3>{GGUF_FMT_Q4K, GGUF_FMT_Q4K, GGUF_FMT_Q6K}, 144U, 3U, 3U, 2U},
-        {{GGUF_FMT_Q4K, GGUF_FMT_Q80, GGUF_FMT_Q4K}, 144U, 3U, 3U, 3U},
-        {{GGUF_FMT_Q6K, GGUF_FMT_Q5K, GGUF_FMT_Q4K}, 200U, 3U, 5U, 2U}}) {
+       {std::tuple{std::array<uint32_t, 3>{GGUF_FMT_Q4K, GGUF_FMT_Q4K, GGUF_FMT_Q6K}, 128U, 2U, 3U, 2U},
+        {{GGUF_FMT_Q4K, GGUF_FMT_Q80, GGUF_FMT_Q4K}, 128U, 2U, 3U, 3U},
+        {{GGUF_FMT_Q6K, GGUF_FMT_Q5K, GGUF_FMT_Q4K}, 96U, 2U, 2U, 2U}}) {
     const metal::CommandGraph graph = fused(10, 32, rows, formats, LinearEpilogue::None, FloatOutput::BFloat16);
     const auto dispatches = graph.dispatches();
     require(dispatches.size() == 1 && dispatches[0].pipelineName == "gguf_prefill_fused" &&
@@ -1303,15 +1304,18 @@ void prefillDispatches(metal::MetalBackend &backend) {
             "a fused prefill dispatch does not hold its segments, their formats or their row groups");
   }
   const std::array<uint32_t, 3> mixed{GGUF_FMT_Q4K, GGUF_FMT_Q4K, GGUF_FMT_Q6K};
-  require(fused(10, 32, 144, mixed, LinearEpilogue::Residual, FloatOutput::BFloat16).dispatches().size() == 2 &&
-              fused(10, 32, 144, mixed, LinearEpilogue::None, FloatOutput::Float32).dispatches().size() == 2,
+  require(fused(10, 32, 128, mixed, LinearEpilogue::Residual, FloatOutput::BFloat16).dispatches().size() == 2 &&
+              fused(10, 32, 128, mixed, LinearEpilogue::None, FloatOutput::Float32).dispatches().size() == 2,
           "the fused prefill kernel took an epilogue or fp32 rows, which it does not write");
-  const metal::CommandGraph onApple9 = fused(9, 10, 144, mixed, LinearEpilogue::None, FloatOutput::BFloat16);
+  require(fused(10, 32, kWholeProjectionRows + 1, mixed, LinearEpilogue::None, FloatOutput::BFloat16)
+                  .dispatches().size() == 2,
+          "the segments of a long chunk are not a dispatch per format");
+  const metal::CommandGraph onApple9 = fused(9, 10, 128, mixed, LinearEpilogue::None, FloatOutput::BFloat16);
   const auto apple9 = onApple9.dispatches();
   require(apple9.size() == 2 && apple9[0].pipelineName == "gguf_prefill_q4k_a" && apple9[1].pipelineName == "gguf_prefill_q6k_a",
           "Apple9 runs several formats in one prefill dispatch");
   const std::array<uint32_t, 3> sharing{GGUF_FMT_Q4K, GGUF_FMT_BF16, GGUF_FMT_Q4K};
-  const metal::CommandGraph apart = fused(11, 12, 256, sharing, LinearEpilogue::None, FloatOutput::BFloat16);
+  const metal::CommandGraph apart = fused(11, 12, 128, sharing, LinearEpilogue::None, FloatOutput::BFloat16);
   const auto shared = apart.dispatches();
   require(shared.size() == 2 && shared[1].pipelineName == "gguf_prefill_shared_bf16_a",
           "a format that runs on the shared stage was fused with the others");

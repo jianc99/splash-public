@@ -491,7 +491,7 @@ void Linear::addGgufStaged(metal::CommandGraph &graph, const LinearBuffers &b,
   for (const QuantizedSegment &s : segments) addDecodeTensor(b, w.epilogue, s, gate, tensor);
 }
 
-// One dispatch per format, or one for all formats if the plain rows are bf16.
+// One dispatch per format, or one for all formats of a few plain bf16 rows.
 void Linear::addGgufPrefill(metal::CommandGraph &graph, const LinearBuffers &b,
                             const Projection &p, const LinearPlan &plan, const Projection *gate) const {
   const LinearWorkload w = plan.workload();
@@ -529,7 +529,8 @@ void Linear::addGgufPrefill(metal::CommandGraph &graph, const LinearBuffers &b,
   // A graph that only prepares pipelines names every kernel that fewer rows could choose.
   const bool several = calibration_.projection.prefillFused && dispatches.size() > 1 &&
                        w.epilogue == LinearEpilogue::None && plan.destination() == FloatOutput::BFloat16;
-  const bool fused = several && std::none_of(dispatches.begin(), dispatches.end(), shares);
+  const bool fused = several && w.rows <= kWholeProjectionRows &&
+                     std::none_of(dispatches.begin(), dispatches.end(), shares);
   if (fused || (several && graph.preparesAlternates())) {
     // The first segment's weights ask the most of the memory, so its format chooses the walk.
     const SegmentOrder order = heaviestFirst(p.blocks().segments);
