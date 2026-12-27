@@ -135,8 +135,9 @@ struct ServeSettings: Equatable {
 
     /// The options a start of a model of `family` passes: not those it does not take, nor those at its own default.
     func usable(by family: ModelFamily) -> ServeSettings {
-        ServeSettings(values: values.filter { family.takes($0.key, $0.value) && family.standard($0.key) != $0.value },
-                      apiKey: apiKey, projector: projector, draft: draft, lora: lora, chatTemplate: chatTemplate)
+        let listed = Dictionary(uniqueKeysWithValues: values.map { ($0.key, family.listed($0.key, $0.value)) })
+        return ServeSettings(values: listed.filter { family.takes($0.key, $0.value) && family.standard($0.key) != $0.value },
+                             apiKey: apiKey, projector: projector, draft: draft, lora: lora, chatTemplate: chatTemplate)
     }
 
     /// When a selection has no record, let serve prepare it unless the family can change
@@ -401,6 +402,11 @@ struct ModelFamily: Decodable, Equatable, Sendable {
         case Self.effort: reasoning?.initial
         default: nil
         }
+    }
+
+    /// What its menu lists a `value` kept for `flag` as: for Thinking, the model's level (`ModelReasoning.level`).
+    func listed(_ flag: String, _ value: String) -> String {
+        flag == Self.effort ? reasoning?.level(value) ?? value : value
     }
 
     /// Only a model with weights that `--weights auto` loads otherwise can use `--weights`.

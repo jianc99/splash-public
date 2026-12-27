@@ -128,6 +128,21 @@ class CachedTest(unittest.TestCase):
         self.assertNotIn(MODEL, [call.args[0].model for call in prepare.call_args_list])
         self.assertEqual((fake.requests, fake.downloads), ([], []))
 
+    def test_a_record_of_1_9_2_gains_whether_its_template_has_a_none(self):
+        fake_hub(self, self.cache).publish(MODEL, "d" * 40, vision_target)
+        chosen = selection((self.root / "app").resolve(), language_only=False)
+        said = {"thinks": True, "efforts": ["low", "high"], "default": "high"}
+        now = {**said, "off": False}
+        with (
+            contextlib.redirect_stdout(io.StringIO()),
+            mock.patch.object(upstream, "_reasoning", side_effect=[said, now]),
+        ):
+            upstream.prepare(chosen)
+            # The second time finds it current, and asks no template.
+            for _ in range(2):
+                upstream.bring_records_current(chosen.models_root)
+                self.assertEqual(assembly.verify(chosen.link)["reasoning"], now)
+
     def test_installations_of_an_earlier_release_gain_their_option_records(self):
         fake = fake_hub(self, self.cache)
         fake.publish(MODEL, "d" * 40, vision_target)

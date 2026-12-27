@@ -1472,14 +1472,17 @@ OPTION_KEYS = {"quantizable_weights", "reasoning"}
 
 
 def bring_records_current(models_root, first=None):
-    """Publish again, without the Hub, each installation whose record lacks OPTION_KEYS,
-    the model first's before the others."""
+    """Publish again, without the Hub, each installation whose record lacks OPTION_KEYS
+    or, as 1.9.2's, its reasoning's `off`, the model first's before the others."""
     models_root = Path(models_root).resolve()
     stale = []
     for link in models.selection_links(models_root):
         with suppress(models.ModelError, OSError):
             installed = assembly.verify(link)
-            if not OPTION_KEYS <= installed.keys():
+            reasoning = installed.get("reasoning")
+            if not OPTION_KEYS <= installed.keys() or (
+                reasoning and "off" not in reasoning
+            ):
                 stale.append((link, installed))
     stale.sort(key=lambda found: found[1]["model"] != first)
 

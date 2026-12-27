@@ -425,7 +425,7 @@ struct ServeSettingsTests {
         let levels = Self.moe.thinking(ModelReasoning(thinks: true, efforts: ["low", "medium", "xhigh"], standard: "xhigh"))
         // In the Chat's order, most to least and No Thinking last, the default in its own place.
         #expect(menu(levels) == ["Extra High, default", "Medium", "Low", "No Thinking"])
-        let inkling = Self.moe.thinking(ModelReasoning(thinks: true, efforts: ["minimal", "low", "medium", "high", "xhigh"], standard: "high"))
+        let inkling = Self.moe.thinking(ModelReasoning(thinks: true, efforts: ["minimal", "low", "medium", "high", "xhigh"], standard: "high", off: true))
         #expect(menu(inkling) == ["Extra High", "High, default", "Medium", "Low", "Minimal", "No Thinking"])
         let kept = ServeSettings(values: ["--default-reasoning-effort": "max"], apiKey: nil)
         #expect(!kept.usable(by: levels).serveArguments(model: "a/b").contains("--default-reasoning-effort"))
@@ -436,11 +436,12 @@ struct ServeSettingsTests {
         #expect(kept.usable(by: on).values.isEmpty)
         // An effort the Chat kept under another template turns it on.
         #expect(on.reasoning?.level("high") == "medium" && on.reasoning?.level("none") == "none")
-        // A model that always thinks offers no way out of it; one the Chat or the option kept is its least effort.
+        // A model without a none is offered none; one the Chat or the option kept is its least effort.
         let always = Self.moe.thinking(ModelReasoning(thinks: true, efforts: ["low", "high", "max"], standard: "high", off: false))
         #expect(menu(always) == ["Max", "High, default", "Low"])
         #expect(always.reasoning?.level("none") == "low" && levels.reasoning?.level("none") == "none")
-        #expect(ServeSettings(values: ["--default-reasoning-effort": "none"], apiKey: nil).usable(by: always).values.isEmpty)
+        #expect(ServeSettings(values: ["--default-reasoning-effort": "none"], apiKey: nil).usable(by: always).values
+            == ["--default-reasoning-effort": "low"])
         let off = Self.moe.thinking(ModelReasoning(thinks: false, efforts: [], standard: nil))
         #expect(menu(off) == ["Thinking", "No Thinking, default"] && thinking.choices(for: off).first?.value == "medium")
         #expect(menu(Self.moe).first == "Model’s Default, default" && menu(Self.moe).count == 8)
