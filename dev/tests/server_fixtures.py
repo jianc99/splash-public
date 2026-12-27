@@ -5,6 +5,7 @@ launcher arguments several tests build."""
 
 import base64
 import contextlib
+import copy
 import dataclasses
 import http.client
 import inspect
@@ -231,7 +232,7 @@ class FakeTokenizer:
     bos_token_id = None
 
     def apply_chat_template(self, messages, **kwargs):
-        self.templates.append((messages, kwargs))
+        self.templates.append((copy.deepcopy(messages), kwargs))
         rendered = ""
         if kwargs.get("add_generation_prompt"):
             rendered = "<|im_start|>assistant\n<think>\n"
@@ -264,7 +265,7 @@ class TemplateTokenizer(FakeTokenizer):
         return self.renderer.chat_template
 
     def apply_chat_template(self, messages, **kwargs):
-        self.templates.append((messages, kwargs))
+        self.templates.append((copy.deepcopy(messages), kwargs))
         return self.renderer.apply_chat_template(messages, **kwargs)
 
 
@@ -292,7 +293,7 @@ class ImagePadTokenizer(FakeTokenizer):
         return {"input_ids": [101, *([50] * text.count(QWEN.image_pad)), 102]}
 
     def apply_chat_template(self, messages, **kwargs):
-        self.templates.append((messages, kwargs))
+        self.templates.append((copy.deepcopy(messages), kwargs))
         rendered = "A"
         for message in messages:
             content = message.get("content")

@@ -890,9 +890,10 @@ class Frontend:
         """Render the prompt, the request's text quoted, and return the alias rendered for a rejected effort."""
         with self.latencies.measure("template"):
             quote = self.prompt_tokenizer.quote
-            return render_chat_template(
+            quoted = quote(messages)
+            rendered = render_chat_template(
                 self.tokenizer,
-                quote(messages),
+                quoted,
                 {
                     "tokenize": False,
                     "return_dict": False,
@@ -900,6 +901,10 @@ class Frontend:
                     **{name: quote(value) for name, value in options.items()},
                 },
             )
+            # A template's context and macros hold each other, and these, until a collection.
+            for message in quoted:
+                message.clear()
+            return rendered
 
     def _report_effort_alias(self, effort, alias, reasoning_off=None):
         """Log once that the template rejects `effort` and what is rendered instead."""

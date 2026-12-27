@@ -1,8 +1,10 @@
 import copy
+import gc
 import json
 import tempfile
 import time
 import unittest
+import weakref
 from contextlib import nullcontext
 from pathlib import Path
 from unittest import mock
@@ -1591,6 +1593,22 @@ class ChatTemplateFrontendTests(unittest.TestCase):
             caught.exception.message,
             "messages could not be rendered: This template refuses it.",
         )
+
+    def test_a_rendered_message_is_freed_without_a_collection(self):
+        class Text(str):
+            """A text that a weak reference can watch."""
+
+        app = chat_frontend(source("qwen4"))
+        if gc.isenabled():
+            gc.disable()
+            self.addCleanup(gc.enable)
+        text = Text("look at this")
+        kept = weakref.ref(text)
+        body = {"model": "test-model", "messages": [{"role": "user", "content": text}]}
+        job = app.prepare(body, deadline=fixtures.FOREVER)
+        self.assertGreater(len(job.prompt_tokens), 0)
+        del text, body
+        self.assertIsNone(kept())
 
     class ScoringTokenizer(fixtures.TemplateTokenizer, fixtures.CharTokenizer):
         """Renders the real template; one token per character for answer slots."""
