@@ -156,7 +156,8 @@ class ParameterTypes:
         self._budget = [MAX_FRAMED_SCHEMA_BYTES]
 
     def of(self, name):
-        """The types of tool `name`'s declared parameters, and those of any other."""
+        """The types of tool `name`'s declared parameters, and those of any other; for a
+        strict one that lists its values, strings among others, the values by their texts."""
         if name not in self._types:
             self._types[name] = self._read(name)
         return self._types[name]
@@ -169,7 +170,12 @@ class ParameterTypes:
 
                 def read(value):
                     # A framed value is a schema of its own.
-                    return schema_types(value, value)
+                    types = schema_types(value, value)
+                    if types and "string" in types and len(types) > 1:
+                        listed, others = _value_choices(value)
+                        if not others:
+                            return listed
+                    return types
 
             else:
                 schema = _json_type_names(policy.schemas.get(name))

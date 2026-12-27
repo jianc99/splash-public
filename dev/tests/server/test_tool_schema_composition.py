@@ -681,6 +681,17 @@ class ToolSchemaCompositionTests(HarnessTestCase):
         )
         self.assertFalse(self.accepts(policy, xml.replace("secrets", "secret")))
 
+    def test_a_listed_string_that_spells_a_number_stays_a_string(self):
+        schema = {
+            "properties": {
+                "mixed": {"enum": ["12", 3]},
+                "typed": {"type": ["string", "integer"], "enum": ["auto", "10"]},
+                "constant": {"anyOf": [{"const": "true"}, {"type": "null"}]},
+            }
+        }
+        self.check_arguments(schema, {"mixed": "12", "typed": "10", "constant": "true"})
+        self.check_arguments(schema, {"mixed": 3, "typed": "auto", "constant": None})
+
     def test_tool_grammar_preserves_keyword_named_properties_and_literals(self):
         literal = {"pattern": "(?=literal)", "propertyNames": "literal"}
         references = [{"$ref": "#/x"}, {"$ref": "https://example.com/x.json"}]

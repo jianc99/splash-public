@@ -183,7 +183,10 @@ def _arguments_object(text):
 def convert_value(text, types):
     """A parameter's text as the JSON it spells, if that is of a declared type or no
     declared type is a string; otherwise the text. A whole number has no fraction, unless
-    the text could be a string. `types` must hold at least one."""
+    the text could be a string. `types` must hold at least one, or be the values that the
+    parameter lists, by their texts."""
+    if isinstance(types, dict):
+        return types.get(text, text)
     value = _json_value(text)
     if value is _NOT_JSON:
         value = _PYTHON_LITERALS.get(text.strip(), _NOT_JSON)
