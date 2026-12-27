@@ -934,6 +934,12 @@ class Repository:
             )
         return self.missing(names)
 
+    def located(self, names):
+        """The local path of each of names, there or not yet downloaded."""
+        if self.paths is not None:
+            return {self.paths[name] for name in names}
+        return {snapshot(self.name, self.revision) / name for name in names}
+
     def identity(self):
         return {"repo": self.name, "revision": self.revision}
 

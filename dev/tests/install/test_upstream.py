@@ -2767,22 +2767,62 @@ class UpstreamTest(unittest.TestCase):
             self.remove(plain)
         self.assertTrue(plain.link.is_symlink() and text_only.link.is_symlink())
 
-    def test_a_removal_during_a_download_says_to_run_it_again(self):
-        # Both models take the draft, which the first alone pins until the other is in.
-        fake, first = self.installed()
+    def test_a_removal_during_a_download_leaves_what_that_links(self):
+        # The draft both models take, and the table ISTA's builds share.
+        fake = fake_hub(self, self.cache)
         fake.publish("owner/other", "b" * 40, lambda p: mlx_target(p, DENSE))
-        other = selection(self.root, "owner/other")
+
+        def builds(root):
+            ista_qwen4(root)
+            first = (root / ISTA_FIRST).read_bytes()
+            (root / ISTA_FIRST.replace("IQ3_XXS", "IQ2_S")).write_bytes(first + b"\0")
+
+        fake.publish(ISTA, "a" * 40, builds)
+        fetch = fake.fetch
+        draft, table = DENSE.draft_repo + "/model.safetensors", ISTA_TABLES["BF16"]
+        for removed, model, last, shared in (
+            (MODEL, "owner/other", "model.safetensors", draft),
+            (ISTA + ":IQ2_S", ISTA + ":IQ3_XXS", ISTA_FIRST, f"{ISTA}/{table}"),
+        ):
+            first, other = selection(self.root, removed), selection(self.root, model)
+            self.prepare(first)
+            self.assertIn(shared, fake.downloads)
+            fake.downloads.clear()
+
+            def removal_first(repo_id, name, *arguments):
+                if name == last and repo_id == other.repo_id and first.link.exists():
+                    self.assertGreater(self.remove(first), 0)
+                return fetch(repo_id, name, *arguments)
+
+            with (
+                self.subTest(model=model),
+                mock.patch.object(fake, "fetch", removal_first),
+            ):
+                self.prepare(other)
+                self.assertFalse(first.link.is_symlink())
+                assembly.verify(other.link, full=True)
+                self.assertNotIn(shared, fake.downloads)
+                kept = list((self.root / "models/.resolved").iterdir())
+                self.assertEqual(kept, [other.link.resolve()])
+                self.remove(other)
+                self.assertEqual(blob_bytes(self.cache), 0)
+
+    def test_a_file_that_goes_during_a_download_says_to_run_it_again(self):
+        # Another tool heeds no record of Splash's; the failure leaves none.
+        fake = fake_hub(self, self.cache)
+        chosen = selection(self.root)
         fetch = fake.fetch
 
-        def removal_first(repo_id, name, *arguments):
-            if name == "model.safetensors" and first.link.is_symlink():
-                self.remove(first)
+        def draft_gone(repo_id, name, *arguments):
+            if name == "model.safetensors" and repo_id == MODEL:
+                shutil.rmtree(self.cache / hub.folder_name(DENSE.draft_repo))
             return fetch(repo_id, name, *arguments)
 
-        with mock.patch.object(fake, "fetch", removal_first):
-            self.refuses("is gone.*run this again", other)
-        self.prepare(other)
-        assembly.verify(other.link, full=True)
+        with mock.patch.object(fake, "fetch", draft_gone):
+            self.refuses("is gone: run this again", chosen)
+        self.assertEqual(list((self.root / "models/.resolved").iterdir()), [])
+        self.prepare(chosen)
+        assembly.verify(chosen.link, full=True)
 
     def test_an_update_frees_the_earlier_commits_files_only_it_fetched(self):
         fake, chosen = self.installed()

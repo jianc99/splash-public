@@ -1325,6 +1325,7 @@ def _install(
     with (
         hub.as_model_errors(f"cannot install {selection.model}"),
         tempfile.TemporaryDirectory(prefix="splash-target-") as scratch,
+        contextlib.ExitStack() as downloading,
     ):
         if language_only is None:
             language_only = selection.language_only
@@ -1339,6 +1340,10 @@ def _install(
             draft = _resolve_draft(target.family, selection, installed, repo)
         # A file linked at two paths downloads once.
         names = set(target.files.values())
+        # Until publish pins them, a removal must leave the files this links.
+        links = repo.located(names) | draft.located(draft.files)
+        links.update(borrowed.values())
+        downloading.enter_context(assembly.keeping(selection.models_root, links))
         following = sum(size for size, _ in repo.missing(names))
         draft, files = _draft(target, installed, draft, following)
         files |= borrowed
@@ -1368,14 +1373,16 @@ def _install(
                 flush=True,
             )
             target = checked
+        publishing = downloading.pop_all()
     files |= {path: downloaded[name] for path, name in target.files.items()}
-    publish(
-        selection.models_root,
-        selection.link,
-        assembly_record(selection.model, target, repo, draft, installed, tokenizer),
-        files,
-        keep_tower=keep_tower,
-    )
+    with publishing:
+        publish(
+            selection.models_root,
+            selection.link,
+            assembly_record(selection.model, target, repo, draft, installed, tokenizer),
+            files,
+            keep_tower=keep_tower,
+        )
     return draft
 
 
@@ -1598,14 +1605,12 @@ def publish(
 
 
 def _file_record(path, recorded=None):
-    """assembly.file_record of a source, which goes where a model that shares it is
-    removed during the download."""
+    """assembly.file_record of a source, which another tool may remove during the
+    download."""
     try:
         return assembly.file_record(path, recorded)
     except FileNotFoundError:
-        raise models.ModelError(
-            f"{path} is gone; a model removed meanwhile may have taken it: run this again"
-        ) from None
+        raise models.ModelError(f"{path} is gone: run this again") from None
 
 
 def _file_records(previous, paths):

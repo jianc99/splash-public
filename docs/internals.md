@@ -82,6 +82,9 @@ tools:
   root links. While one root or record cannot be read, no file of the Hub cache
   goes. An update also leaves whole a snapshot into which another tool has
   downloaded.
+- While an installation downloads, an entry beside the assemblies, held as a
+  server's is, names the files it is going to link, such as a draft that the
+  cache has, so that a removal leaves them.
 - Selection links are relative, and assemblies and metadata are known by their
   names, so the models root can be renamed or mounted elsewhere. A GGUF's
   assembly links its metadata by an absolute path, so it is built again at its
