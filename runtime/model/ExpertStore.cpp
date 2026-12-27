@@ -166,6 +166,9 @@ struct Geometry final {
 uint32_t cycleExperts(ops::MoeShape shape) noexcept {
   return static_cast<uint32_t>(std::min<uint64_t>(shape.experts, uint64_t{kCycleRows} * shape.expertsPerToken));
 }
+// The most rows whose routes of the next block the GPU predicts: more route most experts, whom the prompts' counts tell
+// as well without a second pass of the router.
+uint32_t predictingRows(ops::MoeShape shape) noexcept { return std::max(kCycleRows, shape.experts); }
 // At least two places: a round of a load of more rows than kCycleRows stages one half.
 Places stagingOf(const Geometry &g, ops::MoeShape shape) { return {g.placeBytes, std::max(2u, cycleExperts(shape))}; }
 
@@ -225,7 +228,7 @@ uint64_t fixedBytesOf(const Geometry &g, uint32_t blocks, ops::MoeShape shape) {
   // Charge each shared Metal buffer separately, as allocatedSize does.
   const auto buffer = [](uint64_t bytes) { return bytes <= kHostPageBytes ? bytes : alignUp(bytes); };
   const uint64_t experts = shape.experts;
-  const uint64_t scores = uint64_t{kCycleRows} * sizeof(float);
+  const uint64_t scores = uint64_t{predictingRows(shape)} * sizeof(float);
   return buffer(stagingOf(g, shape).bytes() + g.metadataBytes) +
          2 * buffer(blocks * experts * sizeof(uint32_t)) +
          buffer(scores * shape.routerWidth()) + 2 * buffer(scores * shape.routesPerToken()) +
@@ -304,9 +307,10 @@ struct ExpertStore::Impl {
   struct PartTiles final {
     metal::MetalBuffer descriptors, count;
   };
-  // A decode step's rows are its lanes' rows packed from row 0; the selector writes them before the load's GPU work.
+  // The rows that predict the next block's routes: a step's, up to predictingRows. A decode step's are its lanes' rows
+  // packed from row 0; the selector writes them before the load's GPU work.
   struct RoutedRows final {
-    uint32_t lanes = 0;
+    uint32_t rows = 0, lanes = 0;
     metal::MetalBuffer laneRows;
 
     [[nodiscard]] bool routes(uint32_t row) const noexcept {
@@ -391,7 +395,7 @@ struct ExpertStore::Impl {
   }
   void readPiece(const Group &group, const Piece &piece, bool cached = false) const;
   void stage(uint32_t block, uint32_t capacity, uint32_t room, ExpertStoreStats::Use &use, bool decode);
-  std::span<const uint32_t> likelyExperts(uint32_t block, uint32_t rows, const RoutedRows &routed);
+  std::span<const uint32_t> likelyExperts(uint32_t block, const RoutedRows &routed);
   void planAhead(uint32_t block, std::span<const uint32_t> experts, ExpertStoreStats::Use &use, uint32_t rows);
   void startAhead();
   void countAhead(size_t group, size_t from, size_t to);
@@ -748,11 +752,11 @@ void ExpertStore::Impl::stage(uint32_t index, uint32_t capacity, uint32_t room, 
   writeGrid(sizes[blocks[index].size], static_cast<uint32_t>(staged.size()));
 }
 
-// The likeliest first: by summed routing weight where a cycle's rows predicted the block's routes, else by the prompts'
+// The likeliest first: by summed routing weight where a step's rows predicted the block's routes, else by the prompts'
 // loads that routed each.
-std::span<const uint32_t> ExpertStore::Impl::likelyExperts(uint32_t index, uint32_t rows, const RoutedRows &routed) {
+std::span<const uint32_t> ExpertStore::Impl::likelyExperts(uint32_t index, const RoutedRows &routed) {
   predictionOrder.clear();
-  if (!cycleLoad(rows)) {
+  if (!routed.rows) {
     for (uint32_t expert = 0; expert < shape.experts; ++expert) predictionOrder.push_back(expert);
     std::ranges::stable_sort(predictionOrder, std::ranges::greater{},
                              [&](uint32_t expert) { return blocks[index].promptLoads[expert]; });
@@ -761,7 +765,7 @@ std::span<const uint32_t> ExpertStore::Impl::likelyExperts(uint32_t index, uint3
   const auto *selected = static_cast<const uint32_t *>(predictionRoutes.contents());
   const auto *weights = static_cast<const float *>(predictionWeights.contents());
   const uint32_t routes = shape.routesPerToken();
-  for (uint32_t row = 0; row < rows; ++row) {
+  for (uint32_t row = 0; row < routed.rows; ++row) {
     if (!routed.routes(row)) continue;
     for (uint32_t route = 0; route < shape.expertsPerToken; ++route) {
       const uint64_t at = uint64_t{row} * routes + route;
@@ -1187,7 +1191,7 @@ void ExpertStore::Impl::load(uint32_t index, LoadUse loadUse, uint32_t rows, std
          aheadPlaces(index + 1, rows) >=
              staged.size() + std::min<size_t>(aheadReach, shape.experts - blocks[index + 1].resident))) {
       std::vector<uint32_t> experts;
-      for (const uint32_t expert : likelyExperts(index + 1, rows, routed)) {
+      for (const uint32_t expert : likelyExperts(index + 1, routed)) {
         if (blocks[index + 1].slot[expert] != kNoSlot) continue;
         experts.push_back(expert);
         // Further guesses compete with demand reads on decode.
@@ -1381,7 +1385,7 @@ ExpertStore::ExpertStore(metal::MetalBackend &backend, StreamedBlocks streamed, 
   impl.loadTables = backend.allocateBuffer(tableBytes, metal::BufferStorage::Shared, "experts/load-slot-tables");
   std::memset(impl.loadTables.contents(), 0, tableBytes);
   const auto predictionBuffer = [&](uint64_t perRow, const char *label) {
-    return backend.allocateBuffer(uint64_t{kCycleRows} * perRow * sizeof(float),
+    return backend.allocateBuffer(uint64_t{predictingRows(shape)} * perRow * sizeof(float),
                                   metal::BufferStorage::Shared, label);
   };
   impl.predictionScores = predictionBuffer(shape.routerWidth(), "experts/prediction-scores");
@@ -1458,13 +1462,10 @@ void ExpertStore::addLoad(metal::CommandGraph &graph, std::span<const ops::MoeLo
   }
   const uint64_t routable = impl.routable(rows);
   const uint32_t rounds = impl.rounds(size, rows);
-  const bool cycle = Impl::cycleLoad(rows);
   Impl::RoutedRows routed;
-  if (cycle && impl.nextStreams(block)) {
-    // Only prompts of more than a chunk's rows take more than one step.
-    if (parts.size() != 1) throw std::invalid_argument("an expert load that predicts serves one step");
+  if (parts.size() == 1 && rows <= predictingRows(shape) && impl.nextStreams(block)) {
     const ops::MoeBuffers &step = *parts.front().buffers;
-    routed = {step.lanes, step.laneRows};
+    routed = {rows, step.lanes, step.laneRows};
     const Impl::Block &next = impl.blocks[block + 1];
     ops::MoE::addRoutes(graph, step.routerInput ? step.routerInput : step.input, next.router, next.scalarGate,
                         next.selectionBias, impl.predictionScores, impl.predictionRoutes, impl.predictionWeights, rows,
@@ -1472,7 +1473,7 @@ void ExpertStore::addLoad(metal::CommandGraph &graph, std::span<const ops::MoeLo
                         parts.front().plan->configuration().router);
   }
   // An idle GPU takes about as long to come back to full speed as a cycle's load lasts.
-  const metal::HostStepGpu gpu = cycle ? metal::HostStepGpu::Awake : metal::HostStepGpu::Idle;
+  const metal::HostStepGpu gpu = Impl::cycleLoad(rows) ? metal::HostStepGpu::Awake : metal::HostStepGpu::Idle;
   const auto timed = [impl = impl_, use](const metal::HostStepTiming &timing) {
     Impl::StepTimes &times = impl->stepTimes[static_cast<size_t>(use)];
     const auto nanoseconds = [](double seconds) { return uint64_t(seconds * 1e9); };
