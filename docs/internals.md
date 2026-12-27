@@ -715,14 +715,14 @@ enough routes (`ops::moeInt8Routes`), pass by pass as the formats allow. The
 chunk's rows are rounded once for all experts (`kernels/shared/moe_int8.metal`).
 
 Experts without a gate (Mistral 5's) choose for each pass, by its format. In IQ1_S and
-IQ1_M a weight and its group's scale make a whole byte. A pass over them takes int8 rows,
-rounds no weight, and folds once in 256 inputs (`kernels/common/moe_int8_blocks.h`). In
-every other format a pass runs in bf16: in a byte, with their scales, those weights would
-be rounded again. The up pass, in int8 or bf16, codes its outputs where the down pass
-takes int8 rows; they are never negative and count from 0 to 255. IQ2_XXS up and IQ1_S
-down, the pair that UD-IQ2_XXS holds most, take 15% less time so than both in bf16, on a
-32-core M5 Max and a 12-core M6. The registers a tile holds limit its speed: tiles of
-more than 32 rows take longer.
+IQ1_M a weight and its group's scale make a whole byte. A pass over them takes int8
+rows, rounds no weight, and folds once in 256 inputs
+(`kernels/common/moe_int8_blocks.h`). In IQ3_S, IQ3_XXS and IQ2_XXS the grid alone is
+whole bytes, and a pass scales its sums for every 32 inputs in fp32
+(`kernels/common/moe_int8_groups.h`). In every other format a pass runs in bf16. The up
+pass, in int8 or bf16, codes its outputs where the down pass takes int8 rows; they are
+never negative and count from 0 to 255. The registers a tile holds limit its speed:
+tiles of more than 32 rows take longer.
 
 On Qwen4-35B-A3B UD-Q4_K_M the experts add no rounding that shows: `auto` moves the next token 1.20 times as far as another
 cut of a bf16 prefill does (KL), 1.21 times with the experts in bf16, and on Qwen3.6-35B-A3B UD-Q4_K_M about 1.4 times
