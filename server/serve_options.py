@@ -31,6 +31,8 @@ DEFAULT_CACHE_HISTORY_SPACING = 8192
 MIN_CACHE_HISTORY_SPACING = 4096
 DEFAULT_MAX_REQUEST_BYTES = 128 * 1024 * 1024
 DEFAULT_QUEUE_SIZE = 32
+# Each request has a thread from the start, and a Mac of 16 GB gives a process 4,096.
+MAX_QUEUE_SIZE = 3000
 # Both must equal the engine's own values.
 DEFAULT_CONCURRENT_REQUESTS = 4
 MAX_CONCURRENT_REQUESTS = 64
@@ -269,11 +271,11 @@ def _whole(value, least, most, wanted):
 
 
 def parse_queue_size(value):
-    """'auto' (None), or a positive number of requests."""
+    """'auto' (None), or a number of requests up to MAX_QUEUE_SIZE."""
     if value.strip().lower() == "auto":
         return None
-    wanted = "must be 'auto' or a positive number of requests such as 32"
-    return _whole(value, 1, math.inf, wanted)
+    wanted = f"must be 'auto' or a number of requests from 1 to {MAX_QUEUE_SIZE}"
+    return _whole(value, 1, MAX_QUEUE_SIZE, wanted)
 
 
 def queue_size(args):

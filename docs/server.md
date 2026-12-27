@@ -192,7 +192,7 @@ Completion suggests commands, installed and suggested models
 | `--max-image-pixels` | `4194304` | The most pixels an image is resized to, from 65,536 up to the default. Lower it to save memory: at the default an image takes up to about 600 MiB while it is read. See [vision](models.md#vision). |
 | `--request-timeout` | None | The most time a request may take from its arrival; a request's own `timeout` can only shorten it. |
 | `--shutdown-timeout` | `5` | Seconds running requests get to finish when the server stops, at most 15; `0` or `off` ends them at once. |
-| `--queue-size` | `auto` | Requests accepted at once, running or waiting; more get 503. `auto` is twice `--max-concurrent-requests`, at least 32; a smaller size than `--max-concurrent-requests` is raised to it. |
+| `--queue-size` | `auto` | Requests accepted at once, running or waiting, at most 3,000; more get 503. `auto` is twice `--max-concurrent-requests`, at least 32; a smaller size than `--max-concurrent-requests` is raised to it. |
 | `--max-concurrent-requests` | `4` | Requests that run at once, 1 to 64. More answer more clients together, each more slowly, and take memory. See [many requests at once](#many-requests-at-once). |
 | `--decode-share` | `0.5` | GPU time for running answers beside long prompts, per unit of the prompts' time: higher keeps the answers faster and slows the prompts, `0` alternates one command each. |
 | `--decode-gap` | `500` | The longest a prompt may hold up running answers, in milliseconds, 1 to 30,000. Lower is smoother for them and slower for the prompt. See [prompts beside running requests](#prompts-beside-running-requests). |

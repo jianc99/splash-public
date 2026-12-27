@@ -273,6 +273,7 @@ struct ServeSettingsTests {
         #expect(try Self.served("DEFAULT_CONCURRENT_REQUESTS") == ServeSettings.defaultConcurrentRequests)
         #expect(try Self.served("MAX_CONCURRENT_REQUESTS") == ServeSettings.mostConcurrentRequests)
         #expect(try Self.served("DEFAULT_QUEUE_SIZE") == ServeSettings.leastQueueSize)
+        #expect(try Self.served("MAX_QUEUE_SIZE") == ServeSettings.mostQueueSize)
         #expect(try Self.served("DEFAULT_CACHE_HISTORY_SPACING") == HistorySpacing.standard)
         #expect(try Self.served("MIN_CACHE_HISTORY_SPACING") == HistorySpacing.floor)
         #expect(try Self.served("LEAST_GPU_SHARE_PERCENT", in: "protocol.py") == GpuShare.least)
