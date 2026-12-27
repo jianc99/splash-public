@@ -60,14 +60,9 @@ inline bfloat4 delta_normalize(float4 x, bool query) {
 inline float delta_beta(device const bfloat *packed_row, uint head, uint update) {
   return 1.0f / (1.0f + precise::exp(-float(packed_row[kChannels + kHeads * kValue + head * kUpdates + update])));
 }
-// exp(rate softplus(alpha + bias)). A rate of thousands takes a softplus near zero to its last bits, so log(1 + e) is
-// corrected for what 1 + e rounds off.
 inline float delta_decay(device const bfloat *packed_row, device const float *time_bias, device const float *rates,
                          uint head) {
-#pragma clang fp reassociate(off)
-  const float x = float(packed_row[kChannels + kHeads * (kValue + kUpdates) + head]) + time_bias[head];
-  const float e = precise::exp(-abs(x)), u = 1.0f + e, log1p = u == 1.0f ? e : precise::log(u) * (e / (u - 1.0f));
-  return precise::exp(rates[head] * (max(x, 0.0f) + log1p));
+  return gdn_decay(float(packed_row[kChannels + kHeads * (kValue + kUpdates) + head]) + time_bias[head], rates[head]);
 }
 
 // y silu(z), then its RMS norm over a head's 64 values, four a lane, sixteen lanes a head.

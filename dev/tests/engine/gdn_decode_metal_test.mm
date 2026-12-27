@@ -67,11 +67,6 @@ bool closeBfloat(uint16_t got, double reference, double ulps, double floor) {
          ulps * bfloatUlp(reference) + floor;
 }
 
-bool closeFloat(float got, double reference, double tolerance) {
-  return std::fabs(double(got) - reference) <=
-         tolerance * (1.0 + std::fabs(reference));
-}
-
 class Random final {
 public:
   explicit Random(uint64_t seed) : state_(seed) {}
@@ -453,21 +448,11 @@ void checkGates(const Fixture &fixture, const StepInputs &step, uint32_t layer, 
       const double b = bf16ToFloat(packed[bOffset + head]);
       require(closeBfloat(beta[head], sigmoid(b), 2.0, 1e-6),
               where + ": beta mismatch");
-      const double x = roundBfloat(double(bf16ToFloat(packed[aOffset + head])) +
-                                   bf16ToFloat(timeBias[head]));
-      const double softplus =
-          std::max(x, 0.0) + std::log1p(std::exp(-std::fabs(x)));
-      // The kernel rounds softplus from fast transcendentals, so one near a boundary may land a bf16 step away.
-      bool matched = false;
-      const uint16_t rounded = floatToBf16(static_cast<float>(softplus));
-      for (int step = -1; step <= 1 && !matched; ++step) {
-        const double candidate =
-            bf16ToFloat(static_cast<uint16_t>(rounded + step));
-        matched = closeFloat(decay[head],
-                             std::exp(double(decayWeights[head]) * candidate),
-                             1e-4);
-      }
-      require(matched, where + ": decay mismatch");
+      const double x = double(bf16ToFloat(packed[aOffset + head])) + bf16ToFloat(timeBias[head]);
+      const double exponent = decayWeights[head] * (std::max(x, 0.0) + std::log1p(std::exp(-std::fabs(x))));
+      const double exact = std::exp(exponent);
+      require(std::fabs(decay[head] - exact) <= 0x1p-20 * (1.0 + std::fabs(exponent)) * exact,
+              where + ": decay mismatch");
     }
   }
 }

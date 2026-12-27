@@ -410,7 +410,6 @@ void runCase(MetalBackend &backend, const GdnShape &shape, uint32_t tokens,
   require(misrounded * 500 <= uint64_t{tokens} * 2 * keyWidth,
           label + std::to_string(misrounded) + " values of the keys and queries are not rounded once");
 
-  // The GPU's fp32 softplus may round to either bf16 neighbour.
   const auto *decay = data<float>(prepared.decay);
   const auto *beta = data<uint16_t>(prepared.beta);
   Worst worstBeta, worstDecay;
@@ -423,16 +422,11 @@ void runCase(MetalBackend &backend, const GdnShape &shape, uint32_t tokens,
       worstBeta.add(fromBf16(beta[gate]), refBeta);
       require(std::fabs(fromBf16(beta[gate]) - refBeta) <= bf16Ulp(refBeta),
               label + "beta differs from the reference");
-      const double x =
-          roundBf16(fromBf16(packedRow[aOffset + head]) + fromBf16(dtBias[head]));
-      const double softplus = std::log1p(std::exp(-std::fabs(x))) + std::max(x, 0.0);
-      const uint16_t nearest = toBf16(softplus);
-      const double low = std::exp(aScale[head] * fromBf16(nearest + 1));
-      const double high = std::exp(aScale[head] * fromBf16(nearest - 1));
-      const double got = decay[gate];
-      worstDecay.add(got, std::exp(aScale[head] * fromBf16(nearest)));
-      require(got >= low * (1.0 - 1e-5) - 1e-30 &&
-                  got <= high * (1.0 + 1e-5) + 1e-30,
+      const double x = fromBf16(packedRow[aOffset + head]) + fromBf16(dtBias[head]);
+      const double exponent = aScale[head] * (std::log1p(std::exp(-std::fabs(x))) + std::max(x, 0.0));
+      const double got = decay[gate], exact = std::exp(exponent);
+      worstDecay.add(got, exact);
+      require(std::fabs(got - exact) <= 0x1p-20 * (1.0 + std::fabs(exponent)) * exact + 1e-30,
               label + "decay differs from the reference");
     }
   }
