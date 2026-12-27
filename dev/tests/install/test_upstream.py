@@ -2767,6 +2767,23 @@ class UpstreamTest(unittest.TestCase):
             self.remove(plain)
         self.assertTrue(plain.link.is_symlink() and text_only.link.is_symlink())
 
+    def test_a_removal_during_a_download_says_to_run_it_again(self):
+        # Both models take the draft, which the first alone pins until the other is in.
+        fake, first = self.installed()
+        fake.publish("owner/other", "b" * 40, lambda p: mlx_target(p, DENSE))
+        other = selection(self.root, "owner/other")
+        fetch = fake.fetch
+
+        def removal_first(repo_id, name, *arguments):
+            if name == "model.safetensors" and first.link.is_symlink():
+                self.remove(first)
+            return fetch(repo_id, name, *arguments)
+
+        with mock.patch.object(fake, "fetch", removal_first):
+            self.refuses("is gone.*run this again", other)
+        self.prepare(other)
+        assembly.verify(other.link, full=True)
+
     def test_an_update_frees_the_earlier_commits_files_only_it_fetched(self):
         fake, chosen = self.installed()
         earlier = fake.snapshot(MODEL, "a" * 40)

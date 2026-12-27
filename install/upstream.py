@@ -1549,9 +1549,7 @@ def publish(
         ):
             return assembly.selected(link)
         # A file changed since its record was taken is read again.
-        records = {
-            path: assembly.file_record(path, entry) for path, entry in records.items()
-        }
+        records = {path: _file_record(path, entry) for path, entry in records.items()}
         if base is not None:
             source, resolved, checked = base
             if assembly.selected(source) != resolved or any(
@@ -1599,6 +1597,17 @@ def publish(
     return published
 
 
+def _file_record(path, recorded=None):
+    """assembly.file_record of a source, which goes where a model that shares it is
+    removed during the download."""
+    try:
+        return assembly.file_record(path, recorded)
+    except FileNotFoundError:
+        raise models.ModelError(
+            f"{path} is gone; a model removed meanwhile may have taken it: run this again"
+        ) from None
+
+
 def _file_records(previous, paths):
     """The record of each of paths, keeping the digest previous holds of one unchanged
     since."""
@@ -1606,8 +1615,7 @@ def _file_records(previous, paths):
     for entry in previous["files"].values() if previous else ():
         recorded[entry["path"]] = entry
     return {
-        path: assembly.file_record(path, recorded.get(str(path.absolute())))
-        for path in paths
+        path: _file_record(path, recorded.get(str(path.absolute()))) for path in paths
     }
 
 
