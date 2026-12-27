@@ -368,7 +368,7 @@ bool Engine::tick(double now) {
         (!plan || plan->kind != WorkKind::Prefill || !scheduler_.passesImage(*plan, awaiting.front(), in))) {
       std::erase_if(excluded, [&](uint64_t id) { return std::ranges::find(awaiting, id) != awaiting.end(); });
       awaiting.clear();
-      imageUnitRan_ = false;
+      imagesAheadMilliseconds_ = 0.0;
       continue;
     }
     if (!plan) {
@@ -381,7 +381,7 @@ bool Engine::tick(double now) {
       sweepTerminal(now);
       return true;
     }
-    if (imageUnitRan_ && plan->kind == WorkKind::Prefill && !plan->pass) {
+    if (imagesAheadMilliseconds_ > 0.0 && plan->kind == WorkKind::Prefill && !plan->pass) {
       const auto known = static_cast<std::ptrdiff_t>(awaiting.size());
       for (const BatchItem &item : plan->items)
         if (model_.awaitsImages(item))
@@ -396,7 +396,6 @@ bool Engine::tick(double now) {
         const BatchPlan unit{.kind = WorkKind::Prefill, .items = plan->items, .images = true};
         scheduler_.commit(unit, {.excluded = excluded, .passes = passCommand_.progress()});
         pending_ = Pending{unit, {}, std::move(images), busySinceMilliseconds_.value_or(now)};
-        imageUnitRan_ = true;
         return true;
       }
     // The command is abandoned only once the plan runs, and goes on while the plan waits for memory.
@@ -423,7 +422,6 @@ bool Engine::tick(double now) {
         if (std::ranges::find(refused, id) == refused.end())
           waiting.push_back(id);
       scheduler_.commit(*plan, {.excluded = waiting, .passes = passCommand_.progress()});
-      imageUnitRan_ = imageUnitRan_ && plan->kind == WorkKind::Decode;
       if (plan->passes > 1 && !plan->pass)
         passCommand_.start(*plan, std::move(items), captures);
       // Initial selection reads only the last prompt row.
@@ -667,6 +665,8 @@ bool Engine::admitQueued(double now, std::vector<PrefillAdmission> &waiting) {
   };
   const auto encoding = std::ranges::find_if(
       requests_, [&](const auto &entry) { return entry.second.lane && model_.encodesImage(entry.first); });
+  if (encoding == requests_.end())
+    imagesAheadMilliseconds_ = std::max(0.0, imagesAheadMilliseconds_);
   std::vector<PrefillAdmission> candidates;
   for (const uint64_t id : order) {
     Request &active = request(id);
@@ -1863,6 +1863,9 @@ void Engine::apply(const Pending &command, std::span<const ModelStepResult> resu
     for (auto &[id, active] : requests_)
       if (!active.finalized && active.lastTokenMilliseconds && !itemOf(plan.items, id))
         active.gapSince.prefillMilliseconds += wallMilliseconds;
+  if (plan.kind == WorkKind::Prefill)
+    imagesAheadMilliseconds_ = plan.images ? imagesAheadMilliseconds_ + wallMilliseconds
+                                           : std::min(0.0, imagesAheadMilliseconds_ - wallMilliseconds);
   scheduler_.complete(plan, schedulerResults, sample, now);
   // Lanes that ended meanwhile leave here, as the next tick admits starts before it plans.
   if (rowsLeft && plan.images)

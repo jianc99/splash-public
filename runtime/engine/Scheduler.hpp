@@ -207,8 +207,8 @@ public:
   [[nodiscard]] bool abandonsPasses(const BatchPlan &plan, const PlanInputs &in) const;
   // Whether the command between its passes yields to the request, of a higher priority than it was planned at.
   [[nodiscard]] bool yieldsTo(uint64_t requestId, const PlanInputs &in) const;
-  // Whether the prefill runs between two image units of `requestId`: it ends its leader's prompt, or the leader has
-  // fewer rows left. A longer prompt would only add a command's time to each unit.
+  // Whether the prefill may run between two image units of `requestId`: it ends its leader's prompt, or the leader has
+  // fewer rows left. A longer prompt would delay the image without being answered itself.
   [[nodiscard]] bool passesImage(const BatchPlan &plan, uint64_t requestId, const PlanInputs &in) const;
   // The excluded lanes were blocked, not passed over, so they lose nothing.
   void commit(const BatchPlan &plan, const PlanInputs &in);

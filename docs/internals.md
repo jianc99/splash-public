@@ -1490,10 +1490,13 @@ The images whose rows a unit would read are encoded before it, in image units
 A unit consumes no rows and owes the decoding lanes their share as any other. The
 prefill is planned anew after each, first without the lanes that await images: a prompt
 that ends in one command or has fewer rows left runs then, also one that arrives meanwhile,
-unless its priority is lower. A longer one waits, as it does for the image prompt's rows. A
-prompt whose image is encoded in part leads its priority until the image ends, and others
-with images start after it, as another image would take its place in the encoder's scratch
-and it would begin anew. The blocks give the same bits in one unit or in several.
+unless its priority is lower. One such command runs between two units. Where it takes longer
+than the units before it, further units make that up first, so that prompts delay an image
+by its own time and one command at most. A longer prompt waits, as it does for the image
+prompt's rows. A prompt whose image is encoded in part leads its priority until the image
+ends, and others with images start after it, as another image would take its place in the
+encoder's scratch and it would begin anew. The blocks give the same bits in one unit or in
+several.
 
 A lone prompt whose PLE rows are on the SSD may also lead with its first rows:
 they run the next layers alone while the others' rows are read (`PrefillLead`).

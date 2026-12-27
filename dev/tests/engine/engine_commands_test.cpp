@@ -241,6 +241,26 @@ TEST(PromptsRunBetweenImageUnits) {
   }
 }
 
+// However many prompts wait, those that run between an image's units take as much time as the units do, to within one
+// command: here one of 1,900 tokens takes longer than six units.
+TEST(PromptsAndImageUnitsShareTheTime) {
+  constexpr double kUnit = 500.0, kPrompt = 1'900 * 1.7;
+  test::BareEngine bare(1024);
+  auto &[storage, pool, cache, model, events, engine] = bare;
+  double units = 0.0, prompts = 0.0;
+  model.commandTimes = [&](const BatchPlan &plan, std::span<const ModelBatchItem>) {
+    if (plan.kind == WorkKind::Prefill && model.encodesImage(1))
+      (plan.images ? units : prompts) += plan.images ? kUnit : kPrompt;
+    return test::CommandTimes{.wallMilliseconds = plan.images ? kUnit : kPrompt};
+  };
+  model.imageUnits[1] = 20;
+  engine.submit(request(1, std::vector<uint32_t>(600, 7)));
+  for (uint32_t id = 2; id < 30; ++id) engine.submit(request(id, std::vector<uint32_t>(1'900, id)));
+  tickUntilIdle(engine, 1.0);
+  require(std::abs(prompts - units) <= kPrompt, "prompts took " + std::to_string(prompts) + " ms between " +
+                                                    std::to_string(units) + " ms of an image's units");
+}
+
 // A prompt with an image starts only once one encoded in part has ended, as a larger one would make that begin anew,
 // unless its priority is higher.
 TEST(AnImageStartsAfterTheOneEncodedInPart) {
