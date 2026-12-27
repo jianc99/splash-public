@@ -2843,27 +2843,41 @@ class UpstreamTest(unittest.TestCase):
         self.assertFalse(earlier.exists())
 
     def test_an_update_takes_no_file_it_read_for_another_tools(self):
-        # The manifest, the shard index and the processor, which no assembly links.
+        # The manifest, the shard index and the processor, or a tiktoken tokenizer, which
+        # no assembly links.
         fake = fake_hub(self, self.cache)
+        release = families.named("Qwen4-35B-A3B").tokenizer_release
+        tokenizer = {name: name.encode() for name, _ in release.files}
+        digests = {n: hashlib.sha256(c).hexdigest() for n, c in tokenizer.items()}
+        borrowing(self, release=dataclasses.replace(RELEASE, files=(*digests.items(),)))
+        fake.publish(RELEASE.repo, RELEASE.revision, tokenizer_release)
 
         def target(path):
             vision_target(path)
             (path / "manifest.json").write_text("{}")
 
-        fake.publish(MODEL, "a" * 40, target)
-        chosen = selection(self.root, language_only=False)
-        self.prepare(chosen)
-        earlier = fake.snapshot(MODEL, "a" * 40)
-        fake.publish(MODEL, "b" * 40, vision_target)
-        self.prepare(chosen)
-        self.assertEqual(
-            listing(earlier),
-            [
-                "manifest.json",
-                "model.safetensors.index.json",
-                "preprocessor_config.json",
-            ],
-        )
+        def tiktoken(path):
+            tiktoken_target(path, DENSE, dict.fromkeys(TIKTOKEN_FILES) | tokenizer)
+
+        processed = [
+            "manifest.json",
+            "model.safetensors.index.json",
+            "preprocessor_config.json",
+        ]
+        for publisher, text, files in (
+            (target, False, processed),
+            (tiktoken, True, sorted(tokenizer)),
+        ):
+            model = f"owner/{publisher.__name__}"
+            fake.publish(model, "a" * 40, publisher)
+            chosen = selection(self.root, model, language_only=text)
+            self.prepare(chosen)
+            earlier = fake.snapshot(model, "a" * 40)
+            self.assertLess(set(files), set(listing(earlier)))
+            fake.publish(model, "b" * 40, publisher)
+            self.prepare(chosen)
+            with self.subTest(model=model):
+                self.assertEqual(listing(earlier), files)
 
     def test_an_update_leaves_whole_a_snapshot_another_tool_added_to(self):
         # A file Splash never fetches: another tool downloaded this commit too.

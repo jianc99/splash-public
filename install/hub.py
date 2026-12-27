@@ -20,7 +20,7 @@ from pathlib import Path
 
 from server import serve_options
 
-from . import models
+from . import families, models
 from .clients import LOOPBACK_HOSTS, PROXY_VARIABLES
 from .paths import PIN_OWNERS
 
@@ -89,14 +89,20 @@ def _no_proxy_entry(entry):
     return entry
 
 
-# What Splash reads of a snapshot without linking it, and what Finder leaves there
-# (_holds_others).
+# What Splash reads of a snapshot without linking it, a borrowed tokenizer's own among
+# it (upstream.borrowed_tokenizer), and what Finder leaves there (_holds_others).
 UNLINKED_FILES = {
     "manifest.json",
     "model.safetensors.index.json",
     "preprocessor_config.json",
     "processor_config.json",
     ".DS_Store",
+    *(
+        name
+        for family in families.FAMILIES
+        if family.tokenizer_release
+        for name, _ in family.tokenizer_release.files
+    ),
 }
 # Seconds between two measurements of a download's progress.
 PROGRESS_INTERVAL = 0.25
