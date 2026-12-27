@@ -947,9 +947,14 @@ keep a bad calibration from staying:
 
 - "No split gains" is never remembered, as another client of the ANE can cause
   it.
-- A record carries the time of the GPU's mixer. If it is more than a tenth
-  longer than this start's, the Mac was busy then, and the start calibrates
-  again.
+- A record carries what it rests on: what a full chunk's FFN took the GPU alone,
+  what the prefill took beside it (the mixer), and what the check below took the
+  ANE. If one is more than a tenth longer than this start's, the Mac was busy
+  then, and the start calibrates again. None of them tells alone: load on the
+  FFN's timing shortens the mixer. An M6 that is warm takes a tenth longer than
+  a cool one, for the prefill and the FFN alike, so the FFN may be longer by as
+  much as the prefill was. A start on a busier Mac keeps the record. All this
+  adds one command of four FFN layers to a start.
 - `--recalibrate-ane` ignores the record.
 
 Before it serves, every function is checked against the GPU alone over two
