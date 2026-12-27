@@ -1091,6 +1091,8 @@ std::vector<Image> planImages(const GgufFile &file, std::string_view architectur
 std::vector<Image> planTargetImages(const GgufFile &file, const QwenTargetDimensions &geometry, uint32_t layerImages,
                                     PlanOptions options, const std::function<std::vector<Section>(uint32_t)> &layer,
                                     const std::vector<Section> &head) {
+  // None of the families that name their own sections rotates their inputs.
+  if (file.rotation()) throw GgufError("rotated weights are supported for Qwen's dense targets only");
   const auto add = [&](Builder &b, const std::vector<Section> &sections) {
     for (const Section &section : sections) addSection(b, geometry, section);
   };

@@ -2071,8 +2071,10 @@ void checkGatheredValues(const std::filesystem::path &directory) {
   const auto path = directory / "gathered.gguf";
   using Kind = model::gguf::Section::Kind;
   // Layer l's rows: shared_a's row l + 1, shared_b's rows 0 and 1, shared_a's row l.
-  const auto gathered = [&](const std::vector<Tensor> &written, uint64_t first) -> Plan {
-    splash::test::writeFile(path, test_gguf::file({test_gguf::stringKey("general.architecture", "test")}, written));
+  const auto gathered = [&](const std::vector<Tensor> &written, uint64_t first,
+                            std::vector<test_gguf::Key> keys = {}) -> Plan {
+    keys.push_back(test_gguf::stringKey("general.architecture", "test"));
+    splash::test::writeFile(path, test_gguf::file(keys, written));
     try {
       model::WeightSource source(path);
       const model::GgufFile gguf(source);
@@ -2115,6 +2117,14 @@ void checkGatheredValues(const std::filesystem::path &directory) {
   std::vector<Tensor> missing = tensors;
   std::erase_if(missing, [](const Tensor &tensor) { return tensor.name == "shared_b.weight"; });
   check(names(gathered(missing, 1), {"shared_b.weight (missing)"}), "planner names a missing gathered tensor");
+  // A family that names its own sections would multiply rotated weights by unrotated inputs.
+  std::vector<Tensor> rotated = tensors;
+  rotated.push_back({"rotated.weight", {GGUF_ROTATION_BLOCK, 1}, model::ggml::kF32,
+                     floatValues(GGUF_ROTATION_BLOCK, 1503)});
+  std::vector<test_gguf::Key> rotation = rotationKeys({"rotated.weight"});
+  rotation.pop_back(); // names the token table, which this one leaves as it is
+  check(names(gathered(rotated, 1, rotation), {"rotated weights are supported for Qwen's dense targets only"}),
+        "planner refuses rotated weights where no input is rotated");
 }
 
 // In the 16-bit form whose blocks tile the width its planes hold, a slice's width for a shared expert.
