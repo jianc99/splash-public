@@ -404,8 +404,7 @@ the rows a request needs are read into a cache in memory.
   rotated, for which a size is refused.
 
 Mistral 5 Nano has no such table, but its token table, 1.6 GB, is read the same way:
-`auto` keeps it on the SSD until every expert fits, and loads it once 256K tokens of
-context fit beside it.
+`auto` keeps it on the SSD until every expert and the longest context fit beside it.
 
 `--ple-file-cache` decides whether macOS keeps the rows read in its file cache,
 from which a later server finds them too. The pages lie outside `--max-memory`;

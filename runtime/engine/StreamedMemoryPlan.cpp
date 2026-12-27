@@ -15,8 +15,6 @@ namespace {
 
 // The context every target keeps resident before the streamed stores may take the rest of the budget.
 constexpr uint64_t kResidentAllowanceTokens = 65'536;
-// The context that a token table leaves when it loads: its host steps cost more than a longer one is worth.
-constexpr uint32_t kLoadedTableContextTokens = 262'144;
 // The pages before its open page that a Spill request keeps Full, since a decode reads its latest blocks most.
 constexpr uint32_t kSpillWindowPages = 64;
 
@@ -260,9 +258,10 @@ StreamedMemoryResult planParts(const StreamedMemoryInputs &in, const Part &exper
   }
   uint64_t left = static_cast<uint64_t>(std::max<int64_t>(rest - allowance(expertsStream), 0));
   const uint64_t above = table.all - table.charged;
+  // Beside the whole window, so that a larger budget never serves a shorter context.
   const bool tableLoads = in.tableLoads && table.automatic && !expertsStream && left >= above &&
                           runwayBytes + static_cast<uint64_t>(allowance(false)) + left - above >=
-                              poolBytes(std::min(in.windowTokens, kLoadedTableContextTokens), false);
+                              poolBytes(in.windowTokens, false);
   const uint64_t rows = std::min(left, tableLoads ? above : static_cast<uint64_t>(tableShare));
   const bool rowsStream = table.automatic && table.charged + rows < table.all;
   plan.tableBytes = rowsStream ? table.charged + rows : table.streams ? table.charged : 0;

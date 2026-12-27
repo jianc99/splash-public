@@ -1278,7 +1278,8 @@ context.
 
 A token table (`QwenTargetDimensions::streamsTokenTable`: Mistral 5) streams through
 4,096 rows, at a host step a decode cycle, and loads once the experts are whole and the
-KV of 256K tokens fits beside it. A store of four or more expert sizes may hold fewer
+KV of the model's whole window fits beside it, so that here too a larger budget never
+serves a shorter context. A store of four or more expert sizes may hold fewer
 slots of a size than a layer has experts: what a long chunk lacks passes through the
 staging as guests, slots that only that load names.
 

@@ -1231,25 +1231,28 @@ TEST(Dense35BContextGrowsWithTheBudget) {
   }
 }
 
-// A token table streams before an expert does, through its share alone, and loads once 256K tokens fit beside it.
+// A token table streams before an expert does, through its share alone, and loads once the whole window fits beside it:
+// no larger budget serves a shorter context.
 TEST(ATokenTableStreamsForWholeExperts) {
   const StreamedMemoryPlan plan48 = requirePlan(kNemoChonk.inputs(k48g));
   require(plan48.tableBytes == kNemoChonk.tableShareBytes && !plan48.expertBytes,
           "the 48 GB Mac does not hold every expert beside the streamed token table");
   for (const uint32_t asked : {0u, 524'288u}) {
     bool loads = false;
-    for (uint64_t budget = 38 * kGiB; budget <= hardBudget(kM5Pro); budget += 64 * kMiB) {
+    uint32_t previous = asked ? asked : 65'536;
+    for (uint64_t budget = 20 * kGiB; budget <= hardBudget(kM5Pro); budget += 64 * kMiB) {
       StreamedMemoryInputs inputs = kNemoChonk.inputs(kM5Pro);
       inputs.hardBudgetBytes = budget;
       inputs.requestedContextTokens = asked;
       const StreamedMemoryPlan plan = requirePlan(inputs);
-      ModelMemoryProfile profile = kNemoChonk.profile(0, plan.tableBytes);
+      ModelMemoryProfile profile = kNemoChonk.profile(plan.expertBytes, plan.tableBytes);
       profile.requestedContextTokens = asked;
       const uint32_t context = test::requireMemoryPlan(deviceOf(kM5Pro), profile, budget).maximumContextTokens();
-      require(!plan.expertBytes && plan.tableBytes <= kNemoChonk.tableShareBytes && !(loads && plan.tableBytes) &&
-                  context >= (asked ? asked : plan.tableBytes ? 65'536 : 262'144),
+      require(plan.tableBytes <= kNemoChonk.tableShareBytes && !(plan.expertBytes && !plan.tableBytes) &&
+                  !(loads && plan.tableBytes) && context >= (plan.tableBytes || asked ? previous : kNemoChonk.window),
               "a budget of " + std::to_string(budget / kMiB) + " MiB serves " + std::to_string(context) +
                   " tokens beside " + std::to_string(plan.tableBytes / kMiB) + " MiB of a streamed token table");
+      previous = context;
       loads = !plan.tableBytes;
     }
     require(loads, "the token table did not load on the 64 GB Mac");
