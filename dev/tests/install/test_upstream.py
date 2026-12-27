@@ -391,9 +391,18 @@ class UpstreamTest(unittest.TestCase):
         fake = fake_hub(self, self.cache)
         other = "mlx-community/Qwen3.8-27B-8bit"
         fake.publish(other, "c" * 40, lambda p: mlx_target(p, DENSE))
-        # At its commit too, it is one model.
-        for model, revision in ((MODEL, None), (MODEL, "a" * 40), (other, None)):
-            self.prepare(selection(self.root, model, revision=revision))
+        # At its commit too, and with a draft of the user's own, which stays and is not
+        # counted, it is one model.
+        own = self.root / "own"
+        draft_dir(own, DENSE)
+        files = listing(own)
+        for model, options in (
+            (MODEL, {}),
+            (MODEL, {"revision": "a" * 40}),
+            (MODEL, {"draft_model": str(own)}),
+            (other, {}),
+        ):
+            self.prepare(selection(self.root, model, **options))
         # Linked as up to 1.9.1, by the path of a folder that has moved since.
         for link in models.selection_links(self.root / "models"):
             former = Path("/former/.resolved") / link.resolve().name
@@ -421,6 +430,7 @@ class UpstreamTest(unittest.TestCase):
             (0, f"{asks}Deleted {MODEL}; {size} freed.\n"),
         )
         self.assertEqual(splash("list"), (0, kept))
+        self.assertEqual(listing(own), files)
         # Another program has deleted the target, not the draft.
         shutil.rmtree(self.cache / hub.folder_name(other))
         lacking = f"{other}  {draft}  {'c' * 12}  files missing\n"

@@ -272,9 +272,9 @@ def _well_formed(record):
     )
 
 
-def _source_files(record):
-    """Local components never become Hub-owned just because they are in
-    a subdirectory of a source's snapshot."""
+def source_files(record):
+    """The records of record's files but for local components, which never become
+    Hub-owned just because they are in a subdirectory of a source's snapshot."""
     local_draft = record["sources"]["draft"]["revision"] is None
     for name, entry in record["files"].items():
         if name.startswith("lora/") or (local_draft and name.startswith("draft/")):
@@ -303,7 +303,7 @@ def _snapshots(record):
         if source["revision"] is not None
     }
     snapshots = {}
-    for entry in _source_files(record):
+    for entry in source_files(record):
         path = hub.snapshot_of(entry["path"])
         key = path and (path.parent.parent.name, path.name)
         if key in sources:
@@ -672,7 +672,7 @@ def _hub_entries(record):
     snapshots = set(_snapshots(record).values())
     return {
         Path(entry["path"])
-        for entry in _source_files(record)
+        for entry in source_files(record)
         if hub.snapshot_of(entry["path"]) in snapshots
         and _stays_in_its_snapshot(entry["path"])
     }
