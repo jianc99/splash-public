@@ -1512,6 +1512,8 @@ bool ExpertStore::fillFree() {
   if (held(*fewest) == impl.shape.experts) return false;
   try {
     impl.retireAhead();
+    // The last command's step may yet begin its read-ahead, which abandon() leaves without a pendingBlock.
+    impl.plan.block = kNoSlot;
     impl.fillBlock(static_cast<uint32_t>(fewest - impl.blocks.begin()));
   } catch (const std::exception &error) {
     impl.abandon();
