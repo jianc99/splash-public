@@ -155,13 +155,11 @@ inline void gdn_decode_prologue(
       q_sum += simd_sum(q[g] * q[g]);
       k_sum += simd_sum(k[g] * k[g]);
     }
-    const float q_scale = rsqrt(q_sum / HeadDim + kRmsEpsilon);
-    const float k_scale = rsqrt(k_sum / HeadDim + kRmsEpsilon);
+    const float q_scale = gdn_qk_scale(q_sum, true), k_scale = gdn_qk_scale(k_sum, false);
     device const bfloat *inputs = packed + computed * PackedWidth;
     for (uint g = 0; g < Groups; ++g) {
       const uint dim = 32 * g + lane;
-      const bfloat query = bfloat(float(bfloat(q[g] * q_scale)) * 0.0078125f);
-      const bfloat key = bfloat(float(bfloat(k[g] * k_scale)) * 0.08838834765f);
+      const bfloat query = bfloat(q[g] * q_scale), key = bfloat(k[g] * k_scale);
       // A row past the block's adds nothing to the products of its values.
       if (token < Rows)
         shared.values[dim * Rows + token] = writes ? v[g] : bfloat(0.0f);

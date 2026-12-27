@@ -212,7 +212,6 @@ SPLASH_GDN_HEAD_LAYOUTS(GDN_SCAN_PREFILL_ENTRY)
 #undef GDN_SCAN_PREFILL_KERNEL
 
 // Prepares one token of one key head; the first token also writes the convolution carry.
-// Round q/k to bf16 before applying the 1/128 and 1/sqrt(128) scales.
 template <uint KeyHeads, uint ValueHeads, uint HeadDim, uint ConvDim,
           uint PackedWidth>
 inline void gdn_prepare_prefill_phase(
@@ -248,19 +247,13 @@ inline void gdn_prepare_prefill_phase(
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   if (thread_index == 0) {
-    reductions[0] =
-        rsqrt((reductions[0] + reductions[1] + reductions[2] + reductions[3]) /
-                  HeadDim +
-              kRmsEpsilon);
-    reductions[4] =
-        rsqrt((reductions[4] + reductions[5] + reductions[6] + reductions[7]) /
-                  HeadDim +
-              kRmsEpsilon);
+    reductions[0] = gdn_qk_scale(reductions[0] + reductions[1] + reductions[2] + reductions[3], true);
+    reductions[4] = gdn_qk_scale(reductions[4] + reductions[5] + reductions[6] + reductions[7], false);
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   const ulong at = ulong(token) * KeyWidth + query_channel;
-  q[at] = bfloat(float(bfloat(query * reductions[0])) * 0.0078125f);
-  k[at] = bfloat(float(bfloat(key * reductions[4])) * 0.08838834765f);
+  q[at] = bfloat(query * reductions[0]);
+  k[at] = bfloat(key * reductions[4]);
   for (uint head = 0; head < HeadsPerKey; ++head) {
     const uint channel = value_channel + head * HeadDim;
     v[ulong(token) * ValueWidth + channel - 2 * KeyWidth] =

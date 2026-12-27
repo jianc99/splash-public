@@ -376,6 +376,7 @@ void runCase(MetalBackend &backend, const GdnShape &shape, uint32_t tokens,
     prepareUlps = std::max(prepareUlps, std::fabs(got - ref) / bf16Ulp(ref));
   };
   std::vector<double> row(kHeadDim);
+  uint64_t misrounded = 0;
   for (uint32_t token = 0; token < tokens; ++token) {
     for (uint32_t head = 0; head < keyHeads; ++head) {
       for (uint32_t which = 0; which < 2; ++which) {
@@ -389,9 +390,11 @@ void runCase(MetalBackend &backend, const GdnShape &shape, uint32_t tokens,
         const double scale = which == 0 ? kQueryScale : kKeyScale;
         const uint16_t *out = (which == 0 ? queries : keys) +
                               uint64_t{token} * keyWidth + head * kHeadDim;
-        for (uint32_t dim = 0; dim < kHeadDim; ++dim)
-          checkPrepare(fromBf16(out[dim]),
-                       roundBf16(roundBf16(row[dim] * inverse) * scale));
+        for (uint32_t dim = 0; dim < kHeadDim; ++dim) {
+          const double got = fromBf16(out[dim]), ref = roundBf16(row[dim] * inverse * scale);
+          checkPrepare(got, ref);
+          misrounded += got != ref;
+        }
       }
     }
     for (uint32_t channel = 0; channel < valueWidth; ++channel)
@@ -400,6 +403,9 @@ void runCase(MetalBackend &backend, const GdnShape &shape, uint32_t tokens,
   }
   require(prepareUlps <= 2.0, label + "prepare output is off by " +
                                   std::to_string(prepareUlps) + " bf16 ulps");
+  // A value next to a boundary may fall on its other side; keys rounded twice would differ far more often.
+  require(misrounded * 500 <= uint64_t{tokens} * 2 * keyWidth,
+          label + std::to_string(misrounded) + " values of the keys and queries are not rounded once");
 
   // The GPU's fp32 softplus may round to either bf16 neighbour.
   const auto *decay = data<float>(prepared.decay);

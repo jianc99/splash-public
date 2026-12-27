@@ -392,7 +392,6 @@ double convolutionSilu(const Fixture &fixture, const StepInputs &step,
   return roundBfloat(value * sigmoid(value));
 }
 
-// The kernel rounds before the scale and after it.
 std::vector<double> normalizedHead(const Fixture &fixture, const StepInputs &step,
                                    uint32_t token, uint32_t first, double scale) {
   std::vector<double> conv(kHeadDim);
@@ -404,7 +403,7 @@ std::vector<double> normalizedHead(const Fixture &fixture, const StepInputs &ste
   const double inverse =
       1.0 / std::sqrt(squares / kHeadDim + SPLASH_RMS_EPSILON);
   for (double &value : conv)
-    value = roundBfloat(value * inverse) * scale;
+    value = roundBfloat(value * inverse * scale);
   return conv;
 }
 

@@ -158,8 +158,7 @@ inline void gdn_prepare_block(GdnConvRows rows, device const bfloat *conv_weight
 #pragma clang loop unroll(full)
     for (uint t = 0; t < Tokens; ++t) {
       const float4 value(values[0][t], values[1][t], values[2][t], values[3][t]), sums = simd_sum(value * value);
-      const float inverse = rsqrt((sums.x + sums.y + sums.z + sums.w) / HeadDim + kRmsEpsilon);
-      bfloat4 normalized = bfloat4(float4(bfloat4(value * inverse)) * (part ? 0.0078125f : 0.08838834765f));
+      bfloat4 normalized = bfloat4(value * gdn_qk_scale(sums.x + sums.y + sums.z + sums.w, part));
       if (first + start + t >= rows.tokens) normalized = bfloat4(bfloat(0.0f));
       const uint at = (part * kGdnBlockRows + start + t) * HeadDim + lane;
 #pragma clang loop unroll(full)
