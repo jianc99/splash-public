@@ -460,6 +460,8 @@ struct ExpertStore::Impl {
     std::vector<uint8_t> counted;
     size_t whole = 0; // experts counted as read whole
   } ahead;
+  // The experts that the last read-ahead before this load got to; all of a block's where it read all it began.
+  size_t aheadReach = 0;
   struct Plan final {
     uint32_t block = kNoSlot;
     std::vector<uint32_t> experts;
@@ -1168,6 +1170,7 @@ void ExpertStore::Impl::load(uint32_t index, LoadUse loadUse, uint32_t rows, std
     if (ahead.room > room) retireAhead();
     if (ahead.batch) readers->halt(*ahead.batch);
     stage(index, roundPlaces(size, rows), room, use, loadUse == LoadUse::Decode && cycleLoad(rows));
+    if (round == 0) aheadReach = ahead.whole < ahead.counted.size() ? ahead.whole : shape.experts;
     // While the GPU repacks this round, read ahead the load's waiting experts, else the next block's.
     ahead.block = kNoSlot;
     if (!pending.empty()) {
@@ -1177,10 +1180,12 @@ void ExpertStore::Impl::load(uint32_t index, LoadUse loadUse, uint32_t rows, std
       planAhead(index, waitingExperts, use, rows);
       return;
     }
-    // A round that leaves fewer places than the last read-ahead filled leaves the next block to the round after it,
-    // which finds every place free.
+    // A round that leaves fewer places than a read-ahead gets to of what the next block lacks leaves it to the round
+    // after it, which finds every place free.
     if (nextStreams(index) &&
-        (round + 1 == rounds || aheadPlaces(index + 1, rows) >= staged.size() + ahead.whole)) {
+        (round + 1 == rounds || staged.empty() ||
+         aheadPlaces(index + 1, rows) >=
+             staged.size() + std::min<size_t>(aheadReach, shape.experts - blocks[index + 1].resident))) {
       std::vector<uint32_t> experts;
       for (const uint32_t expert : likelyExperts(index + 1, rows, routed)) {
         if (blocks[index + 1].slot[expert] != kNoSlot) continue;
