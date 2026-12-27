@@ -3,6 +3,7 @@
 import argparse
 import atexit
 import errno
+import io
 import ipaddress
 import json
 import math
@@ -182,6 +183,26 @@ class Collected:
     called: bool = False
 
 
+class _ClientWriter(io.BufferedIOBase):
+    """What a handler writes to its client. Any error but a timeout, such as EHOSTDOWN, means
+    that the client has left: a reset, not a fault of the server."""
+
+    def __init__(self, connection):
+        self.connection = connection
+
+    def writable(self):
+        return True
+
+    def write(self, data):
+        try:
+            self.connection.sendall(data)
+        except TimeoutError:
+            raise
+        except OSError as error:
+            raise ConnectionResetError from error
+        return len(data)
+
+
 class FrontendHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     methods = "GET, HEAD, POST, DELETE, OPTIONS"
@@ -197,6 +218,7 @@ class FrontendHandler(BaseHTTPRequestHandler):
         self._set_tcp_options(TCP_KEEPALIVE_OPTIONS)
         super().setup()
         self.connection.settimeout(HTTP_IO_TIMEOUT)
+        self.wfile = _ClientWriter(self.connection)
 
     def _set_tcp_options(self, options):
         # macOS refuses TCP options on a UNIX socket.

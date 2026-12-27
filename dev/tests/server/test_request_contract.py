@@ -416,6 +416,25 @@ class RequestContractTests(HarnessTestCase):
         handler.connection.recv.side_effect = OSError(errno.EHOSTDOWN, "Host is down")
         self.assertTrue(handler.client_disconnected())
 
+    def test_a_write_to_a_client_out_of_reach_is_no_fault_of_the_server(self):
+        class OutOfReach(socket.socket):
+            def sendall(self, *_):
+                raise OSError(errno.EHOSTDOWN, "Host is down")
+
+        local, peer = socket.socketpair()
+        self.addCleanup(peer.close)
+        connection = OutOfReach(fileno=local.detach())
+        self.addCleanup(connection.close)
+        handler = self.stream_handler(connection)
+        handler.server = mock.Mock()
+        handler.response_started = True
+        job, send_error = mock.Mock(), mock.Mock()
+        with mock.patch.object(api, "log_unexpected") as log:
+            handler.guarded_stream(job, lambda: handler.sse({"n": 1}), send_error)
+        handler.app.backend.cancel.assert_called_once_with(job)
+        log.assert_not_called()
+        send_error.assert_not_called()
+
     def test_connections_probe_a_silent_client(self):
         listener = socket.create_server(("127.0.0.1", 0))
         self.addCleanup(listener.close)
