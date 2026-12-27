@@ -275,7 +275,11 @@ class StreamingServer:
                 except (BrokenPipeError, ConnectionResetError):
                     pass  # the client ended the request
 
-        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        class Server(http.server.ThreadingHTTPServer):
+            # macOS resets a connection past the queue, which is 5 by default.
+            request_queue_size = 64
+
+        self.server = Server(("127.0.0.1", 0), Handler)
         self.port = self.server.server_address[1]
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
 
