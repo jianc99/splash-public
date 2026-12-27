@@ -308,6 +308,12 @@ struct Fixture final {
                gdn_tape_decay_offset(shape.convolutionDimension, kvWidth)) +
            uint64_t{token} * shape.valueHeads;
   }
+  const float *tapeLength(const MetalBuffer &tape, uint32_t layer, uint32_t token) const {
+    return reinterpret_cast<const float *>(
+               tapeLayer(tape, layer) +
+               gdn_tape_length_offset(shape.convolutionDimension, kvWidth, shape.valueHeads)) +
+           uint64_t{token} * shape.valueHeads;
+  }
   const uint16_t *tapeBeta(const MetalBuffer &tape, uint32_t layer, uint32_t token) const {
     return reinterpret_cast<const uint16_t *>(
                tapeLayer(tape, layer) +
@@ -315,10 +321,12 @@ struct Fixture final {
            uint64_t{token} * shape.valueHeads;
   }
   // Each field of a tape row: its offset in a layer's tape and its bytes.
-  std::array<std::pair<uint64_t, uint64_t>, 4> tapeFields() const {
+  std::array<std::pair<uint64_t, uint64_t>, 5> tapeFields() const {
     return {{{0, uint64_t{shape.convolutionDimension} * 2},
              {gdn_tape_kv_offset(shape.convolutionDimension), kvWidth * 2},
              {gdn_tape_decay_offset(shape.convolutionDimension, kvWidth), uint64_t{shape.valueHeads} * 4},
+             {gdn_tape_length_offset(shape.convolutionDimension, kvWidth, shape.valueHeads),
+              uint64_t{shape.valueHeads} * 4},
              {gdn_tape_beta_offset(shape.convolutionDimension, kvWidth, shape.valueHeads),
               uint64_t{shape.valueHeads} * 2}}};
   }
@@ -393,7 +401,7 @@ double convolutionSilu(const Fixture &fixture, const StepInputs &step,
 }
 
 std::vector<double> normalizedHead(const Fixture &fixture, const StepInputs &step,
-                                   uint32_t token, uint32_t first, double scale) {
+                                   uint32_t token, uint32_t first, double scale, double *factor = nullptr) {
   std::vector<double> conv(kHeadDim);
   double squares = 0.0;
   for (uint32_t dim = 0; dim < kHeadDim; ++dim) {
@@ -401,15 +409,19 @@ std::vector<double> normalizedHead(const Fixture &fixture, const StepInputs &ste
     squares += conv[dim] * conv[dim];
   }
   const double inverse = 1.0 / std::sqrt(squares + SPLASH_GDN_QK_EPSILON);
-  for (double &value : conv)
-    value = roundBfloat(value * inverse * scale);
+  for (double &value : conv) value *= inverse * scale;
+  if (factor) *factor = inverse * scale;
   return conv;
 }
+
+// Of a query's or key's length, from its fp32 sum of squares and their inverse root.
+constexpr double kLengthError = 8.0 * 0x1p-24;
 
 void checkTapeRows(const Fixture &fixture, const StepInputs &step, uint32_t layer, uint32_t lane,
                    const std::string &where) {
   const GdnShape &shape = fixture.shape;
   const uint32_t keyWidth = shape.keyHeads * kHeadDim;
+  const uint32_t headsPerKey = shape.valueHeads / shape.keyHeads;
   const MetalBuffer &tape = fixture.next[lane].tape;
   for (uint32_t token = 0; token < kRows; ++token) {
     require(!std::memcmp(fixture.tapeInputs(tape, layer, token), step.packed.data() + token * shape.packedWidth,
@@ -417,11 +429,24 @@ void checkTapeRows(const Fixture &fixture, const StepInputs &step, uint32_t laye
             where + ": tape inputs are not the packed rows");
     const uint16_t *kv = fixture.tapeKv(tape, layer, token);
     for (uint32_t head = 0; head < shape.keyHeads; ++head) {
+      double factor = 0.0;
       const std::vector<double> key =
-          normalizedHead(fixture, step, token, keyWidth + head * kHeadDim, kKeyScale);
-      for (uint32_t dim = 0; dim < kHeadDim; ++dim)
-        require(closeBfloat(kv[head * kHeadDim + dim], key[dim], 3.0, 1e-6),
-                where + ": tape k row mismatch");
+          normalizedHead(fixture, step, token, keyWidth + head * kHeadDim, kKeyScale, &factor);
+      // The row is held times a power of two, which leaves its bits, and the factor's rest is its length.
+      for (uint32_t of = 0; of < headsPerKey; ++of) {
+        const double length = fixture.tapeLength(tape, layer, token)[head * headsPerKey + of];
+        const double power = std::exp2(std::round(std::log2(factor / length)));
+        double squares = 0.0;
+        for (uint32_t dim = 0; dim < kHeadDim; ++dim) {
+          const double held = bf16ToFloat(kv[head * kHeadDim + dim]);
+          require(std::fabs(held * length - key[dim]) <= 3.0 * bfloatUlp(key[dim]) + 1e-6,
+                  where + ": tape k row mismatch");
+          squares += held / power * (held / power);
+        }
+        const double exact = kKeyScale / std::sqrt(squares + SPLASH_GDN_QK_EPSILON);
+        require(length >= 1.0 && length < 2.0 && std::fabs(length * power - exact) <= kLengthError * exact,
+                where + ": tape k length mismatch");
+      }
     }
     for (uint32_t channel = 2 * keyWidth; channel < shape.convolutionDimension; ++channel)
       require(closeBfloat(kv[channel - keyWidth], convolutionSilu(fixture, step, token, channel), 3.0, 1e-6),
@@ -479,17 +504,18 @@ std::vector<double> recurrence(const Fixture &fixture, const float *state, const
     const uint16_t *key = kv + keyHead * kHeadDim;
     const uint16_t *value = kv + keyWidth + head * kHeadDim;
     const double decay = fixture.tapeDecay(tape, layer, token)[head];
+    const double length = fixture.tapeLength(tape, layer, token)[head];
     const double beta = bf16ToFloat(fixture.tapeBeta(tape, layer, token)[head]);
     for (uint32_t valueDim = 0; valueDim < kHeadDim; ++valueDim) {
       double *row = result.data() + uint64_t{valueDim} * kHeadDim;
       double memory = 0.0;
       for (uint32_t keyDim = 0; keyDim < kHeadDim; ++keyDim) {
         row[keyDim] *= decay;
-        memory += row[keyDim] * bf16ToFloat(key[keyDim]);
+        memory += row[keyDim] * bf16ToFloat(key[keyDim]) * length;
       }
       const double delta = (bf16ToFloat(value[valueDim]) - memory) * beta;
       for (uint32_t keyDim = 0; keyDim < kHeadDim; ++keyDim)
-        row[keyDim] += bf16ToFloat(key[keyDim]) * delta;
+        row[keyDim] += bf16ToFloat(key[keyDim]) * length * delta;
       if (!rows)
         continue;
       double output = 0.0, magnitude = 0.0;
@@ -1034,7 +1060,7 @@ void gateMatchesPrefill(MetalBackend &backend, const GdnShape &shape, bool float
                             buffer(uint64_t{SPLASH_GDN_BLOCK_ROWS} * valueWidth * 2),
                             fixture.decayWeights,
                             fixture.timeBias,
-                            buffer(uint64_t{kRows} * shape.valueHeads * 4),
+                            buffer(uint64_t{kRows} * gdn_gate_values(shape.keyHeads, shape.valueHeads) * 4),
                             buffer(uint64_t{kRows} * shape.valueHeads * 2),
                             {},
                             buffer(stateBytes),
@@ -1064,7 +1090,7 @@ void gateMatchesPrefill(MetalBackend &backend, const GdnShape &shape, bool float
     for (uint32_t token = 0; token < kRows; ++token)
       for (uint32_t head = 0; head < shape.valueHeads; ++head)
         require(fixture.tapeDecay(fixture.next[lane].tape, 0, token)[head] == 1.0F &&
-                    prefillDecay[token * shape.valueHeads + head] == 1.0F,
+                    prefillDecay[token * gdn_gate_values(shape.keyHeads, shape.valueHeads) + head] == 1.0F,
                 where + ": a decay is not one");
     require(!std::memcmp(fixture.cell.recurrent(fixture.cellBytes(fixture.next[lane].state), 0), state, stateBytes),
             where + ": the decode changed the state");

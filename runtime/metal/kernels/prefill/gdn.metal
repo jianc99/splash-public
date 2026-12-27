@@ -6,7 +6,8 @@
 constant constexpr uint GdnScanStage = 8;
 
 // Carries some rows of a value head's state through the chunk, token by token: S = d S; m = S k; S += k (v - m) beta;
-// o = S q. Tokens are staged in threadgroup memory, so that the dependent chain never reads device memory.
+// o = S q, k and q being the held key and query times their lengths. Tokens are staged in threadgroup memory, so that
+// the dependent chain never reads device memory.
 template <uint KeyHeads, uint ValueHeads, uint HeadDim, class State>
 inline void gdn_scan_prefill_phase(
     device const bfloat *q, device const bfloat *k, device const bfloat *v,
@@ -14,7 +15,7 @@ inline void gdn_scan_prefill_phase(
     device const State *state_in, device State *state_out,
     device bfloat *output, uint tokens, threadgroup bfloat *keys,
     threadgroup bfloat *queries, threadgroup bfloat *values,
-    threadgroup bfloat *outputs, threadgroup float *gates, uint group,
+    threadgroup bfloat *outputs, threadgroup float4 *gates, uint group,
     uint thread_index, uint lane, uint simd_group) {
   constexpr uint Columns = 16;
   constexpr uint LanesPerRow = HeadDim / Columns;
@@ -54,7 +55,7 @@ inline void gdn_scan_prefill_phase(
 
   uint4 key_fetch[2] = {}, query_fetch[2] = {};
   bfloat4 value_fetch = {};
-  float decay_fetch = 0.0f, beta_fetch = 0.0f;
+  float4 gate_fetch = 0.0f;
   // Registers for tokens past the chunk keep their old values; the compute loop never reads those slots.
   auto fetch = [&](uint start) {
     for (uint n = 0; n < 2; ++n) {
@@ -77,9 +78,10 @@ inline void gdn_scan_prefill_phase(
       }
     }
     if (thread_index < Stage && start + thread_index < tokens) {
-      const uint gate = (start + thread_index) * ValueHeads + value_head;
-      decay_fetch = decay[gate];
-      beta_fetch = float(beta[gate]);
+      const uint token = start + thread_index;
+      device const float *gate = decay + token * gdn_gate_values(KeyHeads, ValueHeads), *length = gate + ValueHeads;
+      gate_fetch = float4(gate[value_head], float(beta[token * ValueHeads + value_head]), length[key_head],
+                          length[KeyHeads + key_head]);
     }
   };
   auto stage = [&]() {
@@ -93,8 +95,7 @@ inline void gdn_scan_prefill_phase(
           value_fetch;
     }
     if (thread_index < Stage) {
-      gates[thread_index] = decay_fetch;
-      gates[Stage + thread_index] = beta_fetch;
+      gates[thread_index] = gate_fetch;
     }
   };
 
@@ -107,7 +108,7 @@ inline void gdn_scan_prefill_phase(
       fetch(start + Stage);
     const uint count = min(Stage, tokens - start);
     for (uint t = 0; t < count; ++t) {
-      const float d = gates[t], b = gates[Stage + t];
+      const float d = gates[t].x, key_length = gates[t].z, b = gates[t].y * key_length, query_length = gates[t].w;
       const threadgroup bfloat4 *key = reinterpret_cast<const threadgroup bfloat4 *>(
           keys + t * HeadDim + column);
       const threadgroup bfloat4 *query =
@@ -129,7 +130,7 @@ inline void gdn_scan_prefill_phase(
         for (uint r = 0; r < RowsPerLane; ++r)
           memory[r] += simd_shuffle_xor(memory[r], s);
       for (uint r = 0; r < RowsPerLane; ++r) {
-        delta[r] = (float(values[t * Rows + row(r)]) - memory[r]) * b;
+        delta[r] = fma(-key_length, memory[r], float(values[t * Rows + row(r)])) * b;
         partial[r] = 0.0f;
       }
       for (uint c = 0; c < Columns / 4; ++c) {
@@ -147,7 +148,7 @@ inline void gdn_scan_prefill_phase(
           result[r] += simd_shuffle_xor(result[r], s);
       if (lane % LanesPerRow == 0) {
         for (uint r = 0; r < RowsPerLane; ++r)
-          outputs[t * Rows + row(r)] = bfloat(result[r]);
+          outputs[t * Rows + row(r)] = bfloat(result[r] * query_length);
       }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -193,7 +194,7 @@ inline void gdn_scan_prefill_phase(
     alignas(16) threadgroup bfloat queries[GdnScanStage * HeadDim];           \
     alignas(16) threadgroup bfloat values[GdnScanStage * SPLASH_GDN_SCAN_STATE_ROWS]; \
     alignas(16) threadgroup bfloat outputs[GdnScanStage * SPLASH_GDN_SCAN_STATE_ROWS]; \
-    threadgroup float gates[2 * GdnScanStage];                                \
+    threadgroup float4 gates[GdnScanStage];                                   \
     gdn_scan_prefill_phase<KeyHeads, ValueHeads, HeadDim, State>(             \
         q, k, v, decay, beta, state_in, state_out, output, params.tokens,     \
         keys, queries, values, outputs, gates, group, thread_index, lane,     \
@@ -250,9 +251,15 @@ inline void gdn_prepare_prefill_phase(
     reductions[4] = gdn_qk_scale(reductions[4] + reductions[5] + reductions[6] + reductions[7], false);
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
+  const GdnLength query_length = reductions[0], key_length = reductions[4];
   const ulong at = ulong(token) * KeyWidth + query_channel;
-  q[at] = bfloat(query * reductions[0]);
-  k[at] = bfloat(key * reductions[4]);
+  q[at] = bfloat(query * query_length.power);
+  k[at] = bfloat(key * key_length.power);
+  device float *gate = decay + token * gdn_gate_values(KeyHeads, ValueHeads);
+  if (thread_index == 0) {
+    gate[ValueHeads + key_head] = key_length.rest;
+    gate[ValueHeads + KeyHeads + key_head] = query_length.rest;
+  }
   for (uint head = 0; head < HeadsPerKey; ++head) {
     const uint channel = value_channel + head * HeadDim;
     v[ulong(token) * ValueWidth + channel - 2 * KeyWidth] =
@@ -260,11 +267,10 @@ inline void gdn_prepare_prefill_phase(
   }
   if (thread_index < HeadsPerKey) {
     const uint head = key_head * HeadsPerKey + thread_index;
-    const uint gate = token * ValueHeads + head;
     const GdnGates gates = gdn_gates(packed + token * PackedWidth, dt_bias,
                                      a_scale, BOffset, AOffset, head);
-    beta[gate] = gates.beta;
-    decay[gate] = gates.decay;
+    beta[token * ValueHeads + head] = gates.beta;
+    gate[head] = gates.decay;
   }
   if (token == 0) {
     for (uint row = 0; row < SPLASH_GDN_CONVOLUTION_TAPS - 1; ++row) {
