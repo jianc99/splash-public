@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import Security
 import Testing
 
 @testable import Splash
@@ -724,9 +725,15 @@ struct ServeSettingsTests {
         #expect(origins.warning(ServeSettings(values: ["--allowed-origin": "a.example"])) == nil)
     }
 
-    /// Whether this session can write the login Keychain, which is locked over SSH.
+    /// A service of one test's own in the login Keychain, apart from the user's.
+    static func ownKeychain() -> Keychain { Keychain(service: "Splash Tests \(UUID().uuidString)") }
+
+    /// Whether this session can write the login Keychain, which is locked over SSH and not asked there.
     static let keychainWritable: Bool = {
-        let keychain = Keychain.forTests()
+        var session = SecuritySessionId(), attributes = SessionAttributeBits()
+        guard SessionGetInfo(callerSecuritySession, &session, &attributes) == errSecSuccess,
+              attributes.contains(.sessionHasGraphicAccess) else { return false }
+        let keychain = ownKeychain()
         guard (try? keychain.write("probe")) != nil else { return false }
         try? keychain.write(nil)
         return true
@@ -734,7 +741,7 @@ struct ServeSettingsTests {
 
     @Test(.enabled(if: keychainWritable, "the login Keychain is locked, as over SSH"))
     func keepsTheKeyInTheKeychain() throws {
-        let keychain = Keychain.forTests()
+        let keychain = Self.ownKeychain()
         defer { try? keychain.write(nil) }
         #expect(try keychain.read() == nil)
         try keychain.write("first")
@@ -748,28 +755,26 @@ struct ServeSettingsTests {
 
 @MainActor
 struct AppStateTests {
-    @Test(.enabled(if: ServeSettingsTests.keychainWritable, "the login Keychain is locked, as over SSH"))
-    func keepsTheKeyTheOptionsHave() throws {
-        let keychain = Keychain.forTests()
-        defer { try? keychain.write(nil) }
+    @Test func keepsTheKeyTheOptionsHave() throws {
+        let keychain = MemoryKeychain()
         let root = FileManager.default.temporaryDirectory.appending(path: "splash-state-tests-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: root) }
-        try keychain.write("first")
+        keychain.write("first")
         let state = AppState(runtime: Runtime(root: root), folders: .init(in: root.appending(path: "Chats")), keychain: keychain,
                              defaults: .kept(in: root), shell: { .bare })
         #expect(state.options.apiKey == "first" && state.keyProblem == nil)
         // Kept once typed, not at each key.
         state.options.apiKey = "second"
-        #expect(try keychain.read() == "first")
+        #expect(keychain.read() == "first")
         state.keepKey()
-        #expect(try keychain.read() == "second")
+        #expect(keychain.read() == "second")
         // A key changed elsewhere is read again.
-        try keychain.write("third")
+        keychain.write("third")
         state.readKey()
         #expect(state.options.apiKey == "third")
         state.options.apiKey = nil
         state.keepKey()
-        #expect(try keychain.read() == nil)
+        #expect(keychain.read() == nil)
     }
 
     /// No app a test builds writes in the user's Library.

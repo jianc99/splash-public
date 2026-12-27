@@ -234,6 +234,8 @@ struct DrawerTests {
             paths.waitUntilExit()
             return paths.terminationStatus == 0 ? try JSONDecoder().decode([String].self, from: said) : nil
         }
+        // Where this names the home, as for a test kept from the user's, Foundation gives every user's as the same.
+        let othersHome = ProcessInfo.processInfo.environment["CFFIXED_USER_HOME"] == nil ? ["~nobody/data"] : []
         for packaged in [false, true] {
             let root = folder.appending(path: packaged ? "release" : "checkout")
             try FileManager.default.createDirectory(at: root.appending(path: "install"), withIntermediateDirectories: true)
@@ -241,7 +243,7 @@ struct DrawerTests {
                                              to: root.appending(path: "install/paths.py"))
             if packaged { try Data("{}".utf8).write(to: root.appending(path: "release.json")) }
             let unnamed = Runtime(root: root)
-            for named in [nil, "", folder.appending(path: "data").path, "~/data", "~", "~nobody/data"] {
+            for named in [nil, "", folder.appending(path: "data").path, "~/data", "~"] + othersHome {
                 let runtime = Runtime(root: root)
                 if let named { runtime.shellSettings.set(["SPLASH_DATA_DIR": named]) }
                 let own = try runtimesOwn(runtime)
@@ -314,7 +316,7 @@ struct DrawerTests {
             .write(to: slow, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: slow.path)
         func state() -> AppState {
-            AppState(runtime: Runtime(root: fake.root), folders: .init(logs: fake.root, chats: fake.chats), keychain: .forTests(),
+            AppState(runtime: Runtime(root: fake.root), folders: .init(logs: fake.root, chats: fake.chats), keychain: MemoryKeychain(),
                      defaults: .kept(in: fake.root), shell: { Shell(path: slow.path, arguments: [], name: "slow") })
         }
         let patient = state()

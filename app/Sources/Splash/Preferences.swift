@@ -925,8 +925,16 @@ enum ContextLength {
     }
 }
 
-/// Where the API key is kept: an item of the login Keychain.
-struct Keychain: Sendable {
+/// Where the API key is kept.
+protocol KeyStore: Sendable {
+    /// The key kept, or nil for none; throws where the store doesn't give it.
+    func read() throws -> String?
+    /// Keeps `key` in place of the one kept; nil or empty removes it.
+    func write(_ key: String?) throws
+}
+
+/// An item of the login Keychain, which can refuse both, as when access to it is denied.
+struct Keychain: KeyStore {
     /// The app's own.
     static let app = Keychain(service: "Splash")
 
@@ -943,8 +951,6 @@ struct Keychain: Sendable {
         [kSecClass: kSecClassGenericPassword, kSecAttrService: service, kSecAttrAccount: account]
     }
 
-    /// The key kept, or nil for none; throws when the Keychain doesn't give it, as when access to it
-    /// is denied.
     func read() throws -> String? {
         var item: CFTypeRef?
         let status = SecItemCopyMatching(query.merging([kSecReturnData: true, kSecMatchLimit: kSecMatchLimitOne]) { $1 } as CFDictionary, &item)
@@ -953,7 +959,6 @@ struct Keychain: Sendable {
         return String(decoding: data, as: UTF8.self)
     }
 
-    /// Keeps `key` in place of the one kept; nil or empty removes it.
     func write(_ key: String?) throws {
         var status: OSStatus
         if let key, !key.isEmpty {

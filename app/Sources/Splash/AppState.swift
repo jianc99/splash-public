@@ -26,7 +26,7 @@ final class AppState {
 
     let runtime: Runtime
     /// Where the API key is kept.
-    let keychain: Keychain
+    let keychain: any KeyStore
     /// Where the preferences and the records of what the app runs (`ChildRecord`) are kept.
     let defaults: UserDefaults
     let server: Server
@@ -109,7 +109,7 @@ final class AppState {
     @ObservationIgnored private var picking: String?
 
     /// None has a default, so that no test reaches the user's folders, keychain or defaults by leaving one out.
-    init(runtime: Runtime, folders: Folders, keychain: Keychain, defaults: UserDefaults, shell: @escaping () -> Shell) {
+    init(runtime: Runtime, folders: Folders, keychain: any KeyStore, defaults: UserDefaults, shell: @escaping () -> Shell) {
         self.runtime = runtime
         self.keychain = keychain
         self.defaults = defaults
