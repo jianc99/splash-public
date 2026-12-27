@@ -1006,9 +1006,13 @@ bool Engine::admit(Request &active, double now) {
   const uint32_t resumeBoundary = lookup.resumeBoundary();
   active.diskRestoredTokens = cache_.diskOnlyTokens(chainEnd(lookup));
   Allocation<TokenAdmission> kv;
-  const uint64_t workEnd = resuming && active.kvMode == KvMode::Resident
-                               ? active.resumeKvTargetTokens
-                               : uint64_t{resumeBoundary} + 1;
+  uint64_t workEnd = uint64_t{resumeBoundary} + 1;
+  if (resuming && active.kvMode == KvMode::Resident) {
+    workEnd = active.resumeKvTargetTokens;
+    // A window's units leave as the replay passes them, so whole blocks for all of it may not fit where the lane does.
+    if (cache_.windowPolicy())
+      workEnd = std::min<uint64_t>(workEnd, uint64_t{resumeBoundary} + model_.commandLimits().commandRows);
+  }
   if (lookup.state)
     kv = allocate([&] { return cache_.restoreRequest(requestId, lookup, heldPages(active), workEnd); },
                   spec, Refusal::Waits);

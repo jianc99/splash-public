@@ -1745,6 +1745,31 @@ TEST(ALoneWindowedLaneReachesItsPlanBesideTheTier) {
   }
 }
 
+// Paused for another request, it comes back in those pages too: its whole history in whole blocks would not fit them.
+TEST(APausedWindowedLaneComesBackWithinItsPlan) {
+  constexpr uint32_t total = 20'000, unit = 3, window = 64, chunk = 2048 / 32;
+  constexpr uint64_t pages = kv::pagesOf(total + 32) + unit * (window + chunk + 1);
+  test::EngineHarness h({.pages = 2048,
+                         .pageBytes = 1000,
+                         .extentPages = 1,
+                         .memory = test::FakeMemory::Config{},
+                         .limits = {.limitBytes = pages * 1000 + 6 * 64},
+                         .timing = &test::kDense27B,
+                         .shape = [](auto &model) { model.maximumLanes = model.lanes = 1; },
+                         .window = CacheWindowPolicy{window, unit}});
+  decodeOn(h, 4);
+  h.engine.submit(waitRequest(1, total - 200, 1, 200));
+  h.runUntil("the long request did not decode", [&] { return h.events.outputs[1].size() >= 20; });
+  EngineRequest first = waitRequest(2, 6000, 2, 40);
+  first.priority = RequestPriority::Foreground;
+  h.engine.submit(first);
+  h.runUntilIdle();
+  require(h.model.suspensions && !h.events.failedCount && h.events.outputs.at(1).size() == 200 &&
+              h.events.outputs.at(2).size() == 40,
+          "a paused lane failed within its plan: " +
+              (h.events.failureDetails.empty() ? std::string("no error") : h.events.failureDetails.front().first));
+}
+
 // The tier has every cold block's base but no window parts; its short points are copied directly.
 enum class WindowStart { Hit, Cancel, BetweenPasses };
 
