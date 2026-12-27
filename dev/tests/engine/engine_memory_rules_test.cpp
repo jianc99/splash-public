@@ -585,9 +585,10 @@ TEST(AHostPassForItsMarginAloneKeepsCertainReuse) {
   }
 }
 
-// Certain reuse too, as fast as its writes land; the next turn restores it from the SSD cache, or prefills again.
+// Certain reuse too, as fast as its writes land, also while other programs hold the host short of its margin; the next
+// turn restores it from the SSD cache, or prefills again.
 TEST(AReleasedEngineGivesBackItsCache) {
-  for (const bool tiered : {true, false}) {
+  for (const auto &[tiered, shortHost] : {std::pair{true, false}, {true, true}, {false, false}, {false, true}}) {
     test::Weights weights;
     HarnessOptions options{.pages = 256, .extentPages = 16, .memory = test::FakeMemory::Config{}};
     options.engine.weights = WeightResidencyConfig{
@@ -633,9 +634,15 @@ TEST(AReleasedEngineGivesBackItsCache) {
     require(kept != 0 && (!tiered || harness.tier->writes.empty()),
             "with its weights held, the idle engine's passes did not keep its cache in RAM: " + std::to_string(kept) +
                 " pages cached");
+    const uint64_t others = memory.otherBytes();
+    if (shortHost)
+      memory.setHost(memory.hostBytes() - memory.total() - test::GovernorLimits{}.hostSpareReserveBytes -
+                         kHostMarginBytes / 2,
+                     MemoryPressure::Normal);
     require(harness.engine.releaseWeights(), "the idle engine's weights were not released");
     for (const double end = harness.now() + kHostSettleMilliseconds; harness.now() < end;)
       step();
+    memory.setHost(others, MemoryPressure::Normal);
     // What stays is no cache: the empty extent the next request starts from, and the model's pooled lane buffers.
     const KvPoolSnapshot pool = harness.pool.snapshot();
     require(pool.pagesPrefix == 0 && memory.held("kv") <= 16 * 4096 && (!tiered || !harness.tier->writes.empty()),
