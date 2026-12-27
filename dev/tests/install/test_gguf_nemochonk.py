@@ -101,6 +101,9 @@ class NemoChonkGgufTests(unittest.TestCase):
                     self.assertRaisesRegex(models.ModelError, key),
                 ):
                     self.text_config(**{key: changed})
+        # At once, before a pattern of that length is made.
+        with self.assertRaisesRegex(models.ModelError, "head_count_kv"):
+            self.text_config(block_count=2**31 - 1)
         both = [1] * 40
         with self.assertRaisesRegex(models.ModelError, "feed_forward_length"):
             self.text_config(feed_forward_length=both, expert_feed_forward_length=both)

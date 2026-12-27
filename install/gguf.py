@@ -699,6 +699,9 @@ def nemochonk_text_config(metadata, arch):
     def layers_with(name):
         """The loaded layers where the header's array `name` is not 0."""
         values = metadata.require(key(name), list)
+        # An array may state the MTP layers' too (layer_size).
+        if len(values) not in (layers, metadata.values[key("block_count")]):
+            raise ModelError("invalid GGUF metadata: " + key(name))
         return [layer for layer, size in enumerate(values[:layers]) if size]
 
     gating = metadata.require(key("expert_gating_func"), int)
@@ -828,6 +831,8 @@ def muse_glimmer_vision_config(vision):
     if vision.values.get("clip.use_gelu", True) is not True:
         raise ModelError("unsupported GGUF vision architecture")
     layers = result["num_hidden_layers"]
+    if layers > len(vision.tensors):
+        raise ModelError("invalid GGUF metadata: clip.vision.block_count")
     result.update(
         model_type="muse_glimmer_vision",
         hidden_act="gelu",
