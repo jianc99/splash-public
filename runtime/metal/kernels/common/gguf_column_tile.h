@@ -10,6 +10,7 @@ using namespace metal;
 
 // Each row's sum over groups [g_begin, g_end) of K, of the first `rows` rows; row r lies at row_at(r). Written as
 // multiplies and adds since `reassociate(off)` does not bind Metal's fma(); a row's bits do not depend on the others.
+// The sums run in registers: in a function that is not inlined, `sums` is the caller's memory.
 template <class F, ushort Rows, class RowAt>
 inline void column_dot_rows(RowAt row_at, uint rows, uint input_size, device uchar *w0, device uchar *w1,
                             device uchar *meta, uint column, uint g_begin, uint g_end, threadgroup half2 *tl,
@@ -19,8 +20,9 @@ inline void column_dot_rows(RowAt row_at, uint rows, uint input_size, device uch
   device uchar *tw0 = w0 + (ulong(plane_tile) * groups * QUANT_TILE_ROWS + plane_row) * F::P0;
   device uchar *tw1 = w1 + (ulong(plane_tile) * groups * QUANT_TILE_ROWS + plane_row) * F::P1;
   device uchar *tmeta = meta + (ulong(plane_tile) * units * QUANT_TILE_ROWS + plane_row) * F::MetaBytes;
+  float totals[Rows];
 #pragma unroll
-  for (ushort r = 0; r < Rows; ++r) sums[r] = 0.0f;
+  for (ushort r = 0; r < Rows; ++r) totals[r] = 0.0f;
   typename F::Payload w =
       F::load(tw0 + ulong(g_begin) * QUANT_TILE_ROWS * F::P0, tw1 + ulong(g_begin) * QUANT_TILE_ROWS * F::P1);
   typename F::Meta m = F::loadMeta(tmeta + ulong(g_begin / F::MetaGroups) * QUANT_TILE_ROWS * F::MetaBytes);
@@ -50,9 +52,11 @@ inline void column_dot_rows(RowAt row_at, uint rows, uint input_size, device uch
         sum = sum + wv.z * xv.z;
         sum = sum + wv.w * xv.w;
       }
-      sums[r] += sum;
+      totals[r] += sum;
     }
   }
+#pragma unroll
+  for (ushort r = 0; r < Rows; ++r) sums[r] = totals[r];
 }
 template <class F, ushort Rows, class Input>
 inline void column_dot(Input x, uint rows, uint input_size, device uchar *w0, device uchar *w1,
