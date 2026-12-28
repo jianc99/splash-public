@@ -103,11 +103,11 @@ struct FloatTileCalibration final {
   uint32_t rowsFirstFromBytes = kNever;
 };
 
-// In half 64 x 64 output tiles a core: grids below eightBelowHalves or of one row tile run eight simdgroups a tile;
-// projections of at least wideInputs inputs run 64 x 128 tiles from wideFromHalves.
+// In half 64 x 64 output tiles a core: grids run two simdgroups a tile from pairFromHalves, else eight below
+// eightBelowHalves or for one row tile, else four.
 struct DenseTileCalibration final {
   uint32_t eightBelowHalves;
-  uint32_t wideInputs, wideFromHalves;
+  uint32_t pairFromHalves;
   // The weights, in bytes, that the caches keep from one row tile to the next: a projection of more, from runRows rows
   // on, runs in dispatches of as many of its columns.
   uint32_t cachedWeights = kNever, runRows = 0;
@@ -298,10 +298,9 @@ inline constexpr FloatTileCalibration kApple9SmallFloatTile{16, 3, 4, 6, 5u << 1
 
 // ---- Dense projections ----------------------------------------------------
 
-inline constexpr DenseTileCalibration kApple10LargeDenseTile{8, 4096, 12};
-inline constexpr DenseTileCalibration kApple10DenseTile{8, 4096, 12, 12 << 20, 512};
-inline constexpr DenseTileCalibration kApple11DenseTile{8, 4096, 12, 6 << 20, 256};
-inline constexpr DenseTileCalibration kApple9DenseTile{0, kNever, 0};
+inline constexpr DenseTileCalibration kApple10DenseTile{8, 12};
+inline constexpr DenseTileCalibration kApple11DenseTile{8, 12, 6 << 20, 256};
+inline constexpr DenseTileCalibration kApple9DenseTile{0, kNever};
 
 // ---- Attention ----------------------------------------------------------
 
@@ -413,9 +412,7 @@ inline KernelCalibration KernelCalibration::of(const DeviceCapabilities &device)
             : cores >= kApple10LargeGpuCores ? kApple10LargeProjection
                                               : kApple10Projection,
             kFloatTile,
-            gpu == GpuClass::Apple11         ? kApple11DenseTile
-            : cores >= kApple10LargeGpuCores ? kApple10LargeDenseTile
-                                             : kApple10DenseTile,
+            gpu == GpuClass::Apple11 ? kApple11DenseTile : kApple10DenseTile,
             attention, moe, kApple10Gdn, kApple10MessageGate, device.memoryBytesPerSecond};
   return {cores, lanes, kApple9Projection, cores <= kApple9SmallGpuCores ? kApple9SmallFloatTile : kFloatTile,
           kApple9DenseTile, attention, moe, kApple9Gdn, kApple9MessageGate, device.memoryBytesPerSecond};
