@@ -21,9 +21,8 @@ template <class Words> inline uint2 moe_signed_words(constant const Words &grid,
 }
 // Of chunk c, by its group's sign word.
 inline uint2 moe_xxs_chunk_negative(uint word, ushort c) {
-  const uint signs = quant_xxs_signs(word) >> (8 * (c % 2) + c / 2);
-  const uint2 four = uint2(signs, signs >> 2) & 0x00110011u;
-  return (four | four << 4) & 0x01010101u;
+  const uint signs = quant_xxs_signs(word) >> (4 * (c % 2) + c / 2);
+  return uint2(signs, signs >> 2) & 0x01010101u;
 }
 
 // Chunk c of a column's group, elements 4 c to 4 c + 3 and 16 + 4 c to 16 + 4 c + 3: load() takes the fewest bytes that
