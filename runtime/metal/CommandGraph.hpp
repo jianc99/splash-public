@@ -115,7 +115,8 @@ public:
   // Lets dispatches of the graph run beside each other. Its command then takes an encoder whose barriers cost a little
   // more, so only a graph with much to overlap asks for it.
   void overlap() noexcept { overlaps_ = true; }
-  // The first dispatch that `add` adds needs nothing of those before it, back to the last that waits.
+  // The first step that `add` adds, its first dispatch and those beside it, needs nothing of the dispatches before it,
+  // back to the last that waits.
   template <class Add> void beside(Add &&add) {
     const size_t first = dispatches_.size();
     add();

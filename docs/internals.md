@@ -569,6 +569,16 @@ table, in the weights' image or, where experts stream, in the chunks of the
 [expert store](server.md#streamed-experts). A streamed block's passes run over the
 experts in memory beside the load of the others, then over those it brought.
 
+Mistral 5's routed experts read the streams from before the layer's mixer. So a
+decode step runs two chains side by side (`CommandGraph::pair`): the routing and the
+experts, and the mixer with the shared expert. The GPU starts a dispatch's
+threadgroups once all of the one before it have started, so the larger of two goes
+first and the other fills the cores it leaves idle. A cycle takes 7% less time on an
+M5 Max with one lane, 5% with four; with streamed experts, where only the passes
+beside the load are paired, about 2%. Such a command takes a concurrent encoder,
+whose barriers cost 0.3 us more each than the serial one's. Qwen4 would lose by it,
+as nearly each of its dispatches reads what the one before it wrote.
+
 On Apple10 and Apple11 the passes run on the matrix tile and read the step's
 rows in place, each row through its route. That needs no copy of the routed
 rows, which took 75 MB of scratch for a chunk of 2,048 rows of the 35B instead
