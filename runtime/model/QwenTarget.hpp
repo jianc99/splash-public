@@ -159,10 +159,9 @@ struct QwenTargetGeometry final : QwenTargetDimensions {
     if (found == layers.end()) return std::nullopt;
     return static_cast<uint32_t>(found - layers.begin());
   }
-  // Whether a writing step runs a layer's experts beside its mixer, as they read the streams from before it. Measured
-  // on GPUs with matrix hardware alone.
+  // Whether a writing step runs a layer's experts beside its mixer, as they read the streams from before it.
   [[nodiscard]] bool pairsExperts(const ops::ExecutionPlans &operators) const noexcept {
-    return residualStreams && operators.calibration().matmulLanes == ops::MatmulLanes::Quads;
+    return residualStreams && operators.calibration().overlapsProducts;
   }
   // The mixers of a target of several streams write to a branch in its own scratch instead.
   [[nodiscard]] constexpr bool mixersAddToHidden() const noexcept { return !hyperConnections && !residualStreams; }

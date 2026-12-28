@@ -1155,9 +1155,25 @@ void checkPrefillAttentionHistory() {
   require(splitsAfter(65'536) > splitsAfter(0), "a chunk's attention plan does not follow its history");
 }
 
+// Experts run beside the mixer in a target of several streams, on GPUs with matrix hardware and from macOS 27 on.
+void checkPairedExperts() {
+  const auto pairs = [](uint32_t streams, uint32_t family, uint32_t macos) {
+    model::QwenTargetGeometry target;
+    target.residualStreams = streams;
+    DeviceCapabilities device;
+    device.appleGpuFamily = family;
+    device.macosMajor = macos;
+    return target.pairsExperts(ops::ExecutionPlans(device, ops::Int8Activations::On));
+  };
+  require(pairs(4, 10, 27) && pairs(4, 11, 27) && pairs(4, 10, 28), "experts do not run beside the mixer on macOS 27");
+  require(!pairs(4, 10, 26) && !pairs(4, 11, 26), "experts run beside the mixer on macOS 26");
+  require(!pairs(4, 9, 27) && !pairs(0, 10, 27), "experts run beside a mixer that needs them, or on Apple9");
+}
+
 int main() {
   try {
     checkPrefillAttentionHistory();
+    checkPairedExperts();
     checkUnsizedProjection();
     checkCaptureLayers();
     checkGdnWidths();

@@ -201,6 +201,10 @@ struct KernelCalibration final {
   MessageGateCalibration messageGate;
   // Bytes a second of a plain read, for all cores; 0 for a device that reports no core count.
   uint64_t memoryBytesPerSecond = 0;
+  // Whether kernels with matrix products may run beside each other (CommandGraph::overlap). Proved on macOS 27 alone:
+  // the driver of macOS 26.5 gives wrong rows after some products where the language asks for no barrier
+  // (chunk_attention_tile.h).
+  bool overlapsProducts = false;
 
   [[nodiscard]] static KernelCalibration of(const DeviceCapabilities &device) noexcept;
 };
@@ -413,7 +417,7 @@ inline KernelCalibration KernelCalibration::of(const DeviceCapabilities &device)
                                               : kApple10Projection,
             kFloatTile,
             gpu == GpuClass::Apple11 ? kApple11DenseTile : kApple10DenseTile,
-            attention, moe, kApple10Gdn, kApple10MessageGate, device.memoryBytesPerSecond};
+            attention, moe, kApple10Gdn, kApple10MessageGate, device.memoryBytesPerSecond, device.macosMajor >= 27};
   return {cores, lanes, kApple9Projection, cores <= kApple9SmallGpuCores ? kApple9SmallFloatTile : kFloatTile,
           kApple9DenseTile, attention, moe, kApple9Gdn, kApple9MessageGate, device.memoryBytesPerSecond};
 }

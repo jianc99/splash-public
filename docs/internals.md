@@ -578,7 +578,9 @@ first and the other fills the cores it leaves idle. A cycle takes 7% less time o
 M5 Max with one lane, 5% with four; with streamed experts, where only the passes
 beside the load are paired, about 2%. Such a command takes a concurrent encoder,
 whose barriers cost 0.3 us more each than the serial one's. Qwen4 would lose by it,
-as nearly each of its dispatches reads what the one before it wrote.
+as nearly each of its dispatches reads what the one before it wrote. On macOS 26 one
+chain follows the other: two kernels' matrix products beside each other are proved
+on macOS 27 alone.
 
 On Apple10 and Apple11 the passes run on the matrix tile and read the step's
 rows in place, each row through its route. That needs no copy of the routed
