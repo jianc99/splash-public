@@ -359,10 +359,6 @@ using MoeCombineSharedKernel = void(device const bfloat *, device const uint *, 
 template [[host_name("moe_combine_shared")]] kernel MoeCombineSharedKernel moe_combine_shared<1>;
 template [[host_name("moe_combine_shared_s2")]] kernel MoeCombineSharedKernel moe_combine_shared<2>;
 
-// The input rows of a column tile's live rows.
-struct MoeColumnRows {
-  device bfloat *row[GGUF_COLUMN_ROWS];
-};
 // Out of line: inlined, Apple9 summed an element wrongly under shader validation. Parks its sums times `scale`
 // in `my`, its stage.
 template <class F, ushort R>
@@ -414,10 +410,8 @@ inline MoeGateUpWeights moe_gate_up_weights(MoeTileDescriptor tile, device uchar
 template <class Activation, class RowAt, class Output>
 inline void moe_gate_up_column(RowAt row_at, uint rows, uint K, MoeGateUpWeights w, bool up, uint column, uint lane,
                                threadgroup bfloat *gate, Output output, ulong out, uint stride) {
-  MoeColumnRows x;
-  for (uint row = 0; row < GGUF_COLUMN_ROWS; ++row) x.row[row] = row_at(min(row, rows - 1));
   float sums[GGUF_COLUMN_ROWS];
-  moe_column_sums(moe_formats<4>(), [x](uint row) { return x.row[row]; }, rows, K, w.segment, column, w.table, sums);
+  moe_column_sums(moe_formats<4>(), row_at, rows, K, w.segment, column, w.table, sums);
   if (!up)
     for (uint row = 0; row < rows; ++row) gate[row * GGUF_COLUMN_COLUMNS + lane] = bfloat(sums[row] * w.scale);
   threadgroup_barrier(mem_flags::mem_threadgroup);
