@@ -478,10 +478,11 @@ so that all parts read a stretch while it is cached. INT8 pages are scored with
 INT8 queries once a split reads enough pages to repay their quantization, one
 choice for the whole command, and never on Apple9.
 
-A vision tower's dispatch whose weights, or an attention's keys and values, outgrow
-what the GPU's caches keep from one tile of rows to the next is split into ones that fit
-(`DenseTileCalibration`), to the same bits. Mistral 5's tower took 8 to 12% less time so
-on a 16-core M5 Pro and 30% less on a 12-core M6.
+A vision tower's attention runs in dispatches of as many heads as have their
+threadgroups on the GPU at once (`kWaveThreadgroups` in `DenseAttention.cpp`): those
+read the same keys and values together, where a later wave's would read others. A
+projection whose weights outgrow what the caches keep from one tile of rows to the next
+is split into ones that fit (`DenseTileCalibration`), to the same bits.
 
 ### Warmup and pipelines
 
